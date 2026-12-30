@@ -320,7 +320,7 @@ TEST_CASE(wait_on_closed_waits_for_on_closed_callback_with_a_timeout)
         CHECK(!e.wait_on_closed(30ms));
         CHECK(!st->note_written.load());
         // Once on_closed is allowed to finish, wait_on_closed observes its completion.
-        std::thread releaser([st] {
+        std::jthread releaser([st] {
             std::this_thread::sleep_for(20ms);
             {
                 const std::lock_guard lock(st->mu);
@@ -807,7 +807,12 @@ TEST_CASE(the_result_waits_to_be_written_but_not_for_a_reader_that_does_not_read
         e.phase(Phase::Ended);
         CHECK(sink.wait_inside());
         bool written = false;
-        std::thread caller([&] { written = e.result(format_result_event(RunReport{}, true)); });
+        std::jthread caller([&] { written = e.result(format_result_event(RunReport{}, true)); });
+        struct UnblockOnExit
+        {
+            Sink& sink;
+            ~UnblockOnExit() { sink.unblock(); }
+        } const unblock_guard{sink};
         // Let "phase" finish and wait until the writer blocks inside writing "result" itself.
         CHECK(sink.allow(1));
         sink.unblock();
@@ -1206,14 +1211,14 @@ TEST_CASE(an_accepted_stop_is_asked_for_before_the_detach_and_a_refused_one_not_
     stop.name = "stop";
     stop.accepted = true;
     std::atomic<bool> detached{false};
-    std::thread detacher;
+    std::jthread detacher;
     int asked = 0;
     // The run detaches the commands while the stop is being asked for: it waits until it is.
     const Command done = commands.apply(stop, "control_server", [&] {
         ++asked;
         std::promise<void> started;
         auto startedFuture = started.get_future();
-        detacher = std::thread([&] {
+        detacher = std::jthread([&] {
             started.set_value();
             commands.detach();
             detached = true;
@@ -1880,6 +1885,18 @@ TEST_CASE(event_stream_shutdown_joins_cleanly_and_detaches_when_write_remains_st
             bool returned = false;
         };
         auto st = std::make_shared<StalledState>();
+        struct ReleaseStalledOnExit
+        {
+            std::shared_ptr<StalledState> st;
+            ~ReleaseStalledOnExit()
+            {
+                {
+                    const std::lock_guard lock(st->mu);
+                    st->release = true;
+                }
+                st->cv.notify_all();
+            }
+        } const release_guard{st};
         EventStreamOptions options = Sink::quiet();
         options.stall_timeout = 60s;
         auto stream = std::make_unique<EventStream>(

@@ -194,7 +194,7 @@ void control_metrics(const Options& o)
         require(proc.write_input("{\"command\":\"stop\"}\n"), "write stop command");
         proc.close_input();
         const auto status = proc.wait_for(scaled_timeout(120s));
-        proc.finish_output(10s);
+        proc.finish_output(scaled_timeout(10s));
         require(status && status->code == 0, "pause+stop exit code 0, got " + code_text(status) + "\n" + err);
         const std::string m = read_text(dir / "paused_stop.json");
         require_available_invariants(m, "pause+stop run");

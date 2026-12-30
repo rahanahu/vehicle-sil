@@ -2398,7 +2398,6 @@ TEST_CASE(stats_snapshots_are_consistent_under_concurrent_reads_and_shutdown)
     TestEcu b("B", registry.uri, EcuOptions{.step = 1ms, .sample_period = 1ms});
     TestEcu c("C", registry.uri, EcuOptions{.step = 1ms, .sample_period = 1ms});
 
-    std::atomic<bool> stop_reading{false};
     std::atomic<std::uint64_t> reads{0};
     std::atomic<bool> invariant_failed{false};
     std::string failure_detail;
@@ -2412,10 +2411,14 @@ TEST_CASE(stats_snapshots_are_consistent_under_concurrent_reads_and_shutdown)
         }
     };
 
-    std::thread reader([&] {
+    std::atomic<std::size_t> final_reads{0};
+    std::jthread reader([&](const std::stop_token& stop) {
         vehicle_sil::control_silkit::HubTransportStats prev{};
-        while (!stop_reading.load(std::memory_order_acquire))
+        for (;;)
         {
+            // Read stop before stats() so that after the simulation and peers end, the reader
+            // completes one final stats() observation before exiting.
+            const bool final_read = stop.stop_requested();
             const vehicle_sil::control_silkit::HubTransportStats s = side.transport->stats();
             reads.fetch_add(1, std::memory_order_relaxed);
             if (s.handler_time < 0ns || s.max_handler_time < 0ns)
@@ -2447,6 +2450,11 @@ TEST_CASE(stats_snapshots_are_consistent_under_concurrent_reads_and_shutdown)
                 break;
             }
             prev = s;
+            if (final_read)
+            {
+                final_reads.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
         }
     });
 
@@ -2460,7 +2468,7 @@ TEST_CASE(stats_snapshots_are_consistent_under_concurrent_reads_and_shutdown)
     b.end();
     c.end();
 
-    stop_reading.store(true, std::memory_order_release);
+    reader.request_stop();
     reader.join();
 
     if (invariant_failed.load())
@@ -2470,6 +2478,7 @@ TEST_CASE(stats_snapshots_are_consistent_under_concurrent_reads_and_shutdown)
     }
     CHECK(!invariant_failed.load());
     CHECK(reads.load() > 0);
+    CHECK_EQ(final_reads.load(), std::size_t{1});
     const vehicle_sil::control_silkit::HubTransportStats final_stats = side.transport->stats();
     CHECK(final_stats.hellos >= 3);
     CHECK(final_stats.last_words >= 3);

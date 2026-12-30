@@ -245,16 +245,55 @@ std::pair<std::optional<vehicle_sil::process::ExitStatus>, std::string> run_unti
     };
     vehicle_sil::process::Process launcher(o.launch, fixture_run_arguments(dir, args), std::move(options));
     {
-        std::unique_lock lock(mutex);
-        // Only a last line against a hang: the start takes a second or two.
-        require(changed.wait_for(lock, scaled_timeout(120s), [&] { return running || launcher.poll().has_value(); }) && running,
-                "the simulation did not start:\n" + err);
+        const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(120s);
+        bool started = false;
+        {
+            std::unique_lock lock(mutex);
+            // Only a last line against a hang: the start takes a second or two.
+            // Poll in 100 ms slices so early process exit wakes promptly instead of waiting 120 s.
+            while (!running && !launcher.poll().has_value() && std::chrono::steady_clock::now() < deadline)
+            {
+                static_cast<void>(changed.wait_for(lock, 100ms, [&] { return running; }));
+            }
+            started = running;
+        }
+        if (!started)
+        {
+            launcher.finish_output(scaled_timeout(10s));
+            const std::lock_guard lock(mutex);
+            require(running, "the simulation did not start:\n" + err);
+        }
     }
+    bool logged = false;
+    struct LogOnUnwind
+    {
+        vehicle_sil::process::Process& launcher;
+        std::mutex& mutex;
+        std::string& err;
+        bool& logged;
+        ~LogOnUnwind() noexcept
+        {
+            if (!logged)
+            {
+                try
+                {
+                    launcher.kill_tree();
+                    launcher.finish_output(scaled_timeout(10s));
+                    const std::lock_guard lock(mutex);
+                    log("stderr of the launcher:\n" + err);
+                }
+                catch (...)
+                {
+                }
+            }
+        }
+    } const log_guard{launcher, mutex, err, logged};
     act(launcher);
     const auto status = launcher.wait_for(scaled_timeout(120s));
-    launcher.finish_output(10s);
+    launcher.finish_output(scaled_timeout(10s));
     const std::lock_guard lock(mutex);
     log("stderr of the launcher:\n" + err);
+    logged = true;
     return {status, out};
 }
 
@@ -358,8 +397,7 @@ public:
         std::unique_lock lock(mutex_);
         std::string found;
         std::size_t next = 0;
-        // Only a last line against a hang: the start takes a second or two.
-        const bool seen = changed_.wait_for(lock, scaled_timeout(120s), [&] {
+        const bool seen = wait_until_locked(lock, [&] {
             for (; next < out_.size() && found.empty(); ++next)
             {
                 if (std::all_of(parts.begin(), parts.end(), [&](const std::string& p) { return contains(out_[next], p); }))
@@ -367,7 +405,7 @@ public:
                     found = out_[next];
                 }
             }
-            return !found.empty() || process_->poll().has_value();
+            return !found.empty();
         });
         if (!seen || found.empty())
         {
@@ -386,9 +424,7 @@ public:
     void wait_until(Match&& match, const std::string& what)
     {
         std::unique_lock lock(mutex_);
-        const bool seen = changed_.wait_for(lock, scaled_timeout(120s), [&] {
-            return match(out_) || process_->poll().has_value();
-        });
+        const bool seen = wait_until_locked(lock, [&] { return match(out_); });
         require(seen && match(out_), what + ":\n" + text_locked() + "--- stderr ---\n" + err_);
     }
 
@@ -409,8 +445,8 @@ public:
             }
             return false;
         };
-        const bool seen = changed_.wait_for(lock, scaled_timeout(120s), [&] { return paused() || process_->poll().has_value(); });
-        require(seen && paused(), "the latest state does not say paused:\n" + text_locked());
+        const bool seen = wait_until_locked(lock, paused);
+        require(seen && paused(), "the latest state does not say paused:\n" + text_locked() + "--- stderr ---\n" + err_);
     }
 
     /// Waits until the simulation stands still at `ms`: a "state" says paused with that time
@@ -433,7 +469,7 @@ public:
         std::string found;
         std::size_t next = 0;
         bool begun = false;
-        const bool seen = changed_.wait_for(lock, scaled_timeout(120s), [&] {
+        const bool seen = wait_until_locked(lock, [&] {
             for (; next < out_.size() && found.empty(); ++next)
             {
                 if (begun && has(next, parts))
@@ -442,9 +478,10 @@ public:
                 }
                 begun = begun || has(next, first);
             }
-            return !found.empty() || process_->poll().has_value();
+            return !found.empty();
         });
-        require(seen && !found.empty(), "no event with " + parts.front() + " after one with " + first.front() + " in:\n" + text_locked());
+        require(seen && !found.empty(), "no event with " + parts.front() + " after one with " + first.front() + " in:\n" +
+                                            text_locked() + "--- stderr ---\n" + err_);
         return found;
     }
 
@@ -454,14 +491,15 @@ public:
         std::unique_lock lock(mutex_);
         std::size_t next = 0;
         std::size_t count = 0;
-        const bool seen = changed_.wait_for(lock, scaled_timeout(120s), [&] {
+        const bool seen = wait_until_locked(lock, [&] {
             for (; next < out_.size(); ++next)
             {
                 count += std::all_of(parts.begin(), parts.end(), [&](const std::string& p) { return contains(out_[next], p); }) ? 1 : 0;
             }
-            return count >= n || process_->poll().has_value();
+            return count >= n;
         });
-        require(seen && count >= n, std::to_string(n) + " events with " + parts.front() + " did not come:\n" + text_locked());
+        require(seen && count >= n, std::to_string(n) + " events with " + parts.front() + " did not come:\n" +
+                                        text_locked() + "--- stderr ---\n" + err_);
     }
 
     bool try_write(const std::string& text)
@@ -532,6 +570,30 @@ public:
     }
 
 private:
+    /// Waits in 100 ms slices up to 120 s (scaled) until `pred()` holds or the process exits; if
+    /// the process exited while not held, drains remaining output before a final `pred()` check so
+    /// early exit wakes promptly without dropping buffered final lines.
+    template <class Pred>
+    bool wait_until_locked(std::unique_lock<std::mutex>& lock, Pred&& pred)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(120s);
+        while (!pred() && !process_->poll().has_value() && std::chrono::steady_clock::now() < deadline)
+        {
+            static_cast<void>(changed_.wait_for(lock, 100ms, [&] { return pred(); }));
+        }
+        if (pred())
+        {
+            return true;
+        }
+        if (!held_ && process_->poll().has_value())
+        {
+            lock.unlock();
+            process_->finish_output(scaled_timeout(10s));
+            lock.lock();
+        }
+        return pred();
+    }
+
     /// The last event lines (the caller holds mutex_): enough to see where it stopped.
     std::string text_locked() const
     {

@@ -19,6 +19,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -229,9 +230,9 @@ TEST_CASE(time_commands_from_another_thread_never_reach_a_controller_that_is_gon
                 return calls.load(std::memory_order_acquire) >= target;
             }));
         };
-        std::thread reader([&] {
+        std::jthread reader([&](const std::stop_token& stop) {
             std::size_t i = 0;
-            while (!done.load())
+            while (!stop.stop_requested() && !done.load())
             {
                 const bool after = detached.load();
                 const Command out = commands.apply(lines[i++ % lines.size()], "stdin");
@@ -370,10 +371,15 @@ TEST_CASE(time_commands_note_the_first_that_changed_how_the_time_goes)
     stepped.set_time_lock({});
     vehicle_sil::runner::detail::attach_controller(stepped, controller, 10, std::nullopt);
     std::atomic<bool> holding{false};
-    std::thread hold_thread([&] {
+    std::jthread hold_thread([&] {
         static_cast<void>(stepped.hold_before_start([] { return false; }, std::chrono::milliseconds(5),
                                                     [&] { holding.store(true, std::memory_order_release); }));
     });
+    struct DetachStepped
+    {
+        TimeCommands& commands;
+        ~DetachStepped() { commands.detach(); }
+    } const detach_stepped{stepped};
     while (!holding.load(std::memory_order_acquire))
     {
         std::this_thread::yield();
@@ -413,9 +419,14 @@ TEST_CASE(the_hold_before_the_start_ends_with_resume_step_or_run_until_a_give_up
         vehicle_sil::runner::detail::attach_controller(commands, controller, 10, std::nullopt);
         std::atomic<int> result{-1};
         std::atomic<int> began{0};
-        std::thread window([&] {
+        std::jthread window([&] {
             result = static_cast<int>(commands.hold_before_start([] { return false; }, std::chrono::milliseconds(5), [&] { ++began; }));
         });
+        struct DetachWindow
+        {
+            TimeCommands& commands;
+            ~DetachWindow() { commands.detach(); }
+        } const detach_window{commands};
         // In the hold: it stands still at 0, and neither a pause nor a speed lets it go.
         CHECK(commands.wait_paused(std::chrono::seconds(10)) == std::optional<SimTime>(SimTime{}));
         TimeView view;
@@ -463,7 +474,7 @@ TEST_CASE(the_hold_before_the_start_ends_with_resume_step_or_run_until_a_give_up
     vehicle_sil::runner::detail::attach_controller(commands, controller, 10, std::nullopt);
     std::atomic<bool> give_up{false};
     std::atomic<int> result{-1};
-    std::thread window([&] { result = static_cast<int>(commands.hold_before_start([&] { return give_up.load(); }, std::chrono::milliseconds(5))); });
+    std::jthread window([&] { result = static_cast<int>(commands.hold_before_start([&] { return give_up.load(); }, std::chrono::milliseconds(5))); });
     give_up = true;
     window.join();
     CHECK(result.load() == static_cast<int>(Hold::GaveUp));
@@ -474,8 +485,19 @@ TEST_CASE(the_hold_before_the_start_ends_with_resume_step_or_run_until_a_give_up
     CHECK(commands.inspect_time([&after_hold](const TimeView& current) { after_hold = current; }) ==
           TimeCommands::Stage::Attached);
     CHECK(after_hold.available && !after_hold.paused && !after_hold.ended);
-    std::thread again([&] { result = static_cast<int>(commands.hold_before_start([] { return false; }, std::chrono::milliseconds(5))); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::promise<void> again_holding;
+    auto again_holding_future = again_holding.get_future();
+    std::jthread again([&] {
+        result = static_cast<int>(commands.hold_before_start([] { return false; }, std::chrono::milliseconds(5),
+                                                             [&] { again_holding.set_value(); }));
+    });
+    struct DetachAgain
+    {
+        TimeCommands& commands;
+        ~DetachAgain() { commands.detach(); }
+    } const detach_again{commands};
+    CHECK(again_holding_future.wait_for(vehicle_sil::test::scaled_timeout(std::chrono::seconds(10))) ==
+          std::future_status::ready);
     int detached = 0;
     ControllerSnapshot detached_snapshot;
     commands.set_on_detach([&](const ControllerSnapshot& snapshot) {
@@ -525,11 +547,16 @@ TEST_CASE(wait_paused_waits_for_detach_after_controller_abort_and_respects_timeo
     std::atomic<bool> waiter_done{false};
     std::optional<SimTime> waiter_result;
     std::optional<Decision> waiter_refusal;
-    std::thread waiter([&] {
+    std::jthread waiter([&] {
         waiter_result = commands.wait_paused(std::chrono::seconds(10));
         waiter_refusal = commands.ended_refusal("wait_paused");
         waiter_done.store(true);
     });
+    struct DetachWaiter
+    {
+        TimeCommands& commands;
+        ~DetachWaiter() { commands.detach("cleanup"); }
+    } const detach_waiter{commands};
     // Abort the controller BEFORE detach(): wait_paused() must not wake early without ended_refusal().
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
     controller.abort();
