@@ -19,9 +19,9 @@ export class RunInputLifetime {
     return this.lifetime.capture();
   }
 
-  isCurrent(pin: RunInputPin | null): pin is RunInputPin {
+  isCurrent(pin: RunInputPin | null, scope: 'run' | 'point' = 'run'): pin is RunInputPin {
     this.trackInputs();
-    return this.lifetime.isCurrent(pin);
+    return this.lifetime.isCurrent(pin, scope);
   }
 
   isSameRun(pin: RunInputPin | null): pin is RunInputPin {

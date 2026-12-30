@@ -995,10 +995,11 @@ def verify_restored(root, presets, *, msys2_lockfile=None):
     entries = load(root / CHANNEL)
     for preset in sorted(presets):
         entry = validate_entry(preset, entries[preset])
-        compiler = "clang++" if preset.startswith("linux-clang-") else "g++"
+        windows = PRESET_SPECS[preset][1]
+        compiler = "g++.exe" if windows else ("clang++" if preset.startswith("linux-clang-") else "g++")
         banner = subprocess.check_output([compiler, "--version"]).splitlines()[0] + b"\n"
         os.environ.update(CCACHE_PRESET=preset, COMPILER_HASH=hashlib.sha256(banner).hexdigest()[:12])
-        if PRESET_SPECS[preset][1]:
+        if windows:
             settings = ci_msys2.read_config()
             profile = preset.removeprefix("windows-mingw-")
             if settings["ci_source"] == "lockfile":
@@ -1027,7 +1028,9 @@ def verify_restored(root, presets, *, msys2_lockfile=None):
             else:
                 require(settings["ci_source"] == "cache", "expected the bootstrap Windows toolchain")
                 os.environ.update(MSYS2_SOURCE="cache", MSYS2_ID=ci_msys2.config_outputs(settings)[profile + "_pkg_hash"])
-        require(check_compat(entry, runner_identity()), f"incompatible verification toolchain for {preset}")
+        actual = runner_identity()
+        require(check_compat(entry, actual),
+                f"incompatible verification toolchain for {preset}: expected={entry['compat']} actual={actual}")
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "restored"
             verify_archive(root / preset / ARCHIVE, entry["archive_sha256"], PRESET_SPECS[preset][0],

@@ -57,6 +57,7 @@ describe('ControlBar operation feedback', () => {
           done: false,
           peers: {},
         }),
+        timeOutcome: 'refused',
       };
       manual.changes.set(1);
       await fixture.whenStable();

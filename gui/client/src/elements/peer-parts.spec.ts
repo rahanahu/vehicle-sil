@@ -9,6 +9,7 @@ import {
   type VariablePeer,
 } from '../index';
 import { BATCH_MS, getLowClient, type SessionView } from '../low';
+import { createPeerControlView, createPeerOpTracker, type PeerActionPin } from '../ui';
 import { FakeHttp } from '../testing/fake-http';
 import { FakeWebSockets } from '../testing/fake-web-socket';
 import {
@@ -1871,5 +1872,315 @@ describe('<vsil-peer-controls>', () => {
     expect(pinned.querySelector<HTMLSelectElement>('li[data-peer="DiagA"] select')?.disabled).toBe(
       true,
     );
+  });
+
+  it('clears stale Connected state and disables actions while WebSocket link is offline, then restores on reconnect', async () => {
+    const front = fakeFront();
+    setRunningSession(front, '1');
+    setLivePeers(
+      front,
+      [
+        {
+          name: 'Engine',
+          connected: true,
+          step0_eligible: true,
+          incarnation: 'eng-1',
+          connection_id: 1,
+          variables: [],
+        },
+      ],
+      '1',
+    );
+
+    const el = document.createElement('vsil-peer-controls');
+    scope(front).append(el);
+    await settle();
+
+    const row = el.querySelector<HTMLLIElement>('li.vsil-peer-row[data-peer="Engine"]')!;
+    const stateEl = row.querySelector<HTMLElement>('.vsil-peer-state')!;
+    const btn = row.querySelector<HTMLButtonElement>('button.vsil-peer-toggle')!;
+    expect(row.dataset['state']).toBe('connected');
+    expect(stateEl.textContent).toBe('Connected');
+    expect(btn.dataset['action']).toBe('stop');
+    expect(btn.disabled).toBe(false);
+
+    // WS disconnects: row must not leave stale Connected text or data-state="connected".
+    front.cells.status.patch({ link: 'offline' });
+    await settle();
+    expect(el.dataset['reason']).toBe('offline');
+    expect(row.dataset['state']).toBe('offline');
+    expect(stateEl.textContent).toBe('Offline');
+    expect(btn.dataset['action']).toBe('none');
+    expect(btn.disabled).toBe(true);
+    btn.click();
+    await settle();
+    expect(front.spies.stopPeer).not.toHaveBeenCalled();
+    expect(front.spies.startPeer).not.toHaveBeenCalled();
+
+    // WS reconnects on the same run: connected state and Stop action restore cleanly.
+    front.cells.status.patch({
+      link: 'online',
+      run: 'running',
+      target: { instance: 'inst-1', run_id: '1' },
+    });
+    await settle();
+    expect(el.dataset['reason']).toBeUndefined();
+    expect(row.dataset['state']).toBe('connected');
+    expect(stateEl.textContent).toBe('Connected');
+    expect(btn.dataset['action']).toBe('stop');
+    expect(btn.disabled).toBe(false);
+  });
+
+  it('prevents accidental sends on standalone custom DOM buttons during press-time peer swaps and same-batch transient started->ended without custom elements or gesture wrappers', async () => {
+    vi.useFakeTimers();
+    const http = new FakeHttp();
+    const sockets = new FakeWebSockets();
+    const front = createFrontWithTransport({
+      baseUrl: 'http://test.invalid/',
+      token: 'tok',
+      http: http.transport,
+      socket: sockets.factory,
+      batchMs: BATCH_MS,
+    });
+    const tracker = createPeerOpTracker(front);
+    const view = createPeerControlView(front, { tracker });
+    const host = document.createElement('div');
+    document.body.append(host);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      http
+        .expectOne('api/app')
+        .flush((buildProtocolExample('app') as { response: unknown }).response);
+      const ws = sockets.last();
+      ws.open();
+      let streamSeq = 0;
+      let evSeq = 11;
+      const sendBatch = async (...msgs: Record<string, unknown>[]) => {
+        for (const msg of msgs) {
+          ws.send(msg['stream_seq'] === undefined ? { ...msg, stream_seq: ++streamSeq } : msg);
+        }
+        await vi.advanceTimersByTimeAsync(BATCH_MS);
+      };
+      const partEv = (name: string, state: string) => ({
+        type: 'event',
+        run_id: '1',
+        event: {
+          event: 'participant',
+          seq: ++evSeq,
+          t_ms: evSeq * 10,
+          name,
+          state,
+          pid: state === 'ended' ? null : evSeq,
+          ...(state === 'ended' ? { exit_code: 0, signal: null } : {}),
+        },
+      });
+      await sendBatch(
+        helloMsg({
+          instance: 'inst-1',
+          allowed: serverAllowed(1, alreadyRunning),
+          session: summary(
+            {
+              launcher_state: stateEvent(1),
+              participants: [
+                { name: 'Engine', state: 'joined', pid: 10 },
+                { name: 'Dashboard', state: 'ended', pid: null, exit_code: 0 },
+              ],
+              variables: {
+                state: 'ready',
+                reason: null,
+                initial: { state: 'ready' },
+                peers_omitted: 0,
+                variables_omitted: 0,
+                operations: [],
+                operations_from_seq: 0,
+                peers: [
+                  {
+                    name: 'Engine',
+                    connected: true,
+                    step0_eligible: true,
+                    incarnation: 'eng-1',
+                    connection_id: 1,
+                    variables: [],
+                  },
+                  { name: 'Dashboard', connected: false, step0_eligible: true, variables: [] },
+                ],
+              },
+            },
+            1,
+          ),
+        }),
+        { type: 'synced', run_id: '1', last_seq: 11 },
+      );
+
+      const makeButton = (peer: string) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        let pressedPin: PeerActionPin | null = null;
+        button.addEventListener('pointerdown', () => {
+          pressedPin = view.captureAction(peer);
+        });
+        button.addEventListener('click', () => {
+          const pin = pressedPin;
+          pressedPin = null;
+          if (!pin || !view.isActionCurrent(pin)) return;
+          if (pin.action === 'start') void tracker.start(pin.peer, pin.target);
+          else void tracker.stop(pin.peer, pin.target, pin.stopTarget);
+        });
+        host.append(button);
+        return button;
+      };
+
+      const dashBtn = makeButton('Dashboard');
+      const engBtn = makeButton('Engine');
+
+      // 1. Same-batch transient started -> ended during Start press sends 0 HTTP requests.
+      dashBtn.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, pointerId: 1, bubbles: true }),
+      );
+      await sendBatch(partEv('Dashboard', 'started'), partEv('Dashboard', 'ended'));
+      dashBtn.dispatchEvent(
+        new PointerEvent('click', { button: 0, detail: 1, pointerId: 1, bubbles: true }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(http.requests).toHaveLength(0);
+
+      // 2. Subsequent fresh Start press on Dashboard succeeds with 1 HTTP request.
+      dashBtn.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, pointerId: 2, bubbles: true }),
+      );
+      dashBtn.dispatchEvent(
+        new PointerEvent('click', { button: 0, detail: 1, pointerId: 2, bubbles: true }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      http.expectOne('api/runs/1/peers/start').flush({
+        instance: 'inst-1',
+        run_id: '1',
+        peer: 'Dashboard',
+        connection_id: 2,
+        incarnation: 'dash-2',
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // 3. Same-name ECU generation swap during Stop press sends 0 HTTP requests.
+      engBtn.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, pointerId: 3, bubbles: true }),
+      );
+      await sendBatch({
+        type: 'variables',
+        run_id: '1',
+        variables: {
+          state: 'ready',
+          reason: null,
+          initial: { state: 'ready' },
+          peers_omitted: 0,
+          variables_omitted: 0,
+          operations: [],
+          operations_from_seq: 0,
+          peers: [
+            {
+              name: 'Engine',
+              connected: true,
+              step0_eligible: true,
+              incarnation: 'eng-2',
+              connection_id: 2,
+              variables: [],
+            },
+            { name: 'Dashboard', connected: false, step0_eligible: true, variables: [] },
+          ],
+        },
+      });
+      engBtn.dispatchEvent(
+        new PointerEvent('click', { button: 0, detail: 1, pointerId: 3, bubbles: true }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(http.requests).toHaveLength(0);
+    } finally {
+      host.remove();
+      view.close();
+      tracker.close();
+      front.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it('disables <vsil-peer-controls> immediately when front.run.stop() HTTP 200 confirms stopping before any WS event arrives', async () => {
+    vi.useFakeTimers();
+    const http = new FakeHttp();
+    const sockets = new FakeWebSockets();
+    const front = createFrontWithTransport({
+      baseUrl: 'http://test.invalid/',
+      token: 'tok',
+      http: http.transport,
+      socket: sockets.factory,
+      batchMs: BATCH_MS,
+    });
+    const el = document.createElement('vsil-peer-controls');
+    scope(front).append(el);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      http
+        .expectOne('api/app')
+        .flush((buildProtocolExample('app') as { response: unknown }).response);
+      const ws = sockets.last();
+      ws.open();
+      let streamSeq = 0;
+      const sendBatch = async (...msgs: Record<string, unknown>[]) => {
+        for (const msg of msgs) {
+          ws.send(msg['stream_seq'] === undefined ? { ...msg, stream_seq: ++streamSeq } : msg);
+        }
+        await vi.advanceTimersByTimeAsync(BATCH_MS);
+      };
+      await sendBatch(
+        helloMsg({
+          instance: 'inst-1',
+          allowed: serverAllowed(1, alreadyRunning),
+          session: summary(
+            {
+              launcher_state: stateEvent(1),
+              participants: [{ name: 'Engine', state: 'joined', pid: 10 }],
+              variables: {
+                state: 'ready',
+                reason: null,
+                initial: { state: 'ready' },
+                peers_omitted: 0,
+                variables_omitted: 0,
+                operations: [],
+                operations_from_seq: 0,
+                peers: [
+                  {
+                    name: 'Engine',
+                    connected: true,
+                    step0_eligible: true,
+                    incarnation: 'eng-1',
+                    connection_id: 1,
+                    variables: [],
+                  },
+                ],
+              },
+            },
+            1,
+          ),
+        }),
+        { type: 'synced', run_id: '1', last_seq: 11 },
+      );
+
+      const btn = el.querySelector<HTMLButtonElement>(
+        'li.vsil-peer-row[data-peer="Engine"] button.vsil-peer-toggle',
+      )!;
+      expect(btn.dataset['action']).toBe('stop');
+      expect(btn.disabled).toBe(false);
+
+      const stopPromise = front.run.stop();
+      http.expectOne('api/stop-session').flush({ ok: true, instance: 'inst-1', run_id: '1' });
+      await stopPromise;
+
+      expect(front.status.get().run).toBe('stopping');
+      expect(el.dataset['reason']).toBe('not-running');
+      expect(btn.dataset['action']).toBe('none');
+      expect(btn.disabled).toBe(true);
+    } finally {
+      front.close();
+      vi.useRealTimers();
+    }
   });
 });

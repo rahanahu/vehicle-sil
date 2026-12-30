@@ -100,12 +100,35 @@ export interface QueuedOperation {
 
 /** Internal flag for clients which will advance time after confirming queue admission. */
 export const REQUIRE_ALL_QUEUED = Symbol.for('vehicle-sil.require-all-queued');
+/** Internal symbol carrying a live partial-admission tracker on a `write-not-queued` `WriteError`. */
+export const PARTIAL_QUEUED_TRACKER = Symbol('partialQueuedTracker');
+
+export interface PartialQueuedTracker {
+  readonly run_id: string;
+  readonly seq: number;
+  readonly operation: OperationView;
+  readonly [ON_SETTLED]: (listener: (outcome: OperationView | WriteError) => void) => () => void;
+}
 
 const writeSendGate = Symbol.for('vehicle-sil.write-send-gate');
+const writeDispatchHook = Symbol.for('vehicle-sil.write-dispatch-hook');
 
-/** @internal Attaches a pre-dispatch validity guard to `WriteOptions` without widening the public options type. */
-export function guardedWriteOptions(options: WriteOptions, check: () => unknown): WriteOptions {
+/** @internal Attaches a pre-dispatch validity guard (and optional dispatch-commit callback) to `WriteOptions`. */
+export function guardedWriteOptions(
+  options: WriteOptions,
+  check: () => unknown,
+  onDispatch?: () => void,
+): WriteOptions {
   Object.defineProperty(options, writeSendGate, { value: check });
+  if (onDispatch !== undefined) {
+    Object.defineProperty(options, writeDispatchHook, { value: onDispatch });
+  }
+  return options;
+}
+
+/** @internal Attaches a one-shot dispatch-commit callback to `WriteOptions` without widening the public type. */
+export function withWriteDispatchHook(options: WriteOptions, onDispatch: () => void): WriteOptions {
+  Object.defineProperty(options, writeDispatchHook, { value: onDispatch });
   return options;
 }
 
@@ -113,6 +136,13 @@ export function guardedWriteOptions(options: WriteOptions, check: () => unknown)
 export function readWriteSendGate(options?: WriteOptions): (() => unknown) | undefined {
   return (options as (WriteOptions & { [writeSendGate]?: () => unknown }) | undefined)?.[
     writeSendGate
+  ];
+}
+
+/** @internal Reads any dispatch-commit callback attached to `WriteOptions`. */
+export function readWriteDispatchHook(options?: WriteOptions): (() => void) | undefined {
+  return (options as (WriteOptions & { [writeDispatchHook]?: () => void }) | undefined)?.[
+    writeDispatchHook
   ];
 }
 

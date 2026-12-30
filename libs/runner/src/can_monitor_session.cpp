@@ -8,9 +8,7 @@
 #include <algorithm>
 #include <memory>
 #include <optional>
-#include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 
 namespace vehicle_sil::runner::detail {
@@ -66,45 +64,17 @@ void CanMonitorSession::start(const CanMonitorSessionOptions& options, const std
     runtime_opts.registry_uri = options.registry_uri;
     runtime_opts.listen_on_network = false;
     runtime_opts.shutdown_timeout = options.shutdown_timeout;
-    // Handle name_in_use retries below so stop_check cancels duplicate-name waiting within <= 50 ms.
-    runtime_opts.name_in_use_wait = std::chrono::milliseconds{0};
+    // Keep one join retry and one name budget across all attempts, including retries after a refusal.
+    runtime_opts.name_in_use_wait = std::max(options.name_in_use_wait, std::chrono::milliseconds::zero());
     runtime_opts.lifecycle_mode = LifecycleMode::Autonomous;
     runtime_opts.virtual_time = std::nullopt;
 
+    const auto give_up = [&stop_check]() -> std::string {
+        return stop_check && stop_check() ? "CAN monitor stop requested" : "";
+    };
     try
     {
-        const auto wait_limit = std::max(options.name_in_use_wait, std::chrono::milliseconds::zero());
-        const auto retry_deadline = std::chrono::steady_clock::now() + wait_limit;
-        for (;;)
-        {
-            if (stop_check && stop_check())
-            {
-                throw std::runtime_error("CAN monitor stop requested");
-            }
-            try
-            {
-                impl_->runtime = std::make_unique<ParticipantRuntime>(ParticipantRuntimeOptions(runtime_opts));
-                break;
-            }
-            catch (const NameInUseError& e)
-            {
-                if (std::chrono::steady_clock::now() >= retry_deadline)
-                {
-                    if (wait_limit > std::chrono::milliseconds::zero())
-                    {
-                        std::string msg = e.what();
-                        constexpr std::string_view kZeroWait = " for 0 ms:";
-                        if (const auto pos = msg.find(kZeroWait); pos != std::string::npos)
-                        {
-                            msg.replace(pos, kZeroWait.size(), " for " + std::to_string(wait_limit.count()) + " ms:");
-                            throw NameInUseError(msg);
-                        }
-                    }
-                    throw;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            }
-        }
+        impl_->runtime = std::make_unique<ParticipantRuntime>(std::move(runtime_opts), give_up);
         RunCanRecorder::TapOptions tap_opts{};
         tap_opts.live = true;
         tap_opts.accept_untimed = true;
@@ -113,13 +83,7 @@ void CanMonitorSession::start(const CanMonitorSessionOptions& options, const std
         // CommunicationReady / Starting on pre-start or late join are never dropped.
         impl_->recorder.live_begins();
         impl_->connected = true;
-        impl_->runtime->start(options.start_timeout, [&stop_check]() -> std::string {
-            if (stop_check && stop_check())
-            {
-                return "CAN monitor stop requested";
-            }
-            return {};
-        });
+        impl_->runtime->start(options.start_timeout, give_up);
     }
     catch (...)
     {

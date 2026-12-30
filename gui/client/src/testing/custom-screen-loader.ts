@@ -1,6 +1,12 @@
 // Test-only dynamic loader for examples/gui_custom/screen.js. Do not import from production code.
 import type { ActionError, CanFrame, Front, VariableView, watch } from '../index';
-import type { bindMomentary, createMomentary, createWaveforms } from '../ui';
+import type {
+  bindActionButton,
+  bindMomentary,
+  bindNumberInput,
+  createMomentary,
+  createWaveforms,
+} from '../ui';
 
 export interface CustomScreenModule {
   THROTTLE_REF: string;
@@ -26,6 +32,7 @@ export interface CustomScreenModule {
     ref: string,
   ): {
     draftValue: unknown;
+    pendingTarget: 'none' | 'match' | 'mismatch' | 'unknown';
     draftDiscarded: boolean;
     coalescedPending: unknown;
     writePhase: string;
@@ -34,7 +41,11 @@ export interface CustomScreenModule {
     appliedAtMs: number | null;
     problemCode: string | null;
     problemMessage: string | null;
-    timeFailure: { op: string; error: ActionError } | null;
+    timeFailure: {
+      op: string;
+      error: ActionError;
+      timeOutcome: ActionError['outcome'];
+    } | null;
     advancing: boolean;
     canWrite: boolean;
   };
@@ -48,6 +59,8 @@ export interface CustomScreenModule {
       createWaveforms: typeof createWaveforms;
       createMomentary: typeof createMomentary;
       bindMomentary: typeof bindMomentary;
+      bindActionButton: typeof bindActionButton;
+      bindNumberInput: typeof bindNumberInput;
       ownsFront?: boolean;
     },
   ): () => void;

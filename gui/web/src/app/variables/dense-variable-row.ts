@@ -168,11 +168,15 @@ export function splitSignalName(name: string): readonly string[] {
               [placeholder]="emptyValue()"
               [value]="numberFieldValue()"
               [disabled]="blocked()"
-              (keydown)="inputScope.guardRepeat(numberScope, $event)"
+              (focus)="beginFocus(numberScope, numField)"
+              (pointerdown)="latchIfFocused(numberScope, numField)"
+              (select)="latchSelection(numberScope, numField)"
+              (compositionstart)="latchIfFocused(numberScope, numField)"
+              (keydown)="onNumberKeydown(numberScope, $event, numField)"
               (input)="inputScope.editDraft(numberScope, numField, draft, numberFieldValue)"
-              (keydown.enter)="commitNumber($event)"
-              (keydown.escape)="cancelDraft()"
-              (blur)="commitOnBlur()"
+              (keydown.enter)="commitNumber(numberScope, $event, numField)"
+              (keydown.escape)="cancelDraft(numberScope, $event, numField)"
+              (blur)="commitOnBlur(numberScope, numField)"
             />
             @if (unit()) {
               <span class="unit pw-mono" data-testid="dense-unit">{{ unit() }}</span>
@@ -543,7 +547,7 @@ export class DenseVariableRow {
   readonly observed = output<DenseObservation>();
 
   protected readonly variable = bindVariable(() => this.item().ref);
-  protected readonly inputScope = variableInput(this.variable);
+  protected readonly inputScope = variableInput(this.variable, 'point');
 
   protected readonly unit = computed(() => this.item().info.unit || '');
   protected readonly blocked = computed(() => this.variable.block() !== null);
@@ -586,13 +590,29 @@ export class DenseVariableRow {
     computation: (): number | null => null,
   });
 
-  /** Uncommitted user text in the numeric input, reset on block/key/info/session transitions. */
-  protected readonly draft = variableDraft(this.variable, null);
+  /** Uncommitted user text in the numeric input, reset on block/key/info/point/session transitions. */
+  protected readonly draft = variableDraft(this.variable, null, 'point');
+
+  /**
+   * Displayed value latched while focused so incoming live updates do not overwrite DOM `value`
+   * and collapse an active text selection before typing or pasting, without marking the input edited.
+   */
+  protected readonly focusValue = linkedSignal({
+    source: () =>
+      [this.inputScope.scope(), this.variable.manualPending(), this.variable.staged()] as const,
+    computation: (): string | null => null,
+  });
 
   /** Live/pending value currently shown on the control. */
   private readonly shownValue = computed(() => {
     const dragging = this.variable.block() === null ? this.dragging() : null;
     return dragging ?? this.variable.pending() ?? this.variable.reading()?.value;
+  });
+
+  private readonly shownText = computed(() => {
+    const value = this.shownValue();
+    if (value === undefined || value === null) return '';
+    return this.variable.text(value);
   });
 
   protected readonly emptyValue = computed(() => (this.variable.deferred() ? '…' : '—'));
@@ -612,13 +632,9 @@ export class DenseVariableRow {
     return typeof value === 'number' && Number.isFinite(value) ? value : this.min();
   });
 
-  protected readonly numberFieldValue = computed(() => {
-    const draft = this.draft();
-    if (draft !== null) return draft;
-    const value = this.shownValue();
-    if (value === undefined || value === null) return '';
-    return this.variable.text(value);
-  });
+  protected readonly numberFieldValue = computed(
+    () => this.draft() ?? this.focusValue() ?? this.shownText(),
+  );
 
   protected readonly readout = computed(() => {
     const value = this.variable.reading()?.value;
@@ -681,34 +697,94 @@ export class DenseVariableRow {
   }
 
   protected previewSlider(scope: VariableInputPin, value: number): void {
-    if (this.inputScope.isCurrent(scope)) this.dragging.set(value);
+    if (this.inputScope.isCurrent(scope)) {
+      this.focusValue.set(null);
+      this.dragging.set(value);
+    }
   }
 
   protected releaseSlider(scope: VariableInputPin, value: number): void {
     if (!this.inputScope.isCurrent(scope)) return;
     this.dragging.set(null);
     this.draft.set(null);
+    this.focusValue.set(null);
     this.variable.clearInvalid();
     if (Number.isFinite(value)) {
       this.variable.write(value);
     }
   }
 
-  protected commitNumber(event: Event): void {
-    if ((event as KeyboardEvent).isComposing || (event as KeyboardEvent).repeat) return;
-    event.preventDefault();
-    this.submitDraft();
-  }
-
-  protected commitOnBlur(): void {
-    if (this.draft() !== null) {
-      this.submitDraft();
+  protected beginFocus(scope: VariableInputPin, field: HTMLInputElement): void {
+    if (!this.inputScope.isCurrent(scope)) return;
+    if (this.focusValue() === null) {
+      this.focusValue.set(field.value);
     }
   }
 
-  protected cancelDraft(): void {
+  protected latchIfFocused(scope: VariableInputPin, field: HTMLInputElement): void {
+    if (this.isFocused(field)) {
+      this.beginFocus(scope, field);
+    }
+  }
+
+  protected latchSelection(scope: VariableInputPin, field: HTMLInputElement): void {
+    const { selectionStart, selectionEnd } = field;
+    if (selectionStart !== null && selectionEnd !== null && selectionStart !== selectionEnd) {
+      this.latchIfFocused(scope, field);
+    }
+  }
+
+  protected onNumberKeydown(
+    scope: VariableInputPin,
+    event: KeyboardEvent,
+    field: HTMLInputElement,
+  ): void {
+    this.inputScope.guardRepeat(scope, event);
+    if (
+      !event.defaultPrevented &&
+      event.key !== 'Enter' &&
+      event.key !== 'Escape' &&
+      event.key !== 'Tab'
+    ) {
+      this.latchIfFocused(scope, field);
+    }
+  }
+
+  protected commitNumber(scope: VariableInputPin, event: Event, field: HTMLInputElement): void {
+    if ((event as KeyboardEvent).isComposing || (event as KeyboardEvent).repeat) return;
+    event.preventDefault();
+    if (this.draft() === null) {
+      const text = this.shownText();
+      if (field.value !== text) {
+        field.value = text;
+      }
+      this.focusValue.set(this.isFocused(field) && this.inputScope.isCurrent(scope) ? text : null);
+      return;
+    }
+    this.submitDraft(scope, field, true);
+  }
+
+  protected commitOnBlur(scope: VariableInputPin, field: HTMLInputElement): void {
+    this.focusValue.set(null);
+    if (this.draft() !== null) {
+      this.submitDraft(scope, field, false);
+      return;
+    }
+    const text = this.numberFieldValue();
+    if (field.value !== text) {
+      field.value = text;
+    }
+  }
+
+  protected cancelDraft(scope: VariableInputPin, event: Event, field: HTMLInputElement): void {
+    if ((event as KeyboardEvent).isComposing) return;
     this.draft.set(null);
     this.variable.clearInvalid();
+    const text = this.shownText();
+    if (field.value !== text) {
+      field.value = text;
+    }
+    this.focusValue.set(this.isFocused(field) && this.inputScope.isCurrent(scope) ? text : null);
   }
 
   protected chooseEnum(scope: VariableInputPin, raw: string): void {
@@ -719,13 +795,22 @@ export class DenseVariableRow {
     }
   }
 
-  private submitDraft(): void {
+  private isFocused(field: HTMLInputElement): boolean {
+    return field.ownerDocument.activeElement === field;
+  }
+
+  private submitDraft(scope: VariableInputPin, field: HTMLInputElement, keepFocus: boolean): void {
     const raw = this.draft();
     if (raw === null) return;
     const info = this.variable.info() ?? this.item().info;
-    if (this.blocked()) {
+    if (!this.inputScope.isCurrent(scope)) {
       this.draft.set(null);
+      this.focusValue.set(null);
       this.variable.clearInvalid();
+      const text = this.shownText();
+      if (field.value !== text) {
+        field.value = text;
+      }
       return;
     }
     const parsed = parseNumber(info, raw);
@@ -735,5 +820,12 @@ export class DenseVariableRow {
     }
     this.draft.set(null);
     this.variable.write(parsed.value);
+    // Flush any linkedSignal reset from manualPending() or staged() before latching the post-commit display text.
+    this.focusValue();
+    const text = this.shownText();
+    if (field.value !== text) {
+      field.value = text;
+    }
+    this.focusValue.set(keepFocus && this.isFocused(field) ? text : null);
   }
 }

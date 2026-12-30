@@ -129,7 +129,7 @@ int main(int argc, char** argv)
 
 registry に接続できないときのメッセージ（`cannot join the simulation at "<URI>": ...`）は、確認することを挙げます。挙げるのは、`vehicle_sil_launch run` を先に起動して待たせること、URI のアドレスとポート、その PC のファイアウォール、同じ名前の participant です。
 
-registry が「その名前は使用中」として拒否したときは、5 秒の間、participant を作り直してから失敗します（`--start-timeout-ms` が 5 秒より短ければ、その時間）。同じ名前ですぐに起動し直したとき、registry が前のプロセスの終了にまだ気づいていないことがあるためです。このときのメッセージは、待った時間と名前のことだけを言います。registry には接続できているので、確認することの一覧は付けません。
+すぐに再起動すると、前の participant の名前が registry に残っていることがあります。ECU は初回の試行から 5 秒間（`--start-timeout-ms` がより短ければその時間）、同名での参加を再試行できます。既知の participant の応答待ちで最初に時間切れになった呼び出しの所要時間だけを除きます。エラーには設定した待ち時間と名前が表示されます。registry には接続できているので、確認することの一覧は付けません。
 
 ### ECU 独自の引数
 

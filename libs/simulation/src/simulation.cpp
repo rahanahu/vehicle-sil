@@ -1035,7 +1035,7 @@ Ecu& Simulation::add_ecu(std::string name, SimDuration step)
         o.lifecycle = LifecycleMode::Coordinated;
     }
     o.virtual_time = VirtualTimeOptions{step, std::nullopt, std::nullopt};
-    // Within the start timeout: a name still held by an earlier process is waited for no longer.
+    // Cap the name retry budget at the start timeout. A timed-out join is accounted for separately.
     o.name_in_use_wait = std::min(o.name_in_use_wait, s.options.start_timeout);
     s.names.reserve(s.names.size() + 1);
     auto peer = std::make_unique<Peer>(std::move(o));

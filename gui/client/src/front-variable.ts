@@ -74,7 +74,12 @@ import {
   validateWriteTargetsMap,
   validateWriteWaitOptions,
 } from './variables';
-import { REQUIRE_ALL_QUEUED, TIMER_MAX_MS, guardedWriteOptions } from './variables-types';
+import {
+  REQUIRE_ALL_QUEUED,
+  TIMER_MAX_MS,
+  guardedWriteOptions,
+  withWriteDispatchHook,
+} from './variables-types';
 import { failedWriteError } from './variables-wire';
 import { failedOutcome } from './write-outcome';
 
@@ -916,6 +921,24 @@ function currentRunEpoch(low: GuiClient): number {
   return vars[RUN_EPOCH]?.() ?? vars.runEpoch?.() ?? 0;
 }
 
+function failAppliedWait(
+  binder: ReturnType<typeof clientVariableBinder>,
+  refs: readonly VariableRef[],
+  runId: string,
+  writeRunEpoch: number,
+  ownerId: number | null,
+  error: unknown,
+): ActionError {
+  const failure = writeFailure(error);
+  if (binder) {
+    const reason = { code: failure.code, message: failure.message };
+    for (const ref of refs) {
+      binder.recordWaitProblem(ref, runId, writeRunEpoch, reason, ownerId);
+    }
+  }
+  return failure;
+}
+
 export interface InternalFrontQueuedOperation extends FrontQueuedOperation {
   /** Internal deadline-aware apply wait used by `front.writeVariables()` to share a single monotonic budget. */
   appliedWithDeadline?(deadline: number, options?: WriteAppliedWaitOptions): Promise<OperationView>;
@@ -934,6 +957,7 @@ export function enqueueFrontVariables(
   pinnedTarget: RunTarget | null = copyWriteTarget(options),
   deadline?: number,
   requireAllQueued = false,
+  onDispatch?: () => void,
 ): Promise<InternalFrontQueuedOperation> {
   if (options?.signal?.aborted) {
     return Promise.reject(
@@ -961,9 +985,18 @@ export function enqueueFrontVariables(
   }
 
   const binder = clientVariableBinder(low);
-  const lowOptions = requireAllQueued
+  const writeRunEpoch = currentRunEpoch(low);
+  let writeOwnerId: number | null = null;
+  const refs = Object.entries(grouped).flatMap(([peer, peerWrites]) =>
+    Object.keys(peerWrites).map((name) => ({ peer, name })),
+  );
+  const lowBaseOptions = requireAllQueued
     ? { ...toLowWriteOptions(options), [REQUIRE_ALL_QUEUED]: true as const }
     : toLowWriteOptions(options);
+  const lowOptions =
+    onDispatch !== undefined
+      ? withWriteDispatchHook({ ...(lowBaseOptions ?? {}) }, onDispatch)
+      : lowBaseOptions;
   const enqueuePromise = binder
     ? binder.enqueueExplicit(grouped, {
         pinnedTarget,
@@ -972,6 +1005,9 @@ export function enqueueFrontVariables(
         signal: options?.signal,
         checkGate: refuse,
         toActionError: writeFailure,
+        onOwnerAssigned: (ownerId) => {
+          writeOwnerId = ownerId;
+        },
       })
     : (low.variables.enqueue(
         grouped,
@@ -981,20 +1017,25 @@ export function enqueueFrontVariables(
             ...(pinnedTarget ? { instance: pinnedTarget.instance } : {}),
           },
           refuse,
+          onDispatch,
         ),
       ) as Promise<InternalQueuedOperation>);
 
   return enqueuePromise.then(
     (queuedOp): InternalFrontQueuedOperation => {
+      const runApplied = (waitOptions?: WriteAppliedWaitOptions, waitDeadline?: number) =>
+        waitFrontApplied(low, queuedOp, waitOptions, waitDeadline).catch((error: unknown) => {
+          throw failAppliedWait(binder, refs, queuedOp.run_id, writeRunEpoch, writeOwnerId, error);
+        });
       const frontQueued: InternalFrontQueuedOperation = {
         run_id: queuedOp.run_id,
         seq: queuedOp.seq,
         applied: (waitOptions?: WriteAppliedWaitOptions): Promise<OperationView> =>
-          waitFrontApplied(low, queuedOp, waitOptions),
+          runApplied(waitOptions),
         appliedWithDeadline: (
           waitDeadline: number,
           waitOptions?: WriteAppliedWaitOptions,
-        ): Promise<OperationView> => waitFrontApplied(low, queuedOp, waitOptions, waitDeadline),
+        ): Promise<OperationView> => runApplied(waitOptions, waitDeadline),
       };
       if (typeof queuedOp[ON_SETTLED] === 'function') {
         Object.defineProperty(frontQueued, QUEUED_ON_SETTLED_SYMBOL, {
@@ -1112,18 +1153,7 @@ export function enqueueFrontSingleVariable(
         };
       },
       (error: unknown) => {
-        const failure = writeFailure(error);
-        binder?.recordWaitProblem(
-          ref,
-          queuedOp.run_id,
-          writeRunEpoch,
-          {
-            code: failure.code,
-            message: failure.message,
-          },
-          writeOwnerId,
-        );
-        throw failure;
+        throw failAppliedWait(binder, [ref], queuedOp.run_id, writeRunEpoch, writeOwnerId, error);
       },
     );
 
