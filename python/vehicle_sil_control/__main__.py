@@ -559,18 +559,24 @@ def _print_timeline_window(data: dict[str, Any]) -> None:
             init_s = "-"
         trunc = f" (showing {len(s['points'])}/{s['total']})" if s.get("truncated") else f" ({s['total']} pts)"
         na = f" [not_applied_omitted={s['not_applied_omitted']}]" if s.get("not_applied_omitted") else ""
-        gaps = s.get("dropped_gaps") or []
-        gap_s = (
+        dropped_gaps = s.get("dropped_gaps") or []
+        dropped_s = (
             " [dropped_gaps="
             + ", ".join(
                 f"{_fmt_num_ms(g['from_ms'])}..{_fmt_num_ms(g['before_ms'])}({g['count']})"
-                for g in gaps
+                for g in dropped_gaps
             )
             + "]"
-            if gaps
+            if dropped_gaps
             else ""
         )
-        print(f"  {s['variable']} [{s['source']}] initial={init_s}{trunc}{na}{gap_s}")
+        unobserved_gaps = s.get("gaps") or []
+        unobserved_s = (
+            " [gaps=" + ", ".join(_fmt_series_gap(g) for g in unobserved_gaps) + "]"
+            if unobserved_gaps
+            else ""
+        )
+        print(f"  {s['variable']} [{s['source']}] initial={init_s}{trunc}{na}{dropped_s}{unobserved_s}")
         for pt in s.get("points", []):
             base_s = f" base={_fmt_scalar(pt['base'])}" if "base" in pt else ""
             app_s = f" applied={pt['applied']}" if "applied" in pt else ""

@@ -603,11 +603,11 @@ TEST_CASE(scenario_peer_check_eligibility_and_last_live_ecu)
     }
 }
 
-TEST_CASE(scenario_peer_run_file_temporary_execution_refusal)
+TEST_CASE(scenario_peer_run_file_eligibility_and_planning_enabled)
 {
-    const FakeFixture f = FakeFixture::create("temp-refusal");
+    const FakeFixture f = FakeFixture::create("peer-exec-enabled");
 
-    // 1. Accepted syntax with an earlier set + stop + start is refused in run_file before planning/files/spawn.
+    // 1. Accepted syntax with an earlier set + stop + start passes check and plans cleanly.
     {
         const fs::path scn = f.dir / "set_and_cycle.yaml";
         write_text(scn,
@@ -619,45 +619,40 @@ TEST_CASE(scenario_peer_run_file_temporary_execution_refusal)
                    "    stop: Engine\n"
                    "  - after_ms: 50\n"
                    "    start: Engine\n");
-        CHECK(check_file(f.request_for(scn)).passed());
+        const Checked checked = check_file(f.request_for(scn));
+        CHECK(checked.passed());
+        CHECK(checked.scenario && checked.scenario->scenario && checked.scenario->scenario->has_peer_actions);
+        CHECK(findings_with_code(checked.findings, "scenario-peer").empty());
 
-        RunRequest req = f.request_for(scn);
-        const fs::path logs = f.dir / "logs_set_cycle";
-        const fs::path tl = f.dir / "tl_set_cycle.timeline.json";
-        req.host.log_dir = process::utf8_from_path(logs);
-        req.host.timeline = process::utf8_from_path(tl);
-
-        SpySink sink;
-        RunLent lent;
-        lent.events = &sink;
-        const RunReport report = run_file(req, {}, lent);
-        CHECK(!report.check.passed());
-        CHECK(!report.run.has_value());
-        const auto errs = findings_with_code(report.check.findings, "scenario-peer", Severity::Error);
-        CHECK_EQ(errs.size(), std::size_t{1});
-        CHECK(errs[0].message.find("not yet available") != std::string::npos);
-        CHECK_EQ(errs[0].line, std::size_t{5});
-        CHECK_EQ(sink.checks.size(), std::size_t{1});
-        CHECK(!sink.checks[0].passed());
-        CHECK_EQ(sink.registry_calls, std::size_t{0});
-        CHECK_EQ(sink.control_server_calls, std::size_t{0});
-        CHECK_EQ(sink.participant_calls, std::size_t{0});
-        CHECK_EQ(sink.participant_started_calls, std::size_t{0});
-        CHECK(!fs::exists(logs));
-        CHECK(!fs::exists(tl));
+        const runner::RunPlan plan =
+            runner::plan_run(checked, checked.scenario ? &*checked.scenario : nullptr, f.dir, runner::RunChoices{});
+        CHECK(plan.scenario() != nullptr && plan.scenario()->has_peer_actions);
+        CHECK(plan.autonomous_batch_start);
     }
 
-    // 2. Accepted syntax with stop ONLY is also refused cleanly with zero launch/files/spawn.
+    // 2. Accepted syntax with stop ONLY inside a template passes check and plans cleanly.
     {
         write_text(f.dir / "templates" / "stop_only.yaml",
                    "vehicle_sil_scenario_template: 2\nsteps:\n  - at_ms: 50\n    stop: Engine\n");
         const fs::path scn = f.dir / "stop_only.yaml";
         write_text(scn, "vehicle_sil_scenario: 2\nsteps:\n  - template: templates/stop_only.yaml\n");
-        CHECK(check_file(f.request_for(scn)).passed());
+        const Checked checked = check_file(f.request_for(scn));
+        CHECK(checked.passed());
+        CHECK(checked.scenario && checked.scenario->scenario && checked.scenario->scenario->has_peer_actions);
+        CHECK(findings_with_code(checked.findings, "scenario-peer").empty());
 
+        const runner::RunPlan plan =
+            runner::plan_run(checked, checked.scenario ? &*checked.scenario : nullptr, f.dir, runner::RunChoices{});
+        CHECK(plan.scenario() != nullptr && plan.scenario()->has_peer_actions);
+    }
+
+    // 3. Invalid lifecycle run (--after-scenario pause) is STILL refused before planning/files/spawn with full provenance.
+    {
+        const fs::path scn = f.dir / "stop_only.yaml";
         RunRequest req = f.request_for(scn);
-        const fs::path logs = f.dir / "logs_stop_only";
-        const fs::path tl = f.dir / "tl_stop_only.timeline.json";
+        req.intent.after_scenario = AfterScenario::Pause;
+        const fs::path logs = f.dir / "logs_pause_refused";
+        const fs::path tl = f.dir / "tl_pause_refused.timeline.json";
         req.host.log_dir = process::utf8_from_path(logs);
         req.host.timeline = process::utf8_from_path(tl);
 
@@ -669,7 +664,6 @@ TEST_CASE(scenario_peer_run_file_temporary_execution_refusal)
         CHECK(!report.run.has_value());
         const auto errs = findings_with_code(report.check.findings, "scenario-peer", Severity::Error);
         CHECK_EQ(errs.size(), std::size_t{1});
-        CHECK(errs[0].message.find("not yet available") != std::string::npos);
         CHECK(errs[0].file.find("stop_only.yaml") != std::string::npos);
         CHECK_EQ(errs[0].line, std::size_t{3});
         CHECK_EQ(errs[0].call_stack.size(), std::size_t{1});
@@ -679,18 +673,6 @@ TEST_CASE(scenario_peer_run_file_temporary_execution_refusal)
         CHECK_EQ(sink.participant_calls, std::size_t{0});
         CHECK(!fs::exists(logs));
         CHECK(!fs::exists(tl));
-    }
-
-    // 3. Invalid lifecycle run reports ONLY the real validation error (does not pile on execution-unavailable).
-    {
-        const fs::path scn = f.dir / "stop_only.yaml";
-        RunRequest req = f.request_for(scn);
-        req.intent.after_scenario = AfterScenario::Pause;
-        const RunReport report = run_file(req);
-        CHECK(!report.check.passed());
-        const auto errs = findings_with_code(report.check.findings, "scenario-peer", Severity::Error);
-        CHECK_EQ(errs.size(), std::size_t{1});
-        CHECK(errs[0].message.find("not yet available") == std::string::npos);
     }
 
     // 4. Ordinary scenario without peer actions still passes check cleanly with zero scenario-peer findings.

@@ -1110,28 +1110,28 @@ TEST_CASE(plan_run_autonomous_batch_start_external_can_matrix)
     }
 }
 
-TEST_CASE(plan_run_refuses_scenario_peer_actions_until_execution_is_enabled)
+TEST_CASE(plan_run_accepts_scenario_peer_actions_and_selects_autonomous_batch_start)
 {
     Given g = with_scenario(checked({1000, 10000}));
+    for (auto& pr : g.report.participants)
+    {
+        pr.ecu->description.features.push_back(std::string(vehicle_sil::ecu_executable::kFeatureAutonomousBatchStart));
+    }
     g.scenario->scenario->has_peer_actions = true;
-    bool threw = false;
-    std::string message;
-    try
-    {
-        static_cast<void>(plan_run(g.report, g.scenario_check(), "dir", RunChoices{}));
-    }
-    catch (const std::invalid_argument& e)
-    {
-        threw = true;
-        message = e.what();
-    }
-    CHECK(threw);
-    CHECK(message.find("not yet available") != std::string::npos);
+    const RunPlan lifecycle = plan_run(g.report, g.scenario_check(), "dir", RunChoices{});
+    CHECK(lifecycle.scenario() != nullptr && lifecycle.scenario()->has_peer_actions);
+    CHECK(lifecycle.autonomous_batch_start);
 
-    // Ordinary scenarios without peer actions continue to plan unchanged.
+    // --after-scenario pause disables autonomous batch start even for peer-action scenarios.
+    RunChoices pause_choices;
+    pause_choices.after_scenario = AfterScenario::Pause;
+    CHECK(!plan_run(g.report, g.scenario_check(), "dir", pause_choices).autonomous_batch_start);
+
+    // Ordinary scenarios without peer actions stay on coordinated start.
     g.scenario->scenario->has_peer_actions = false;
     const RunPlan plain = plan_run(g.report, g.scenario_check(), "dir", RunChoices{});
     CHECK(plain.scenario() != nullptr && !plain.scenario()->has_peer_actions);
+    CHECK(!plain.autonomous_batch_start);
 }
 
 TEST_CASE(plan_common_recording_can_output_and_limit_fields_parity)

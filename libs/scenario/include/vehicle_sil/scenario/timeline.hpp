@@ -158,6 +158,8 @@ public:
         /// the number of a set's value, a motion's value then. Shown for a series that a dither
         /// was on (Series::dithered).
         double base = 0.0;
+        /// Actual reflected ECU step time (grid) for a write in a lifecycle scenario; empty uses legacy fallback.
+        std::optional<SimTime> due{};
     };
     /// Samples of one value, one after the other. A sample with the value of the one before it
     /// that does not come at the same distance begins a new one (`repeats`), so that the samples
@@ -184,9 +186,11 @@ public:
         bool sampled = false;
         std::vector<Written> written{};
         std::vector<Sampled> samples{};
-        /// Sampled: authoritative unobserved intervals (disconnect, generation restart, or schema
-        /// incompatibility). Separate from capacity-eviction `dropped`.
+        /// Authoritative unobserved intervals (`ecu_stopped` on sampled/written, or disconnect /
+        /// generation restart / schema incompatibility on sampled). Separate from capacity-eviction `dropped`.
         std::vector<SeriesGap> gaps{};
+        /// Active 1-based participant generation for lifecycle gap tracking (0 when unset).
+        std::uint64_t generation = 0;
         /// Sampled: true if at least one non-skipped scenario condition checks `availability:` on this variable.
         bool availability_watched = false;
         /// Sampled (when `availability_watched`): deduplicated piecewise-constant availability transitions.
@@ -308,13 +312,17 @@ public:
     /// Returns what names that point from then on (TimelineFailedWrite::sent); empty if the
     /// record keeps none.
     std::optional<std::uint64_t> written(std::size_t step, std::size_t variable, SimTime at, const control::Value& value, bool motion,
-                                         double base = 0.0);
+                                         double base = 0.0, std::optional<SimTime> due = std::nullopt);
     /// A sample of `variable` (kept if a condition reads the variable). When `break_hold` is true
     /// (first sample after an unobserved gap), never RLE-merges with the previous run and forces
     /// `repeats = false` so the post-gap sample emits its own explicit point.
     void sampled(std::size_t variable, SimTime at, const control::Value& value, bool break_hold = false);
     /// Appends an authoritative unobserved gap on the sampled series of `variable`.
     void series_gap(std::size_t variable, SeriesGap gap);
+    /// Records a confirmed intentional ECU stop on `variable` at confirmation time `at` and stop
+    /// submission time `requested`: clears pending dither, explicitly clears effective availability,
+    /// and opens `ecu_stopped` gaps on sampled (from last real sample) and written (from stop submission) series.
+    void ecu_stopped(std::size_t variable, SimTime at, SimTime requested);
     /// Registers or updates an observed participant generation record.
     void peer_generation(PeerGeneration gen);
     /// Latches the authoritative `first_step` on an existing `(participant, generation)` record.
@@ -465,6 +473,7 @@ private:
 
     TimelineLimits limits_;
     std::vector<RecordedVariable> extra_variables_{};
+    std::vector<std::string> variable_participants_{}; ///< per variable: owning participant name
     std::vector<Series> series_;
     std::vector<std::optional<std::size_t>> written_; ///< per variable: its written series
     std::vector<std::optional<std::size_t>> sampled_; ///< per variable: its sampled series

@@ -68,7 +68,8 @@
 
 - シナリオが成功し（`end_ms` の指定時はそこにも達し）、停止要求や中断と競合しなかった場合、ランチャーはその controller のステップ（`over_at_ms`）でシミュレーションをアトミックに一時停止し、同じ Run と全 ECU の状態を保ったまま、`state` イベントで `handed_over: true` と `scenario_over_at_ms` を通知します。`--speed max` でも `step`、`run_until`、`resume` が来るまで一時停止を保ちます。`--control` がある場合は、`handed_over` が `true` になったときだけ `Write` と `ForgetPeer` が使えるようになります（[control-api.md](control-api.md#シナリオの実行中) の「シナリオの実行中」）。
 - シナリオが失敗した、`incomplete` で終わった、`stop_at_ms` に達した、または同時に停止要求が来た場合は、引き継ぎは起きません（`handed_over` は `false` のまま、書き込みは拒否され、実行は通常どおり終わります）。
-- 検証ルール: `--after-scenario pause`（`"after_scenario": "pause"`）にはシナリオが必須であり、`stop_at_ms`（`--stop-at-ms`）と併用できず、`test` では拒否され、`run` では `--stdin-commands` か `--control` が必須です。また、外につながる実行では `--time-policy realtime` で `outside-real-time` により拒否され、`--time-policy free` では注記 `outside-not-real-time` を出します。`--request` ファイルの `"after_scenario": "pause"` を上書きして無効にするには `--after-scenario stop` を渡します。
+- 検証ルール: `--after-scenario pause`（`"after_scenario": "pause"`）にはシナリオが必須であり、`stop_at_ms`（`--stop-at-ms`）および `start` / `stop` 手順を含む静的シナリオとは併用できず（起動前の照合で拒否）、`test` では拒否され、`run` では `--stdin-commands` か `--control` が必須です。また、外につながる実行では `--time-policy realtime` で `outside-real-time` により拒否され、`--time-policy free` では注記 `outside-not-real-time` を出します。`--request` ファイルの `"after_scenario": "pause"` を上書きして無効にするには `--after-scenario stop` を渡します。
+- ECU 個別起動・停止時の補足: `scenario-peer` 失敗は `--record-after-fail-ms` の受動記録テイルの対象外です。`scenario-first-step-unobserved` と `scenario-missing-sample` は、CLI・`run --json`・Timeline JSON のすべてで通常の `scenario-incomplete` と区別された `incomplete`（手順は `unfinished`）として保持されます。待機（`enabled: false`）ECU は起動時は無効のまま保たれ、シナリオの `start` 手順が対象とする場合だけ事前準備されますが、明示的に無効化された（`--disable` / request `disable`）ECU への `start` / `stop` は、describe や起動を行わずに `scenario-peer` で拒否されます。
 
 ### 動的シナリオを許可した実行（`--allow-scenarios`）
 

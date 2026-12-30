@@ -125,12 +125,17 @@ TimelineRecord::TimelineRecord(const Scenario& scenario, TimelineLimits limits,
         }
     }
     const std::size_t total = count + extra_variables_.size();
+    variable_participants_.resize(total);
     written_.resize(total);
     sampled_.resize(total);
     watched_.assign(total, false);
     recorded_.assign(total, false);
     for (std::size_t v = 0; v < count; ++v)
     {
+        if (scenario.variables[v].participant < scenario.participants.size())
+        {
+            variable_participants_[v] = scenario.participants[scenario.variables[v].participant].name;
+        }
         watched_[v] = reads[v];
         recorded_[v] = recorded_scenario[v];
         if (writes[v])
@@ -149,6 +154,7 @@ TimelineRecord::TimelineRecord(const Scenario& scenario, TimelineLimits limits,
     for (std::size_t k = 0; k < extra_variables_.size(); ++k)
     {
         const std::size_t v = count + k;
+        variable_participants_[v] = extra_variables_[k].participant;
         watched_[v] = false;
         recorded_[v] = true;
         sampled_[v] = series_.size();
@@ -172,6 +178,7 @@ TimelineRecord::TimelineRecord(std::span<const RecordedVariable> recorded, Timel
         }
     }
     const std::size_t total = extra_variables_.size();
+    variable_participants_.resize(total);
     written_.resize(total);
     sampled_.resize(total);
     watched_.assign(total, false);
@@ -179,13 +186,14 @@ TimelineRecord::TimelineRecord(std::span<const RecordedVariable> recorded, Timel
     series_.reserve(total);
     for (std::size_t v = 0; v < total; ++v)
     {
+        variable_participants_[v] = extra_variables_[v].participant;
         sampled_[v] = series_.size();
         series_.push_back(Series{v, true});
     }
 }
 
 std::optional<std::uint64_t> TimelineRecord::written(std::size_t step, std::size_t variable, SimTime at, const control::Value& value, bool motion,
-                                                     double base)
+                                                     double base, std::optional<SimTime> due)
 {
     if (!closed_)
     {
@@ -213,8 +221,14 @@ std::optional<std::uint64_t> TimelineRecord::written(std::size_t step, std::size
         return std::nullopt;
     }
     Series& series = series_[*written_[variable]];
+    if (series.generation != 0 && !series.gaps.empty() && !series.gaps.back().before &&
+        series.gaps.back().kind == "ecu_stopped")
+    {
+        series.gaps.back().before = at;
+        series.gaps.back().to_generation = series.generation;
+    }
     const std::uint64_t serial = next_serial_++;
-    series.written.push_back(Written{at, value, motion, false, serial, base});
+    series.written.push_back(Written{at, value, motion, false, serial, base, due});
     if (motion)
     {
         ++total_;
@@ -246,6 +260,13 @@ void TimelineRecord::sampled(std::size_t variable, SimTime at, const control::Va
         return;
     }
     Series& series = series_[*sampled_[variable]];
+    if (series.generation != 0 && !series.gaps.empty() && !series.gaps.back().before &&
+        series.gaps.back().kind == "ecu_stopped")
+    {
+        series.gaps.back().before = at;
+        series.gaps.back().to_generation = series.generation;
+        break_hold = true;
+    }
     ++series.sample_count;
     if (!series.first_sample)
     {
@@ -289,11 +310,56 @@ void TimelineRecord::series_gap(std::size_t variable, SeriesGap gap)
     series_[*sampled_[variable]].gaps.push_back(std::move(gap));
 }
 
+void TimelineRecord::ecu_stopped(std::size_t variable, SimTime at, SimTime requested)
+{
+    if (closed_)
+    {
+        return;
+    }
+    if (variable < waiting_dither_.size())
+    {
+        waiting_dither_[variable].reset();
+    }
+    if (variable < sampled_.size() && sampled_[variable])
+    {
+        Series& series = series_[*sampled_[variable]];
+        if (series.availability_watched)
+        {
+            availability(variable, at, std::nullopt);
+        }
+        if (series.generation != 0 && (series.gaps.empty() || series.gaps.back().before.has_value()) &&
+            series.last_sample.has_value())
+        {
+            series.gaps.push_back(SeriesGap{*series.last_sample, std::nullopt, "ecu_stopped", series.generation,
+                                            std::nullopt});
+        }
+    }
+    if (variable < written_.size() && written_[variable])
+    {
+        Series& series = series_[*written_[variable]];
+        if (series.generation != 0 && (series.gaps.empty() || series.gaps.back().before.has_value()) &&
+            !series.written.empty())
+        {
+            // No command can target the stopped ECU after stop submission until a fresh start.
+            const SimTime after = std::max(requested, series.written.back().at);
+            series.gaps.push_back(SeriesGap{after, std::nullopt, "ecu_stopped", series.generation, std::nullopt});
+        }
+    }
+}
+
 void TimelineRecord::peer_generation(PeerGeneration gen)
 {
     if (closed_ || gen.participant.empty() || gen.generation == 0)
     {
         return;
+    }
+    for (Series& series : series_)
+    {
+        if (series.variable < variable_participants_.size() &&
+            variable_participants_[series.variable] == gen.participant)
+        {
+            series.generation = std::max(series.generation, gen.generation);
+        }
     }
     for (PeerGeneration& existing : peer_generations_)
     {
@@ -772,6 +838,15 @@ void TimelineRecord::close(std::optional<SimTime> to)
             back.count = kept;
             back.last = back.first + static_cast<std::int64_t>(kept - 1) * back.interval;
         }
+        std::erase_if(series.gaps, [limit](const SeriesGap& gap) { return gap.after > limit; });
+        for (SeriesGap& gap : series.gaps)
+        {
+            if (gap.before && *gap.before > limit)
+            {
+                gap.before.reset();
+                gap.to_generation.reset();
+            }
+        }
         if (series.sampled)
         {
             if (series.sample_count == 0)
@@ -779,14 +854,6 @@ void TimelineRecord::close(std::optional<SimTime> to)
                 series.first_sample.reset();
             }
             series.last_sample = series.samples.empty() ? std::nullopt : std::optional<SimTime>(series.samples.back().last);
-            std::erase_if(series.gaps, [limit](const SeriesGap& gap) { return gap.after > limit; });
-            for (SeriesGap& gap : series.gaps)
-            {
-                if (gap.before && *gap.before > limit)
-                {
-                    gap.before.reset();
-                }
-            }
             while (!series.availability.empty() && series.availability.back().at > limit)
             {
                 series.availability.pop_back();
@@ -1044,6 +1111,10 @@ void TimelineRecord::drop_oldest(Series& series, std::size_t keep)
     if (first != series.written.end())
     {
         series.dropped_before = first->at;
+    }
+    if (series.written.empty())
+    {
+        series.gaps.clear();
     }
 }
 

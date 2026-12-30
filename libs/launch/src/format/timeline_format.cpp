@@ -522,7 +522,7 @@ void write_series(JsonWriter& w, const TimelineInput& input)
                     return at + SimDuration(rem == 0 ? 0 : ecu_step.count() - rem);
                 };
                 const auto it = std::find_if(series.written.begin(), series.written.end(), [&](const scenario::TimelineRecord::Written& p) {
-                    return p.refused || (input.run != nullptr && input.run->over_at && applied_at(p.at) > *input.run->over_at);
+                    return p.refused || (input.run != nullptr && input.run->over_at && p.due.value_or(applied_at(p.at)) > *input.run->over_at);
                 });
                 if (it != series.written.end())
                 {
@@ -575,7 +575,7 @@ void write_series(JsonWriter& w, const TimelineInput& input)
                 }
                 w.end_array();
             }
-            if (series.sampled && !series.gaps.empty())
+            if (!series.gaps.empty())
             {
                 w.begin_array("gaps");
                 for (const scenario::SeriesGap& gap : series.gaps)
@@ -1095,7 +1095,7 @@ void extract_gate_faults_from_series(const TimelineInput& input, const scenario:
                 {
                     return true;
                 }
-                const SimTime applied = applied_step_time(p.at, gate.ecu_step);
+                const SimTime applied = p.due.value_or(applied_step_time(p.at, gate.ecu_step));
                 if (input.run != nullptr && input.run->over_at)
                 {
                     return applied > *input.run->over_at;
@@ -1112,7 +1112,7 @@ void extract_gate_faults_from_series(const TimelineInput& input, const scenario:
             {
                 continue;
             }
-            const SimTime eff = applied_step_time(p.at, gate.ecu_step);
+            const SimTime eff = p.due.value_or(applied_step_time(p.at, gate.ecu_step));
             if (!transitions.empty() && transitions.back().effective_at == eff)
             {
                 transitions.back().requested_at = p.at;
@@ -1148,6 +1148,22 @@ void extract_gate_faults_from_series(const TimelineInput& input, const scenario:
                 transitions.push_back(GateTransition{p.first, p.first, *b});
             }
         }
+    }
+
+    for (const scenario::SeriesGap& gap : series.gaps)
+    {
+        if (gap.kind == "ecu_stopped")
+        {
+            const SimTime end = gap.after;
+            transitions.push_back(GateTransition{end, end, true});
+        }
+    }
+    if (!series.gaps.empty())
+    {
+        std::stable_sort(transitions.begin(), transitions.end(),
+                         [](const GateTransition& a, const GateTransition& b) {
+                             return a.effective_at < b.effective_at;
+                         });
     }
 
     bool active = false;
@@ -1406,7 +1422,8 @@ std::string format_timeline_json(const TimelineInput& input)
         const bool has_failed_step = std::any_of(run.steps.begin(), run.steps.end(), [](const scenario::ScenarioStepRun& step) {
             return step.status == scenario::StepStatus::Failed;
         });
-        if (run.status == scenario::ScenarioStatus::Failed && !has_failed_step)
+        if ((run.status == scenario::ScenarioStatus::Failed && !has_failed_step) ||
+            (run.status == scenario::ScenarioStatus::Incomplete && !run.code.empty()))
         {
             if (!run.code.empty())
             {

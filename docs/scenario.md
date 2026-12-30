@@ -182,8 +182,8 @@ A step has one action and a time. Only `ramp` and `wave` can also have an `expec
 | `wait_until` | `wait_until: { <variable>: <condition>, ... }` | Waits until the condition holds. |
 | `expect` | `expect: { <variable>: <condition>, ... }` | Checks that the condition holds at the step's time. |
 | `expect_can` | `expect_can: { network: <net>, j1939\|raw: { ... }, match: first\|any, expect?: { ... } }` | Watches a CAN network for a matching J1939 or raw CAN message (and optional decoded signal expectations) within `within_ms`. See [CAN and J1939 assertions (`codecs`, `expect_can`)](#can-and-j1939-assertions-codecs-expect_can). |
-| `start` | `start: <ecu>` | Starts a registered inactive SIL ECU in a static scenario (literal ECU name only; validated by `check`, execution not yet available). |
-| `stop` | `stop: <ecu>` | Stops a running SIL ECU in a static scenario (literal ECU name only; validated by `check`, execution not yet available). |
+| `start` | `start: <participant>` | Starts a stopped or standby (`enabled: false`) managed virtual-time ECU as a new generation. Literal registered participant name only. See [Starting and stopping an ECU (`start`, `stop`)](#starting-and-stopping-an-ecu-start-stop). |
+| `stop` | `stop: <participant>` | Cleanly stops a running managed virtual-time ECU and ends its scenario operation state. Literal registered participant name only. See [Starting and stopping an ECU (`start`, `stop`)](#starting-and-stopping-an-ecu-start-stop). |
 | `parallel` | `parallel: { branches: [ { steps: [ ... ] }, ... ] }` | Runs fixed-duration branches from the same start time (see [Fixed-time parallel branches (`parallel`)](#fixed-time-parallel-branches-parallel)). |
 | `template` | `template: <path>` | Expands the steps of a scenario template file (`vehicle_sil_scenario_template: 2`). See [Step templates](#step-templates-template-vehicle_sil_scenario_template). |
 
@@ -200,7 +200,7 @@ A step has one action and a time. Only `ramp` and `wave` can also have an `expec
 | `expect: { <variable>: <condition>, ... }` | `ramp`, `wave` | Checks that the condition holds all the time the value moves (from the step's time to its end). |
 | `undersampled: ok` | `wave`, `dither` | The check does not report the step's waveform even if it is finer than the ECU step. |
 
-A step with none of `at_ms`, `after_ms`, or `after_steps` is the same as `after_ms: 0`. `at_ms`, `after_ms`, and `after_steps` are mutually exclusive. `at_ms` cannot follow a wait step (`wait_until`, `expect` with `within_ms`, or `expect_can`) — `check` rejects it with `[scenario-time]`, so use `after_ms` or `after_steps` instead (see [Timing](#timing)).
+A step with none of `at_ms`, `after_ms`, or `after_steps` is the same as `after_ms: 0`. `at_ms`, `after_ms`, and `after_steps` are mutually exclusive. `at_ms` cannot follow a wait step (`wait_until`, `expect` with `within_ms`, `expect_can`, `start`, or `stop`) — `check` rejects it with `[scenario-time]`, so use `after_ms` or `after_steps` instead (see [Timing](#timing)).
 
 `within_ms` is measured from that step's start time `T`, checking `[T, T + within_ms]`. Consecutive steps without `at_ms` start at the end of the previous step (`after_ms: 0`), so their windows chain serially rather than starting from the same `T`:
 
@@ -394,6 +394,67 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/variable_recovery_wa
 PYTHONPATH=python python3 -S examples/first_cycle_recovery/check_first_active_sample.py \
   run.timeline.json --var Receiver.receiver.oil_temp --expected 40
 ```
+
+### Starting and stopping an ECU (`start`, `stop`)
+
+A static YAML scenario can stop and restart an individual managed virtual-time ECU in sequence using `stop` and `start` (see runnable example [examples/ecu_main/scenarios/engine_restart.yaml](../examples/ecu_main/scenarios/engine_restart.yaml)). When an ECU is stopped, all scenario operation state targeting that ECU ends (active lines, overlays such as `dither`, cached samples, availability, and first-step tracking). When it is started again, it is treated as a new ECU generation — test history, decided verdicts, and operations on other ECUs are preserved, and persistent data stored by the ECU itself is untouched. You never write generation or instance IDs in YAML.
+
+```yaml
+# yaml-language-server: $schema=../../../schema/scenario.schema.json
+vehicle_sil_scenario: 2
+name: engine stop and restart
+steps:
+  - at_ms: 100
+    set: { Engine.engine.throttle: 60 }
+  - at_ms: 1000
+    expect:
+      Engine.engine.speed: 2000
+      Dashboard.dashboard.engine_speed: 2000
+      Dashboard.dashboard.engine_lost: false
+  - at_ms: 5000
+    stop: Engine
+  - expect: { Dashboard.dashboard.engine_lost: true }
+    within_ms: 1200
+  - after_ms: 3000
+    start: Engine
+  - expect: { Engine.engine.throttle: 20, Engine.engine.speed: 1200 }
+    within_ms: 1400
+  - after_ms: 50
+    set: { Engine.engine.throttle: 80 }
+  - after_ms: 700
+    expect:
+      Engine.engine.speed: 2400
+      Dashboard.dashboard.engine_lost: false
+      Dashboard.dashboard.engine_speed: 2400
+```
+
+#### Rules and timing
+
+- **Literal participant name only:** The value of `start` or `stop` must be a literal registered ECU name. Parameter substitution (`${name}`), whitespace-only names, control characters, and DEL are rejected.
+- **Standalone serial action:** `start` and `stop` cannot be combined with another action (no `expect` beside them), cannot appear inside `parallel`, and are not allowed in dynamic `run_scenario` invocations. There is no `restart` shorthand or future-scheduled action queue.
+- **Wait-step timing:** Both `start` and `stop` behave as wait steps. A following step cannot use absolute `at_ms` (rejected with `[scenario-time]`); use `after_ms` (or omit the time key for `after_ms: 0`). `after_steps` is not accepted on `start` or `stop`.
+- **Distinct stop timestamps:** Confirming a normal stop requires normal process exit, SIL Kit Shutdown, descendant process reap, output stream completion, and old Control Hub/watch departure. Peer communication loss observed by another ECU (such as `Dashboard.dashboard.engine_lost: true`), stop confirmation, and the scenario observation tick are distinct events. A communication-loss expectation never overtakes an unfinished `stop` step; in the example above, `after_ms: 3000` is measured after the `Dashboard` loss-detection step finishes (or after `stop` completes when no wait step intervenes).
+- **Normal stop vs abnormal exit:** Only a confirmed intentional stop clears the target ECU's operation state and emits an `ecu_stopped` gap in `--timeline`. A forced kill or abnormal exit fails the step without emitting `ecu_stopped`.
+- **New-generation observation:** After `start`, assertions evaluate strictly against samples from the new generation — start confirmation alone does not satisfy a point `expect`. Restarted ECUs keep no pre-stop cached values, overlays, or availability.
+
+#### Running access, stopped access, and standby ECUs
+
+- **While running (before `stop` or after `start`):** Direct reads and writes follow the variable's normal permissions for `set`, `ramp`, `wave`, `dither`, `expect`, `wait_until`, `hold_for_ms`, `within_ms`, RHS `{ variable: ... }`, and `availability`. Parameter writes and arbitrary default-value injection after restart are not supported.
+- **While stopped (or before `start` on a standby ECU):** Any direct action or reference targeting that ECU — including `dither: none`, motion-attached `expect`, RHS `{ variable: ... }`, and `availability` — is rejected both statically during `check` and at runtime with `scenario-peer`, and never carries over to the next `start`.
+- **Passive recording (`--record`):** Requesting a variable via `--record` / `"record"` is allowed across standby and stopped intervals.
+- **Standby ECUs (`enabled: false`):** An ECU declared `enabled: false` in the configuration stays disabled at initial startup and is prepared before the run only if a scenario step targets it with `start`.
+- **Explicitly disabled ECUs (`--disable` / request `disable`):** Targeting an explicitly disabled ECU with `start` or `stop` (including inside nested templates) is rejected with `scenario-peer` without describing or starting it.
+- **Runtime lifecycle conflicts:** Stopping the last live virtual-time ECU, issuing a duplicate `stop`, starting an already-running ECU, or starting a standby ECU with a J1939 NAME conflict is rejected before acceptance with `scenario-peer`.
+
+#### Scope and limitations
+
+- Supported only for local simple virtual CAN simulations, managed registered required SIL ECUs built with `ecu_main`, and serial static YAML scenarios.
+- External registry, external connections, real-time pacing, detailed CAN, `faults`, manual or optional peers, incompatible managed peers, and `--after-scenario pause` handover are rejected and attributed to the first relevant `start` or `stop` step (preserving `file`, `line`, and `call_stack` for template expansions).
+- **Standalone JSON Schema vs `check`:** `schema/scenario.schema.json` (Draft-07) validates representable syntax (one action, time-key exclusivity, literal target shape, direct `parallel` exclusions). Cross-step order, template expansion, participant membership, standby eligibility, and runtime mode rules are validated by `vehicle_sil_launch check`.
+- **Sampling (`samples: every_step`) vs `--record`-only:** Under `samples: every_step`, every restarted target (including `--record`-only, unsubscribed, and standby ECUs) is validated against its checked schema and positive virtual period; period drift or an invalid wire period fails closed. If a `--record`-only ECU's restarted first step is unobserved, `peer_generations[].first_step_ms` stays `null` without by itself turning an otherwise passing run into a failure.
+- **Virtual-time determinism:** Scenarios containing `start` or `stop` steps are outside strict cross-run virtual-time determinism guarantees; determinism guarantees for ordinary scenarios without `start`/`stop` steps are unchanged.
+- **Failure tail (`--record-after-fail-ms`):** `scenario-peer` failures do not enter the `--record-after-fail-ms` passive tail.
+- **Unobserved first write grid:** If a write after restart cannot resolve its first-step grid by its actual submission deadline, the write fails explicitly with `scenario-write` (it never defaults to grid 0 or carries over silently).
 
 ### End time (`end_ms`)
 
@@ -1375,6 +1436,7 @@ All of them are errors.
 | `scenario-failed` | An `expect` (including one beside `ramp` or `wave`) or `expect_can` did not hold, or the participant of a variable it reads is not connected in this run. |
 | `scenario-timeout` | A `wait_until` did not hold within `timeout_ms`. |
 | `scenario-write` | A write of `set`, `ramp`, `wave`, or `dither` was stopped before sending (a derived waveform or combined `dither` value was out of range or `int32_t`, a direct `set` outside `int32_t` had an active `dither`, an inherited base was out of `int32_t` or had the wrong type, an enum value was not a declared item, or a standalone `dither` grid write failed after all steps passed before `end_ms`), there was no start value for a `ramp` or no center value for a `wave`, or the ECU/Agent did not apply a sent write. |
+| `scenario-peer` | A `start` or `stop` lifecycle step failed validation or execution (invalid/unsupported target, disabled ECU, incompatible run mode such as `--after-scenario pause`, stopped-ECU access, duplicate stop, already-running start, J1939 NAME conflict, stopping the last live virtual ECU, or abnormal stop/start failure). Excluded from `--record-after-fail-ms`. |
 | `scenario-incomplete` | The simulation ended for another reason before the scenario was over. |
 | `scenario-missing-sample` | Under `samples: every_step`, one or more expected per-step samples of a watched participant were missing or skipped (step-grid gap, stale sample at a check time, or sample sequence jump). The scenario ends as `incomplete` (`unfinished` step) rather than `passed` or `failed`. |
 | `scenario-first-step-unobserved` | Under `samples: every_step`, a watched participant had no observed first step time (`sequence == 1`), so full-cycle sample coverage could not be verified without falling back to `0 ms`. The scenario ends as `incomplete` (`unfinished` step). |
