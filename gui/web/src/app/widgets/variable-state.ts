@@ -55,11 +55,16 @@ export interface VariableInputPin {
   readonly controlKey: object;
 }
 
-export function variableInput(variable: Pick<VariableBinding, 'editContext'>) {
+export function variableInput(
+  variable: Pick<VariableBinding, 'editContext'>,
+  lifetimeScope: 'run' | 'point' = 'run',
+) {
   const lifetime = inject(RunInputLifetime);
   const isCurrent = (pin: VariableInputPin) => {
     const context = variable.editContext();
-    return !context.blocked && pin.context === context && lifetime.isCurrent(pin.run);
+    return (
+      !context.blocked && pin.context === context && lifetime.isCurrent(pin.run, lifetimeScope)
+    );
   };
   let lastRun: RunInputPin | null = null;
   let lastIncarnation: string | null = null;
@@ -70,7 +75,7 @@ export function variableInput(variable: Pick<VariableBinding, 'editContext'>) {
     const context = variable.editContext();
     const samePeerIdentity =
       lastIncarnation === context.incarnation && lastConnectionId === context.connectionId;
-    if (!lastRun || !lifetime.isCurrent(lastRun) || !samePeerIdentity) {
+    if (!lastRun || !lifetime.isCurrent(lastRun, lifetimeScope) || !samePeerIdentity) {
       controlKey = {};
     }
     lastRun = run;
@@ -80,7 +85,8 @@ export function variableInput(variable: Pick<VariableBinding, 'editContext'>) {
   };
   // Key controls with native drag or popup state to this scope; callbacks recheck it before render.
   const scope = computed(capture, {
-    equal: (old, next) => old.context === next.context && lifetime.isCurrent(old.run),
+    equal: (old, next) =>
+      old.context === next.context && lifetime.isCurrent(old.run, lifetimeScope),
   });
   // RunAction asks at press and release. A stale render must match neither
   // another stale check nor the next render of the same button.
@@ -112,18 +118,21 @@ export function variableInput(variable: Pick<VariableBinding, 'editContext'>) {
 export function variableDraft(
   variable: Pick<VariableBinding, 'editContext'>,
   initial: string,
+  lifetimeScope?: 'run' | 'point',
 ): WritableSignal<string>;
 export function variableDraft(
   variable: Pick<VariableBinding, 'editContext'>,
   initial: null,
+  lifetimeScope?: 'run' | 'point',
 ): WritableSignal<string | null>;
 export function variableDraft(
   variable: Pick<VariableBinding, 'editContext'>,
   initial: string | null,
+  lifetimeScope: 'run' | 'point' = 'run',
 ): WritableSignal<string | null> {
   const lifetime = inject(RunInputLifetime);
   return linkedSignal<VariableInputPin, string | null>({
-    source: variableInput(variable).scope,
+    source: variableInput(variable, lifetimeScope).scope,
     computation: ({ run, context }, previous) => {
       // A failed retry changes transport epoch but not the local Step-0 editor.
       // Only its text survives. Button presses and live writes still require the original epoch.

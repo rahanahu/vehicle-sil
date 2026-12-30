@@ -22,9 +22,9 @@ GUI に自分のコードを足す道は 3 つあります。サンプルの画�
 
 | 層 | 書くもの | 手に入るもの | 出発点 |
 |---|---|---|---|
-| 部品だけ（`<vsil-*>`） | HTML と CSS。`<vsil-session>` 内の `<vsil-run-controls>`、`<vsil-slider variable="Engine.engine.throttle">`、`<vsil-value>` のような要素 | 開始と停止、時間の操作、状態、値、スライダー、書き込むボタン、次の実行のシナリオとその結果、実行の時間の軸。スクリプトもビルドも要りません | ガイド [ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) と [examples/gui_starter](../../examples/gui_starter/README.ja.md) |
-| 独自 HTML/CSS とスクリプト | `<vsil-*>` を使わない独自 HTML/CSS、または部品と併用するスクリプト（`connect()` / `createFront()`、`bindRange(input, { manual })`、`ManualInputs`、`enqueue`、モーメンタリ、`createWaveforms`） | SDK の順序制御・Pause 一括送信・対象固定を再利用しながら、見た目と部品を自由に設計できます | [examples/gui_custom](../../examples/gui_custom/README.ja.md)、`examples/gui_starter/main.js`、[gui/client/README.ja.md](../../gui/client/README.ja.md#標準-web-components-と独自-htmlcss-の選び分け) の「標準 Web Components と独自 HTML/CSS の選び分け」 |
-| フレームワークのプロジェクト | ビルドのあるプロジェクトと、ライブラリのパッケージ（`.tgz`） | React、Vue、Svelte、Angular などのテンプレートの中の、同じ部品とライブラリ（部品は custom element です） | [examples/gui_starter/README.md](../../examples/gui_starter/README.ja.md#フレームワークのプロジェクト) の「フレームワークのプロジェクト」（パッケージ、正面の口だけでの実行の一巡、Angular の signal） |
+| 部品だけ（`<vsil-*>`） | HTML と CSS。`<vsil-session>` 内の `<vsil-run-controls>`、`<vsil-slider variable="Engine.engine.throttle">`、`<vsil-value>` のような要素 | 開始と停止、時間の操作、状態、値、スライダー、書き込むボタン、次の実行のシナリオとその結果、実行の時間の軸。スクリプトもビルドも要りません | ガイド [ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) と [examples/gui_starter](../../examples/gui_starter/README.ja.md)（ビルド済みツールでは `tools/current/gui_starter/`） |
+| 独自 HTML/CSS とスクリプト | `<vsil-*>` を使わない独自 HTML/CSS、または部品と併用するスクリプト（`connect()` / `createFront()`、`view.current_value`、`bindActionButton`、`bindNumberInput`、`bindRange(input, { manual })`、`ManualInputs`、`enqueue`、モーメンタリ、`createWaveforms`） | SDK の順序制御・Pause 一括送信・対象固定を再利用しながら、見た目と部品を自由に設計できます | [examples/gui_custom](../../examples/gui_custom/README.ja.md)（リポジトリ／一致するリリースタグにあり `tools/current/` には未同梱）、`examples/gui_starter/main.js`、[gui/client/README.ja.md](../../gui/client/README.ja.md#標準-web-components-と独自-htmlcss-の選び分け) の「標準 Web Components と独自 HTML/CSS の選び分け」 |
+| フレームワークのプロジェクト | ビルドのあるプロジェクトと、ライブラリのパッケージ（`.tgz`） | React、Vue、Svelte、Angular などのテンプレートの中の、同じ部品とライブラリ（部品は custom element です） | [examples/gui_starter/README.ja.md](../../examples/gui_starter/README.ja.md#フレームワークのプロジェクト) の「フレームワークのプロジェクト」（パッケージ、正面の口だけでの実行の一巡、Angular の signal） |
 
 最初の 2 つの層では、部品とライブラリを GUI サーバー（`/vsil/`）から読むので、コピーするものはありません。フレームワークのプロジェクトはパッケージを使います。サンプルの画面（`gui/web` の Angular のアプリ）のコンポーネントを再利用することは、想定していません。部品を使ってください。
 
@@ -43,7 +43,7 @@ GUI に自分のコードを足す道は 3 つあります。サンプルの画�
 | 画面で使えないもの（インラインのスクリプト、CDN など） | 「[CSP による制限](#csp-による制限)」 |
 | トークンの扱い | 「[トークンの受け取り](#トークンの受け取り)」 |
 | Vite などの開発サーバーとの併用 | 「[開発サーバーを使う](#開発サーバーを使う)」 |
-| 部品（HTML に並べる要素）と、部品が守ること | [gui/client/README.md](../../gui/client/README.ja.md#部品custom-element) の「部品（custom element）」 |
+| 部品（HTML に並べる要素）と、部品が守ること | [gui/client/README.ja.md](../../gui/client/README.ja.md#部品custom-element) の「部品（custom element）」 |
 | 部品にないコンポーネントの作り方 | 「[変数のコンポーネントを作る](#変数のコンポーネントを作る)」 |
 | ライブラリの型にない、ランチャーの結果のキーを読む | 「[ランチャーの結果を読む](#ランチャーの結果を読む)」 |
 | ライブラリが代行しないルール | 「[画面を作るときのルール](#画面を作るときのルール)」 |
@@ -52,6 +52,7 @@ GUI に自分のコードを足す道は 3 つあります。サンプルの画�
 | SDK からライブまたは保持済み CAN・J1939 履歴を照会する | `createCanQueryController()`（`@vehicle-sil/gui-client/can`）および `getLowClient(front).queryCanFrames()`・`queryCanJ1939Messages()`（`@vehicle-sil/gui-client/low`）（[gui/client/README.ja.md のレシピ 7](../../gui/client/README.ja.md#7-ライブおよび保持済み-canj1939-履歴の照会createcanquerycontrollergetlowclient)） |
 | 操作の `reason.code`・`caution.code` と `--time-policy` | 「[操作の理由コード・注意コードと `--time-policy`](#操作の理由コード注意コードと---time-policy)」 |
 | 入力・Step・再開で `ManualInputs` を共有（Angular サービス例含む） | `gui/client/README.ja.md` の「[操作画面ごとに入力をまとめる](../../gui/client/README.ja.md#操作画面ごとに入力をまとめる)」と「[Angular](../../gui/client/README.ja.md#angular)」 |
+| `0.15.0` への移行、`sample-provenance-v1`、`view.current_value`、主要独自画面 API | 「[`0.15.0` への移行と主要な独自画面 API](#0150-への移行と主要な独自画面-api)」 |
 | v0.12.0 コードから v0.13.0 への移行 | `gui/client/README.ja.md` の「[v0.12.0 からの移行](../../gui/client/README.ja.md#v0120-からの移行)」 |
 
 ### ライブラリを入手する
@@ -70,6 +71,16 @@ GUI に自分のコードを足す道は 3 つあります。サンプルの画�
   - `npm run pack:client` は、作ったパッケージをインストールした形で Node から import し、TypeScript の例を型の解決 `nodenext` と `bundler` で検査してから終わります（さらに `npm run verify:consumers` が実 `.tgz` を Vanilla TS・Angular・React 18/19・Vue 3・Svelte 5 で検証します）。
   - `--out <dir>` で置き場所を、`--version <version>` でバージョンを変えられます（`node gui/client/pack.mjs --help`）。
 - 低水準の公開 API 全一覧は [docs/ja/gui-client-low-level.md](gui-client-low-level.md#公開-api) の「公開 API」にあります。
+
+### `0.15.0` への移行と主要な独自画面 API
+
+- **バージョンを揃える（`0.15.0`）**: `0.15.0` へ上げるとき（`0.14.0` または `0.15.0` プレリリースからの移行を含む）は、GUI サーバー（`vehicle-sil-gui`）、ランチャー（`vehicle_sil_launch`）、クライアント（`@vehicle-sil/gui-client@0.15.0`、または `chunks/` を含む `client/` フォルダ一式）を必ず同じ配布バージョンに揃えて更新してください。
+- **`sample-provenance-v1` 機能要件（プロトコル版は `7` のまま）**: GUI プロトコル版は `7` のままですが、`view.current_value` を使うには `0.15.0` のサーバー／ランチャーが通知する `sample-provenance-v1` 機能が必要です（未対応時は古い値から推測せず `view.current_value` が `null` のままになります）。
+- **現在値・履歴値・入力同期の役割分担**: ライブメーターやゲージは `view.current_value` で直接駆動し（`0`・`false`・確認済み一時停止中の値を保持し、`null` では数値・単位・ゲージバー/針・`aria-valuenow` をクリア）、`view.value` は直近履歴表示専用、`view.display_value` は入力欄同期専用に保ってください。詳しくは `gui/client/README.ja.md` の「[変数 1 つを扱う（`client.variable(ref)`）](../../gui/client/README.ja.md#変数-1-つを扱うclientvariableref)」を参照してください。
+- **主要な独自画面 API への入口**:
+  - 一時停止中の保留入力診断と破棄: `manual.pendingTarget(ref)`、`manual.discardPending()`、`manual.queuedFailure.timeOutcome`（`gui/client/README.ja.md` の「[操作画面ごとに入力をまとめる](../../gui/client/README.ja.md#操作画面ごとに入力をまとめる)」）。
+  - 個別 ECU の起動・停止: `@vehicle-sil/gui-client/ui` の `createPeerControlView` と `createPeerOpTracker`、および `front.run.startPeer` / `stopPeer`（`gui/client/README.ja.md` の「[`run`、`time`、`until()`](../../gui/client/README.ja.md#runtimeuntil)」）。
+  - 独自 HTML/CSS バインダー・波形・CAN 複製・リロード復帰: `bindActionButton`、`bindNumberInput`、`copyPublicCanFrame`、非補間 `createWaveforms` セグメント（`buildWaveformSegments`）、および `front.controls` / `front.status` / `front.variable()` / `ManualInputs` による実行中リロード復帰（[examples/gui_custom/README.ja.md](../../examples/gui_custom/README.ja.md) および `gui/client/README.ja.md` の「[再利用可能なビュー補助関数・カスタムパネル・タイムライン解析](../../gui/client/README.ja.md#再利用可能なビュー補助関数カスタムパネルタイムライン解析)」）。
 
 ### `--web` で配信するファイル
 
@@ -207,6 +218,7 @@ headers: {
 },
 ```
 
+- Vite で独自画面をビルドするときは、トップレベル `await` を使わない `createFront()` を使うか、トップレベル `await connect()` を使う場合に `vite.config.js` で `build: { target: 'es2022' }`（ES2022 以上）を設定してください。
 - サンプルの画面の開発（`ng serve`）も同じ形です（`gui/web/proxy.conf.mjs`）。
 
 ### 変数のコンポーネントを作る
@@ -445,10 +457,10 @@ React 19 での `createFront()` + `front.variables()` エイリアスマップ +
 
 ### 画面のテンプレート（`gui_starter`）
 
-[examples/gui_starter](../../examples/gui_starter/) は、コピーして変えて使う、部品でできた画面です。HTML に並べた部品（状態、実行と時間の操作、スライダー、値、ランプ、書き込むボタン、次の実行のシナリオとその結果、時間の軸の要素）と、短い自分のスクリプトと、スタイルシートが入っています。ビルドは要らず、ライブラリのコピーも持ちません（部品とライブラリを `vsil/` から読みます）。ビルド済みのツールでは、`gui_starter/` にあります。
+[examples/gui_starter](../../examples/gui_starter/) は、コピーして変えて使う、部品でできた画面です。HTML に並べた部品（状態、実行と時間の操作、スライダー、値、ランプ、書き込むボタン、次の実行のシナリオとその結果、時間の軸の要素）と、短い自分のスクリプトと、スタイルシートが入っています。ビルドは要らず、ライブラリのコピーも持ちません（部品とライブラリを `vsil/` から読みます）。ビルド済みツールアーカイブには `tools/current/gui_starter/` として同梱されています。一方、`<vsil-*>` を使わない独自 HTML/CSS の作例 [examples/gui_custom](../../examples/gui_custom/README.ja.md) はビルド済みツールアーカイブには**同梱されていません**。リポジトリのチェックアウトまたは GitHub 上の一致するリリースタグ（例: `v0.15.0`）から取得し、`vehicle-sil-gui --web` に渡して使います。
 
 - `examples/ecu_main` の例の ECU に合わせて書いてあります。自分の ECU に使うには、`variable` 属性を書き換えます（やり方はガイドにあります）。
-- `main.js` は、「[自分の画面を作る](#自分の画面を作る)」の「自分のスクリプト」の層です。`watch` で作った自分の表示、操作の失敗を扱う自分のボタンがあります。
+- `main.js` は、「[自分の画面を作る](#自分の画面を作る)」の「自分のスクリプト」の層です。`view.current_value` で直接駆動するアクセシブルな独自 `role="meter"` ゲージと、`run.target` を固定し `ActionError` を扱う実行中専用の直接書き込みボタンがあります。
 - 使い方は、その README にあります。
 - `scripts/verify-web.py` が、スタブランチャー（`gui/server/tests/stub_launcher.py`）と偽の Control Server を相手に、`--web` で配信したこのテンプレートをブラウザで動かして確認します（e2e の `starter.spec.ts`）。
 
@@ -561,7 +573,7 @@ function readObserved(row: SweepCaseResult, required: readonly string[]) {
 
 - **保持入力・モーメンタリ操作**: GUI サーバーは、ブラウザのタブが閉じたり WebSocket が切れたりしたときに変数の値を自動で戻しません（`POST api/write` は `/ws` とは独立したステートレス HTTP であり、サーバー側の自動リセットは別タブやスクリプトの設定値を上書きしたり、無通知切断の後に遅れて発火したりするためです）。用途に合わせて次の 2 つを使い分けます。
   1. **押している間だけ効く GUI 操作（ホールドボタン・ペダル）**: `@vehicle-sil/gui-client/ui` の `createMomentary()` と `bindMomentary()` を使ってください（[gui/client/README.ja.md](../../gui/client/README.ja.md#6-モーメンタリ-ui-ボタンtrue---falseと-paused--running-状態の扱い) のレシピ 6）。`enqueue()` による書き込み直列化、ポインターキャプチャ付きマルチソース管理、`blur` / `visibilitychange` / `running -> paused` / `pagehide`（`{ keepalive: true }`）での解放、およびオフライン解放や不明な `on` 後に自動補償解放を行わず `state.release_unconfirmed: true` で明示する処理を自動で行います。ハンドラを自前で書く場合は `pagehide` に `{ keepalive: true }` を渡します（`front.variable(ref).enqueue/write` と `getLowClient(front).variables.enqueue/write` の両方で指定可能）。これによりページ離脱時も `Authorization` と `Origin` を付けたまま `fetch()` が完了できます（認証有効時の `navigator.sendBeacon` は 401 で失敗し、開発プロキシを迂回したクロスオリジン `fetch` は 403 になります）。限界として、再接続しないままの回線断やブラウザのクラッシュでは最後に書いた値が残ります。クラッシュまで防ぐには ECU 側のウォッチドッグ（ハートビート変数）が必要ですが、対象 ECU の変更が要る点、仮想時間ウォッチドッグに対するブラウザの実時間送信は `x1` 付近に限られる点（`x4`/`max` では誤検知、`x0.1` では遅延）、定期書き込みが操作履歴上限（サーバー 256 件・クライアント 64 件）と記録上限（`MAX_WRITES = 2000`）を圧迫する点、複数タブ時は操作中のタブだけ送る配慮が要る点に注意してください。
-  2. **仮想時間で長さを決める決定的なパルス（一時停止中）**: 高レベルの `front.variable(ref).enqueue(value, { atMs, late })`（複数変数の同時書き込みには `@vehicle-sil/gui-client/low` の `getLowClient(front).variables.enqueue(...)`）を使います。一時停止中に `atMs: T` と `atMs: T + holdMs` の両エッジを `await enqueue(...)` してから `front.time.runUntil(...)` または `front.time.step(...)` で時間を進め（2 つ目のエッジを入れる ECU のステップの始まりまでは進めます。[gui/client/README.md](../../gui/client/README.ja.md#3-一時停止中の決定論的書き込みenqueue---step--rununtil---applied) のレシピ 3）、最後にそれぞれの `queued.applied()` を `await` します。高レベルの `applied()`（および `write()`）は、静止した一時停止中に `{ allowPausedWait: true }` が無いと即座に `'run-paused'` で拒否し、`{ allowPausedWait: true }` を付けても実時間の `timeoutMs`（既定 10 秒）と WebSocket 切断（`'disconnected'`、outcome `'unknown'`）で打ち切られます。時間を進めてから `applied()` を待つか、別主体が時間を進める場合だけ `{ allowPausedWait: true }` を渡してください。`enqueue()` が ECU キュー到達（`WAIT_FOR_QUEUED`）まで待つため、`sleep()` なしで決定論的に完了し、キュー投入後にブラウザが切断してもパルスが完走します。健全かつ一時停止・保持中にタイマーを停止する仮想時間連動ウォッチドッグ（有限の `timeoutMs` で `Infinity` は不可。一時停止中の実時間上限が必要なら `signal: AbortSignal.timeout(ms)` を渡す）は、低レベルの `getLowClient(front).variables` のみです。走行中（`x1`/`x4`/`max`）のボタンには使わないでください。`front.clock.sim_ms` は WebSocket のバッチ間隔（`batchMs`、既定 100 ms）と RTT 分だけ遅れるため、`late: 'reject'` では落ち、`late: 'apply'` では 2 回の書き込みが同じステップの先頭に潰れて幅 0 ms になります。
+  2. **仮想時間で長さを決める決定的なパルス（一時停止中）**: 高レベルの `front.variable(ref).enqueue(value, { atMs, late })`（複数変数の同時書き込みには `@vehicle-sil/gui-client/low` の `getLowClient(front).variables.enqueue(...)`）を使います。一時停止中に `atMs: T` と `atMs: T + holdMs` の両エッジを `await enqueue(...)` してから `front.time.runUntil(...)` または `front.time.step(...)` で時間を進め（2 つ目のエッジを入れる ECU のステップの始まりまでは進めます。[gui/client/README.ja.md](../../gui/client/README.ja.md#3-一時停止中の決定論的書き込みenqueue---step--rununtil---applied) のレシピ 3）、最後にそれぞれの `queued.applied()` を `await` します。高レベルの `applied()`（および `write()`）は、静止した一時停止中に `{ allowPausedWait: true }` が無いと即座に `'run-paused'` で拒否し、`{ allowPausedWait: true }` を付けても実時間の `timeoutMs`（既定 10 秒）と WebSocket 切断（`'disconnected'`、outcome `'unknown'`）で打ち切られます。時間を進めてから `applied()` を待つか、別主体が時間を進める場合だけ `{ allowPausedWait: true }` を渡してください。`enqueue()` が ECU キュー到達（`WAIT_FOR_QUEUED`）まで待つため、`sleep()` なしで決定論的に完了し、キュー投入後にブラウザが切断してもパルスが完走します。健全かつ一時停止・保持中にタイマーを停止する仮想時間連動ウォッチドッグ（有限の `timeoutMs` で `Infinity` は不可。一時停止中の実時間上限が必要なら `signal: AbortSignal.timeout(ms)` を渡す）は、低レベルの `getLowClient(front).variables` のみです。走行中（`x1`/`x4`/`max`）のボタンには使わないでください。`front.clock.sim_ms` は WebSocket のバッチ間隔（`batchMs`、既定 100 ms）と RTT 分だけ遅れるため、`late: 'reject'` では落ち、`late: 'apply'` では 2 回の書き込みが同じステップの先頭に潰れて幅 0 ms になります。
 - **切断復帰**: GUI サーバーは 30 秒ごとに WebSocket の `heartbeat` を送ります（クライアント側から ping を送る必要はなく、無通知切断の検知には実時間で最大約 30 秒かかります）。再接続中（ソケットが開いてから `hello` と `synced` が届くまでの間を含む）は `session.ready` が `false`、`status.link` が `online` 以外、`bind` の `block` が `'disconnected'` のままになります。`hello` と `synced` が届くと、`session.ready` を `true` にする（`status.link` が `'online'` になる）前に変数状態が更新されるため、再接続に反応するコードは直ちに現在の実行の変数を参照できます。同じ実行中のシミュレーションへ再接続したときは、セッション同期（`session.ready` / `can_write`）で書き込みが直ちに可能になる一方、キャッシュされた変数の値は再接続後最初の `values` サンプルが届くまで `stale`（`why: 'connection'`）のままになります（すでに終了した実行は `ended` になります）。
 - **バス観測（`ecu.connected` と `Spy`）**: ECU の `ecu.connected` を `false` にすると、その participant だけがステップを続けたままバスから切り離されますが、ほかの ECU が実際にバスへ流している内容は分かりません。GUI で実際のバストラフィックを監視するには、`Spy` participant（`Spy::watch<M>()`。[j1939-guide.md](j1939-guide.md)）を追加します。出力変数（`count`、`last_ms`、`period_ms`、`size`、`invalid`、`spy.missed`、`stale`、`.state`）が自動でダッシュボードに載ります。なお GUI はすべての生フレームをストリーム配信するのではなく最新値をポーリングする仕組みです（「[ライブポーリングと決定論的記録の使い分け](gui.md#ライブポーリングと決定論的記録の使い分け)」）。
 
@@ -619,8 +631,8 @@ function readObserved(row: SweepCaseResult, required: readonly string[]) {
 | [gui.md](gui.md) | GUI サーバーの起動と設定、起動引数、セキュリティ、時間の操作、シナリオ、ECU の変数 |
 | [gui-screens.md](gui-screens.md) | サンプルの画面（「実行」「変数」「ネットワークの設計」「CAN」）、ダッシュボードのファイル、カスタムパネル |
 | [ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) | 画面のテンプレートから、変数を 1 つ表示する画面を作る手順 |
-| [gui/client/README.md](../../gui/client/README.ja.md) | クライアントのライブラリ（`connect()`、レシピ、`vsil-*` 部品、フレームワークごとの設定） |
+| [gui/client/README.ja.md](../../gui/client/README.ja.md) | クライアントのライブラリ（`connect()`、レシピ、`vsil-*` 部品、フレームワークごとの設定） |
 | [gui-client-low-level.md](gui-client-low-level.md) | 低水準 `createClient()` API、公開エクスポート全一覧、`variables.bind()`、ライフサイクル |
 | [gui/protocol/README.md](../../gui/protocol/README.ja.md) | サーバーの HTTP と WebSocket の API |
-| [examples/gui_starter/README.md](../../examples/gui_starter/README.ja.md) | 画面のテンプレートの使い方 |
+| [examples/gui_starter/README.ja.md](../../examples/gui_starter/README.ja.md) | 画面のテンプレートの使い方 |
 | [external-api.md](external-api.md) | 外部 API の仕様、OpenAPI・JSON Schema、マニュアル、実行可能なサンプルへのタグ固定の入口 |

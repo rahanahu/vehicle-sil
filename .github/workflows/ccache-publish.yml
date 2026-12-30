@@ -153,8 +153,30 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y ccache zstd
           python3 -S scripts/ci_ccache_oci.py verify-restore
-      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
+      - name: Read MSYS2 toolchain mode
+        id: msys2-config
         if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -S scripts/ci_msys2.py read-config
+      - name: Fetch adopted MSYS2 lockfile
+        id: msys2-lock
+        if: runner.os == 'Windows' && steps.msys2-config.outputs.ci_source == 'lockfile'
+        shell: bash
+        env:
+          LOCK_BRANCH: ${{ steps.msys2-config.outputs.lock_branch }}
+          LOCK_DIR: ${{ runner.temp }}/msys2-lock
+        run: |
+          set -euo pipefail
+          rm -rf -- "$LOCK_DIR"
+          mkdir -p -- "$LOCK_DIR"
+          git -C "$LOCK_DIR" init -q
+          git -C "$LOCK_DIR" fetch --depth=1 --no-tags -- https://github.com/rahanahu/vehicle-sil.git "refs/heads/$LOCK_BRANCH"
+          git -C "$LOCK_DIR" show FETCH_HEAD:lock.json > "$LOCK_DIR/lock.json"
+          python -S scripts/ci_msys2.py read-lock --lock "$LOCK_DIR/lock.json"
+      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
+        if: runner.os == 'Windows' && steps.msys2-config.outputs.ci_source == 'cache'
         with:
           msystem: UCRT64
           update: true
@@ -163,6 +185,42 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-ccache
             mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-zstd
       - name: Check first compile and one edited unit on Windows
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && steps.msys2-config.outputs.ci_source == 'cache'
         shell: msys2 {0}
         run: python3 -S scripts/ci_ccache_oci.py verify-restore
+      - name: Prepare locked MSYS2 environment (release)
+        id: msys2-release
+        if: runner.os == 'Windows' && steps.msys2-config.outputs.ci_source == 'lockfile'
+        uses: ./.github/actions/msys2-env
+        with:
+          profile: release
+          source: lockfile
+          lockfile-path: ${{ runner.temp }}\msys2-lock\lock.json
+          cache-restore: 'false'
+          save-cache: 'false'
+      - name: Check first compile and one edited unit on Windows (release lockfile)
+        if: runner.os == 'Windows' && steps.msys2-config.outputs.ci_source == 'lockfile'
+        shell: msys2 {0}
+        env:
+          MSYS2_ID: ${{ steps.msys2-release.outputs.env-id }}
+        run: |
+          lock_path="$(cygpath -m "$RUNNER_TEMP/msys2-lock/lock.json")"
+          python3 -S scripts/ci_ccache_oci.py verify-restore --preset windows-mingw-release --msys2-lockfile "$lock_path"
+      - name: Prepare locked MSYS2 environment (control)
+        id: msys2-control
+        if: runner.os == 'Windows' && steps.msys2-config.outputs.ci_source == 'lockfile'
+        uses: ./.github/actions/msys2-env
+        with:
+          profile: control
+          source: lockfile
+          lockfile-path: ${{ runner.temp }}\msys2-lock\lock.json
+          cache-restore: 'false'
+          save-cache: 'false'
+      - name: Check first compile and one edited unit on Windows (control lockfile)
+        if: runner.os == 'Windows' && steps.msys2-config.outputs.ci_source == 'lockfile'
+        shell: msys2 {0}
+        env:
+          MSYS2_ID: ${{ steps.msys2-control.outputs.env-id }}
+        run: |
+          lock_path="$(cygpath -m "$RUNNER_TEMP/msys2-lock/lock.json")"
+          python3 -S scripts/ci_ccache_oci.py verify-restore --preset windows-mingw-control --msys2-lockfile "$lock_path"

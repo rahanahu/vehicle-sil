@@ -74,11 +74,39 @@ void RunControls::set_phase(Phase phase)
         // that says so, then the refusals of what still waited), also when nothing started.
         time_.detach();
     }
+    // Constructed before time_.look() so notify_wait_signal() always runs after State::mutex is
+    // released, even if an observer throws, whenever awaiting_running clears (true -> false).
+    struct NotifyOnExit
+    {
+        TimeCommands& commands;
+        bool notify = false;
+        explicit NotifyOnExit(TimeCommands& c) noexcept : commands(c) {}
+        ~NotifyOnExit() noexcept
+        {
+            if (notify)
+            {
+                detail::TimeCommandsAccess::notify_wait_signal(commands);
+            }
+        }
+        NotifyOnExit(const NotifyOnExit&) = delete;
+        NotifyOnExit& operator=(const NotifyOnExit&) = delete;
+    } wake{time_};
     // The phase, its event and the state it makes, as one step under TimeCommands' mutex: a
     // command that another thread applies meanwhile is answered before the phase event or after
     // the state, never in between (the state of a phase follows its phase event).
-    time_.look([this, phase](const TimeFacts& facts) {
+    time_.look([this, phase, &wake](const TimeFacts& facts) {
         phase_.store(phase);
+        if (phase == Phase::Waiting)
+        {
+            static_cast<void>(detail::TimeCommandsAccess::set_awaiting_running_locked(time_, true));
+        }
+        else if (phase == Phase::Running || phase == Phase::Stopping || phase == Phase::Ended)
+        {
+            if (detail::TimeCommandsAccess::set_awaiting_running_locked(time_, false))
+            {
+                wake.notify = true;
+            }
+        }
         if (phase == Phase::Stopping || phase == Phase::Ended)
         {
             peer_op_intake_open_ = false;

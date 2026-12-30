@@ -69,7 +69,7 @@ vehicle-sil-gui --web my-screen simulation.yaml   # opens a browser (add --no-br
 The terminal prints a URL, and the browser opens a screen titled "My vehicle-sil screen". To start the server without opening a browser, add `--no-browser`. You can trace the full run lifecycle right away on the template screen:
 
 1. **Launch**: click **Start** (the top status line changes to `running` with virtual time) — or check **Start paused** before clicking **Start** to hold at `0 ms`.
-2. **Input & observe**: move the **Throttle** slider (`<vsil-slider>`) and watch **Engine speed** (`<vsil-value>` and the custom `<meter>`) update. While running, clicking **Throttle to 100 % (while running)** sends an immediate direct write (`100`). While paused, that direct-write button disables with guidance to use the **Throttle** slider instead, which stages edits until you click **Step** or **Resume**.
+2. **Input & observe**: move the **Throttle** slider (`<vsil-slider>`) and watch **Engine speed** (`<vsil-value>` and the custom `role="meter"` gauge in `main.js`) update. While running, clicking **Throttle to 100 % (while running)** sends an immediate direct write (`100`). While paused, that direct-write button disables with guidance to use the **Throttle** slider instead, which stages edits until you click **Step** or **Resume**.
 3. **Stop & rerun**: click **Stop** (values dim as the last values of the ended run), then click **Start** again to start a fresh run on the same server.
 
 ```text
@@ -412,7 +412,9 @@ document.querySelector('#start').addEventListener('click', () => {
 });
 
 watch(client.variable('Engine.engine.speed'), (view) => {
-  document.querySelector('#speed').textContent = view.value === null ? '-' : `${view.text} ${view.unit}`;
+  const text = view.current_value ?? '—';
+  document.querySelector('#speed').textContent =
+    view.current_value !== null && view.unit ? `${text} ${view.unit}` : String(text);
 });
 ```
 
@@ -422,7 +424,7 @@ Serve `web/` alongside your configuration file:
 vehicle-sil-gui --web web simulation.yaml
 ```
 
-For a complete runnable custom HTML/CSS screen without `<vsil-*>` showing ordinary input (`bindRange(input, { manual })` + shared `ManualInputs` `step`/`resume`), explicit immediate send (`enqueue`/`applied`), momentary press-and-hold, and `createWaveforms`, see [examples/gui_custom](../../examples/gui_custom/README.md). For momentary controls (`true -> false`) and handling `paused` vs `running` states, see [Recipe 6 in `gui/client/README.md`](../../gui/client/README.md#6-momentary-ui-buttons-true---false-and-paused-vs-running).
+For a complete runnable custom HTML/CSS screen without `<vsil-*>` showing `view.current_value`, `bindActionButton`, `bindNumberInput`, ordinary input (`bindRange(input, { manual })` + shared `ManualInputs` `step`/`resume`), explicit immediate send (`enqueue`/`applied`), momentary press-and-hold, and `createWaveforms`, see [examples/gui_custom](../../examples/gui_custom/README.md). For momentary controls (`true -> false`) and handling `paused` vs `running` states, see [Recipe 6 in `gui/client/README.md`](../../gui/client/README.md#6-momentary-ui-buttons-true---false-and-paused-vs-running).
 
 ## What to read next
 

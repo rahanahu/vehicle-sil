@@ -33,6 +33,7 @@ import ci_ccache_publish as writer
 import ci_msys2
 
 CONFIG = oci.read_config()
+BOOTSTRAP_CONFIG = dict(CONFIG, ccache_source="cache")
 LINUX = "linux-gcc-debug"
 WINDOWS = "windows-mingw-release"
 D1 = "sha256:" + "1" * 64
@@ -41,12 +42,12 @@ SHA = "a" * 40
 NAME = "0/a/" + "b" * 30 + "R"
 
 
-def identity(preset=LINUX, source="ghcr"):
+def identity(preset=LINUX, source="lockfile"):
     result = dict(preset=preset, os="Linux", arch="X64", compiler_hash="1" * 12,
                   ccache_major_minor="4.10", format_epoch=1)
     if policy.PRESET_SPECS[preset][1]:
         result.update(os="Windows", msys2_source=source,
-                      msys2_env_id_or_pkg_hash="b" * (16 if source == "ghcr" else 12))
+                      msys2_env_id_or_pkg_hash="b" * (16 if source == "lockfile" else 12))
     return result
 
 
@@ -58,7 +59,7 @@ def entry(preset=LINUX, number=10):
 
 class Decisions(unittest.TestCase):
     def test_config(self):
-        self.assertEqual(CONFIG, dict(schema=1, ccache_source="cache", publish_enabled=True,
+        self.assertEqual(CONFIG, dict(schema=1, ccache_source="ghcr", publish_enabled=True,
                          publish_epoch=1, registry="ghcr.io/rahanahu/vehicle-sil-ccache-ci",
                          channel_tag="current", retention_count=3))
         with tempfile.TemporaryDirectory() as tmp:
@@ -104,8 +105,11 @@ class Decisions(unittest.TestCase):
     def test_zero_action_grants_do_not_deny_candidates(self):
         for status in (403, 500):
             plan = policy.plan_budget(repo=oci.REPO, ref=oci.MAIN, event="push", sha=SHA, token="test",
-                                      remote_main_sha=SHA, http_get=lambda *_: (status, {}))
+                                      remote_main_sha=SHA, msys2_env_id="a" * 16,
+                                      msys2_lock_hashes={"release": "1" * 64, "control": "2" * 64},
+                                      http_get=lambda *_: (status, {}))
             self.assertEqual(plan.allow_map, {})
+            self.assertEqual(plan.reason, "api-error")
             self.assertTrue(oci.decide_upload(identity=identity(), ref=oci.MAIN, ctest_filter="",
                             current_cpp_hash="4" * 16, status="ok", entry=entry(),
                             cacheable=300, misses=200, measured_zstd_bytes=500))
@@ -126,21 +130,110 @@ class Decisions(unittest.TestCase):
             else:
                 self.assertFalse(any(k.startswith("msys2") for k in snapshot["compat"]))
         with mock.patch.dict(os.environ, CCACHE_PRESET=WINDOWS, RUNNER_OS="Windows", RUNNER_ARCH="X64",
-                             COMPILER_HASH="1" * 12, MSYS2_SOURCE="ghcr", MSYS2_ID="a" * 16, ADOPTED_ID="b" * 16), \
+                             COMPILER_HASH="1" * 12, MSYS2_SOURCE="lockfile", MSYS2_ID="a" * 16, ADOPTED_ID="b" * 16), \
                 mock.patch.object(subprocess, "check_output", return_value="ccache version 4.10"):
             with self.assertRaisesRegex(ValueError, "unadopted"):
                 oci.runner_identity()
 
     def test_writer_rechecks_adoption(self):
-        settings = dict(ci_msys2.read_config(), ci_source="ghcr")
-        with mock.patch.object(ci_msys2, "read_config", return_value=settings), mock.patch.object(oci, "Registry") as reg:
+        settings = dict(ci_msys2.read_config(), ci_source="lockfile")
+        with mock.patch.object(ci_msys2, "read_config", return_value=settings), \
+                mock.patch.object(ci_msys2, "fetch_lock_from_git") as fetch:
             writer.require_adopted_windows({LINUX: entry()})
-            reg.assert_not_called()
-            reg.return_value.channel.return_value = {"env_id": "b" * 16}
+            fetch.assert_not_called()
+            fetch.return_value = (SHA, {"env_id": "b" * 16}, None)
             writer.require_adopted_windows({WINDOWS: entry(WINDOWS)})
-            reg.return_value.channel.return_value = {"env_id": "c" * 16}
+            fetch.return_value = (SHA, {"env_id": "c" * 16}, None)
             with self.assertRaisesRegex(ValueError, "no longer adopted"):
                 writer.require_adopted_windows({WINDOWS: entry(WINDOWS)})
+            fetch.return_value = (None, None, None)
+            with self.assertRaisesRegex(ValueError, "missing"):
+                writer.require_adopted_windows({WINDOWS: entry(WINDOWS)})
+
+    def test_verify_restored_windows_lockfile_requires_real_pacman_and_id_parity(self):
+        base = ci_msys2.build_base_entry("20261216", "1" * 64)
+        rel_inv = "bash 5.2.037-2\nmingw-w64-ucrt-x86_64-gcc 15.1.0-1\n"
+        ctrl_inv = "bash 5.2.037-2\nmingw-w64-ucrt-x86_64-grpc 1.71.0-1\n"
+
+        def pkg(name, ver, repo):
+            fn = f"{name}-{ver}-x86_64.pkg.tar.zst"
+            url = ci_msys2.build_package_url(repo, fn)
+            return dict(name=name, version=ver, repo=repo, filename=fn,
+                        url=url, sig_url=url + ".sig", sha256="2" * 64)
+
+        def prof_data(profile, inv, pkgs):
+            ph = ci_msys2.sha(ci_msys2.encode(ci_msys2.normalize_packages(inv, profile, 2)))
+            d = dict(packages_hash=ph, removed_base_packages=[], packages=pkgs)
+            d["lock_hash"] = ci_msys2.compute_profile_lock_hash(profile, d, base["sha256"], 2)
+            return d
+
+        profiles = {
+            "release": prof_data("release", rel_inv, [pkg("mingw-w64-ucrt-x86_64-gcc", "15.1.0-1", "ucrt64")]),
+            "control": prof_data("control", ctrl_inv, [pkg("mingw-w64-ucrt-x86_64-grpc", "1.71.0-1", "ucrt64")]),
+        }
+        env_id = ci_msys2.compute_env_id({p: profiles[p]["lock_hash"] for p in ci_msys2.PROFILES}, 2)
+        lock = ci_msys2.validate_lock(dict(
+            schema=1, sequence=1, generation_id=f"lock-1-{env_id[:12]}",
+            published_at="2026-12-30T00:00:00Z", source_sha=SHA, recipe_version=2,
+            env_id=env_id, base=base, profiles=profiles,
+        ))
+        banner = b"g++.exe (Rev1) 15.1.0\n"
+        compiler_hash = hashlib.sha256(banner).hexdigest()[:12]
+        compat = dict(identity(WINDOWS, "lockfile"), compiler_hash=compiler_hash, msys2_env_id_or_pkg_hash=env_id)
+        item = dict(entry(WINDOWS), compat=compat)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / oci.CHANNEL).write_text(json.dumps({WINDOWS: item}), encoding="utf-8")
+            lock_path = root / "lock.json"
+            lock_path.write_text(ci_msys2.encode(lock), encoding="utf-8")
+            settings = dict(ci_msys2.read_config(), ci_source="lockfile")
+
+            def fake_check_output(cmd, **kwargs):
+                if cmd == ["g++.exe", "--version"]:
+                    return banner
+                if cmd == ["ccache", "--version"]:
+                    return "ccache version 4.10\n"
+                if cmd == ["pacman", "-Q"]:
+                    return current_inv["text"]
+                raise AssertionError(f"unexpected command: {cmd}")
+
+            base_env = {"RUNNER_OS": "Windows", "RUNNER_ARCH": "X64"}
+
+            # 1) Mismatched installed pacman -Q fails closed and never sets MSYS2_ID.
+            current_inv = {"text": "bash 5.2.037-2\nmingw-w64-ucrt-x86_64-gcc 14.0.0-1\n"}
+            with mock.patch.dict(os.environ, base_env, clear=True), \
+                    mock.patch.object(ci_msys2, "read_config", return_value=settings), \
+                    mock.patch.object(subprocess, "check_output", side_effect=fake_check_output), \
+                    mock.patch.object(oci, "verify_archive"), mock.patch.object(oci, "probe"):
+                with self.assertRaisesRegex(ValueError, "packages_hash"):
+                    oci.verify_restored(root, {WINDOWS}, msys2_lockfile=lock_path)
+                self.assertNotIn("MSYS2_ID", os.environ)
+                self.assertNotIn("ADOPTED_ID", os.environ)
+
+            # 2) Pre-set MSYS2_ID disagreeing with adopted lockfile fails closed.
+            current_inv["text"] = rel_inv
+            wrong_id = "f" * 16 if env_id != "f" * 16 else "e" * 16
+            with mock.patch.dict(os.environ, {**base_env, "MSYS2_ID": wrong_id}, clear=True), \
+                    mock.patch.object(ci_msys2, "read_config", return_value=settings), \
+                    mock.patch.object(subprocess, "check_output", side_effect=fake_check_output), \
+                    mock.patch.object(oci, "verify_archive"), mock.patch.object(oci, "probe"):
+                with self.assertRaisesRegex(ValueError, "MSYS2_ID mismatch"):
+                    oci.verify_restored(root, {WINDOWS}, msys2_lockfile=lock_path)
+                self.assertEqual(os.environ["MSYS2_ID"], wrong_id)
+
+            # 3) Matching pacman -Q + MSYS2_LOCKFILE env var succeeds and sets MSYS2_ID/ADOPTED_ID.
+            with mock.patch.dict(os.environ, {**base_env, "MSYS2_LOCKFILE": str(lock_path)}, clear=True), \
+                    mock.patch.object(ci_msys2, "read_config", return_value=settings), \
+                    mock.patch.object(subprocess, "check_output", side_effect=fake_check_output), \
+                    mock.patch.object(oci, "verify_archive") as va, mock.patch.object(oci, "probe") as pr:
+                res = oci.verify_restored(root, {WINDOWS})
+                self.assertEqual(res, {"verified": [WINDOWS]})
+                self.assertEqual(os.environ["MSYS2_SOURCE"], "lockfile")
+                self.assertEqual(os.environ["MSYS2_ID"], env_id)
+                self.assertEqual(os.environ["ADOPTED_ID"], env_id)
+                va.assert_called_once()
+                pr.assert_called_once()
 
     def test_channel_preservation_guard_and_rollback(self):
         first = oci.build_channel_manifest(CONFIG, None, "", {p: entry(p) for p in policy.PRESET_SPECS})
@@ -168,23 +261,24 @@ class Decisions(unittest.TestCase):
         with self.assertRaises(ValueError):
             oci.build_channel_manifest(CONFIG, first, D1, {LINUX: dict(entry(LINUX, 11), publish_epoch=2)})
 
-    def test_restore_failure_and_read_only_seed(self):
+    def test_restore_failure_leaves_empty_cache(self):
         with tempfile.TemporaryDirectory() as tmp, chdir(tmp), redirect_stdout(io.StringIO()):
             dest = Path.cwd() / ".ccache"
             archive_path = Path("bad.zst")
             archive_path.touch()
-            for status, item, seed, corrupt in (
-                ("missing", None, True, False), ("ok", entry(), True, False),
-                ("unknown", None, False, False), ("corrupt", None, False, True),
-                ("ok", entry(WINDOWS), False, True),
-                ("unavailable", entry(WINDOWS), False, False),
+            for status, item, corrupt in (
+                ("missing", None, False), ("ok", entry(), False),
+                ("unknown", None, False), ("corrupt", None, True),
+                ("ok", entry(WINDOWS), True),
+                ("unavailable", entry(WINDOWS), False),
             ):
                 dest.mkdir(exist_ok=True)
                 (dest / "partial").touch()
                 result = oci.restore(archive_path, identity(WINDOWS), status, item, dest)
-                self.assertEqual(result, dict(seed_allowed=seed, ccache_restore_corrupt=corrupt))
+                self.assertEqual(result, dict(ccache_restore_corrupt=corrupt))
                 self.assertEqual(list(dest.iterdir()), [])
-            self.assertFalse(oci.restore(archive_path, identity(WINDOWS, "cache"), "missing", None, dest)["seed_allowed"])
+            self.assertEqual(oci.restore(archive_path, identity(WINDOWS, "cache"), "missing", None, dest),
+                             dict(ccache_restore_corrupt=False))
 
     def test_fetch_failures_are_not_bootstrap(self):
         registry = oci.Registry(CONFIG)
@@ -239,18 +333,163 @@ class Decisions(unittest.TestCase):
             oci.scheduled_presets(dict(env, PRESETS='["../other"]'))
         registry = mock.Mock()
         registry.channel.return_value = {"presets": {p: entry(p) for p in policy.PRESET_SPECS}}
-        registry.snapshot.side_effect = [None, ValueError("bad digest")] + [None] * 7
+        bad_preset = sorted(expected)[1]
+
+        def snapshot_side_effect(preset, *args, **kwargs):
+            if preset == bad_preset:
+                raise ValueError("bad digest")
+
+        registry.snapshot.side_effect = snapshot_side_effect
         result = oci.fetch_snapshots(registry, expected, Path("fixture"))
         self.assertEqual({call.args[0] for call in registry.snapshot.call_args_list}, expected)
         self.assertTrue(all(call.kwargs.get("verify_zstd") is True for call in registry.snapshot.call_args_list))
-        self.assertEqual(result["rejected"], [sorted(expected)[1]])
-        self.assertEqual(len(result["ready"]), 2)
+        self.assertEqual(result["rejected"], [bad_preset])
+        self.assertEqual(result["ready"], [p for p in sorted(expected) if p != bad_preset])
         with tempfile.TemporaryDirectory() as tmp:
             registry.snapshot.reset_mock(side_effect=True)
             registry.snapshot.return_value = None
             oci.fetch_snapshots(registry, {WINDOWS}, Path(tmp), verify=True)
             registry.snapshot.assert_called_once()
             self.assertIs(registry.snapshot.call_args.kwargs.get("verify_zstd"), False)
+
+    def test_fetch_snapshots_parallel_deterministic_and_preset_filter(self):
+        all_entries = {p: entry(p) for p in policy.PRESET_SPECS}
+        registry = mock.Mock()
+        registry.resolve.return_value = D1
+        registry.channel.return_value = {"presets": all_entries}
+
+        # 1. Prove concurrent execution across >=2 workers + deterministic sorted ready/rejected/warning order
+        # even when later-sorted presets complete or fail before earlier-sorted presets.
+        targets = {"windows-mingw-release", "linux-gcc-debug", "linux-clang-tsan", "linux-gcc-control"}
+        ordered = sorted(targets)  # [linux-clang-tsan, linux-gcc-control, linux-gcc-debug, windows-mingw-release]
+        barrier = threading.Barrier(2, timeout=5)
+        later_done = threading.Event()
+        seen_relays = {}
+        lock = threading.Lock()
+
+        def concurrent_snapshot(preset, item, *, relay=None, verify_zstd=True):
+            with lock:
+                seen_relays[preset] = (relay, verify_zstd)
+            if preset in (ordered[0], ordered[3]):
+                barrier.wait()
+            if preset == ordered[3]:
+                later_done.set()
+                raise ValueError("later corrupt")
+            if preset == ordered[0]:
+                self.assertTrue(later_done.wait(timeout=5), "later preset should finish first")
+                raise ValueError("earlier corrupt")
+            if preset == ordered[1]:
+                self.assertTrue(later_done.wait(timeout=5), "later preset should finish first")
+
+        registry.snapshot.side_effect = concurrent_snapshot
+        buf = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(buf):
+            root = Path(tmp)
+            result = oci.fetch_snapshots(registry, targets, root)
+        self.assertEqual(result["ready"], [ordered[1], ordered[2]])
+        self.assertEqual(result["rejected"], [ordered[0], ordered[3]])
+        warnings = [line for line in buf.getvalue().splitlines() if line.startswith("::warning::Cannot relay ")]
+        self.assertEqual(
+            warnings,
+            [f"::warning::Cannot relay {ordered[0]}, building cold",
+             f"::warning::Cannot relay {ordered[3]}, building cold"],
+        )
+        for preset in ordered:
+            self.assertEqual(seen_relays[preset], (root / preset, True))
+
+        # 2. verify=True runs in parallel with verify_zstd=False and propagates the earliest-sorted failure.
+        verify_targets = {p for p, (_, win) in policy.PRESET_SPECS.items() if not win}
+        verify_ordered = sorted(verify_targets)
+        v_barrier = threading.Barrier(2, timeout=5)
+        v_later_failed = threading.Event()
+
+        def verify_fail_snapshot(preset, item, *, relay=None, verify_zstd=True):
+            self.assertIs(verify_zstd, False)
+            if preset in (verify_ordered[0], verify_ordered[-1]):
+                v_barrier.wait()
+            if preset == verify_ordered[-1]:
+                v_later_failed.set()
+                raise ValueError(f"failed:{preset}")
+            if preset == verify_ordered[0]:
+                self.assertTrue(v_later_failed.wait(timeout=5))
+                raise ValueError(f"failed:{preset}")
+
+        registry.snapshot.side_effect = verify_fail_snapshot
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(ValueError, f"^failed:{verify_ordered[0]}$"):
+                oci.fetch_snapshots(registry, verify_targets, root, verify=True)
+            self.assertFalse((root / oci.CHANNEL).exists())
+
+        # verify=True parallel success writes channel.json once all 7 Linux snapshots finish.
+        s_barrier = threading.Barrier(2, timeout=5)
+
+        def verify_ok_snapshot(preset, item, *, relay=None, verify_zstd=True):
+            self.assertIs(verify_zstd, False)
+            if preset in (verify_ordered[0], verify_ordered[1]):
+                s_barrier.wait()
+
+        registry.snapshot.side_effect = verify_ok_snapshot
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            res = oci.fetch_snapshots(registry, verify_targets, root, verify=True)
+            self.assertEqual(res["ready"], verify_ordered)
+            self.assertEqual(res["rejected"], [])
+            self.assertEqual(oci.load(root / oci.CHANNEL), all_entries)
+
+        # 3. Sequential path preserved when len(targets) <= 1 (no ThreadPoolExecutor created).
+        registry.snapshot.side_effect = None
+        registry.snapshot.return_value = None
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(oci.concurrent.futures, "ThreadPoolExecutor") as pool_cls:
+            res = oci.fetch_snapshots(registry, {LINUX}, Path(tmp))
+            self.assertEqual(res["ready"], [LINUX])
+            pool_cls.assert_not_called()
+
+        # 4. Preset subset filter (--presets / FETCH_PRESETS) intersects with scheduled_presets.
+        self.assertIsNone(oci.parse_preset_filter(None))
+        self.assertIsNone(oci.parse_preset_filter(""))
+        self.assertIsNone(oci.parse_preset_filter("   "))
+        self.assertEqual(oci.parse_preset_filter("[]"), set())
+        self.assertEqual(
+            oci.parse_preset_filter('["windows-mingw-release", "windows-mingw-control"]'),
+            {"windows-mingw-release", "windows-mingw-control"},
+        )
+        self.assertEqual(
+            oci.parse_preset_filter("linux-clang-tsan, linux-oldest-cmake"),
+            {"linux-clang-tsan", "linux-oldest-cmake"},
+        )
+        for bad_raw in ("unknown-preset", '["../other"]', '{"a":1}', "linux-gcc-debug,", ",linux-gcc-debug", "[123]"):
+            with self.subTest(bad_filter=bad_raw), self.assertRaises(ValueError):
+                oci.parse_preset_filter(bad_raw)
+
+        base_env = dict(
+            DOCS_ONLY="false",
+            PRESETS=json.dumps([LINUX, "linux-gcc-control"]),
+            TSAN="true",
+            FULL="false",
+            WINDOWS="true",
+            WINDOWS_CONTROL="false",
+            CTEST_FILTER="",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            for label, cli_args, env_extra, expected_presets in (
+                ("omitted", ["fetch"], {}, {LINUX, "linux-gcc-control", "linux-clang-tsan", WINDOWS}),
+                ("env-json", ["fetch"], {"FETCH_PRESETS": json.dumps([WINDOWS, "windows-mingw-control"])}, {WINDOWS}),
+                ("env-csv", ["fetch"], {"FETCH_PRESETS": "linux-clang-tsan,linux-oldest-cmake"}, {"linux-clang-tsan"}),
+                ("cli-overrides-env", ["fetch", "--presets", f"{LINUX},linux-gcc-release"],
+                 {"FETCH_PRESETS": json.dumps([WINDOWS])}, {LINUX}),
+                ("empty-json-list", ["fetch"], {"FETCH_PRESETS": "[]"}, set()),
+            ):
+                with self.subTest(filter_case=label):
+                    sub_root = Path(tmp) / label
+                    sub_root.mkdir()
+                    with mock.patch.dict(os.environ, {**base_env, "RUNNER_TEMP": str(sub_root), **env_extra}, clear=False), \
+                            mock.patch.object(oci, "fetch_snapshots", return_value={"ready": []}) as fake_fetch:
+                        if "FETCH_PRESETS" not in env_extra:
+                            os.environ.pop("FETCH_PRESETS", None)
+                        oci.execute(oci.parser().parse_args(cli_args))
+                        self.assertEqual(fake_fetch.call_args.args[1], expected_presets)
 
     def test_anonymous_layout_keeps_local_transport(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(subprocess, "run") as run:
@@ -260,6 +499,65 @@ class Decisions(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs["cwd"], layout.parent)
             self.assertEqual(run.call_args.args[0][:-1],
                              ["oras", "resolve", "layout:current", "--oci-layout", "--registry-config"])
+
+    def test_verify_restored_windows_uses_gpp_exe_banner_and_reports_mismatch(self):
+        settings = dict(ci_msys2.read_config(), ci_source="cache")
+        outputs = ci_msys2.config_outputs(settings)
+        win_presets = ("windows-mingw-control", WINDOWS)
+        expected_hash = "72b58b847b35"
+        mismatched_hash = "73eff5a7e786"
+        entries = {}
+        for preset in win_presets:
+            profile = preset.removeprefix("windows-mingw-")
+            compat = dict(identity(preset, "cache"), compiler_hash=expected_hash,
+                          msys2_env_id_or_pkg_hash=outputs[profile + "_pkg_hash"])
+            entries[preset] = dict(entry(preset), compat=compat)
+
+        calls = []
+
+        def fake_check_output(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd == ["ccache", "--version"]:
+                return "ccache version 4.10.2\n"
+            if cmd == ["g++.exe", "--version"]:
+                return b"g++.exe (Rev9, Built by MSYS2 project) 16.2.0\r\nCopyright\r\n"
+            if cmd == ["g++", "--version"]:
+                return b"g++ (Rev9, Built by MSYS2 project) 16.2.0\r\nCopyright\r\n"
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / oci.CHANNEL).write_text(json.dumps(entries), encoding="utf-8")
+            with mock.patch.dict(os.environ, RUNNER_OS="Windows", RUNNER_ARCH="X64"), \
+                    mock.patch.object(ci_msys2, "read_config", return_value=settings), \
+                    mock.patch.object(subprocess, "check_output", side_effect=fake_check_output), \
+                    mock.patch.object(oci, "verify_archive") as verify_archive, \
+                    mock.patch.object(oci, "probe") as probe:
+                self.assertEqual(oci.verify_restored(root, set(win_presets)),
+                                 {"verified": list(win_presets)})
+                self.assertEqual([cmd for cmd in calls if cmd[0] != "ccache"],
+                                 [["g++.exe", "--version"], ["g++.exe", "--version"]])
+                self.assertEqual(verify_archive.call_count, 2)
+                self.assertEqual(probe.call_count, 2)
+
+            calls.clear()
+            mismatched = dict(entries["windows-mingw-control"],
+                              compat=dict(entries["windows-mingw-control"]["compat"],
+                                          compiler_hash=mismatched_hash))
+            (root / oci.CHANNEL).write_text(json.dumps({"windows-mingw-control": mismatched}), encoding="utf-8")
+            with mock.patch.dict(os.environ, RUNNER_OS="Windows", RUNNER_ARCH="X64"), \
+                    mock.patch.object(ci_msys2, "read_config", return_value=settings), \
+                    mock.patch.object(subprocess, "check_output", side_effect=fake_check_output), \
+                    mock.patch.object(oci, "verify_archive") as verify_archive, \
+                    mock.patch.object(oci, "probe") as probe:
+                with self.assertRaises(ValueError) as ctx:
+                    oci.verify_restored(root, {"windows-mingw-control"})
+                message = str(ctx.exception)
+                self.assertIn("incompatible verification toolchain for windows-mingw-control", message)
+                self.assertIn(f"expected={mismatched['compat']}", message)
+                self.assertIn(f"actual={entries['windows-mingw-control']['compat']}", message)
+                verify_archive.assert_not_called()
+                probe.assert_not_called()
 
 
 @unittest.skipUnless(shutil.which("zstd"), "requires zstd")
@@ -393,7 +691,7 @@ class Archives(unittest.TestCase):
     @unittest.skipUnless(shutil.which("ccache"), "requires ccache")
     def test_candidate_cli_and_metadata(self):
         config = self.root / "config.json"
-        config.write_text(json.dumps(dict(CONFIG, publish_enabled=True)))
+        config.write_text(json.dumps(dict(CONFIG, ccache_source="cache", publish_enabled=True)))
         output = self.root / "outputs"
         command = [sys.executable, "-S", str(ROOT / "scripts/ci_ccache_oci.py"), "--config", str(config)]
         env = dict(os.environ, GITHUB_OUTPUT=str(output), CCACHE_DIR=str(self.cache),
@@ -501,38 +799,98 @@ class Archives(unittest.TestCase):
 
 class PublisherBoundaries(unittest.TestCase):
     def test_live_config_requires_canonical_main_tip(self):
+        sha2 = "b" * 40
         with mock.patch.dict(os.environ, GITHUB_REPOSITORY=oci.REPO, GITHUB_REF=oci.MAIN), \
-                mock.patch.object(writer, "git") as git:
+                mock.patch.object(writer, "git") as git, \
+                mock.patch.object(writer, "repo_api") as repo_api:
             remote = f"{SHA}\t{oci.MAIN}"
             git.side_effect = [SHA, SHA, remote]
             self.assertEqual(writer.live_config(), (SHA, CONFIG))
             self.assertEqual(git.call_args_list, [mock.call("rev-parse", "HEAD"),
                              mock.call("rev-parse", "origin/main"), mock.call("ls-remote", "origin", oci.MAIN)])
+            repo_api.assert_not_called()
+
             for env, origin, live in (({"GITHUB_REPOSITORY": "fork/repo"}, SHA, remote),
                                       ({"GITHUB_REF": "refs/heads/other"}, SHA, remote),
-                                      ({}, "b" * 40, remote), ({}, SHA, "b" * 40 + "\t" + oci.MAIN)):
+                                      ({}, sha2, remote)):
                 with self.subTest(env=env, origin=origin, live=live), mock.patch.dict(os.environ, env), \
                         self.assertRaises(ValueError):
                     git.side_effect = [SHA, origin, live]
                     writer.live_config()
+
+            # Unrelated forward main commit with identical .github/ccache-ci.json succeeds.
+            def forward_api(endpoint, *, accept=None):
+                if endpoint == f"compare/{SHA}...{sha2}":
+                    return {"status": "ahead", "ahead_by": 1, "behind_by": 0}
+                if endpoint == f"contents/.github/ccache-ci.json?ref={sha2}" and accept == "application/vnd.github.raw+json":
+                    return json.dumps(CONFIG).encode("utf-8")
+                self.fail(f"unexpected repo_api: {endpoint} accept={accept}")
+
+            repo_api.side_effect = forward_api
+            git.side_effect = [SHA, SHA, f"{sha2}\t{oci.MAIN}"]
+            self.assertEqual(writer.live_config(), (sha2, CONFIG))
+
+            # Diverged or behind remote tip aborts immediately without trusting remote config.
+            for status_payload in ({"status": "diverged", "behind_by": 1},
+                                   {"status": "behind", "behind_by": 1},
+                                   {"status": "ahead", "behind_by": 1}):
+                with self.subTest(compare=status_payload), self.assertRaises(ValueError):
+                    repo_api.side_effect = [status_payload]
+                    git.side_effect = [SHA, SHA, f"{sha2}\t{oci.MAIN}"]
+                    writer.live_config()
+
+            # Changed .github/ccache-ci.json at live_tip aborts immediately (kill-switch / epoch / source).
+            for key, value in (("publish_enabled", False), ("publish_epoch", 2),
+                               ("ccache_source", "cache"), ("retention_count", 4)):
+                with self.subTest(changed_config=key), self.assertRaisesRegex(ValueError, "live ccache configuration changed"):
+                    repo_api.side_effect = [
+                        {"status": "ahead", "behind_by": 0},
+                        json.dumps({**CONFIG, key: value}).encode("utf-8"),
+                    ]
+                    git.side_effect = [SHA, SHA, f"{sha2}\t{oci.MAIN}"]
+                    writer.live_config()
+
+            # Compare API or Contents API errors fail closed.
+            with self.subTest(api_error="compare"), self.assertRaises(subprocess.CalledProcessError):
+                repo_api.side_effect = subprocess.CalledProcessError(1, ["gh", "api"])
+                git.side_effect = [SHA, SHA, f"{sha2}\t{oci.MAIN}"]
+                writer.live_config()
+            with self.subTest(api_error="contents"), self.assertRaises(subprocess.CalledProcessError):
+                repo_api.side_effect = [
+                    {"status": "ahead", "behind_by": 0},
+                    subprocess.CalledProcessError(1, ["gh", "api"]),
+                ]
+                git.side_effect = [SHA, SHA, f"{sha2}\t{oci.MAIN}"]
+                writer.live_config()
+
             git.side_effect = [SHA, SHA, subprocess.CalledProcessError(1, ["git", "ls-remote"])]
             with self.assertRaises(subprocess.CalledProcessError):
                 writer.live_config()
 
     def test_main_rechecks_preflight_before_and_during_publication(self):
-        plan = dict(head=SHA, epoch=1, artifacts={LINUX: 35})
+        sha2 = "b" * 40
+        sha3 = "c" * 40
+        plan = dict(head=SHA, epoch=1, artifacts={LINUX: 35}, config=CONFIG)
+        forward_plan = dict(plan, head=sha2)
         changed = dict(plan, artifacts={LINUX: 36})
         with mock.patch.object(sys, "argv", ["publisher", "publish"]), \
                 mock.patch.dict(os.environ, PUBLISH_PLAN=json.dumps(plan)), \
-                mock.patch.object(writer, "preflight") as check, mock.patch.object(writer, "publish") as publish:
+                mock.patch.object(writer, "preflight") as check, mock.patch.object(writer, "publish") as publish, \
+                mock.patch.object(writer, "repo_api") as repo_api:
             for result in ({}, changed):
                 with self.subTest(result=result), self.assertRaisesRegex(ValueError, "changed"):
                     check.return_value = result
                     writer.main()
                 publish.assert_not_called()
             check.reset_mock()
-            check.side_effect = [plan, plan, changed]
-            with mock.patch.object(writer, "live_config", side_effect=[(SHA, CONFIG), ("b" * 40, CONFIG)]) as live:
+            check.side_effect = [plan, forward_plan, changed]
+            repo_api.side_effect = [
+                {"status": "ahead", "behind_by": 0},      # guard(): SHA -> sha2
+                {"status": "ahead", "behind_by": 0},      # check_tip(): sha2 -> sha3
+                {"status": "diverged", "behind_by": 1},   # check_tip(): sha3 -> SHA (rejected)
+            ]
+            with mock.patch.object(writer, "live_config",
+                                   side_effect=[(sha2, CONFIG), (sha3, CONFIG), (SHA, CONFIG), (sha3, dict(CONFIG, publish_enabled=False))]) as live:
                 writer.main()
                 publish.assert_called_once()
                 self.assertEqual(check.call_count, 1)
@@ -543,9 +901,12 @@ class PublisherBoundaries(unittest.TestCase):
                     guard()
                 self.assertEqual(check.call_count, 3)
                 check_tip()
+                check_tip()
                 with self.assertRaisesRegex(ValueError, "main tip or configuration changed"):
                     check_tip()
-                self.assertEqual(live.call_count, 2)
+                with self.assertRaisesRegex(ValueError, "main tip or configuration changed"):
+                    check_tip()
+                self.assertEqual(live.call_count, 4)
 
     def test_candidate_stream_is_bounded_even_if_zip_size_is_wrong(self):
         for actual, error in ((10000, "oversized"), (4000, "truncated")):
@@ -616,11 +977,14 @@ class PublisherBoundaries(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "live channel changed"):
                 attempt(D1, D2)
             self.assertEqual(calls, expected)
+            with self.subTest(guard=4), self.assertRaisesRegex(ValueError, "stale main"):
+                attempt(D1, D1, fail_at=4)
+            self.assertEqual(calls, [*expected, "guard"])
             with self.assertRaisesRegex(ValueError, "main tip moved"):
                 attempt(D1, D1, fail_tip=True)
-            self.assertEqual(calls, [*expected, "tip"])
+            self.assertEqual(calls, [*expected, "guard", "tip"])
             attempt(D1, D1)
-            self.assertEqual(calls, [*expected, "tip", "switch"])
+            self.assertEqual(calls, [*expected, "guard", "tip", "switch"])
             with self.assertRaisesRegex(ValueError, "existing channel"):
                 attempt("", "")
             self.assertEqual(calls, [])
@@ -636,22 +1000,345 @@ class PublisherBoundaries(unittest.TestCase):
             self.assertEqual(calls, [])
             with mock.patch.object(registry, "resolve", side_effect=subprocess.TimeoutExpired("oras", 1)), \
                     self.assertRaises(subprocess.TimeoutExpired):
-                writer.publish(registry, CONFIG, plan, root, mock.Mock())
+                writer.publish(registry, BOOTSTRAP_CONFIG, plan, root, mock.Mock())
             self.assertEqual(calls, [])
             download.side_effect = lambda directory, p, *args: entry(p, 11)
-            expected = ["guard", "snapshot"] * 9 + ["guard", "channel", "guard", "tags"]
+            expected = ["guard"] + ["snapshot"] * 9 + ["guard", "channel", "guard", "tags"]
             with mock.patch.object(writer, "require_adopted_windows"):
                 for tags in ([], ["other"], [tag, "current"]):
                     with self.subTest(tags=tags), self.assertRaisesRegex(ValueError, "bootstrap"):
                         attempt("", "")
                     self.assertEqual(calls, expected)
                 tags = [tag]
+                with self.subTest(guard=4), self.assertRaisesRegex(ValueError, "stale main"):
+                    attempt("", "", fail_at=4)
+                self.assertEqual(calls, [*expected, "guard"])
                 with self.assertRaisesRegex(ValueError, "main tip moved"):
                     attempt("", "", fail_tip=True)
-                self.assertEqual(calls, [*expected, "tip"])
+                self.assertEqual(calls, [*expected, "guard", "tip"])
                 attempt("", "")
-                self.assertEqual(calls, [*expected, "tip", "switch"])
+                self.assertEqual(calls, [*expected, "guard", "tip", "switch"])
                 self.assertEqual(oci.load(root / oci.CHANNEL)["sequence"], 1)
+
+    def test_parallel_staging_determinism_and_partial_failure_safety(self):
+        first = oci.build_channel_manifest(CONFIG, None, "", {p: entry(p) for p in policy.PRESET_SPECS})
+        staged_channel = "sha256:" + "9" * 64
+        batch_presets = ["windows-mingw-release", "linux-gcc-debug", "linux-clang-tsan"]
+        ordered = sorted(batch_presets)
+        plan = dict(
+            head=SHA,
+            number=12,
+            epoch=1,
+            artifacts={p: idx for idx, p in enumerate(batch_presets, 1)},
+            action="publish-from-run",
+        )
+        digests = {p: f"sha256:{str(idx) * 64}" for idx, p in enumerate(ordered, 3)}
+
+        # 1. Prove >=2 presets stage concurrently and channel manifest preserves deterministic order
+        # even when a later-sorted preset completes before an earlier-sorted preset.
+        barrier = threading.Barrier(2, timeout=5)
+        later_done = threading.Event()
+        tag_calls = []
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+                os.environ, GITHUB_RUN_ID="301", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                mock.patch.object(writer, "summary"), \
+                mock.patch.object(writer, "require_adopted_windows"), \
+                mock.patch.object(writer, "download", side_effect=lambda directory, p, *args: entry(p, 12)):
+            root = Path(tmp)
+            registry = oci.Registry(CONFIG)
+            registry.resolve = mock.Mock(side_effect=[D1, D1])
+            registry.snapshot = mock.Mock()
+            registry.channel = lambda digest: oci.load(root / oci.CHANNEL) if digest == staged_channel else first
+
+            def parallel_run(*args, **kwargs):
+                if args[0] == "push":
+                    ref = args[1]
+                    if ref.endswith("-channel"):
+                        return json.dumps({"digest": staged_channel}).encode()
+                    preset = ref.split("stage-301-1-", 1)[1]
+                    if preset in (ordered[0], ordered[2]):
+                        barrier.wait()
+                    if preset == ordered[2]:
+                        later_done.set()
+                    elif preset == ordered[0]:
+                        self.assertTrue(later_done.wait(timeout=5))
+                    return json.dumps({"digest": digests[preset]}).encode()
+                if args[0] == "tag":
+                    tag_calls.append(args)
+                    return b""
+                self.fail(f"unexpected oras command: {args!r}")
+
+            registry.run = parallel_run
+            writer.publish(registry, CONFIG, plan, root, lambda: None, check_tip=lambda: None)
+            self.assertEqual(len(tag_calls), 1)
+            published = oci.load(root / oci.CHANNEL)
+            for preset in ordered:
+                self.assertEqual(published["presets"][preset]["digest"], digests[preset])
+            self.assertEqual(list(published["presets"]), sorted(published["presets"]))
+
+        # 2. Partial worker failure during parallel staging performs ZERO channel pushes and ZERO tag switches.
+        fail_barrier = threading.Barrier(2, timeout=5)
+        channel_pushed = []
+        tag_calls.clear()
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+                os.environ, GITHUB_RUN_ID="302", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                mock.patch.object(writer, "summary"), \
+                mock.patch.object(writer, "require_adopted_windows"), \
+                mock.patch.object(writer, "download", side_effect=lambda directory, p, *args: entry(p, 12)):
+            root = Path(tmp)
+            registry = oci.Registry(CONFIG)
+            registry.resolve = mock.Mock(return_value=D1)
+            registry.snapshot = mock.Mock()
+            registry.channel = mock.Mock(return_value=first)
+
+            def failing_run(*args, **kwargs):
+                if args[0] == "push":
+                    ref = args[1]
+                    if ref.endswith("-channel"):
+                        channel_pushed.append(ref)
+                        return json.dumps({"digest": staged_channel}).encode()
+                    preset = ref.split("stage-302-1-", 1)[1]
+                    if preset in (ordered[0], ordered[1]):
+                        fail_barrier.wait()
+                    if preset == ordered[1]:
+                        raise subprocess.CalledProcessError(1, ["oras", "push"], stderr=b"push failed")
+                    return json.dumps({"digest": digests[preset]}).encode()
+                if args[0] == "tag":
+                    tag_calls.append(args)
+                    return b""
+                self.fail(f"unexpected oras command: {args!r}")
+
+            registry.run = failing_run
+            with self.assertRaises(subprocess.CalledProcessError):
+                writer.publish(registry, CONFIG, plan, root, lambda: None, check_tip=lambda: None)
+            self.assertEqual(channel_pushed, [])
+            self.assertEqual(tag_calls, [])
+
+    def test_publish_forward_main_commit_tolerance_and_kill_switch(self):
+        sha2 = "b" * 40
+        workflow = dict(id=15, path=writer.WORKFLOW)
+        run_data = dict(
+            status="completed", id=100, workflow_id=15, path=writer.WORKFLOW, event="push", head_branch="main",
+            head_repository=dict(full_name=oci.REPO, id=123), head_sha=SHA, conclusion="success",
+            run_number=17, run_attempt=1, created_at="2026-09-01T00:00:00Z",
+        )
+        jobs = [dict(id=n, name=name, run_id=100, head_sha=SHA, conclusion="success", run_attempt=1)
+                for n, name in enumerate(sorted(writer.CHECKS), 1)]
+        artifact = dict(
+            id=35, name=writer.PREFIX + LINUX, expired=False, size_in_bytes=123,
+            workflow_run=dict(id=100, head_sha=SHA, head_branch="main", head_repository_id=123),
+        )
+        event = {"workflow_run": run_data.copy()}
+        plan = dict(head=SHA, epoch=1, action="publish-from-run", run_id=100, number=17, sha=SHA,
+                    artifacts={LINUX: 35}, config=CONFIG)
+        first = oci.build_channel_manifest(CONFIG, None, "", {WINDOWS: entry(WINDOWS, 10)})
+        staged = "sha256:" + "5" * 64
+
+        def run_scenario(*, remote_tip, compare_resp, remote_cfg, add_newer_run=False):
+            tag_calls = []
+            state = {"tip": SHA, "staged_once": False}
+            runs = [run_data]
+            captured_tmp = []
+
+            def fake_api(endpoint):
+                if endpoint == "workflows/ci.yml":
+                    return workflow
+                if endpoint == "runs/100":
+                    return run_data
+                if endpoint.startswith("runs/100/attempts/1/jobs?"):
+                    return dict(total_count=len(jobs), jobs=jobs)
+                if endpoint.startswith("runs/100/artifacts?"):
+                    return dict(total_count=1, artifacts=[artifact])
+                if endpoint.startswith("workflows/15/runs?branch=main&event=push&status=success"):
+                    return dict(total_count=len(runs), workflow_runs=runs)
+                self.fail(endpoint)
+
+            def fake_git(*args):
+                if args in (("rev-parse", "HEAD"), ("rev-parse", "origin/main")):
+                    return SHA
+                if args == ("ls-remote", "origin", oci.MAIN):
+                    return f"{state['tip']}\t{oci.MAIN}"
+                if args[:2] == ("merge-base", "--is-ancestor"):
+                    return ""
+                self.fail(f"unexpected git call: {args!r}")
+
+            def fake_repo_api(endpoint, *, accept=None):
+                if endpoint.startswith("compare/"):
+                    if isinstance(compare_resp, Exception):
+                        raise compare_resp
+                    return compare_resp
+                if endpoint.startswith("contents/.github/ccache-ci.json?ref="):
+                    if isinstance(remote_cfg, Exception):
+                        raise remote_cfg
+                    return json.dumps(remote_cfg).encode("utf-8")
+                self.fail(f"unexpected repo_api call: {endpoint!r}")
+
+            real_registry = oci.Registry
+
+            def make_registry(cfg):
+                reg = real_registry(cfg)
+                reg.resolve = mock.Mock(side_effect=[D1, D1])
+                reg.snapshot = mock.Mock()
+                reg.channel = lambda digest: oci.load(Path(captured_tmp[0]) / oci.CHANNEL) if digest == staged else first
+
+                def fake_run(*args, **kwargs):
+                    if args[0] == "push":
+                        if not state["staged_once"]:
+                            state["staged_once"] = True
+                            state["tip"] = remote_tip
+                            if add_newer_run:
+                                runs.append(dict(run_data, id=101, run_number=18, head_sha=remote_tip))
+                        return json.dumps({"digest": staged if args[1].endswith("-channel") else D2}).encode()
+                    if args[0] == "tag":
+                        tag_calls.append(args)
+                        return b""
+                    self.fail(f"unexpected oras command: {args!r}")
+
+                reg.run = fake_run
+                return reg
+
+            orig_tempdir = tempfile.TemporaryDirectory
+
+            class CapturingTempDir(orig_tempdir):
+                def __enter__(self):
+                    path = super().__enter__()
+                    if not captured_tmp:
+                        captured_tmp.append(path)
+                    return path
+
+            with mock.patch.object(sys, "argv", ["publisher", "publish"]), \
+                    mock.patch.dict(os.environ, PUBLISH_PLAN=json.dumps(plan),
+                                    GITHUB_EVENT_NAME="workflow_run", GITHUB_EVENT_PATH="event",
+                                    GITHUB_SHA=SHA, GITHUB_REPOSITORY=oci.REPO, GITHUB_REF=oci.MAIN,
+                                    GITHUB_RUN_ID="401", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                    mock.patch.object(writer, "load", return_value=event), \
+                    mock.patch.object(writer, "api", side_effect=fake_api), \
+                    mock.patch.object(writer, "git", side_effect=fake_git), \
+                    mock.patch.object(writer, "repo_api", side_effect=fake_repo_api), \
+                    mock.patch.object(writer, "summary"), \
+                    mock.patch.object(writer, "download", return_value=entry(LINUX, 17)), \
+                    mock.patch.object(oci, "Registry", side_effect=make_registry), \
+                    mock.patch.object(writer.tempfile, "TemporaryDirectory", CapturingTempDir):
+                try:
+                    writer.main()
+                except Exception:
+                    self.assertEqual(tag_calls, [])
+                    raise
+            return tag_calls
+
+        # (1) Unrelated forward main commit with identical config and no newer completed CI -> succeeds!
+        tags = run_scenario(
+            remote_tip=sha2,
+            compare_resp={"status": "ahead", "ahead_by": 1, "behind_by": 0},
+            remote_cfg=CONFIG,
+        )
+        self.assertEqual(len(tags), 1)
+
+        # (2) Kill-switch: live .github/ccache-ci.json flips publish_enabled or publish_epoch -> aborts (0 tags)!
+        for label, bad_cfg in (
+            ("publish_disabled", dict(CONFIG, publish_enabled=False)),
+            ("epoch_bumped", dict(CONFIG, publish_epoch=2)),
+        ):
+            with self.subTest(kill_switch=label), self.assertRaisesRegex(ValueError, "live ccache configuration changed"):
+                run_scenario(
+                    remote_tip=sha2,
+                    compare_resp={"status": "ahead", "ahead_by": 1, "behind_by": 0},
+                    remote_cfg=bad_cfg,
+                )
+
+        # (3) Diverged / behind / API error -> aborts immediately (0 tags)!
+        for label, resp, exc_type in (
+            ("diverged", {"status": "diverged", "behind_by": 1}, ValueError),
+            ("behind", {"status": "behind", "behind_by": 1}, ValueError),
+            ("compare-api-error", subprocess.CalledProcessError(1, ["gh", "api"]), subprocess.CalledProcessError),
+        ):
+            with self.subTest(compare_failure=label), self.assertRaises(exc_type):
+                run_scenario(remote_tip=sha2, compare_resp=resp, remote_cfg=CONFIG)
+
+        # (4) Newer completed eligible main CI run -> aborts immediately (0 tags)!
+        with self.assertRaisesRegex(ValueError, "source, configuration or artifacts changed"):
+            run_scenario(
+                remote_tip=sha2,
+                compare_resp={"status": "ahead", "ahead_by": 1, "behind_by": 0},
+                remote_cfg=CONFIG,
+                add_newer_run=True,
+            )
+
+    def test_publish_aborts_when_config_changes_between_preflight_and_publish_checkout(self):
+        sha2 = "b" * 40
+        workflow = dict(id=15, path=writer.WORKFLOW)
+        run_data = dict(
+            status="completed", id=100, workflow_id=15, path=writer.WORKFLOW, event="push", head_branch="main",
+            head_repository=dict(full_name=oci.REPO, id=123), head_sha=SHA, conclusion="success",
+            run_number=17, run_attempt=1, created_at="2026-09-01T00:00:00Z",
+        )
+        jobs = [dict(id=n, name=name, run_id=100, head_sha=SHA, conclusion="success", run_attempt=1)
+                for n, name in enumerate(sorted(writer.CHECKS), 1)]
+        artifact = dict(
+            id=35, name=writer.PREFIX + LINUX, expired=False, size_in_bytes=123,
+            workflow_run=dict(id=100, head_sha=SHA, head_branch="main", head_repository_id=123),
+        )
+        event = {"workflow_run": run_data.copy()}
+
+        def fake_api(endpoint):
+            if endpoint == "workflows/ci.yml":
+                return workflow
+            if endpoint == "runs/100":
+                return run_data
+            if endpoint.startswith("runs/100/attempts/1/jobs?"):
+                return dict(total_count=len(jobs), jobs=jobs)
+            if endpoint.startswith("runs/100/artifacts?"):
+                return dict(total_count=1, artifacts=[artifact])
+            if endpoint.startswith("workflows/15/runs?branch=main&event=push&status=success"):
+                return dict(total_count=1, workflow_runs=[run_data])
+            self.fail(endpoint)
+
+        def make_git(tip):
+            def fake_git(*args):
+                if args in (("rev-parse", "HEAD"), ("rev-parse", "origin/main")):
+                    return tip
+                if args == ("ls-remote", "origin", oci.MAIN):
+                    return f"{tip}\t{oci.MAIN}"
+                if args[:2] == ("merge-base", "--is-ancestor"):
+                    return ""
+                self.fail(f"unexpected git call: {args!r}")
+            return fake_git
+
+        # 1. Preflight runs at SHA with CONFIG (retention_count=3, ccache_source="ghcr") and binds full config in plan.
+        with mock.patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_run", GITHUB_EVENT_PATH="event",
+                             GITHUB_SHA=SHA, GITHUB_REPOSITORY=oci.REPO, GITHUB_REF=oci.MAIN), \
+                mock.patch.object(writer, "load", return_value=event), \
+                mock.patch.object(writer, "api", side_effect=fake_api), \
+                mock.patch.object(writer, "git", side_effect=make_git(SHA)), \
+                mock.patch.object(oci, "read_config", return_value=dict(CONFIG)):
+            plan = writer.preflight()
+        self.assertEqual(plan["config"], CONFIG)
+
+        # 2. Before publish checkout, main advances to sha2 changing retention_count (3 -> 2) or ccache_source (ghcr -> cache).
+        #    Even though the writer checks out sha2 where local == live config, writer.main() aborts with 0 oras tag calls.
+        for label, mutated_cfg in (
+            ("retention_count", dict(CONFIG, retention_count=2)),
+            ("ccache_source", dict(CONFIG, ccache_source="cache")),
+        ):
+            tag_calls = []
+            registry_ctor = mock.Mock(side_effect=lambda *a, **kw: tag_calls.append((a, kw)))
+            with self.subTest(change=label), \
+                    mock.patch.object(sys, "argv", ["publisher", "publish"]), \
+                    mock.patch.dict(os.environ, PUBLISH_PLAN=json.dumps(plan),
+                                    GITHUB_EVENT_NAME="workflow_run", GITHUB_EVENT_PATH="event",
+                                    GITHUB_SHA=sha2, GITHUB_REPOSITORY=oci.REPO, GITHUB_REF=oci.MAIN,
+                                    GITHUB_RUN_ID="402", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                    mock.patch.object(writer, "load", return_value=event), \
+                    mock.patch.object(writer, "api", side_effect=fake_api), \
+                    mock.patch.object(writer, "git", side_effect=make_git(sha2)), \
+                    mock.patch.object(oci, "read_config", return_value=mutated_cfg), \
+                    mock.patch.object(oci, "Registry", registry_ctor), \
+                    self.assertRaisesRegex(ValueError, "source, configuration or artifacts changed"):
+                writer.main()
+            self.assertEqual(tag_calls, [])
+            registry_ctor.assert_not_called()
 
 
 class Provenance(unittest.TestCase):
@@ -671,6 +1358,8 @@ class Provenance(unittest.TestCase):
                                           GITHUB_SHA=SHA))
         self.enterContext(mock.patch.object(writer, "load", return_value=self.event))
         self.enterContext(mock.patch.object(writer, "live_config", return_value=(SHA, self.settings)))
+        self.repo_api = self.enterContext(mock.patch.object(
+            writer, "repo_api", return_value={"status": "diverged", "behind_by": 1}))
         self.git = self.enterContext(mock.patch.object(writer, "git"))
         self.api = self.enterContext(mock.patch.object(writer, "api", side_effect=self.response))
 
@@ -735,7 +1424,8 @@ class Provenance(unittest.TestCase):
                     writer.preflight()
             with mock.patch.object(writer, "artifacts", return_value=ids):
                 self.assertEqual(writer.preflight()["artifacts"], ids)
-                with mock.patch.dict(os.environ, GITHUB_SHA="b" * 40), self.assertRaises(ValueError):
+                with mock.patch.dict(os.environ, GITHUB_SHA="b" * 40), self.assertRaisesRegex(
+                        ValueError, "wrong phase or stale main tip"):
                     writer.preflight()
         batch = {p: entry(p) for p in ids}
         with (mock.patch.object(writer, "artifacts", return_value=ids),
@@ -749,6 +1439,122 @@ class Provenance(unittest.TestCase):
             output.assert_called_once_with(dict(should_publish=False, plan={}))
         self.event["inputs"] = dict(action="verify-restore")
         self.assertEqual(writer.preflight(), {})
+
+    def test_inspection_and_bootstrap_accept_latest_eligible_main_ancestor(self):
+        self.settings["ccache_source"] = "cache"
+        os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
+        ancestor = "d" * 40
+        self.run_data["head_sha"] = ancestor
+        for job in self.jobs:
+            job["head_sha"] = ancestor
+        ids = {p: i for i, p in enumerate(oci.PRESET_SPECS, 1)}
+        candidate_artifacts = [
+            dict(id=aid, name=writer.PREFIX + preset, expired=False, size_in_bytes=123,
+                 workflow_run=dict(id=100, head_sha=ancestor, head_branch="main", head_repository_id=123))
+            for preset, aid in ids.items()
+        ]
+        base_response = self.response
+
+        def response_with_all_nine(endpoint):
+            if endpoint.startswith("runs/100/artifacts?"):
+                return dict(total_count=len(candidate_artifacts), artifacts=candidate_artifacts)
+            return base_response(endpoint)
+
+        self.api.side_effect = response_with_all_nine
+        for action in ("inspect-from-run", "bootstrap"):
+            self.event["inputs"] = dict(action=action, source_run_id="100")
+            self.git.reset_mock()
+            self.git.side_effect = None
+            plan = writer.preflight()
+            self.assertEqual(plan["action"], action)
+            self.assertEqual(plan["head"], SHA)
+            self.assertEqual(plan["sha"], ancestor)
+            self.assertEqual(plan["artifacts"], ids)
+            self.git.assert_called_once_with("merge-base", "--is-ancestor", ancestor, "origin/main")
+            with self.subTest(action=action, case="non-ancestor"):
+                self.git.side_effect = subprocess.CalledProcessError(1, ["git", "merge-base"])
+                with self.assertRaises(subprocess.CalledProcessError):
+                    writer.preflight()
+                self.git.side_effect = None
+            with self.subTest(action=action, case="superseded"):
+                self.runs.append(dict(self.run_data, id=101, run_number=18, head_sha=SHA))
+                try:
+                    with self.assertRaisesRegex(ValueError, "newer successful main CI supersedes this run"):
+                        writer.preflight()
+                finally:
+                    self.runs.pop()
+            with self.subTest(action=action, case="stale-checkout"), \
+                    mock.patch.dict(os.environ, GITHUB_SHA="b" * 40), \
+                    self.assertRaisesRegex(ValueError, "wrong phase or stale main tip"):
+                writer.preflight()
+
+    def test_bootstrap_rechecks_guard_after_list_tags_and_blocks_superseded_ancestor(self):
+        self.settings["ccache_source"] = "cache"
+        os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
+        ancestor = "d" * 40
+        self.run_data["head_sha"] = ancestor
+        for job in self.jobs:
+            job["head_sha"] = ancestor
+        ids = {p: i for i, p in enumerate(oci.PRESET_SPECS, 1)}
+        candidate_artifacts = [
+            dict(id=aid, name=writer.PREFIX + preset, expired=False, size_in_bytes=123,
+                 workflow_run=dict(id=100, head_sha=ancestor, head_branch="main", head_repository_id=123))
+            for preset, aid in ids.items()
+        ]
+        base_response = self.response
+
+        def response_with_all_nine(endpoint):
+            if endpoint.startswith("runs/100/artifacts?"):
+                return dict(total_count=len(candidate_artifacts), artifacts=candidate_artifacts)
+            return base_response(endpoint)
+
+        self.api.side_effect = response_with_all_nine
+        self.event["inputs"] = dict(action="bootstrap", source_run_id="100")
+        plan = writer.preflight()
+        staged = "sha256:" + "3" * 64
+        tag_calls = []
+        list_tags_calls = 0
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+                os.environ, GITHUB_RUN_ID="201", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                mock.patch.object(writer, "summary"), \
+                mock.patch.object(writer, "require_adopted_windows"), \
+                mock.patch.object(writer, "download", side_effect=lambda directory, p, *args: entry(p, 17)):
+            root = Path(tmp)
+            registry = oci.Registry(self.settings)
+            registry.resolve = mock.Mock(side_effect=["", ""])
+            registry.snapshot = mock.Mock()
+            registry.channel = lambda digest: oci.load(root / oci.CHANNEL) if digest == staged else self.fail(digest)
+
+            def run(*args, **kwargs):
+                if args[0] == "push":
+                    return json.dumps({"digest": staged if args[1].endswith("-channel") else D2}).encode()
+                if args[0] == "tag":
+                    tag_calls.append(args)
+                    return b""
+                self.fail(f"unexpected oras command: {args!r}")
+
+            def list_tags():
+                nonlocal list_tags_calls
+                list_tags_calls += 1
+                # A newer eligible successful main CI run finishes while origin/main tip stays unchanged.
+                self.runs.append(dict(self.run_data, id=101, run_number=18, head_sha=SHA))
+                return ["stage-201-1-channel"]
+
+            registry.run = run
+            registry.list_tags = list_tags
+
+            def guard():
+                oci.require(plan and writer.preflight() == plan, "source, configuration or artifacts changed")
+
+            check_tip = mock.Mock(side_effect=lambda: oci.require(
+                writer.live_config() == (plan["head"], self.settings), "main tip or configuration changed"))
+
+            with self.assertRaisesRegex(ValueError, "newer successful main CI supersedes this run"):
+                writer.publish(registry, self.settings, plan, root, guard, check_tip=check_tip)
+            self.assertEqual(list_tags_calls, 1)
+            self.assertEqual(tag_calls, [])
+            check_tip.assert_not_called()
 
     def test_manual_paths(self):
         os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
@@ -1165,7 +1971,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
                 mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
                 mock.patch.object(writer, "download") as download:
             with self.assertRaisesRegex(ValueError, "inconsistent current tag"):
-                writer.publish(reg1, CONFIG, plan, Path(tmp), lambda: None)
+                writer.publish(reg1, BOOTSTRAP_CONFIG, plan, Path(tmp), lambda: None)
             download.assert_not_called()
             self.assertEqual(writes1, [])
 
@@ -1209,7 +2015,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
             root = Path(tmp)
             reg2.channel = lambda digest: oci.load(root / oci.CHANNEL)
             with self.assertRaisesRegex(ValueError, "bootstrap"):
-                writer.publish(reg2, CONFIG, plan, root, lambda: None)
+                writer.publish(reg2, BOOTSTRAP_CONFIG, plan, root, lambda: None)
             self.assertEqual(calls["page1"], 3)
             self.assertEqual(switched, [])
 
@@ -1343,7 +2149,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
             root = Path(tmp)
             reg.channel = lambda digest: oci.load(root / oci.CHANNEL)
             with self.assertRaisesRegex(oci.RegistryTransportError, "incomplete HTTP response"):
-                writer.publish(reg, CONFIG, plan, root, lambda: None)
+                writer.publish(reg, BOOTSTRAP_CONFIG, plan, root, lambda: None)
             self.assertEqual(calls["n"], 3)
             self.assertEqual(switched, [])
 
@@ -1419,7 +2225,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
                         mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
                         mock.patch.object(writer, "download") as download:
                     with self.assertRaisesRegex(ValueError, "contradictory Link header on 404"):
-                        writer.publish(reg, CONFIG, plan, Path(tmp), lambda: None)
+                        writer.publish(reg, BOOTSTRAP_CONFIG, plan, Path(tmp), lambda: None)
                     download.assert_not_called()
                     self.assertEqual(writes, [])
 
@@ -1489,7 +2295,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
                             mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
                             mock.patch.object(writer, "download") as download:
                         with self.assertRaisesRegex(oci.RegistryTransportError, "truncated chunked"):
-                            writer.publish(reg, CONFIG, plan, Path(tmp), lambda: None)
+                            writer.publish(reg, BOOTSTRAP_CONFIG, plan, Path(tmp), lambda: None)
                         download.assert_not_called()
                         self.assertEqual(writes, [])
 
@@ -1530,7 +2336,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
                     root = Path(tmp)
                     reg.channel = lambda digest: oci.load(root / oci.CHANNEL)
                     with self.assertRaisesRegex(oci.RegistryTransportError, "truncated chunked"):
-                        writer.publish(reg, CONFIG, plan, root, lambda: None)
+                        writer.publish(reg, BOOTSTRAP_CONFIG, plan, root, lambda: None)
                     self.assertEqual(calls["n"], 3)
                     self.assertEqual(switched, [])
 
@@ -1559,7 +2365,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
                 mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
                 mock.patch.object(writer, "download") as download:
             with self.assertRaisesRegex(oci.RegistryTransportError, "conflicting Transfer-Encoding and Content-Length"):
-                writer.publish(reg_te, CONFIG, plan, Path(tmp), lambda: None)
+                writer.publish(reg_te, BOOTSTRAP_CONFIG, plan, Path(tmp), lambda: None)
             download.assert_not_called()
             self.assertEqual(writes_te, [])
 
@@ -1651,7 +2457,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
                         mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
                         mock.patch.object(writer, "download") as download:
                     with self.assertRaisesRegex(oci.RegistryTransportError, "malformed chunk extension"):
-                        writer.publish(reg, CONFIG, plan, Path(tmp), lambda: None)
+                        writer.publish(reg, BOOTSTRAP_CONFIG, plan, Path(tmp), lambda: None)
                     download.assert_not_called()
                     self.assertEqual(writes, [])
 
@@ -1704,7 +2510,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
                         mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
                         mock.patch.object(writer, "download") as download:
                     with self.assertRaisesRegex(oci.RegistryTransportError, "invalid (HTTP response|Content-Length header)"):
-                        writer.publish(reg, CONFIG, plan, Path(tmp), lambda: None)
+                        writer.publish(reg, BOOTSTRAP_CONFIG, plan, Path(tmp), lambda: None)
                     download.assert_not_called()
                     self.assertEqual(writes, [])
 
@@ -1740,7 +2546,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
                 mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
                 mock.patch.object(writer, "download") as download:
             with self.assertRaisesRegex(ValueError, "errors in HTTP 200"):
-                writer.publish(reg, CONFIG, plan, Path(tmp), lambda: None)
+                writer.publish(reg, BOOTSTRAP_CONFIG, plan, Path(tmp), lambda: None)
             download.assert_not_called()
             self.assertEqual(pushes, [])
 
@@ -1791,7 +2597,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
             root = Path(tmp)
             reg.channel = lambda digest: oci.load(root / oci.CHANNEL)
             with self.assertRaisesRegex(ValueError, "errors in HTTP 200"):
-                writer.publish(reg, CONFIG, plan, root, lambda: None)
+                writer.publish(reg, BOOTSTRAP_CONFIG, plan, root, lambda: None)
             self.assertEqual(switched, [])
 
     def test_list_tags_honors_https_proxy_env(self):

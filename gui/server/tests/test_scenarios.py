@@ -684,6 +684,25 @@ def test_recording_max_writes_updates_existing_entry_and_preserves_x3_unconfirme
     ]
 
 
+async def _await_applied_operation(ws, *, run_id: str, seq: int, peer: str, applied_at_ms: int) -> dict:
+    """Waits for the spontaneous same-run_id/same-seq done notification and verifies peer application time."""
+    def _is_done(m: dict) -> bool:
+        return (
+            m.get("type") == "operation"
+            and m.get("run_id") == run_id
+            and m.get("seq") == seq
+            and m.get("done") is True
+        )
+
+    if not any(_is_done(m) for m in ws.received):
+        await ws.until(_is_done)
+    msg = next(m for m in reversed(ws.received) if _is_done(m))
+    peer_res = msg["peers"][peer]
+    assert peer_res["state"] == "applied", msg
+    assert peer_res["applied_at_ms"] == applied_at_ms, msg
+    return msg
+
+
 def test_recording_api_write_and_step_and_read_forward_requested_at_ms(tmp_path: Path, control_env: dict) -> None:
     """G22 end-to-end: POST /api/write and POST /api/step-and-read both forward requested at_ms to Recording."""
     async def talk(c: Client) -> None:
@@ -694,19 +713,21 @@ def test_recording_api_write_and_step_and_read_forward_requested_at_ms(tmp_path:
         run_id, inst = started["run_id"], started["instance"]
         target = {"run_id": run_id, "instance": inst}
         await ws.until(is_variables("ready"))
+        await ws.until_stands(0)
         # Step 100 ms so last_step is 100 ms; next 100 ms step applies at 200 ms.
-        await c.post("api/time", {"command": "step", "ms": 100, **target})
-        await ws.until(lambda m: m["type"] == "event" and m["event"]["event"] == "state"
-                       and m["event"].get("paused") and m["event"].get("paused_at_ms") == 100)
+        st_s1, s1 = await c.post("api/time", {"command": "step", "ms": 100, **target})
+        assert st_s1 == 200, s1
+        await ws.until_stands(100)
         # Reversed requested times via POST /api/write: at_ms=190 (val=10.0) then at_ms=110 (val=20.0)
         t_eng = await c.targets(["Engine"])
         st1, w1 = await c.post("api/write", {**target, "at_ms": 190, "writes": {"Engine": {"engine.demand": 10}}, "targets": t_eng})
         st2, w2 = await c.post("api/write", {**target, "at_ms": 110, "writes": {"Engine": {"engine.demand": 20}}, "targets": t_eng})
         assert (st1, st2) == (200, 200), (w1, w2)
-        await c.post("api/time", {"command": "step", "ms": 100, **target})
-        await ws.until(lambda m: m["type"] == "operation" and m["seq"] == w1["operation"] and m["done"])
-        if not any(m["type"] == "operation" and m["seq"] == w2["operation"] and m["done"] for m in ws.received):
-            await ws.until(lambda m: m["type"] == "operation" and m["seq"] == w2["operation"] and m["done"])
+        st_s2, s2 = await c.post("api/time", {"command": "step", "ms": 100, **target})
+        assert st_s2 == 200, s2
+        await _await_applied_operation(ws, run_id=run_id, seq=w1["operation"], peer="Engine", applied_at_ms=200)
+        await _await_applied_operation(ws, run_id=run_id, seq=w2["operation"], peer="Engine", applied_at_ms=200)
+        await ws.until_stands(200)
         # Now stage at_ms=290 (val=30.0) via POST /api/write and step-and-read with at_ms=210 (val=40.0)
         st3, w3 = await c.post("api/write", {**target, "at_ms": 290, "writes": {"Engine": {"engine.demand": 30}}, "targets": t_eng})
         assert st3 == 200, w3
@@ -714,6 +735,13 @@ def test_recording_api_write_and_step_and_read_forward_requested_at_ms(tmp_path:
             "instance": inst, "step_ms": 100, "at_ms": 210, "writes": {"Engine": {"engine.demand": 40}}, "targets": t_eng,
         })
         assert st4 == 200, sr
+        assert sr["status"] == "ok" and sr["all_writes_applied"] is True, sr
+        assert sr["writes"]["Engine"]["engine.demand"]["status"] == "applied", sr
+        assert sr["writes"]["Engine"]["engine.demand"]["applied_at_ms"] == 300, sr
+        assert sr["operation"]["done"] is True, sr
+        # step-and-read reconciles only its own write (and an explicit staged_operation_seq); keep w3 unstaged
+        # and await its spontaneous Watch-driven applied completion before reading GET /api/recording.
+        await _await_applied_operation(ws, run_id=run_id, seq=w3["operation"], peer="Engine", applied_at_ms=300)
         _, rec_body = await c.get("api/recording")
         rec = rec_body["recording"]
         assert (rec["writes"], rec["omitted"], rec["steps"]) == (2, 0, 2), rec
@@ -724,7 +752,45 @@ def test_recording_api_write_and_step_and_read_forward_requested_at_ms(tmp_path:
         ]
         await c.post("api/stop-session", {"run_id": run_id, "instance": inst, "force": False})
         await ws.until(is_ended)
+        await ws.close()
     run_stub_gui(talk, tmp_path, env={**control_env, "REPLAY_TICK_MS": "100"})
+
+
+@pytest.mark.parametrize("arrival_order", ["step_write_first", "prior_write_first"])
+def test_recording_preserves_requested_at_ms_precedence_across_operation_arrival_orders(arrival_order: str) -> None:
+    """Variables.on_operations -> Recording.on_operation resolves 290 ms (30.0) over 210 ms (40.0) at 300 ms
+    regardless of whether step-and-read's write or the prior write notifies first."""
+    from vehicle_sil_gui.source import OperationInfo, TargetInfo
+    from vehicle_sil_gui.variables import READY, Variables
+
+    rec = Recording()
+    emitted: list[dict] = []
+
+    def emit(messages: list[dict]) -> None:
+        emitted.extend(messages)
+        for m in messages:
+            if m.get("type") == "operation":
+                rec.on_operation(m)
+
+    v = Variables("run-order", emit)
+    v.state = READY
+    rec.wrote(1, [("Engine", "engine.demand", 30.0)], None, requested_at_ms=290)
+    rec.wrote(2, [("Engine", "engine.demand", 40.0)], None, requested_at_ms=210)
+    op_prior = OperationInfo(1, True, [TargetInfo("Engine", "applied", applied_at_ns=300_000_000, applied_writes=1)])
+    op_step = OperationInfo(2, True, [TargetInfo("Engine", "applied", applied_at_ns=300_000_000, applied_writes=1)])
+    ordered = (op_step, op_prior) if arrival_order == "step_write_first" else (op_prior, op_step)
+    for op in ordered:
+        v.on_operations([op])
+
+    op_msgs = {m["seq"]: m for m in emitted if m.get("type") == "operation" and m.get("done")}
+    assert set(op_msgs) == {1, 2}
+    for seq in (1, 2):
+        assert op_msgs[seq]["run_id"] == "run-order"
+        assert op_msgs[seq]["peers"]["Engine"]["state"] == "applied"
+        assert op_msgs[seq]["peers"]["Engine"]["applied_at_ms"] == 300
+    out = rec.to_json("run-order", "forever.yaml", "running", {})
+    assert (out["writes"], out["omitted"], out["steps"]) == (1, 0, 1), out
+    assert yaml.safe_load(out["yaml"])["steps"] == [{"at_ms": 300, "set": {"Engine.engine.demand": 30.0}}]
 
 
 def test_recording_large_result_preserves_end_ms_and_not_started_omits_it(tmp_path: Path, control_env: dict) -> None:

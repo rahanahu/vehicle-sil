@@ -25,6 +25,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <vector>
@@ -440,29 +441,74 @@ TEST_CASE(control_server_snapshots_are_never_older_than_their_time_while_the_sim
         return {};
     };
 
-    std::atomic<bool> stop{false};
+    std::atomic<bool> failed{false};
+    std::atomic<std::int64_t> final_paused_ns{0};
     std::atomic<std::uint64_t> moving{0};
     std::atomic<std::uint64_t> consistent{0};
+    std::atomic<std::size_t> final_consistent{0};
     std::mutex failure_mutex;
     std::string failure;
-    std::vector<std::thread> readers;
+    const auto record_failure = [&](std::string what) {
+        {
+            const std::lock_guard lock(failure_mutex);
+            if (failure.empty())
+            {
+                failure = std::move(what);
+            }
+        }
+        failed.store(true);
+    };
+    // Stopped and joined by its destructor too, so a failed CHECK below never terminates.
+    std::vector<std::jthread> readers;
+    readers.reserve(2);
     for (int r = 0; r < 2; ++r)
     {
-        readers.emplace_back([&] {
-            const Client client(server);
-            v1::GetSnapshotReply reply;
-            while (!stop.load())
+        readers.emplace_back([&](const std::stop_token& stop) {
+            try
             {
-                const auto status = client.snapshot({}, reply);
-                const std::string what = status.ok() ? wrong(reply) : "GetSnapshot failed: " + status.error_message();
-                if (!what.empty())
+                const Client client(server);
+                v1::GetSnapshotReply reply;
+                for (;;)
                 {
-                    const std::lock_guard lock(failure_mutex);
-                    failure = what;
-                    return;
+                    // Read stop before GetSnapshot so that after the main thread holds the final
+                    // pause and requests stop, every live reader completes one full GetSnapshot
+                    // while the simulation stands still before exiting.
+                    const bool final_look = stop.stop_requested();
+                    const auto status = client.snapshot({}, reply);
+                    const std::string what = status.ok() ? wrong(reply) : "GetSnapshot failed: " + status.error_message();
+                    if (!what.empty())
+                    {
+                        record_failure(what);
+                        return;
+                    }
+                    moving.fetch_add(reply.time().paused() ? 0 : 1);
+                    consistent.fetch_add(reply.consistent() ? 1 : 0);
+                    if (final_look)
+                    {
+                        const std::int64_t expected_ns = final_paused_ns.load();
+                        if (!reply.time().paused() || !reply.consistent() || reply.time().now_ns() != expected_ns)
+                        {
+                            record_failure("final GetSnapshot expected paused consistent reply at "
+                                           + std::to_string(expected_ns) + " ns, got paused="
+                                           + std::string(reply.time().paused() ? "true" : "false")
+                                           + " consistent=" + std::string(reply.consistent() ? "true" : "false")
+                                           + " now_ns=" + std::to_string(reply.time().now_ns()));
+                        }
+                        else
+                        {
+                            final_consistent.fetch_add(1);
+                        }
+                        break;
+                    }
                 }
-                moving.fetch_add(reply.time().paused() ? 0 : 1);
-                consistent.fetch_add(reply.consistent() ? 1 : 0);
+            }
+            catch (const std::exception& e)
+            {
+                record_failure(std::string("reader thread threw: ") + e.what());
+            }
+            catch (...)
+            {
+                record_failure("reader thread threw unknown exception");
             }
         });
     }
@@ -471,7 +517,8 @@ TEST_CASE(control_server_snapshots_are_never_older_than_their_time_while_the_sim
     const auto give_up = std::chrono::steady_clock::now() + vehicle_sil::test::scaled_timeout(120s);
     constexpr std::uint64_t kMoving = 3000;
     int rounds = 0;
-    for (; (rounds < 20 || moving.load() < kMoving) && std::chrono::steady_clock::now() < give_up; ++rounds)
+    for (; (rounds < 20 || moving.load() < kMoving) && !failed.load() && std::chrono::steady_clock::now() < give_up;
+         ++rounds)
     {
         if (rounds % 4 != 3)
         {
@@ -485,13 +532,18 @@ TEST_CASE(control_server_snapshots_are_never_older_than_their_time_while_the_sim
         }
         const auto paused = time->wait_paused(30s);
         CHECK(paused.has_value());
+        final_paused_ns.store(paused->time_since_epoch().count());
         v1::GetSnapshotReply reply;
         CHECK(client.snapshot({}, reply).ok());
         CHECK(wrong(reply).empty());
         CHECK(reply.consistent());
         CHECK(reply.time().paused() && reply.time().now_ns() == paused->time_since_epoch().count());
     }
-    stop.store(true);
+    // Keep the final pause held while readers complete their final_look and join.
+    for (auto& reader : readers)
+    {
+        reader.request_stop();
+    }
     for (auto& reader : readers)
     {
         reader.join();
@@ -505,6 +557,7 @@ TEST_CASE(control_server_snapshots_are_never_older_than_their_time_while_the_sim
     }
     CHECK(moving.load() >= kMoving);
     CHECK(consistent.load() > 0);
+    CHECK_EQ(final_consistent.load(), readers.size());
     CHECK_EQ(hub_link.stats().late_messages, std::uint64_t{0});
     // Their hellos said that they run on the simulation's time.
     v1::ListPeersReply peers;

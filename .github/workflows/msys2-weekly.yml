@@ -5,32 +5,35 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: Validate without publishing, bootstrap once, update, or restore a retained pair
+        description: Validate without adopting, bootstrap once, update, or roll back to a retained generation
         type: choice
         options: [validate, bootstrap, update, rollback]
         default: validate
         required: true
-      target_digest:
-        description: Retained channel digest for rollback
+      target_generation:
+        description: Retained generation_id from history.json for rollback
         type: string
 permissions:
   contents: read
 concurrency:
-  group: msys2-weekly-main
+  group: msys2-weekly
   cancel-in-progress: false
 
 jobs:
-  resolve:
+  plan:
     runs-on: ubuntu-24.04
     outputs:
       action: ${{ steps.mode.outputs.action }}
       publish_enabled: ${{ steps.config.outputs.publish_enabled }}
       schedule_enabled: ${{ steps.config.outputs.schedule_enabled }}
-      registry: ${{ steps.config.outputs.registry }}
-      channel: ${{ steps.config.outputs.channel_tag }}
+      lock_branch: ${{ steps.config.outputs.lock_branch }}
       recipe: ${{ steps.config.outputs.recipe_version }}
       release_packages: ${{ steps.config.outputs.release_packages }}
       control_packages: ${{ steps.config.outputs.control_packages }}
+      base_commit: ${{ steps.current-lock.outputs.base_commit }}
+      base_sequence: ${{ steps.current-lock.outputs.base_sequence }}
+      base_version: ${{ steps.resolve-base.outputs.base_version }}
+      base_sha256: ${{ steps.resolve-base.outputs.base_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,7 +45,7 @@ jobs:
           MODE: ${{ github.event_name == 'schedule' && 'update' || inputs.action }}
           PUBLISH: ${{ steps.config.outputs.publish_enabled }}
           SCHEDULE: ${{ steps.config.outputs.schedule_enabled }}
-          TARGET: ${{ inputs.target_digest }}
+          TARGET: ${{ inputs.target_generation }}
         run: |
           set -euo pipefail
           if [[ $GITHUB_EVENT_NAME == schedule && ( $SCHEDULE != true || $PUBLISH != true ) ]]; then
@@ -57,14 +60,16 @@ jobs:
                 exit 1
               fi
               [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_REPOSITORY" == rahanahu/vehicle-sil ]]
-              if [[ $MODE == rollback ]]; then [[ $TARGET =~ ^sha256:[a-f0-9]{64}$ ]]; fi ;;
+              if [[ $MODE == rollback ]]; then
+                [[ $TARGET =~ ^lock-[1-9][0-9]*-[0-9a-f]{12}$ ]]
+              fi ;;
             *) exit 1 ;;
           esac
           echo "action=$MODE" >> "$GITHUB_OUTPUT"
-      - name: Require current main for publication
+      - name: Require current main for adoption
         if: steps.mode.outputs.action != 'validate' && steps.mode.outputs.action != 'skip'
         shell: bash
-        run: &require-main |
+        run: |
           set -euo pipefail
           main=$(git ls-remote origin refs/heads/main)
           [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ && $main == "$GITHUB_SHA"$'\trefs/heads/main' ]] || {
@@ -73,184 +78,218 @@ jobs:
           }
       - if: steps.mode.outputs.action == 'validate'
         run: python3 -S tests/scripts/test_ci_msys2.py
-
-  # Keep all registry access out of the read-only Windows validation path.
-  baseline:
-    needs: resolve
-    if: >-
-      needs.resolve.outputs.action != 'validate' && needs.resolve.outputs.publish_enabled == 'true' &&
-      (github.event_name != 'schedule' || needs.resolve.outputs.schedule_enabled == 'true') &&
-      github.repository == 'rahanahu/vehicle-sil' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      packages: read
-    outputs:
-      digest: ${{ steps.base.outputs.digest }}
-      sequence: ${{ steps.base.outputs.sequence }}
-      manifest: ${{ steps.base.outputs.manifest }}
-      release_packages_hash: ${{ steps.base.outputs.release_packages_hash }}
-      control_packages_hash: ${{ steps.base.outputs.control_packages_hash }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
-      - id: base
+      - name: Inspect live lock metadata branch
+        id: current-lock
+        if: steps.mode.outputs.action != 'skip'
         env:
-          GH_TOKEN: ${{ github.token }}
-          REGISTRY: ${{ needs.resolve.outputs.registry }}
-          CHANNEL: ${{ needs.resolve.outputs.channel }}
-          MODE: ${{ needs.resolve.outputs.action }}
+          MODE: ${{ steps.mode.outputs.action }}
+          LOCK_BRANCH: ${{ steps.config.outputs.lock_branch }}
         run: |
           set -euo pipefail
-          printf '%s\n' "$GH_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          if [[ $MODE == bootstrap ]]; then
-            # A new package may have no tags endpoint yet. Confirm absence again after staging.
-            if oras resolve "$REGISTRY:$CHANNEL" 2>error; then
-              echo "::error::Channel already exists"; exit 1
+          repo_url="https://github.com/rahanahu/vehicle-sil.git"
+          ref="refs/heads/$LOCK_BRANCH"
+          # Any network/git error fails closed immediately; only a zero-exit empty result proves branch absence.
+          ls_out=$(git ls-remote -- "$repo_url" "$ref")
+          if [[ -z $ls_out ]]; then
+            if [[ $MODE == update || $MODE == rollback ]]; then
+              echo "::error::Lock branch $LOCK_BRANCH does not exist for $MODE"
+              exit 1
             fi
-            grep -E ': not found$|MANIFEST_UNKNOWN|NAME_UNKNOWN' error || { cat error >&2; exit 1; }
-            echo "sequence=0" >> "$GITHUB_OUTPUT"
-          else
-            digest=$(oras resolve "$REGISTRY:$CHANNEL")
-            [[ $digest =~ ^sha256:[a-f0-9]{64}$ ]]
-            oras pull -o base "$REGISTRY@$digest"
-            python3 -S scripts/ci_msys2.py inspect-channel --current-manifest base/channel.json
-            (( GITHUB_RUN_NUMBER > $(jq -r .run_number base/channel.json) ))
-            echo "digest=$digest" >> "$GITHUB_OUTPUT"
-            echo "manifest=$(jq -c . base/channel.json)" >> "$GITHUB_OUTPUT"
+            printf 'base_commit=\nbase_sequence=0\n' >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          if [[ $MODE == bootstrap ]]; then
+            echo "::error::Lock branch $LOCK_BRANCH already exists"
+            exit 1
+          fi
+          base_commit=$(printf '%s\n' "$ls_out" | awk -v r="$ref" '$2 == r { print $1 }')
+          [[ $base_commit =~ ^[0-9a-f]{40}$ ]]
+          dir=$(mktemp -d)
+          git -C "$dir" init -q
+          git -C "$dir" fetch --depth=1 --no-tags -- "$repo_url" "$base_commit"
+          [[ $(git -C "$dir" rev-parse FETCH_HEAD) == "$base_commit" ]]
+          git -C "$dir" show "$base_commit:lock.json" > "$dir/lock.json"
+          git -C "$dir" show "$base_commit:history.json" > "$dir/history.json"
+          info=$(GITHUB_OUTPUT='' python3 -S scripts/ci_msys2.py read-lock --lock "$dir/lock.json" --history "$dir/history.json" --allow-historical-recipe)
+          seq=$(printf '%s\n' "$info" | jq -er '.sequence')
+          printf 'base_commit=%s\nbase_sequence=%s\n' "$base_commit" "$seq" >> "$GITHUB_OUTPUT"
+      - name: Resolve latest official MSYS2 base tarball once for both profiles
+        id: resolve-base
+        if: >-
+          steps.mode.outputs.action == 'validate' ||
+          steps.mode.outputs.action == 'bootstrap' ||
+          steps.mode.outputs.action == 'update'
+        run: python3 -S scripts/ci_msys2.py resolve-base
 
-  prepare:
-    needs: [resolve, baseline]
+  discover:
+    needs: [plan]
     if: >-
-      !cancelled() && needs.resolve.result == 'success' &&
-      (needs.resolve.outputs.action == 'validate' ||
-       (needs.baseline.result == 'success' && needs.resolve.outputs.publish_enabled == 'true' &&
-        (needs.resolve.outputs.action == 'bootstrap' || needs.resolve.outputs.action == 'update')))
+      !cancelled() && needs.plan.result == 'success' &&
+      (needs.plan.outputs.action == 'validate' ||
+       needs.plan.outputs.action == 'bootstrap' ||
+       needs.plan.outputs.action == 'update')
     runs-on: windows-2025
-    # Each matrix leg emits only its own name. Failed-job reruns can mix producer attempts.
+    timeout-minutes: 60
     env:
       PROFILE_NAME: ${{ matrix.profile }}
     outputs: &artifact-names
       release: ${{ steps.artifact.outputs.release }}
       control: ${{ steps.artifact.outputs.control }}
     strategy:
+      fail-fast: false
       matrix:
         profile: [release, control]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
-        with:
-          msystem: UCRT64
-          update: true
-          cache: false
-          install: ${{ needs.resolve.outputs[format('{0}_packages', matrix.profile)] }}
-      - name: Record installed packages before any build
-        shell: msys2 {0}
+      - name: Download and extract pinned official MSYS2 base tarball
+        shell: pwsh
+        env:
+          BASE_VERSION: ${{ needs.plan.outputs.base_version }}
+          BASE_SHA256: ${{ needs.plan.outputs.base_sha256 }}
         run: |
-          mkdir candidate
-          inventory="$(cygpath -u "$RUNNER_TEMP")/installed.txt"
-          pacman -Q > "$inventory"
-          python -S scripts/ci_msys2.py normalize-packages --profile "$PROFILE_NAME" \
-            --input "$inventory" --output candidate/packages.json
-      - name: Package only the clean MSYS2 root
+          $zstd = (Get-Command zstd.exe -CommandType Application -ErrorAction SilentlyContinue).Source
+          if (-not $zstd) {
+            $zstd = @("$env:ProgramFiles\Git\usr\bin\zstd.exe", "$env:ProgramFiles\zstd\zstd.exe",
+                      'C:\msys64\usr\bin\zstd.exe') |
+              Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+            if (-not $zstd) { throw 'zstd.exe is required to extract MSYS2 base tarball' }
+            $env:PATH += ';' + (Split-Path $zstd)
+          }
+          $msysRoot = Join-Path $env:RUNNER_TEMP 'msys64'
+          python -S scripts/ci_msys2.py prepare-base --base-version $env:BASE_VERSION `
+            --base-sha256 $env:BASE_SHA256 --dest $msysRoot
+          if ($LASTEXITCODE) { throw 'prepare-base failed' }
+          $wrapDir = Join-Path $env:RUNNER_TEMP 'setup-msys2'
+          New-Item -ItemType Directory -Force -Path $wrapDir | Out-Null
+          $cmd = @(
+            '@echo off',
+            'setlocal',
+            'IF NOT DEFINED MSYSTEM set MSYSTEM=UCRT64',
+            'IF NOT DEFINED MSYS2_PATH_TYPE set MSYS2_PATH_TYPE=minimal',
+            'set CHERE_INVOKING=1',
+            "`"$msysRoot\usr\bin\bash.exe`" -leo pipefail %*"
+          ) -join "`r`n"
+          Set-Content -Path (Join-Path $wrapDir 'msys2.cmd') -Value ($cmd + "`r`n") -Encoding Ascii -NoNewline
+          $wrapDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          'MSYSTEM=UCRT64' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Run clean update and profile install strictly against repo.msys2.org
+        shell: pwsh
+        env:
+          PACKAGES: ${{ needs.plan.outputs[format('{0}_packages', matrix.profile)] }}
+        run: |
+          $msysRoot = Join-Path $env:RUNNER_TEMP 'msys64'
+          $bash = "$msysRoot\usr\bin\bash.exe"
+          $env:MSYSTEM = 'UCRT64'
+          $env:MSYS2_PATH_TYPE = 'minimal'
+          $env:CHERE_INVOKING = '1'
+          & $bash -leo pipefail -c 'exit 0'
+          if ($LASTEXITCODE) { throw 'MSYS2 first-start init failed' }
+          & $bash -leo pipefail -c 'pacman -Q > "$(cygpath -u "$RUNNER_TEMP")/base-installed.txt"'
+          if ($LASTEXITCODE) { throw 'Failed to record base pacman -Q' }
+          & $bash -leo pipefail -c 'pacman -Syuu --noconfirm'
+          if ($LASTEXITCODE) { throw 'First pacman -Syuu pass failed' }
+          & taskkill /F /FI 'MODULES eq msys-2.0.dll' 2>$null | Out-Null
+          & $bash -leo pipefail -c 'pacman -Su --noconfirm'
+          if ($LASTEXITCODE) { throw 'Second pacman -Su pass failed' }
+          & $bash -leo pipefail -c 'pacman -S --needed --noconfirm $PACKAGES'
+          if ($LASTEXITCODE) { throw 'Profile package install failed' }
+          & $bash -leo pipefail -c 'pacman -Q > "$(cygpath -u "$RUNNER_TEMP")/final-installed.txt"'
+          if ($LASTEXITCODE) { throw 'Failed to record final pacman -Q' }
+      - name: Generate profile repo lockfile candidate
         id: artifact
-        shell: bash
+        shell: msys2 {0}
+        env:
+          BASE_VERSION: ${{ needs.plan.outputs.base_version }}
+          BASE_SHA256: ${{ needs.plan.outputs.base_sha256 }}
+          RECIPE: ${{ needs.plan.outputs.recipe }}
         run: |
-          set -euo pipefail
-          tar --zstd --hard-dereference -cf candidate/msys64.tar.zst \
-            --exclude=msys64/dev --exclude=msys64/etc/mtab \
-            --exclude=msys64/home --exclude=msys64/tmp --exclude=msys64/var/tmp \
-            --exclude=msys64/var/cache/pacman/pkg --exclude=msys64/etc/pacman.d/gnupg \
-            -C "$(cygpath -u "$RUNNER_TEMP")" msys64
-          hash=$(sha256sum candidate/msys64.tar.zst | cut -d' ' -f1)
-          python -S scripts/ci_msys2.py verify-archive --archive candidate/msys64.tar.zst --expected-sha256 "$hash"
-          echo "$PROFILE_NAME=candidate-$GITHUB_RUN_ATTEMPT-$PROFILE_NAME" >> "$GITHUB_OUTPUT"
+          mkdir -p candidate
+          tmp_dir=$(cygpath -u "$RUNNER_TEMP")
+          msys_root="$tmp_dir/msys64"
+          python -S scripts/ci_msys2.py generate-lock \
+            --profile "$PROFILE_NAME" \
+            --recipe-version "$RECIPE" \
+            --base-version "$BASE_VERSION" \
+            --base-sha256 "$BASE_SHA256" \
+            --base-inventory "$tmp_dir/base-installed.txt" \
+            --final-inventory "$tmp_dir/final-installed.txt" \
+            --pkg-cache-dir "$msys_root/var/cache/pacman/pkg" \
+            --sync-db-dir "$msys_root/var/lib/pacman/sync" \
+            --output "candidate/lock-$PROFILE_NAME.json"
+          echo "$PROFILE_NAME=candidate-lock-$GITHUB_RUN_ATTEMPT-$PROFILE_NAME" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.artifact.outputs[matrix.profile] }}
-          path: candidate
-          compression-level: 0
+          path: candidate/lock-${{ matrix.profile }}.json
           if-no-files-found: error
           retention-days: 1
 
   compare:
-    needs: [resolve, baseline, prepare]
-    if: "!cancelled() && needs.prepare.result == 'success'"
+    needs: [plan, discover]
+    if: "!cancelled() && needs.discover.result == 'success'"
     runs-on: ubuntu-24.04
     outputs:
+      changed: ${{ steps.pair.outputs.changed }}
       needs_update: ${{ steps.pair.outputs.needs_update }}
       env_id: ${{ steps.pair.outputs.env_id }}
-      cpp_hash: ${{ steps.cpp-hash.outputs.hash }}
-      release_sha: ${{ steps.pair.outputs.release_sha }}
-      control_sha: ${{ steps.pair.outputs.control_sha }}
-      release_hash: ${{ steps.pair.outputs.release_hash }}
-      control_hash: ${{ steps.pair.outputs.control_hash }}
+      release_lock_hash: ${{ steps.pair.outputs.release_lock_hash }}
+      control_lock_hash: ${{ steps.pair.outputs.control_lock_hash }}
+      candidate_artifact: ${{ steps.candidate-name.outputs.name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ needs.prepare.outputs.release || 'missing-candidate' }}
+          name: ${{ needs.discover.outputs.release || 'missing-candidate' }}
           path: candidate-release
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ needs.prepare.outputs.control || 'missing-candidate' }}
+          name: ${{ needs.discover.outputs.control || 'missing-candidate' }}
           path: candidate-control
-      - id: pair
+      - name: Merge profiles and compare against current lockfile
+        id: pair
         env:
-          MODE: ${{ needs.resolve.outputs.action }}
-          BASE: ${{ needs.baseline.outputs.manifest }}
+          MODE: ${{ needs.plan.outputs.action }}
+          BASE_COMMIT: ${{ needs.plan.outputs.base_commit }}
         run: |
           set -euo pipefail
-          release=candidate-release
-          control=candidate-control
-          hash() { sha256sum "$1" | cut -d' ' -f1; }
-          r=$(hash "$release/msys64.tar.zst")
-          c=$(hash "$control/msys64.tar.zst")
-          rh=$(hash "$release/packages.json")
-          ch=$(hash "$control/packages.json")
-          printf 'release_sha=%s\ncontrol_sha=%s\nrelease_hash=%s\ncontrol_hash=%s\n' "$r" "$c" "$rh" "$ch" >> "$GITHUB_OUTPUT"
-          python3 -S scripts/ci_msys2.py compute-env-id --release-archive-sha256 "$r" --control-archive-sha256 "$c"
-          args=(--bootstrap)
-          if [[ $MODE == update ]]; then
-            printf '%s\n' "$BASE" > base.json
-            args=(--current-manifest base.json)
+          args=()
+          if [[ -n $BASE_COMMIT ]]; then
+            repo_url="https://github.com/rahanahu/vehicle-sil.git"
+            base_dir=$(mktemp -d)
+            git -C "$base_dir" init -q
+            git -C "$base_dir" fetch --depth=1 --no-tags -- "$repo_url" "$BASE_COMMIT"
+            [[ $(git -C "$base_dir" rev-parse FETCH_HEAD) == "$BASE_COMMIT" ]]
+            git -C "$base_dir" show "$BASE_COMMIT:lock.json" > "$base_dir/lock.json"
+            args+=(--current-lock "$base_dir/lock.json")
           fi
-          python3 -S scripts/ci_msys2.py compare-channel "${args[@]}" --release-packages-hash "$rh" --control-packages-hash "$ch"
-      - id: cpp-hash
-        run: |
-          # Explicit version marker for workflow-level C++ build flags or cache layout: bump only
-          # when those build inputs change so unrelated ci.yml edits do not rotate all 9 ccache keys.
-          cache_epoch="cpp-build-input-v1"
-          trees=$(git rev-parse \
-            HEAD:CMakeLists.txt \
-            HEAD:CMakePresets.json \
-            HEAD:.gitmodules \
-            HEAD:cmake \
-            HEAD:external \
-            HEAD:patches \
-            HEAD:proto \
-            HEAD:libs \
-            HEAD:tools \
-            HEAD:bridges \
-            HEAD:examples \
-            HEAD:template)
-          test_trees=$(git ls-tree HEAD:tests | awk -F'\t' '$2 != "scripts" { split($1, m, " "); print m[3] " " $2 }' | LC_ALL=C sort)
-          test -n "$test_trees"
-          hash=$(printf '%s\n%s\n%s\n' "$cache_epoch" "$trees" "$test_trees" | sha256sum | cut -c1-16)
-          test -n "$hash"
-          echo "hash=$hash" | tee -a "$GITHUB_OUTPUT"
+          if [[ $MODE == bootstrap ]]; then
+            args+=(--bootstrap)
+          elif [[ $MODE == validate ]]; then
+            args+=(--validate)
+          fi
+          mkdir -p candidate-merged
+          python3 -S scripts/ci_msys2.py compare-lock "${args[@]}" \
+            --release-candidate candidate-release/lock-release.json \
+            --control-candidate candidate-control/lock-control.json \
+            --source-sha "$GITHUB_SHA" \
+            --output candidate-merged/lock.json
+      - id: candidate-name
+        run: echo "name=candidate-lock-merged-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.candidate-name.outputs.name }}
+          path: candidate-merged/lock.json
+          if-no-files-found: error
+          retention-days: 1
 
   verify:
-    needs: [resolve, prepare, compare]
+    needs: [plan, compare]
     outputs: *artifact-names
-    if: "!cancelled() && needs.compare.result == 'success' && needs.compare.outputs.needs_update == 'true'"
+    if: "!cancelled() && needs.compare.result == 'success' && needs.compare.outputs.changed == 'true'"
     runs-on: windows-2025
     timeout-minutes: 150
     strategy: &windows-pair
@@ -276,45 +315,43 @@ jobs:
         with:
           submodules: recursive
           persist-credentials: false
-      - &candidate
+      - &candidate-lock
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ needs.prepare.outputs[matrix.profile] || 'missing-candidate' }}
-          path: candidate
+          name: ${{ needs.compare.outputs.candidate_artifact || 'missing-candidate-lock' }}
+          path: candidate-lock
       - &environment
         uses: ./.github/actions/msys2-env
         with:
           profile: ${{ matrix.profile }}
-          source: archive
-          archive-path: candidate/msys64.tar.zst
-          recipe-version: ${{ needs.resolve.outputs.recipe }}
-          env-id: ${{ needs.compare.outputs.env_id }}
-          expected-archive-sha256: ${{ needs.compare.outputs[format('{0}_sha', matrix.profile)] }}
-          expected-packages-hash: ${{ needs.compare.outputs[format('{0}_hash', matrix.profile)] }}
+          source: lockfile
+          lockfile-path: candidate-lock\lock.json
+          cache-restore: 'false'
+          save-cache: 'false'
       - &cache-dir
         shell: msys2 {0}
         run: echo "CCACHE_DIR=$(cygpath -m "$GITHUB_WORKSPACE/.ccache")" >> "$GITHUB_ENV"
       - uses: ./.github/actions/windows-verify
         with:
           profile: ${{ matrix.profile }}
-      - name: Record compiler and clean verified cache
+      - name: Clean verified cache for reuse validation
+        if: needs.plan.outputs.action == 'validate'
         shell: msys2 {0}
         run: |
           ccache -c
           ccache -s
-          g++ --version | sed -n '1p' | sha256sum | cut -c1-12 > compiler.txt
-      - name: Preserve the cache tree and timestamps
+      - name: Preserve the cache tree for reuse validation
         id: artifact
+        if: needs.plan.outputs.action == 'validate'
         shell: bash
         run: |
           tar --zstd -cf ccache.tar.zst .ccache
           echo "$PROFILE_NAME=verified-$GITHUB_RUN_ATTEMPT-$PROFILE_NAME" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - if: needs.plan.outputs.action == 'validate'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.artifact.outputs[matrix.profile] }}
-          path: |
-            compiler.txt
-            ccache.tar.zst
+          path: ccache.tar.zst
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
@@ -326,9 +363,9 @@ jobs:
           retention-days: 1
 
   validate-reuse:
-    needs: [resolve, prepare, compare, verify]
+    needs: [plan, compare, verify]
     if: >-
-      !cancelled() && needs.verify.result == 'success' && needs.resolve.outputs.action == 'validate'
+      !cancelled() && needs.verify.result == 'success' && needs.plan.outputs.action == 'validate'
     runs-on: windows-2025
     timeout-minutes: 180
     strategy: *windows-pair
@@ -336,7 +373,7 @@ jobs:
     steps:
       - *lf
       - *checkout
-      - *candidate
+      - *candidate-lock
       - *environment
       - *cache-dir
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -347,8 +384,8 @@ jobs:
         run: |
           tar --zstd -xf ccache.tar.zst
           test -d .ccache
-          echo "### $PRESET — MSYS2 and ccache artifacts restored at $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
-      - name: Measure clean builds independently of archive retrieval
+          echo "### $PRESET — locked MSYS2 and ccache artifacts restored at $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+      - name: Measure clean builds across cold-reproduced MSYS2 runners
         shell: msys2 {0}
         run: |
           set -euo pipefail
@@ -377,180 +414,43 @@ jobs:
             } | tee -a "$GITHUB_STEP_SUMMARY"
           done
 
-  seed:
-    needs: [resolve, compare, verify]
-    if: >-
-      !cancelled() && needs.verify.result == 'success' && needs.resolve.outputs.publish_enabled == 'true' &&
-      github.ref == 'refs/heads/main' && github.repository == 'rahanahu/vehicle-sil' &&
-      (needs.resolve.outputs.action == 'bootstrap' || needs.resolve.outputs.action == 'update')
-    runs-on: windows-2025
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      release_key: ${{ steps.keys.outputs.release_key }}
-      control_key: ${{ steps.keys.outputs.control_key }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ${{ needs.verify.outputs.release || 'missing-verified' }}
-          path: verified-release
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ${{ needs.verify.outputs.control || 'missing-verified' }}
-          path: verified-control
-      - id: keys
-        shell: bash
-        env:
-          ENV_ID: ${{ needs.compare.outputs.env_id }}
-          CPP_HASH: ${{ needs.compare.outputs.cpp_hash }}
-        run: |
-          set -euo pipefail
-          total=0
-          for profile in release control; do
-            dir=verified-$profile
-            compiler=$(tr -d '\r\n' < "$dir/compiler.txt")
-            [[ $compiler =~ ^[0-9a-f]{12}$ ]]
-            bytes=$(stat -c%s "$dir/ccache.tar.zst")
-            (( bytes > 0 ))
-            total=$((total + bytes))
-            echo "$profile measured $bytes bytes"
-            echo "${profile}_key=ccache-msys2-v2-windows-mingw-$profile-$ENV_ID-$compiler-$CPP_HASH" >> "$GITHUB_OUTPUT"
-          done
-          echo "bytes=$total" >> "$GITHUB_OUTPUT"
-          tar --zstd -xf "verified-release/ccache.tar.zst"
-      - id: budget
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CANDIDATE_BYTES: ${{ steps.keys.outputs.bytes }}
-        run: |
-          set -euo pipefail
-          api="repos/$GITHUB_REPOSITORY/actions"
-          gh api --paginate --slurp "$api/caches?per_page=100" > caches.json
-          gh api "$api/cache/usage" > usage.json
-          for state in queued in_progress waiting requested pending; do
-            gh api "$api/workflows/ci.yml/runs?branch=main&status=$state&per_page=1" > "$state.json"
-          done
-          python -S scripts/ci_msys2.py check-cache-budget --caches caches.json --usage usage.json \
-            --candidate-bytes "$CANDIDATE_BYTES" --in-progress in_progress.json --queued queued.json \
-            --waiting waiting.json --requested requested.json --pending pending.json
-      - if: steps.budget.outputs.allow_seed != 'true'
-        shell: bash
-        run: echo "::error::Insufficient capacity, inconsistent API data, or main CI active"; exit 1
-      - name: Recheck main before saving
-        shell: bash
-        run: *require-main
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .ccache
-          key: ${{ steps.keys.outputs.release_key }}
-      - shell: bash
-        run: |
-          mv .ccache release-cache
-          tar --zstd -xf "verified-control/ccache.tar.zst"
-      - name: Recheck main before saving
-        shell: bash
-        run: *require-main
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .ccache
-          key: ${{ steps.keys.outputs.control_key }}
-
-  verify-seed:
-    needs: seed
-    if: "!cancelled() && needs.seed.result == 'success'"
-    runs-on: windows-2025
-    permissions:
-      contents: read
-      actions: read
-    strategy: *windows-pair
-    steps:
-      - id: restore
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .ccache
-          key: ${{ needs.seed.outputs[format('{0}_key', matrix.profile)] }}
-          fail-on-cache-miss: true
-      - name: Require an exact hit and a visible nonempty main cache
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HIT: ${{ steps.restore.outputs.cache-hit }}
-          KEY: ${{ needs.seed.outputs[format('{0}_key', matrix.profile)] }}
-        run: |
-          set -euo pipefail
-          [[ $HIT == true && -d .ccache ]]
-          for attempt in 1 2 3; do
-            if gh api "repos/$GITHUB_REPOSITORY/actions/caches?ref=refs%2Fheads%2Fmain&key=$KEY" |
-              jq -e --arg key "$KEY" 'any(.actions_caches[]; .key == $key and .ref == "refs/heads/main" and (.size_in_bytes | type == "number" and . > 0))'
-            then exit 0; fi
-            sleep "$((attempt * 5))"
-          done
-          echo "::error::Seed absent from main cache API: $KEY"
-          exit 1
-
-  publish:
-    needs: [resolve, baseline, prepare, compare, verify, seed, verify-seed]
+  adopt:
+    needs: [plan, compare, verify]
     if: >-
       !cancelled() && github.ref == 'refs/heads/main' && github.repository == 'rahanahu/vehicle-sil' &&
-      needs.resolve.result == 'success' && needs.baseline.result == 'success' &&
-      needs.resolve.outputs.publish_enabled == 'true' && needs.resolve.outputs.action != 'validate' &&
-      (github.event_name != 'schedule' || needs.resolve.outputs.schedule_enabled == 'true') &&
-      (needs.resolve.outputs.action == 'rollback' ||
-       (needs.compare.result == 'success' && needs.compare.outputs.needs_update == 'true' &&
-        needs.verify.result == 'success' && needs.seed.result == 'success' && needs.verify-seed.result == 'success'))
+      needs.plan.result == 'success' && needs.plan.outputs.publish_enabled == 'true' &&
+      needs.plan.outputs.action != 'validate' && needs.plan.outputs.action != 'skip' &&
+      (github.event_name != 'schedule' || needs.plan.outputs.schedule_enabled == 'true') &&
+      (needs.plan.outputs.action == 'rollback' ||
+       (needs.compare.result == 'success' && needs.compare.outputs.changed == 'true' &&
+        needs.verify.result == 'success'))
     runs-on: ubuntu-24.04
     permissions:
-      contents: read
-      actions: read
-      packages: write
+      contents: write
     env:
-      MODE: ${{ needs.resolve.outputs.action }}
-      REGISTRY: ${{ needs.resolve.outputs.registry }}
-      CHANNEL: ${{ needs.resolve.outputs.channel }}
-      BASE_DIGEST: ${{ needs.baseline.outputs.digest }}
-      BASE_SEQUENCE: ${{ needs.baseline.outputs.sequence }}
+      MODE: ${{ needs.plan.outputs.action }}
+      LOCK_BRANCH: ${{ needs.plan.outputs.lock_branch }}
+      BASE_COMMIT: ${{ needs.plan.outputs.base_commit }}
+      BASE_SEQUENCE: ${{ needs.plan.outputs.base_sequence }}
+      TARGET_GENERATION: ${{ inputs.target_generation }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
-      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+          persist-credentials: true
       - if: env.MODE != 'rollback'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ needs.prepare.outputs.release || 'missing-candidate' }}
-          path: candidate-release
-      - if: env.MODE != 'rollback'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ${{ needs.prepare.outputs.control || 'missing-candidate' }}
-          path: candidate-control
-      - name: Authenticate publisher
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: printf '%s\n' "$GH_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-      - name: Stage and read back immutable artifacts before moving one channel tag
-        env:
-          TARGET: ${{ inputs.target_digest }}
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_KEY: ${{ needs.seed.outputs.release_key }}
-          CONTROL_KEY: ${{ needs.seed.outputs.control_key }}
-          RELEASE_SHA: ${{ needs.compare.outputs.release_sha }}
-          CONTROL_SHA: ${{ needs.compare.outputs.control_sha }}
-          RELEASE_HASH: ${{ needs.compare.outputs.release_hash }}
-          CONTROL_HASH: ${{ needs.compare.outputs.control_hash }}
-          ENV_ID: ${{ needs.compare.outputs.env_id }}
+          name: ${{ needs.compare.outputs.candidate_artifact || 'missing-candidate-lock' }}
+          path: candidate-lock
+      - name: Validate guards and fast-forward metadata lock branch
         run: |
           set -euo pipefail
           unset GITHUB_OUTPUT
           stage=preflight
-          profile=pair
-          candidate=none
-          trap 'echo "Stage=$stage profile=$profile base=$BASE_DIGEST candidate=$candidate" >> "$GITHUB_STEP_SUMMARY"' EXIT
+          next_gen=none
+          trap 'echo "Stage=$stage mode=$MODE base=$BASE_COMMIT next=$next_gen" >> "$GITHUB_STEP_SUMMARY"' EXIT
+
+          live_main_sha=""
           require_main() {
             stage=live-main
             main=$(git ls-remote origin refs/heads/main)
@@ -558,101 +458,104 @@ jobs:
               echo "::error::This run no longer matches the main branch tip"
               exit 1
             }
+            live_main_sha=${main%%$'\t'*}
           }
-          require_live_seeds() {
-            # A failed-job rerun may inherit verify-seed success after cache eviction.
-            if [[ $MODE != rollback ]]; then
-              stage=live-seeds
-              for profile in release control; do
-                if [[ $profile == release ]]; then key=$RELEASE_KEY; else key=$CONTROL_KEY; fi
-                [[ $key == "ccache-msys2-v2-windows-mingw-$profile-$ENV_ID-"* ]]
-                gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/caches?ref=refs%2Fheads%2Fmain&key=$key" |
-                  jq -e --arg key "$key" 'any(.[].actions_caches[]; .ref == "refs/heads/main" and .key == $key and
-                    (.size_in_bytes | type == "number" and . > 0))'
-              done
-              profile=pair
-            fi
-          }
-          # A rerun can resume directly at publish, bypassing the earlier checks.
+
+          [[ "$LOCK_BRANCH" == "ci-data/msys2-lock" && "$LOCK_BRANCH" != "main" ]]
           require_main
-          require_live_seeds
-          stage=base
-          tag="run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          run=(--source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
-               --run-number "$GITHUB_RUN_NUMBER" --output channel.json)
-          base=(--bootstrap)
-          if [[ $MODE != bootstrap ]]; then
-            [[ $BASE_DIGEST =~ ^sha256:[a-f0-9]{64}$ ]]
-            oras pull -o base "$REGISTRY@$BASE_DIGEST"
-            base=(--current-manifest base/channel.json --base-digest "$BASE_DIGEST")
+
+          stage=live-lock
+          ref="refs/heads/$LOCK_BRANCH"
+          ls_out=$(git ls-remote origin "$ref")
+          live_commit=""
+          if [[ -n $ls_out ]]; then
+            live_commit=$(printf '%s\n' "$ls_out" | awk -v r="$ref" '$2 == r { print $1 }')
+            [[ $live_commit =~ ^[0-9a-f]{40}$ ]]
           fi
-          push() {
-            oras push "$REGISTRY:$1" --format json --artifact-type "application/vnd.vehicle-sil.msys2.$2.v1" \
-              --annotation "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-              --annotation "org.opencontainers.image.revision=$GITHUB_SHA" "$3" |
-              jq -er '.digest | select(test("^sha256:[a-f0-9]{64}$"))'
-          }
-          if [[ $MODE == rollback ]]; then
-            stage=rollback
-            python3 -S scripts/ci_msys2.py plan-rollback "${base[@]}" "${run[@]}" --target-digest "$TARGET"
-            oras pull -o target "$REGISTRY@$TARGET"
-            python3 -S scripts/ci_msys2.py inspect-channel --current-manifest target/channel.json
-            jq -e --slurpfile target target/channel.json \
-              '.profiles == $target[0].profiles and .recipe_version == $target[0].recipe_version' channel.json
-          else
-            profiles=()
-            for profile in release control; do
-              stage=stage-archive
-              dir=candidate-$profile
-              if [[ $profile == release ]]; then
-                archive=$RELEASE_SHA; packages=$RELEASE_HASH
-              else
-                archive=$CONTROL_SHA; packages=$CONTROL_HASH
-              fi
-              python3 -S scripts/ci_msys2.py verify-archive --archive "$dir/msys64.tar.zst" --expected-sha256 "$archive"
-              digest=$(cd "$dir" && push "$tag-$profile" environment "msys64.tar.zst:application/vnd.oci.image.layer.v1.tar+zstd")
-              profiles+=("--$profile-digest" "$digest" "--$profile-archive-sha256" "$archive" "--$profile-packages-hash" "$packages")
-            done
-            python3 -S scripts/ci_msys2.py build-channel-manifest "${base[@]}" "${run[@]}" "${profiles[@]}"
-            jq -e --arg id "$ENV_ID" '.env_id == $id' channel.json
-          fi
-          stage=check-archives
-          for profile in release control; do
-            digest=$(jq -er ".profiles.$profile.digest" channel.json)
-            archive=$(jq -er ".profiles.$profile.archive_sha256" channel.json)
-            oras pull -o "check-$profile" "$REGISTRY@$digest"
-            python3 -S scripts/ci_msys2.py verify-archive --archive "check-$profile/msys64.tar.zst" --expected-sha256 "$archive"
-          done
-          profile=pair
-          stage=stage-channel
-          candidate=$(push "$tag-channel" channel channel.json:application/json)
-          oras pull -o check-channel "$REGISTRY@$candidate"
-          cmp channel.json check-channel/channel.json
-          stage=guard
-          guard=(--bootstrap)
+
+          work=$(mktemp -d)
+          live_dir="$work/live"
+          next_dir="$work/next"
+          mkdir -p "$live_dir" "$next_dir"
+
+          guard_args=(
+            --expected-main-sha "$GITHUB_SHA"
+            --base-commit "$BASE_COMMIT"
+            --live-commit "$live_commit"
+            --base-sequence "$BASE_SEQUENCE"
+            --candidate-lock "$next_dir/lock.json"
+            --candidate-history "$next_dir/history.json"
+          )
+
           if [[ $MODE == bootstrap ]]; then
-            oras repo tags "$REGISTRY" > tags
-            grep -Fx "$tag-channel" tags
-            if grep -Fx "$CHANNEL" tags; then echo "::error::Channel already exists"; exit 1; fi
+            [[ -z $live_commit && -z $BASE_COMMIT ]]
+            python3 -S scripts/ci_msys2.py build-adopted-lock \
+              --bootstrap \
+              --candidate-lock candidate-lock/lock.json \
+              --source-sha "$GITHUB_SHA" \
+              --output-lock "$next_dir/lock.json" \
+              --output-history "$next_dir/history.json" > "$work/adopted.json"
+            guard_args+=(--bootstrap)
           else
-            live=$(oras resolve "$REGISTRY:$CHANNEL")
-            [[ $live =~ ^sha256:[a-f0-9]{64}$ ]]
-            oras pull -o live "$REGISTRY@$live"
-            guard=(--live-manifest live/channel.json --live-digest "$live")
+            [[ -n $live_commit && "$live_commit" == "$BASE_COMMIT" ]]
+            git fetch --depth=1 --no-tags origin "$live_commit"
+            [[ $(git rev-parse FETCH_HEAD) == "$live_commit" ]]
+            git show "$live_commit:lock.json" > "$live_dir/lock.json"
+            git show "$live_commit:history.json" > "$live_dir/history.json"
+            if [[ $MODE == rollback ]]; then
+              stage=rollback
+              python3 -S scripts/ci_msys2.py plan-rollback \
+                --current-lock "$live_dir/lock.json" \
+                --current-history "$live_dir/history.json" \
+                --target-generation "$TARGET_GENERATION" \
+                --source-sha "$GITHUB_SHA" \
+                --output-lock "$next_dir/lock.json" \
+                --output-history "$next_dir/history.json" > "$work/adopted.json"
+            else
+              stage=build
+              python3 -S scripts/ci_msys2.py build-adopted-lock \
+                --candidate-lock candidate-lock/lock.json \
+                --current-lock "$live_dir/lock.json" \
+                --current-history "$live_dir/history.json" \
+                --source-sha "$GITHUB_SHA" \
+                --output-lock "$next_dir/lock.json" \
+                --output-history "$next_dir/history.json" > "$work/adopted.json"
+            fi
+            guard_args+=(--live-lock "$live_dir/lock.json" --live-history "$live_dir/history.json")
           fi
-          python3 -S scripts/ci_msys2.py validate-publish-guard "${guard[@]}" \
-            --base-digest "$BASE_DIGEST" --base-sequence "$BASE_SEQUENCE" --candidate-manifest channel.json
-          require_live_seeds
+
+          next_gen=$(jq -er '.generation_id' "$work/adopted.json")
+
+          stage=guard
           require_main
-          stage=switch
-          oras tag "$REGISTRY@$candidate" "$CHANNEL"
+          python3 -S scripts/ci_msys2.py validate-adopt-guard "${guard_args[@]}" --live-main-sha "$live_main_sha"
+
+          stage=commit
+          blob_lock=$(git hash-object -w "$next_dir/lock.json")
+          blob_hist=$(git hash-object -w "$next_dir/history.json")
+          tree=$(printf '100644 blob %s\thistory.json\n100644 blob %s\tlock.json\n' "$blob_hist" "$blob_lock" | git mktree)
+          parent_args=()
+          if [[ $MODE != bootstrap ]]; then
+            parent_args=(-p "$live_commit")
+          fi
+          new_commit=$(
+            GIT_AUTHOR_NAME="github-actions[bot]" \
+            GIT_AUTHOR_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+            GIT_COMMITTER_NAME="github-actions[bot]" \
+            GIT_COMMITTER_EMAIL="41898282+github-actions[bot]@users.noreply.github.com" \
+            git commit-tree "$tree" "${parent_args[@]}" -m "ci(msys2): adopt $next_gen ($MODE)"
+          )
+
+          stage=push
+          require_main
+          git push origin "$new_commit:refs/heads/$LOCK_BRANCH"
       - if: failure()
         run: |
           {
-            echo "Check the live channel before retrying. Staged artifacts may remain."
-            echo "oras resolve $REGISTRY:$CHANNEL"
-            if [[ -n $BASE_DIGEST ]]; then
-              echo "If the switch took effect, restore the previous pair with:"
-              echo "gh workflow run msys2-weekly.yml --ref main -f action=rollback -f target_digest=$BASE_DIGEST"
+            echo "Inspect refs/heads/$LOCK_BRANCH before retrying."
+            if [[ -n $BASE_COMMIT ]]; then
+              echo "Baseline commit was $BASE_COMMIT (sequence $BASE_SEQUENCE)."
+              echo "If an adoption landed and needs rollback, inspect history.json and dispatch:"
+              echo "gh workflow run msys2-weekly.yml --ref main -f action=rollback -f target_generation=<generation_id>"
             fi
           } >> "$GITHUB_STEP_SUMMARY"

@@ -95,6 +95,12 @@ struct TimeCommandsAccess
     /// Registers or clears a leaf-lock wake callback invoked on every WaitSignal notification.
     /// Never acquires TimeCommands::State::mutex; clearing waits for any in-flight callback.
     static void set_gate_wake(TimeCommands& commands, std::function<void()> wake);
+    /// Sets whether the run is still in Phase::Waiting awaiting Phase::Running.
+    /// Caller MUST already hold `TimeCommands::State::mutex` (via `TimeCommands::look()`);
+    /// MUST NOT re-lock `State::mutex`. Returns true on a `true -> false` transition.
+    [[nodiscard]] static bool set_awaiting_running_locked(TimeCommands& commands, bool awaiting) noexcept;
+    /// Notifies `TimeCommands::State::wait_signal`. Caller MUST NOT hold `TimeCommands::State::mutex`.
+    static void notify_wait_signal(TimeCommands& commands) noexcept;
 };
 
 struct DroppedPeerOp

@@ -44,12 +44,27 @@
 
       <section>
         <h2>Your own script (main.js)</h2>
-        <p>
-          <label for="rpm">Engine speed</label>
-          <meter id="rpm" min="0" max="6000" value="0"></meter>
-          <output id="rpm-text">-</output>
-          <small id="rpm-note"></small>
-        </p>
+        <div class="rpm-gauge-row">
+          <span id="rpm-label">Engine speed</span>
+          <div
+            id="rpm"
+            class="rpm-gauge"
+            role="meter"
+            aria-labelledby="rpm-label"
+            aria-valuemin="0"
+            aria-valuemax="6000"
+            aria-valuetext="No current reading"
+            data-current="false"
+            data-stale="true"
+          >
+            <div class="rpm-gauge-track">
+              <div id="rpm-fill" class="rpm-gauge-fill" hidden></div>
+              <div id="rpm-needle" class="rpm-gauge-needle" hidden></div>
+            </div>
+          </div>
+          <output id="rpm-text" class="tabnum">—</output>
+          <small id="rpm-note" class="vsil-note" hidden></small>
+        </div>
         <p>
           <button type="button" id="floor" aria-describedby="floor-note">
             Throttle to 100 % (while running)

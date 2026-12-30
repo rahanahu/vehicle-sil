@@ -22,8 +22,8 @@ For your own screen, use as many of these 3 layers as you need. Each layer keeps
 
 | Layer | You write | What you get | Where to start |
 |---|---|---|---|
-| Parts only (`<vsil-*>`) | HTML and CSS: elements such as `<vsil-run-controls>` inside `<vsil-session>`, `<vsil-slider variable="Engine.engine.throttle">` and `<vsil-value>` | Start and stop, time control, status, values, sliders, buttons that write, the scenario of the next run and its result, and the timeline of the run. No script and no build | The guide [Build your own screen for the browser GUI](howto/gui-screen.md) and [examples/gui_starter](../examples/gui_starter/README.md) |
-| Custom HTML/CSS + script | Plain HTML/CSS without `<vsil-*>`, or a script alongside parts using `connect()` / `createFront()`, `bindRange(input, { manual })`, `ManualInputs`, `enqueue`, momentary, and `createWaveforms` | Complete control over layout and widgets while reusing SDK ordering, paused batching, and pinning | [examples/gui_custom](../examples/gui_custom/README.md), `examples/gui_starter/main.js`, and "[Choosing standard Web Components vs custom HTML/CSS](../gui/client/README.md#choosing-standard-web-components-vs-custom-htmlcss)" in `gui/client/README.md` |
+| Parts only (`<vsil-*>`) | HTML and CSS: elements such as `<vsil-run-controls>` inside `<vsil-session>`, `<vsil-slider variable="Engine.engine.throttle">` and `<vsil-value>` | Start and stop, time control, status, values, sliders, buttons that write, the scenario of the next run and its result, and the timeline of the run. No script and no build | The guide [Build your own screen for the browser GUI](howto/gui-screen.md) and [examples/gui_starter](../examples/gui_starter/README.md) (`tools/current/gui_starter/` in prebuilt tools) |
+| Custom HTML/CSS + script | Plain HTML/CSS without `<vsil-*>`, or a script alongside parts using `connect()` / `createFront()`, `view.current_value`, `bindActionButton`, `bindNumberInput`, `bindRange(input, { manual })`, `ManualInputs`, `enqueue`, momentary, and `createWaveforms` | Complete control over layout and widgets while reusing SDK ordering, paused batching, and pinning | [examples/gui_custom](../examples/gui_custom/README.md) (in the repository / matching release tag, not bundled in `tools/current/`), `examples/gui_starter/main.js`, and "[Choosing standard Web Components vs custom HTML/CSS](../gui/client/README.md#choosing-standard-web-components-vs-custom-htmlcss)" in `gui/client/README.md` |
 | A project with a framework | A project with a build, and the library package (`.tgz`) | The same parts and library in the templates of React, Vue, Svelte, Angular and others (the parts are custom elements) | "A project with a framework" in [examples/gui_starter/README.md](../examples/gui_starter/README.md#a-project-with-a-framework) (the package, a whole run through the front door, an Angular signal) |
 
 The parts and the library come from the GUI server (`/vsil/`) in the first 2 layers, so there is nothing to copy; a project with a framework uses the package. The sample screens' own widgets (the Angular app in `gui/web`) are not offered for reuse: use the parts.
@@ -52,6 +52,7 @@ The rules that apply to your own screen served with `--web`. For the steps to bu
 | Querying live or retained CAN and J1939 history via the SDK | `createCanQueryController()` (`@vehicle-sil/gui-client/can`) and `getLowClient(front).queryCanFrames()` / `queryCanJ1939Messages()` (`@vehicle-sil/gui-client/low`) (see [Recipe 7 in `gui/client/README.md`](../gui/client/README.md#7-query-live-or-retained-can-and-j1939-history-createcanquerycontroller-getlowclient)) |
 | Control `reason.code`, `caution.code`, and `--time-policy` | "[Control reason codes, caution codes, and `--time-policy`](#control-reason-codes-caution-codes-and---time-policy)" |
 | Sharing `ManualInputs` across inputs, Step, and Resume (including Angular service) | "[Share manual edits within one screen](../gui/client/README.md#share-manual-edits-within-one-screen)" and "[Angular](../gui/client/README.md#angular)" in `gui/client/README.md` |
+| Upgrading to `0.15.0`, `sample-provenance-v1`, `view.current_value`, and key custom-screen APIs | "[Upgrading to `0.15.0` and key custom-screen APIs](#upgrading-to-0150-and-key-custom-screen-apis)" |
 | Migrating existing v0.12.0 code to v0.13.0 | "[Migrating from v0.12.0](../gui/client/README.md#migrating-from-v0120)" in `gui/client/README.md` |
 
 ### Get the library
@@ -70,6 +71,16 @@ The rules that apply to your own screen served with `--web`. For the steps to bu
   - Before it finishes, `npm run pack:client` installs the package it built, imports it from Node, and type-checks the TypeScript examples with both `nodenext` and `bundler` module resolution (`npm run verify:consumers` further checks the real `.tgz` across Vanilla TS, Angular, React 18/19, Vue 3, and Svelte 5).
   - `--out <dir>` changes the output location and `--version <version>` the version (`node gui/client/pack.mjs --help`).
 - The full low-level public API is listed in "[Public API](gui-client-low-level.md#public-api)" in `docs/gui-client-low-level.md`.
+
+### Upgrading to `0.15.0` and key custom-screen APIs
+
+- **Keep versions aligned (`0.15.0`)**: when upgrading to `0.15.0` (from `0.14.0` or `0.15.0` pre-releases), update the GUI server (`vehicle-sil-gui`), launcher (`vehicle_sil_launch`), and client (`@vehicle-sil/gui-client@0.15.0`, or the entire `client/` folder including `chunks/`) together so they stay on the same distribution version.
+- **`sample-provenance-v1` capability (protocol stays `7`)**: the GUI protocol version remains `7`, while `view.current_value` requires the `sample-provenance-v1` capability advertised by matching `0.15.0` server/launcher builds (without it, `view.current_value` stays `null` rather than guessing from stale readings).
+- **Live value vs history vs input sync**: drive live meters and gauges directly from `view.current_value` (preserving `0`, `false`, and valid paused values while clearing text, unit, gauge fill/needle, and `aria-valuenow` on `null`); keep `view.value` strictly for last-known historical display and `view.display_value` strictly for input synchronization. See "[One variable (`client.variable(ref)`)](../gui/client/README.md#one-variable-clientvariableref)" in `gui/client/README.md`.
+- **Key custom-screen API pointers**:
+  - Paused staging diagnostics & discard: `manual.pendingTarget(ref)`, `manual.discardPending()`, and `manual.queuedFailure.timeOutcome` (see "[Share manual edits within one screen](../gui/client/README.md#share-manual-edits-within-one-screen)" in `gui/client/README.md`).
+  - Individual ECU Start/Stop: `createPeerControlView` and `createPeerOpTracker` (`@vehicle-sil/gui-client/ui`) paired with `front.run.startPeer` / `stopPeer` (see "[`run`, `time`, and `until()`](../gui/client/README.md#run-time-and-until)" in `gui/client/README.md`).
+  - Custom HTML/CSS widgets, waveforms, CAN export, and mid-run reload recovery: `bindActionButton`, `bindNumberInput`, `copyPublicCanFrame`, non-interpolating `createWaveforms` segments (`buildWaveformSegments`), and active-run reload recovery via `front.controls` / `front.status` / `front.variable()` / `ManualInputs` in [examples/gui_custom/README.md](../examples/gui_custom/README.md) and "[Reusable view helpers, panels, and timeline analysis](../gui/client/README.md#reusable-view-helpers-panels-and-timeline-analysis)" in `gui/client/README.md`.
 
 ### Files served with `--web`
 
@@ -207,6 +218,7 @@ headers: {
 },
 ```
 
+- When building a custom screen with Vite, prefer `createFront()` (no top-level `await`) or set `build: { target: 'es2022' }` (or ES2022+) in `vite.config.js` if your entrypoint uses top-level `await connect()`.
 - Developing the sample screens (`ng serve`) works the same way (`gui/web/proxy.conf.mjs`).
 
 ### Build a variable widget
@@ -445,10 +457,10 @@ For full framework setup examples—including a React 19 `createFront()` + `fron
 
 ### Screen template (`gui_starter`)
 
-[examples/gui_starter](../examples/gui_starter/) is a screen of parts that you copy and change: HTML with the parts (status, run and time controls, a slider, values, a lamp, buttons that write, the scenario of the next run and its result, and the timeline element), a short script of your own and a stylesheet. It has no build step and no copy of the library (it loads the parts and the library from `vsil/`). In the prebuilt tools, it is in `gui_starter/`.
+[examples/gui_starter](../examples/gui_starter/) is a screen of parts that you copy and change: HTML with the parts (status, run and time controls, a slider, values, a lamp, buttons that write, the scenario of the next run and its result, and the timeline element), a short script of your own and a stylesheet. It has no build step and no copy of the library (it loads the parts and the library from `vsil/`). In the prebuilt tools archive, it is shipped at `tools/current/gui_starter/`. By contrast, [examples/gui_custom](../examples/gui_custom/README.md) (the custom HTML/CSS screen without `<vsil-*>`) is **not** bundled in the prebuilt tools archive; obtain it from a repository checkout or the matching release tag on GitHub (for example, `v0.15.0`) and pass it to `vehicle-sil-gui --web`.
 
 - It is written for the example ECUs of `examples/ecu_main`. To use your own, change the `variable` attributes (the guide shows how).
-- `main.js` is the layer "a script of your own" of "[Build your own screen](#build-your-own-screen)": a display of your own made with `watch`, and a button of your own that handles the failure of its operation.
+- `main.js` is the layer "a script of your own" of "[Build your own screen](#build-your-own-screen)": a custom accessible `role="meter"` gauge driven directly by `view.current_value`, and an in-run direct-write button that pins `run.target` and handles `ActionError`.
 - Its README explains how to use it.
 - `scripts/verify-web.py` serves this template with `--web` and runs it in a browser, against the stub launcher (`gui/server/tests/stub_launcher.py`) and a fake Control Server (the end-to-end test `starter.spec.ts`).
 
