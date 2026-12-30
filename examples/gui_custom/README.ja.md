@@ -25,7 +25,7 @@
 
 ## 実行方法
 
-`examples/gui_custom/` は `vehicle-sil` リポジトリ（チェックアウトまたは一致するリリースタグ、例: `v0.15.0-rc.2`）に収録されており、ビルド済みツールアーカイブの `tools/current/` には**同梱されていません**（`tools/current/` に同梱されるのは `<vsil-*>` スターターの `tools/current/gui_starter/` です）。
+`examples/gui_custom/` は `vehicle-sil` リポジトリ（チェックアウトまたは一致するリリースタグ、例: `v0.15.0`）に収録されており、ビルド済みツールアーカイブの `tools/current/` には**同梱されていません**（`tools/current/` に同梱されるのは `<vsil-*>` スターターの `tools/current/gui_starter/` です）。
 
 リポジトリのルートで（`/vsil/` 用のライブラリを 1 回ビルドした後）:
 

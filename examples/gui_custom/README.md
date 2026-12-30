@@ -25,7 +25,7 @@ A small, runnable custom HTML/CSS screen built directly on `@vehicle-sil/gui-cli
 
 ## Run it
 
-`examples/gui_custom/` is maintained in the `vehicle-sil` repository (obtain it from a checkout or the matching release tag, such as `v0.15.0-rc.2`)—it is **not** bundled inside the prebuilt `tools/current/` archive (`tools/current/gui_starter/` is the bundled `<vsil-*>` starter).
+`examples/gui_custom/` is maintained in the `vehicle-sil` repository (obtain it from a checkout or the matching release tag, such as `v0.15.0`)—it is **not** bundled inside the prebuilt `tools/current/` archive (`tools/current/gui_starter/` is the bundled `<vsil-*>` starter).
 
 From the repository root (after building `/vsil/` once):
 
