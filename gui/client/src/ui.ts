@@ -117,6 +117,17 @@ export type {
   ParsedBusGateVariable,
   PeerBusGates,
 } from './bus-gates';
+export { createBusGates } from './bus-gate-control';
+export type {
+  BusGateRowState,
+  BusGateSelectOptions,
+  BusGateTargetPin,
+  BusGateWriteOutcome,
+  BusGateWriteQueued,
+  BusGatesController,
+  BusGatesOptions,
+  BusGatesSnapshot,
+} from './bus-gate-control';
 
 export {
   DEFAULT_LAUNCH_DRAFT_SELECTION,
