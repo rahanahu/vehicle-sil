@@ -682,6 +682,21 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_can_bus_simulator AND TARGET
   set_tests_properties(launch_run.faults.acceptance launch_run.faults.serve_isolation PROPERTIES COST 12)
 endif()
 
+# Common setup shared by the in-process launch test executables that spawn
+# vehicle_sil_launch_test_ecu and vehicle_sil_process_helper directly and include internal
+# topic/use-case/runner headers (e.g., hand-made control agents and gate_wake_seq observation).
+function(_launch_configure_internal_test_target target)
+  target_include_directories(${target} PRIVATE
+                             ${PROJECT_SOURCE_DIR}/libs/control_silkit/src
+                             ${PROJECT_SOURCE_DIR}/libs/core/src
+                             ${PROJECT_SOURCE_DIR}/libs/launch/src
+                             ${PROJECT_SOURCE_DIR}/libs/process/src
+                             ${PROJECT_SOURCE_DIR}/libs/runner/src)
+  vehicle_sil_target_defaults(${target})
+  vehicle_sil_copy_runtime_dlls(${target})
+  add_dependencies(${target} vehicle_sil_launch_test_ecu vehicle_sil_process_helper)
+endfunction()
+
 # The run of vehicle_sil_launch as a library, whose hub the caller keeps from the start window on:
 # a parameter written in the window before the start is what each ECU's process sees in its step
 # at 0, and the values the hub has at the end are those of the last steps.
@@ -695,17 +710,7 @@ if(TARGET vehicle_sil_launch_test_ecu)
     target_link_libraries(vehicle_sil_launch_control_test PRIVATE vehicle_sil::control_proto vehicle_sil::control_grpc)
     target_compile_definitions(vehicle_sil_launch_control_test PRIVATE VEHICLE_SIL_TEST_HAS_CONTROL_GRPC=1)
   endif()
-  # The names of the topics (a hand-made agent says hello and writes what is no message),
-  # internal launch use-case headers, and runner internals for observing gate_wake_seq deterministically.
-  target_include_directories(vehicle_sil_launch_control_test PRIVATE
-                             ${PROJECT_SOURCE_DIR}/libs/control_silkit/src
-                             ${PROJECT_SOURCE_DIR}/libs/core/src
-                             ${PROJECT_SOURCE_DIR}/libs/launch/src
-                             ${PROJECT_SOURCE_DIR}/libs/process/src
-                             ${PROJECT_SOURCE_DIR}/libs/runner/src)
-  vehicle_sil_target_defaults(vehicle_sil_launch_control_test)
-  vehicle_sil_copy_runtime_dlls(vehicle_sil_launch_control_test)
-  add_dependencies(vehicle_sil_launch_control_test vehicle_sil_launch_test_ecu vehicle_sil_process_helper)
+  _launch_configure_internal_test_target(vehicle_sil_launch_control_test)
   # Each part is a test of its own, so that they run side by side: the write in the window
   # (5 runs), what fails before the start (also with a stop), an agent that says hello and does
   # not answer, an ECU without variables that is waited for, a variable map that does not fit an agent whose hello comes late, the limits of the start before and after the hold of --start-paused with a
@@ -761,15 +766,7 @@ if(TARGET vehicle_sil_launch_test_ecu)
   add_executable(vehicle_sil_launch_late_join_test launch_late_join_test.cpp)
   target_link_libraries(vehicle_sil_launch_late_join_test PRIVATE vehicle_sil::trace vehicle_sil::launch vehicle_sil::control SilKit::SilKit
                                                           vehicle_sil_test_support)
-  target_include_directories(vehicle_sil_launch_late_join_test PRIVATE
-                             ${PROJECT_SOURCE_DIR}/libs/control_silkit/src
-                             ${PROJECT_SOURCE_DIR}/libs/core/src
-                             ${PROJECT_SOURCE_DIR}/libs/launch/src
-                             ${PROJECT_SOURCE_DIR}/libs/process/src
-                             ${PROJECT_SOURCE_DIR}/libs/runner/src)
-  vehicle_sil_target_defaults(vehicle_sil_launch_late_join_test)
-  vehicle_sil_copy_runtime_dlls(vehicle_sil_launch_late_join_test)
-  add_dependencies(vehicle_sil_launch_late_join_test vehicle_sil_launch_test_ecu vehicle_sil_process_helper)
+  _launch_configure_internal_test_target(vehicle_sil_launch_late_join_test)
   _vehicle_sil_scaled_ctest_timeout(_launch_late_join_timeout 300)
   foreach(part IN ITEMS freerun_simple_can_stop_and_same_name_restart
                         standby_late_join_initial_individual_restart_and_fixed_config_rejection
@@ -787,15 +784,7 @@ if(TARGET vehicle_sil_launch_test_ecu)
     target_link_libraries(vehicle_sil_launch_late_join_grpc_test PRIVATE
                           vehicle_sil::trace vehicle_sil::launch vehicle_sil::control vehicle_sil::control_proto
                           vehicle_sil::control_grpc SilKit::SilKit vehicle_sil_test_support)
-    target_include_directories(vehicle_sil_launch_late_join_grpc_test PRIVATE
-                               ${PROJECT_SOURCE_DIR}/libs/control_silkit/src
-                               ${PROJECT_SOURCE_DIR}/libs/core/src
-                               ${PROJECT_SOURCE_DIR}/libs/launch/src
-                               ${PROJECT_SOURCE_DIR}/libs/process/src
-                               ${PROJECT_SOURCE_DIR}/libs/runner/src)
-    vehicle_sil_target_defaults(vehicle_sil_launch_late_join_grpc_test)
-    vehicle_sil_copy_runtime_dlls(vehicle_sil_launch_late_join_grpc_test)
-    add_dependencies(vehicle_sil_launch_late_join_grpc_test vehicle_sil_launch_test_ecu vehicle_sil_process_helper)
+    _launch_configure_internal_test_target(vehicle_sil_launch_late_join_grpc_test)
     foreach(part IN ITEMS real_grpc_get_snapshot_late_join_settling
                           real_grpc_reconnect_restart_and_ab_add
                           real_grpc_peer_control_rejections_timeout_and_scenario_exclusion)
@@ -814,19 +803,11 @@ if(TARGET vehicle_sil_launch_test_ecu)
                             vehicle_sil::trace vehicle_sil::launch vehicle_sil::control vehicle_sil::control_proto
                             vehicle_sil::control_grpc SilKit::SilKit vehicle_sil_test_support)
       target_include_directories(vehicle_sil_launch_external_can_late_join_test PRIVATE
-                                 ${PROJECT_SOURCE_DIR}/tests/process
-                                 ${PROJECT_SOURCE_DIR}/libs/control_silkit/src
-                                 ${PROJECT_SOURCE_DIR}/libs/core/src
-                                 ${PROJECT_SOURCE_DIR}/libs/launch/src
-                                 ${PROJECT_SOURCE_DIR}/libs/process/src
-                                 ${PROJECT_SOURCE_DIR}/libs/runner/src)
-      vehicle_sil_target_defaults(vehicle_sil_launch_external_can_late_join_test)
-      vehicle_sil_copy_runtime_dlls(vehicle_sil_launch_external_can_late_join_test)
+                                 ${PROJECT_SOURCE_DIR}/tests/process)
+      _launch_configure_internal_test_target(vehicle_sil_launch_external_can_late_join_test)
       add_dependencies(vehicle_sil_launch_external_can_late_join_test
-                       vehicle_sil_launch_test_ecu
                        vehicle_sil_launch_connect_tools
-                       vehicle_sil_diagnostic
-                       vehicle_sil_process_helper)
+                       vehicle_sil_diagnostic)
       _vehicle_sil_scaled_ctest_timeout(_launch_external_can_late_join_timeout 300)
       foreach(part IN ITEMS multi_bus_add_restart_swap_and_initial_inputs
                             three_bus_mixed_virtual_and_heavy_first_step_contrast
@@ -886,15 +867,7 @@ if(TARGET vehicle_sil_launch_test_ecu)
   target_link_libraries(vehicle_sil_launch_detailed_can_test PRIVATE
                         vehicle_sil::trace vehicle_sil::launch vehicle_sil::runner vehicle_sil::can_netsim vehicle_sil::can
                         vehicle_sil::control vehicle_sil::core SilKit::SilKit vehicle_sil_test_support)
-  target_include_directories(vehicle_sil_launch_detailed_can_test PRIVATE
-                             ${PROJECT_SOURCE_DIR}/libs/control_silkit/src
-                             ${PROJECT_SOURCE_DIR}/libs/core/src
-                             ${PROJECT_SOURCE_DIR}/libs/launch/src
-                             ${PROJECT_SOURCE_DIR}/libs/process/src
-                             ${PROJECT_SOURCE_DIR}/libs/runner/src)
-  vehicle_sil_target_defaults(vehicle_sil_launch_detailed_can_test)
-  vehicle_sil_copy_runtime_dlls(vehicle_sil_launch_detailed_can_test)
-  add_dependencies(vehicle_sil_launch_detailed_can_test vehicle_sil_launch_test_ecu vehicle_sil_process_helper)
+  _launch_configure_internal_test_target(vehicle_sil_launch_detailed_can_test)
   _vehicle_sil_scaled_ctest_timeout(_launch_detailed_can_timeout 300)
   foreach(part IN ITEMS detailed_can_lifecycle_arbitration_and_timing
                         detailed_can_sudden_death_optional_and_required
