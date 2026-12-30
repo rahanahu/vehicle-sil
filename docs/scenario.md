@@ -23,7 +23,23 @@ This is the reference for the scenario file format and for the rules that apply 
 | Which values decide the result, and how to read an unknown one | [Values that carry the result](#values-that-carry-the-result) |
 | Using a scenario with `--control` | [Watching variables during a run (`--control`)](#watching-variables-during-a-run---control) |
 | Options you cannot combine, and what scenarios cannot do | [Incompatible options and limitations](#incompatible-options-and-limitations) |
-| Which features a launcher has | [Launcher feature names (`features`)](#launcher-feature-names-features) |
+| Which features a launcher has, and how to probe a binary | [Launcher feature names (`features`)](#launcher-feature-names-features) |
+
+### Which feature should I use?
+
+If you are new to scenarios, start with the hands-on walkthrough in [Write tests with scenarios](howto/scenario-tests.md) (it covers runnable examples, `check`/`run` outputs, and failure reading step by step). Use this map to jump directly to the right mechanism:
+
+| Goal | Use | Reference |
+|---|---|---|
+| Learn scenarios end to end with runnable examples | Step-by-step guide | [Write tests with scenarios](howto/scenario-tests.md) |
+| Set signals, sweep inputs, wait for conditions, or assert outputs | `set`, `ramp`, `wave`, `dither`, `wait_until`, `expect` (`within_ms`, `hold_for_ms`) | [File format](#file-format), [Values that conditions see](#values-that-conditions-see) |
+| Repeat a relative-time stimulus-and-check cycle N times | `repeat` | [Repeating steps (`repeat`)](#repeating-steps-repeat) |
+| Test ECU power-cycle / process restart (fresh state, new generation) | `stop`, `start` | [Starting and stopping an ECU (`start`, `stop`)](#starting-and-stopping-an-ecu-start-stop) |
+| Cut bus communication while keeping the ECU process and state alive | `ecu.connected`, `ecu.bus.<net>.*`, or `faults` | [Disconnecting an ECU from the bus](#disconnecting-an-ecu-from-the-bus) |
+| Assert directly on Raw CAN / J1939 frames and decoded signals | `codecs`, `expect_can` | [CAN and J1939 assertions (`codecs`, `expect_can`)](#can-and-j1939-assertions-codecs-expect_can) |
+| Reuse one scenario across variants, parameters, cases, or templates | `params`, `cases`, `template`, `only`, `absent: true` | [Variants and parameters](#variants-and-parameters) |
+| Run adaptive loops, runtime branching, or custom post-processing | Python Control SDK (`vehicle_sil_control`) | [Read and write signals from outside](howto/operate-signals.md) |
+| Confirm which scenario syntax and CLI flags your installed binary supports | `version --json`, `check --help`, `check --scenario-only` | [Target binary capability check](#target-binary-capability-check) |
 
 A scenario is a file that sets ECU variables in a fixed sequence of steps and checks the results. `vehicle_sil_launch run <config> --scenario <scenario>` starts the simulation, runs the scenario to its end, stops, and reports the result in its exit code. A scenario is an automated test in itself.
 
@@ -1844,6 +1860,22 @@ When you use another version of `vehicle_sil_launch`, check `features` in the ou
 | `record-after-fail` | `--record-after-fail-ms <ms>` / `"record_after_fail_ms"` post-failure passive tail recording into `--timeline` | `--record-after-fail-ms` is a usage error and `"record_after_fail_ms"` is an unknown-key error. |
 | `dynamic-scenarios` | `--allow-scenarios` / `"allow_scenarios"`, stdin `run_scenario` during free-run, `scenario_start` / `scenario_result` events, and `result.scenarios[]` | `--allow-scenarios` is a usage error, `"allow_scenarios"` is an unknown-key error, and `run_scenario` is an unknown command. |
 | `faults` | Top-level `faults` in `simulation.yaml`, scenarios, and run requests, per-run `vehicle_sil_can_bus_simulator` management, `faults[]` in `timeline.json`, and `"fault"` events in Events v4 | `faults` is an unknown-key error. |
+| `check-scenario-only` | `check --scenario-only` standalone syntax check without `simulation.yaml` (with optional `--text-from-stdin`) | `--scenario-only` is a usage error. |
+
+### Target binary capability check
+
+Not every syntax addition introduces a new string in `version --json`'s `features` array — for example, `repeat` was added after `v0.16.0-rc.1` while `features` stayed unchanged. Before authoring scenarios that rely on post-`v0.16.0-rc.1` syntax or optional CLI flags against an installed `vehicle_sil_launch`, run a quick pre-flight check:
+
+1. Run `vehicle_sil_launch version --json` to inspect `vehicle_sil` and `features[]` (confirming `check-scenario-only`, `faults`, `scenario-availability`, `scenario-templates`, `scenario-cases`, etc.).
+2. Run `vehicle_sil_launch check --help` to confirm the exact CLI options accepted by that binary.
+3. Probe newer YAML keywords directly without needing `simulation.yaml`:
+
+```sh
+printf 'vehicle_sil_scenario: 2\nsteps:\n  - repeat: 2\n    steps:\n      - set: { A.x: 1 }\n' \
+  | vehicle_sil_launch check --scenario-only --text-from-stdin probe.yaml
+```
+
+Exit code `0` confirms `repeat` is supported by the target binary. Exit code `1` with `unknown-key` means the binary predates `repeat` (such as `v0.16.0-rc.1`); expand the steps explicitly or use a `template:` instead.
 
 [simulation-events.md](simulation-events.md) lists every `features` name.
 

@@ -28,7 +28,7 @@ cd build/linux-gcc-control/examples/ecu_main
 |---|---|
 | ほかのプリセットでビルドした | 上の 2 行の `linux-gcc-control` を、そのプリセットの名前にします。シナリオは Control API のないビルドでも動きます。 |
 | Windows | MSYS2 UCRT64 のシェルで、同じコマンドを実行します。ビルドの手順は [build.md](../build.md) にあります。 |
-| テンプレートのプロジェクト | `simulation.yaml` のあるディレクトリで実行します。ツールの `bin` を、[最初の ECU を作る](first-ecu.md#手順-1-テンプレートをビルドして動かす) の手順 1 のとおりに `PATH` に追加します。`scenarios/` にあるのは `throttle_step.yaml` だけなので、`engine_disconnect.yaml` はこの文書のブロックから作ります。 |
+| テンプレートのプロジェクト | `simulation.yaml` のあるディレクトリで実行します。ツールの `bin` を、[最初の ECU を作る](first-ecu.md#手順-1-テンプレートをビルドして動かす) の手順 1 のとおりに `PATH` に追加します。`scenarios/` にあるのは `throttle_step.yaml` だけなので、`engine_disconnect.yaml`・`engine_restart.yaml`・`throttle_repeat.yaml` はこの文書のブロックから作ります。 |
 
 ## 全体の流れ
 
@@ -43,7 +43,7 @@ cd build/linux-gcc-control/examples/ecu_main
 | 7 | ディレクトリのシナリオをまとめて実行する | 機種とシナリオの組ごとの結果の表 |
 | 8 | CI で実行する | 終了コードと JSON |
 
-手順 1〜8 は順に進めます。手順 3〜6 で作るファイルの完成形は、[examples/scenario_tests](../../../examples/scenario_tests) にあります。その後の「ECU をバスから切断する」と「注意点」は、必要になったときに読みます。
+手順 1〜8 は順に進めます。手順 3〜6 で作るファイルの完成形は、[examples/scenario_tests](../../../examples/scenario_tests) にあります。その後の「ECU をバスから切断する」「ECU を停止・再起動する」「手順を繰り返す」「待ち・保持・欠測とスキップ手順」「注意点」は、必要になったときに読みます。
 
 ## 手順 1: 付属のシナリオを実行する
 
@@ -755,6 +755,351 @@ line  step                                                             result  a
 
 [j1939-guide.md](../j1939-guide.md) の「ECU をテストする」と [examples/fault_injection/main.cpp](../../../examples/fault_injection/main.cpp) を参照してください。
 
+## ECU を停止・再起動する
+
+ケーブル抜線ではなく、ECU の電源断・再起動（プロセス停止と新世代としての再起動）をテストするときは、`stop` と `start` を使います。実機で再現したい事象に合わせて、プロセス停止・再起動（`stop` / `start`）とバス遮断（`ecu.connected`、`ecu.bus.<net>.*`、`faults:`）を使い分けます。
+
+| 手段 | プロセスと内部状態 | 停止・遮断中の変数アクセス | 主な用途 |
+|---|---|---|---|
+| `stop` / `start` | ECU プロセスを停止し、初期状態を持つ新しい世代として再起動します（例: `Engine.engine.throttle` は `20`、`Engine.engine.speed` は `1200` に戻る）。 | 停止中の ECU 変数への直接の読み書きはすべて拒否されます（`[scenario-peer]`）。 | 電源オフ／オン、リセット、再起動後の初期化・復旧テスト。 |
+| `ecu.connected: false` / `ecu.bus.<net>.*: false` / `faults:` | ECU プロセスは内部状態と Control リンクを保ったまま動き続け、バス通信だけを止めます。 | その ECU 自身の変数は引き続き報告されます。受信側の途絶検出信号（`engine_lost: true`）を確認します。 | バス抜線、ハーネス断線、RX/TX 片方向遮断のテスト。 |
+
+[examples/ecu_main/scenarios/engine_restart.yaml](../../../examples/ecu_main/scenarios/engine_restart.yaml) の、コメントを除いた内容です。スロットルを 60 % にして定常回転を確認した後、`Engine` を停止して `Dashboard` が途絶を検出することを確認し、`Engine` を新世代として再起動して初期状態（`throttle: 20`、`speed: 1200`）と再操作後の復旧を確かめます。
+
+<!-- examples/ecu_main/scenarios/engine_restart.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: engine stop and restart
+steps:
+  - at_ms: 100
+    set: { Engine.engine.throttle: 60 }
+  - at_ms: 1000
+    expect:
+      Engine.engine.speed: 2000
+      Dashboard.dashboard.engine_speed: 2000
+      Dashboard.dashboard.engine_lost: false
+  - at_ms: 5000
+    stop: Engine
+  - expect: { Dashboard.dashboard.engine_lost: true }
+    within_ms: 1200
+  - after_ms: 3000
+    start: Engine
+  - expect: { Engine.engine.throttle: 20, Engine.engine.speed: 1200 }
+    within_ms: 1400
+  - after_ms: 50
+    set: { Engine.engine.throttle: 80 }
+  - after_ms: 700
+    expect:
+      Engine.engine.speed: 2400
+      Dashboard.dashboard.engine_lost: false
+      Dashboard.dashboard.engine_speed: 2400
+```
+
+照合して実行します。
+
+```sh
+vehicle_sil_launch check simulation.yaml --scenario scenarios/engine_restart.yaml
+vehicle_sil_launch run simulation.yaml --scenario scenarios/engine_restart.yaml
+```
+
+### 停止・再起動の確認
+
+`check` は 8 手順を静的に照合し、終了コード 0 で終わります。
+
+<!-- scenario guide: check simulation.yaml --scenario scenarios/engine_restart.yaml, the end -->
+```text
+scenario scenarios/engine_restart.yaml (engine stop and restart): 8 steps
+
+passed: 0 errors, 0 warnings, 0 notes
+```
+
+`run` の終了コードは 0 です。プロセスの終了と再起動は OS の実ライフサイクル遷移を伴うため、`stop` / `start` を含むシナリオは厳密な実行間仮想時間決定性の保証対象外です。`stop` 以降の `at` 時刻は実行ごとに前後しますが、手順順、再起動後の初期値確認（`throttle eq 20; speed eq 1200`）、`passed, 8 of 8 steps passed`、および通信量表の `not counted: restarted` は一貫して出力されます。
+
+```text
+scenario scenarios/engine_restart.yaml (engine stop and restart): passed, 8 of 8 steps passed
+
+line  step                                                                                                                    result  at
+9     set Engine.engine.throttle = 60                                                                                         ok      100 ms
+11    expect Engine.engine.speed eq 2000; Dashboard.dashboard.engine_speed eq 2000; Dashboard.dashboard.engine_lost eq false  ok      1000 ms
+16    stop Engine                                                                                                             ok      7625 ms
+18    expect Dashboard.dashboard.engine_lost eq true (within 1200 ms)                                                         ok      7630 ms
+20    start Engine                                                                                                            ok      13455 ms
+22    expect Engine.engine.throttle eq 20; Engine.engine.speed eq 1200 (within 1400 ms)                                       ok      13460 ms
+24    set Engine.engine.throttle = 80                                                                                         ok      13520 ms
+26    expect Engine.engine.speed eq 2400; Dashboard.dashboard.engine_lost eq false; Dashboard.dashboard.engine_speed eq 2400  ok      14220 ms
+```
+
+`stop` と `start` の主な規則は次のとおりです。
+
+- どちらもリテラルの ECU 名だけを受け取り（`${param}` 置換は不可）、待つ手順として振る舞います。後続の手順には `at_ms` ではなく `after_ms`（または時刻省略）を使います。
+- `start` 後の条件は新しい世代のサンプルだけで判定されます。停止前のキャッシュ値や `dither` の重ね合わせは引き継がれません。
+- 待機 ECU（`enabled: false`）や対象範囲の制限は、[scenario.md](../scenario.md#ecu-の個別起動と停止startstop) の「ECU の個別起動と停止（`start`、`stop`）」を参照してください。
+
+### 失敗の例: 停止中の ECU にアクセスする
+
+`stop: Engine` から `start: Engine` の間は、`Engine.*` の変数を読み書きできません。`stopped_access.yaml` を照合してみます。
+
+<!-- scenario guide: stopped_access.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: stopped access
+steps:
+  - at_ms: 100
+    stop: Engine
+  - expect: { Engine.engine.speed: 0 }
+    within_ms: 200
+  - after_ms: 100
+    start: Engine
+```
+
+```sh
+vehicle_sil_launch check simulation.yaml --scenario stopped_access.yaml
+```
+
+`check` はシミュレーションを起動せず、終了コード 1 で直ちに拒否します。
+
+<!-- scenario guide: check simulation.yaml --scenario stopped_access.yaml, the end -->
+```text
+error: stopped_access.yaml:6: cannot access Engine.engine.speed while its ECU is stopped [scenario-peer]
+
+failed: 1 error, 0 warnings, 0 notes
+```
+
+直すには、`Engine` 停止中は稼働中の相手側（`Dashboard.dashboard.engine_lost: true` など）を監視し、`Engine.*` の読み書きは `start: Engine` の後ろに置きます。
+
+## 手順を繰り返す
+
+同じ相対時間の手順列を固定回数だけ繰り返すときは、YAML ブロックを複製する代わりに `repeat` を使います。`repeat` はシナリオ読込時に事前展開されるため、仮想時刻・合否・失敗時の挙動は手書きで並べた場合と完全に一致します。
+
+> [!NOTE]
+> `repeat` は `v0.16.0-rc.1` より後に追加されました。古いバイナリを使う場合は、先に「[補足](#補足)」の手順で対応を確認してください。
+
+[examples/ecu_main/scenarios/throttle_repeat.yaml](../../../examples/ecu_main/scenarios/throttle_repeat.yaml) の、コメントを除いた内容です。`Engine.engine.throttle` の 50 % 入力と 0 % 戻しを 3 回繰り返し、各サイクルで回転数の上昇と低下を確認します。
+
+<!-- examples/ecu_main/scenarios/throttle_repeat.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: throttle repeat
+steps:
+  - name: throttle pulse cycle
+    at_ms: 0
+    repeat: 3
+    steps:
+      - set: { Engine.engine.throttle: 50 }
+      - wait_until: { Engine.engine.speed: { ge: 1700 } }
+        timeout_ms: 500
+      - set: { Engine.engine.throttle: 0 }
+      - expect: { Engine.engine.speed: { le: 1000 } }
+        within_ms: 200
+```
+
+照合して実行します。
+
+```sh
+vehicle_sil_launch check simulation.yaml --scenario scenarios/throttle_repeat.yaml
+vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_repeat.yaml
+```
+
+### 繰り返しの確認
+
+`check` は展開後の `12 steps`（3 サイクル × 4 手順）を終了コード 0 で報告し、`run` も終了コード 0 で成功します。
+
+<!-- scenario guide: run simulation.yaml --scenario scenarios/throttle_repeat.yaml, the result -->
+```text
+scenario scenarios/throttle_repeat.yaml (throttle repeat): passed, 12 of 12 steps passed
+
+line  step                                                     result  at
+11    set Engine.engine.throttle = 50                          ok      0 ms
+12    wait_until Engine.engine.speed ge 1700 (timeout 500 ms)  ok      330 ms
+14    set Engine.engine.throttle = 0                           ok      340 ms
+15    expect Engine.engine.speed le 1000 (within 200 ms)       ok      470 ms
+11    set Engine.engine.throttle = 50                          ok      480 ms
+12    wait_until Engine.engine.speed ge 1700 (timeout 500 ms)  ok      610 ms
+14    set Engine.engine.throttle = 0                           ok      620 ms
+15    expect Engine.engine.speed le 1000 (within 200 ms)       ok      750 ms
+11    set Engine.engine.throttle = 50                          ok      760 ms
+12    wait_until Engine.engine.speed ge 1700 (timeout 500 ms)  ok      890 ms
+14    set Engine.engine.throttle = 0                           ok      900 ms
+15    expect Engine.engine.speed le 1000 (within 200 ms)       ok      1030 ms
+```
+
+`repeat` の主な規則は次のとおりです。
+
+- **`repeat` の中は相対時間だけ**: `repeat` 内部のどこにも絶対時刻 `at_ms` は書けません（`[scenario-time]`）。外側の `repeat` 手順には任意の `at_ms` / `after_ms` を書けます（1 周目の先頭だけに適用）。内側の `steps:` では `after_ms`、`after_steps`、または時刻省略（`after_ms: 0`）を使います。
+- **固定の正整数と展開上限**: `repeat` は 1 以上の整数（または正整数に解決される `"${param}"`）です。`repeat` と `template` は最大入れ子深さ 16・合計展開手順数 10,000 の上限を共有します。詳細は [scenario.md](../scenario.md#手順の反復repeat) の「手順の反復（`repeat`）」を参照してください。
+
+### 失敗の例: `repeat` の途中の手順が失敗する
+
+`repeat` の展開手順が途中で失敗すると、その展開手順で実行を止め、残りのサイクルはすべて `not run` になります。`within_ms: 200` を `within_ms: 80` に厳しくしたコピーを実行します。
+
+```sh
+sed 's/within_ms: 200/within_ms: 80/' scenarios/throttle_repeat.yaml > repeat_fail.yaml
+vehicle_sil_launch run simulation.yaml --scenario repeat_fail.yaml
+```
+
+終了コードは 1 で、`run:` の行から後は次のとおりです。
+
+<!-- scenario guide: run simulation.yaml --scenario repeat_fail.yaml, from the line run: -->
+```text
+run: the simulation ran until the scenario was over (425 ms) and ended
+
+scenario repeat_fail.yaml (throttle repeat): FAILED, 3 of 12 steps passed
+
+line  step                                                     result   at
+11    set Engine.engine.throttle = 50                          ok       0 ms
+12    wait_until Engine.engine.speed ge 1700 (timeout 500 ms)  ok       330 ms
+14    set Engine.engine.throttle = 0                           ok       340 ms
+15    expect Engine.engine.speed le 1000 (within 80 ms)        FAILED   420 ms
+11    set Engine.engine.throttle = 50                          not run  -
+12    wait_until Engine.engine.speed ge 1700 (timeout 500 ms)  not run  -
+14    set Engine.engine.throttle = 0                           not run  -
+15    expect Engine.engine.speed le 1000 (within 80 ms)        not run  -
+11    set Engine.engine.throttle = 50                          not run  -
+12    wait_until Engine.engine.speed ge 1700 (timeout 500 ms)  not run  -
+14    set Engine.engine.throttle = 0                           not run  -
+15    expect Engine.engine.speed le 1000 (within 80 ms)        not run  -
+
+participant  required  ended
+Engine       yes       exit code 0
+Dashboard    yes       exit code 0
+
+traffic: J1939_CAN: 1 participant sent, 1 received (2 counted) (steps before 425 ms)
+
+network    participant  sent  received
+J1939_CAN  Engine          6         0
+J1939_CAN  Dashboard       0         6
+
+error: repeat_fail.yaml:15: expect Engine.engine.speed le 1000 (within 80 ms): not true at any time within 80 ms (from 340 ms to 420 ms): at the end Engine.engine.speed le 1000, but it was 1250 (its sample of 420 ms) [scenario-failed]
+
+failed: 1 error, 0 warnings, 0 notes
+```
+
+失敗の読み方: 1 周目の 4 行目（`line 15`）が `420 ms` で失敗しています。`Engine.engine.speed le 1000` に対し、観測値が `1250` rpm（`its sample of 420 ms`）だったためで、2 周目・3 周目（残り 8 手順）は `not run` のまま終了します。
+
+## 待ち・保持・欠測とスキップ手順
+
+### `wait_until`・`within_ms`・`hold_for_ms` の使い分け
+
+| 書き方 | 検査する内容 | 結果が決まるタイミング | 失敗コード |
+|---|---|---|---|
+| `wait_until` + `timeout_ms` | 前提条件が `[T, T + timeout_ms]` で 1 度でも成り立つまで待つ。 | 最初に成り立ったサンプルで次へ進み、期限まで成り立たなければ `T + timeout_ms` で失敗。 | `[scenario-timeout]` |
+| `expect` + `within_ms` | 応答が `[T, T + within_ms]` で 1 度でも成り立つことを確認する。 | 最初に成り立ったサンプルで成功し、期限まで成り立たなければ `T + within_ms` で失敗。 | `[scenario-failed]` |
+| `expect` + `hold_for_ms` | 閉区間 `[T, T + hold_for_ms]` の **すべての** サンプルで条件が成り立つことを確認する。 | 条件を破る最初のサンプルで即座に失敗し、最後まで成り立てば `T + hold_for_ms` で成功。 | `[scenario-failed]` |
+| 単独の `expect`（区間なし） | 仮想時刻 `T` の 1 サンプルだけを検査する。 | 時刻 `T` で確定。 | `[scenario-failed]` |
+
+`wait_until` のタイムアウトと `hold_for_ms` の失敗を比べます。まず `wait_timeout.yaml` は、`Engine` が 330 ms かかるところに `timeout_ms: 200` だけを与えています。
+
+<!-- scenario guide: wait_timeout.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: wait timeout
+steps:
+  - set: { Engine.engine.throttle: 50 }
+  - wait_until: { Engine.engine.speed: { ge: 1700 } }
+    timeout_ms: 200
+  - expect: { Engine.engine.speed: { near: 1800, tolerance: 50 } }
+    hold_for_ms: 100
+```
+
+```sh
+vehicle_sil_launch run simulation.yaml --scenario wait_timeout.yaml
+```
+
+終了コードは 1 で、`200 ms` で `[scenario-timeout]` を報告します。
+
+<!-- scenario guide: run simulation.yaml --scenario wait_timeout.yaml, the error -->
+```text
+error: wait_timeout.yaml:5: wait_until Engine.engine.speed ge 1700 (timeout 200 ms): timed out at 200 ms (200 ms after 0 ms): Engine.engine.speed ge 1700, but it was 1050 (its sample of 200 ms) [scenario-timeout]
+```
+
+次に `hold_fail.yaml` は、`wait_until: ge 1700` の直後に安定待ちを挟まず `near: 1800, tolerance: 10` の `hold_for_ms: 100` を始めています。
+
+<!-- scenario guide: hold_fail.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: hold failure
+steps:
+  - set: { Engine.engine.throttle: 50 }
+  - wait_until: { Engine.engine.speed: { ge: 1700 } }
+    timeout_ms: 500
+  - expect: { Engine.engine.speed: { near: 1800, tolerance: 10 } }
+    hold_for_ms: 100
+```
+
+```sh
+vehicle_sil_launch run simulation.yaml --scenario hold_fail.yaml
+```
+
+期限まで待つ `within_ms` と違い、`hold_for_ms` は区間 `[340 ms, 440 ms]` の最初のサンプル `340 ms` で回転数が `1790..1810` ではなく `1750` だった時点で直ちに失敗します。
+
+<!-- scenario guide: run simulation.yaml --scenario hold_fail.yaml, the result -->
+```text
+scenario hold_fail.yaml (hold failure): FAILED, 2 of 3 steps passed
+
+line  step                                                              result  at
+4     set Engine.engine.throttle = 50                                   ok      0 ms
+5     wait_until Engine.engine.speed ge 1700 (timeout 500 ms)           ok      330 ms
+7     expect Engine.engine.speed near 1800 (tolerance 10) (for 100 ms)  FAILED  340 ms
+```
+
+<!-- scenario guide: run simulation.yaml --scenario hold_fail.yaml, the error -->
+```text
+error: hold_fail.yaml:7: expect Engine.engine.speed near 1800 (tolerance 10) (for 100 ms): not true for 100 ms (from 340 ms to 440 ms): at 340 ms Engine.engine.speed near 1800 (tolerance 10), but it was 1750 (its sample of 340 ms) [scenario-failed]
+```
+
+### 欠測・未観測・切断・停止中の値
+
+値がない・観測できていない状態が条件合格（pass）として扱われることは **ありません**。
+
+| 状況 | 挙動 | 指摘のコード |
+|---|---|---|
+| その変数のサンプルがまだ届いていない | すべての条件（`ne` を含む）が偽になります（`it had no value yet`）。 | `[scenario-failed]` または `[scenario-timeout]` |
+| 監視対象 ECU のステップごとのサンプルが欠落・未観測（`samples: every_step`） | 黙って合格せず、実行前に拒否されるか `incomplete` で終了します。 | `[scenario-not-observed]`、`[scenario-missing-sample]`、`[scenario-first-step-unobserved]` |
+| Control Peer が切断された（`PeerDisconnected`） | 切断前のキャッシュ値は無効化され（`participant '<name>' disconnected at <t> ms`）、古い値で合格しません。 | `[scenario-failed]` または `[scenario-timeout]` |
+| `stop: <ECU>` で停止中の ECU | `start: <ECU>` までその ECU への直接の読み書きを拒否します。 | `[scenario-peer]` |
+
+詳細は [scenario.md](../scenario.md#値の見え方) の「値の見え方」と [scenario.md](../scenario.md#control-peer-切断時の-stale-値ガードpeerdisconnected) の「Control Peer 切断時の stale 値ガード（`PeerDisconnected`）」を参照してください。
+
+### スキップされる手順（`absent: true` と機種で無効な ECU）
+
+手順が `skipped` になるのは、設定ファイルの変数対応表で `absent: true` と明示した変数、または選択した機種で無効化した ECU（`variants` の `enabled: false`）の変数を使う場合 **だけ** です。実行時のサンプル欠測や停止中 ECU ではスキップされません。
+
+手順 6 で作った `simulation.variants.yaml` を使い、`Dashboard` が無効な `--variant engine_only` で `optional_dashboard.yaml` を実行します。
+
+<!-- scenario guide: optional_dashboard.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: optional dashboard
+steps:
+  - set: { Engine.engine.throttle: 50 }
+  - wait_until: { Engine.engine.speed: { ge: 1700 } }
+    timeout_ms: 500
+  - expect: { Dashboard.dashboard.engine_speed: { ge: 1700 } }
+    within_ms: 200
+  - expect: { Engine.engine.speed: { near: 1800, tolerance: 50 } }
+    hold_for_ms: 100
+```
+
+```sh
+vehicle_sil_launch run simulation.variants.yaml --variant engine_only --scenario optional_dashboard.yaml
+```
+
+終了コードは 0 です。`check` は注記 `[scenario-step-skipped]` を出し、結果表は `3 of 4 steps passed, 1 skipped` とスキップ理由を表の直下に表示します。
+
+<!-- scenario guide: run simulation.variants.yaml --variant engine_only --scenario optional_dashboard.yaml, the result -->
+```text
+scenario optional_dashboard.yaml (optional dashboard): passed, 3 of 4 steps passed, 1 skipped
+
+line  step                                                              result   at
+4     set Engine.engine.throttle = 50                                   ok       0 ms
+5     wait_until Engine.engine.speed ge 1700 (timeout 500 ms)           ok       330 ms
+7     expect Dashboard.dashboard.engine_speed (within 200 ms)           skipped  -
+9     expect Engine.engine.speed near 1800 (tolerance 50) (for 100 ms)  ok       450 ms
+line 7 skipped: participant 'Dashboard' is not in the variant engine_only (enabled: false in that variant)
+```
+
+1 つの手順に存在する変数と存在しない変数を混ぜると、`check` は警告 `[scenario-mixed-absent]` を出します（`--strict` では失敗）。確認手順がすべてスキップされる場合は警告 `[scenario-nothing-checked]` が出ます。詳細は [scenario.md](../scenario.md#ない変数を使う手順のスキップ) の「ない変数を使う手順のスキップ」を参照してください。
+
 ## 終了時刻までの再現と手動操作への引き継ぎ
 
 最後の `set` や確認の後もしばらくシミュレーションを進めたい場合（たとえば対話実行から記録したシナリオで、最後の `Engine.engine.throttle` 書き込みに対する `Dashboard` などの下流 ECU の応答まで再現したい場合）は、ダミーの `set` や常に真の `expect` を足す代わりに、最上位に `end_ms` を書きます。
@@ -827,6 +1172,16 @@ vehicle_sil_launch run simulation.yaml --request replay.request.json --control 0
 | `scenario-points-file` | CSV ファイルの `points` |
 | `scenario-end-ms` | 最上位の `end_ms` |
 | `scenario-handover` | `"after_scenario": "pause"` による手動引き継ぎ |
+| `check-scenario-only` | `simulation.yaml` なしで単体構文確認する `check --scenario-only` |
+
+`v0.16.0-rc.1` より後に追加された `repeat` などの一部の新しい YAML キーは、`version --json` の `features` に独立した名前を追加しません。新しい構文や CLI オプションを使う前に手元のバイナリの対応を確認するには、`vehicle_sil_launch check --help` を確認し、`check --scenario-only` でキーワードを直接試します。
+
+```sh
+printf 'vehicle_sil_scenario: 2\nsteps:\n  - repeat: 2\n    steps:\n      - set: { A.x: 1 }\n' \
+  | vehicle_sil_launch check --scenario-only --text-from-stdin probe.yaml
+```
+
+終了コード `0` なら `repeat` に対応しており、`unknown-key` で終了コード `1` なら `repeat` 導入前のバイナリです。詳細は [scenario.md](../scenario.md#ランチャーの機能の名前features) の「ランチャーの機能の名前（`features`）」を参照してください。
 
 ### 失敗の再実行・連続試験・比較結果の読み方
 
