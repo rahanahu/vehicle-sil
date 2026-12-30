@@ -578,9 +578,12 @@ def build_values_message(
         if peer.sample is None:
             continue
         values = peer.values()
+        raw_origin = getattr(peer.sample, "origin", None)
+        sample_conn_id = raw_origin if type(raw_origin) is int and raw_origin >= 0 else 0
         out_peers[peer.name] = {
             "sample_ms": peer.sample.time_ns // NS_PER_MS,
             "sample_ns": peer.sample.time_ns,
+            "sample_connection_id": sample_conn_id,
             "sample_seq": peer.sample.sequence if peer.sample.sequence >= 1 else None,
             "values": values if names is None else {n: values[n] for n in names if n in values},
         }

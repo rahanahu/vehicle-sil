@@ -138,11 +138,11 @@ def test_watch_write_and_result(tmp_path: Path, control_env: dict) -> None:
         assert stopped["sim_ns"] == 200_000_000
         assert stopped["peers"] == {
             "Engine": {
-                "sample_ms": 200, "sample_ns": 200_000_000, "sample_seq": 2,
+                "sample_ms": 200, "sample_ns": 200_000_000, "sample_connection_id": 1, "sample_seq": 2,
                 "values": {"ecu.connected": True, "engine.demand": 40.0, "engine.speed": 600, "engine.mode": 1},
             },
             "Dashboard": {
-                "sample_ms": 200, "sample_ns": 200_000_000, "sample_seq": 2,
+                "sample_ms": 200, "sample_ns": 200_000_000, "sample_connection_id": 2, "sample_seq": 2,
                 "values": {"ecu.connected": True, "dashboard.demand": 0.0, "dashboard.speed": 200, "dashboard.mode": 0},
             },
         }
@@ -158,10 +158,16 @@ def test_watch_write_and_result(tmp_path: Path, control_env: dict) -> None:
         one = (await ws.until(is_values(1)))[-1]
         two = (await ws.until(is_values(2)))[-1]
         assert one["peers"] == {
-            "Engine": {"sample_ms": 200, "sample_ns": 200_000_000, "sample_seq": 2, "values": {"engine.demand": 40.0}},
+            "Engine": {
+                "sample_ms": 200, "sample_ns": 200_000_000, "sample_connection_id": 1,
+                "sample_seq": 2, "values": {"engine.demand": 40.0},
+            },
         }
         assert two["peers"] == {
-            "Dashboard": {"sample_ms": 200, "sample_ns": 200_000_000, "sample_seq": 2, "values": {"dashboard.speed": 200}},
+            "Dashboard": {
+                "sample_ms": 200, "sample_ns": 200_000_000, "sample_connection_id": 2,
+                "sample_seq": 2, "values": {"dashboard.speed": 200},
+            },
         }
         await ws.send({"type": "unwatch", "id": 2})
         # A screen opened now has the schema and the operation in hello.
@@ -1270,6 +1276,7 @@ def test_fast_run_flushes_final_values_to_ws_watchers_before_ended(tmp_path: Pat
                 "Engine": {
                     "sample_ms": 50,
                     "sample_ns": 50_000_000,
+                    "sample_connection_id": 0,
                     "sample_seq": 5,
                     "values": {
                         "ecu.connected": True,

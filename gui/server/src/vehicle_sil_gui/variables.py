@@ -901,6 +901,14 @@ class Variables:
         peer = self.peers.get(name)
         if peer is None or sample.incarnation != peer.incarnation or sample.count != len(peer.types):
             return None  # of a peer or a schema not known (yet): the next one fits
+        origin = getattr(sample, "origin", None)
+        if origin is not None:
+            if origin != peer.connection_id:
+                return None
+            if origin == 0 and peer.sample is not None:
+                prev_origin = getattr(peer.sample, "origin", None)
+                if type(prev_origin) is int and prev_origin > 0:
+                    return None
         if peer.sample is not None and sample.sequence <= peer.sample.sequence:
             return None
         peer.sample, peer.decoded = sample, None
@@ -1426,7 +1434,14 @@ class Variables:
                     and (not peer.connected or name in self._awaiting_live_sample)
                 )
             else:
-                same = mine is not None and (mine.incarnation, mine.sequence) == (sample.incarnation, sample.sequence)
+                sample_origin = getattr(sample, "origin", None)
+                mine_origin = getattr(mine, "origin", None) if mine is not None else None
+                same = (
+                    mine is not None
+                    and (sample_origin is None or sample_origin == peer.connection_id)
+                    and (mine.incarnation, mine.sequence) == (sample.incarnation, sample.sequence)
+                    and (sample_origin is None or mine_origin == sample_origin)
+                )
                 armed_gen = self._awaiting_live_sample.get(name)
                 if same and peer.connected and armed_gen is not None and read_gen >= armed_gen:
                     self._awaiting_live_sample.pop(name, None)

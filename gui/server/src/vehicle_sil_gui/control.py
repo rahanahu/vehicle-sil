@@ -619,14 +619,15 @@ def check_stubs(pb: Any, rpc: Any, *, where: str) -> None:
 class _Snapshot:
     """A sample as it came (a protobuf Snapshot), turned into values only when a screen needs them."""
 
-    __slots__ = ("incarnation", "time_ns", "sequence", "count", "_values")
+    __slots__ = ("incarnation", "time_ns", "sequence", "count", "_values", "origin")
 
-    def __init__(self, incarnation: str, snapshot):
+    def __init__(self, incarnation: str, snapshot, origin: int = 0):
         self.incarnation = incarnation
         self.time_ns = snapshot.time_ns
         self.sequence = snapshot.sequence
         self._values = snapshot.values
         self.count = len(self._values)
+        self.origin = origin if type(origin) is int and origin >= 0 else 0
 
     def decode(self, types: list[str]) -> list:
         return decode_proto_snapshot_values(self._values, types)
@@ -839,8 +840,16 @@ class GrpcSource:
                 timeout_s,
                 exhausted="too-large",
             )
-        samples = {v.peer: _Snapshot(v.incarnation, v.snapshot) if v.HasField("snapshot") else None
-                   for v in reply.values}
+        samples = {
+            v.peer: _Snapshot(
+                v.incarnation,
+                v.snapshot,
+                int(v.connection_id) if v.connected and v.connection_id > 0 else 0,
+            )
+            if v.HasField("snapshot")
+            else None
+            for v in reply.values
+        }
         settled = bool(reply.settled)
         peer_settled: dict[str, bool] = {}
         peer_availability: dict[str, dict[str, str]] = {}
@@ -1765,7 +1774,14 @@ class GrpcSource:
                 if operations:
                     sink.on_operations([self._operation(o) for _, o in sorted(operations.items())])
                 if values:
-                    sink.on_samples({name: _Snapshot(v.incarnation, v.snapshot) for name, v in values.items()})
+                    sink.on_samples({
+                        name: _Snapshot(
+                            v.incarnation,
+                            v.snapshot,
+                            int(v.connection_id) if v.connected and v.connection_id > 0 else 0,
+                        )
+                        for name, v in values.items()
+                    })
                 if time_ is not None:
                     sink.on_time(_time(time_))
                 if synced:

@@ -122,6 +122,7 @@ class ListSample:
     time_ns: int
     sequence: int
     values: list
+    origin: int | None = None
 
     @property
     def count(self) -> int:
