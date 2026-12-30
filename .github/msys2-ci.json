@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "schedule_enabled": false,
+  "schedule_enabled": true,
   "publish_enabled": true,
   "ci_source": "lockfile",
   "lock_branch": "ci-data/msys2-lock",
