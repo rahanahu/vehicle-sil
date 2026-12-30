@@ -583,7 +583,7 @@ jobs:
           key: apt-linux-tools-v2-ubuntu2404-${{ steps.runner-img.outputs.version }}
       # ethtool: ethernet_bridge.netns.packet turns an offload off with it.
       # libpcap0.8: ethernet_bridge.netns.pcap loads the library at run time (nothing is built against it).
-      # lld: faster linker for Clang sanitizer presets (linux-clang-asan, linux-clang-tsan).
+      # lld: faster linker for Clang sanitizer presets (linux-clang-asan, linux-clang-tsan) and linux-gcc-control.
       - name: Install Ninja, ccache, lld, ethtool and libpcap
         env:
           APT_CACHE_HIT: ${{ steps.apt-tools.outputs.cache-hit }}
@@ -800,8 +800,16 @@ jobs:
             --cmake-arg=-DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           )
           case "$PRESET" in
-            linux-gcc-debug|linux-gcc-control)
+            linux-gcc-debug)
               extra+=(--cmake-arg=-DCMAKE_C_FLAGS_DEBUG=-g1 --cmake-arg=-DCMAKE_CXX_FLAGS_DEBUG=-g1)
+              ;;
+            linux-gcc-control)
+              extra+=(
+                --cmake-arg=-DCMAKE_C_FLAGS_DEBUG=-g1
+                --cmake-arg=-DCMAKE_CXX_FLAGS_DEBUG=-g1
+                --cmake-arg=-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld
+                --cmake-arg="-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld -Wl,--undefined-version"
+              )
               ;;
             linux-clang-asan)
               extra+=(
@@ -911,8 +919,12 @@ jobs:
       # records every case again, those with the control server too, and compares; test_real_text_check.py checks unsaved
       # text and saving; test_real_variables.py reads and writes the example ECUs' variables). The tests against the
       # stand-in launcher run in gui-server, and the screen and its browser tests in gui.
+      # Reuse vehicle_sil_can_log_c already built by linux-gcc-control so verify-gui.py skips a redundant
+      # standalone build/can-log-c compile while failing loudly if the preset library is missing.
       - name: The GUI server against this launcher
         if: matrix.preset == 'linux-gcc-control'
+        env:
+          VEHICLE_SIL_CAN_LOG_LIB: ${{ github.workspace }}/build/linux-gcc-control/libs/can_log/libvehicle_sil_can_log_c.so
         run: >-
           python3 scripts/verify-gui.py --skip-web --skip-e2e --no-wait --no-sync -k test_real_ --workers 4 --tag ci
           --launcher build/linux-gcc-control/tools/launch/vehicle_sil_launch

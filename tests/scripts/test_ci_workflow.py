@@ -248,6 +248,10 @@ class AllChecks(unittest.TestCase):
         self.assertEqual(step.get("if"), "matrix.preset == 'linux-gcc-control'")
         self.assertIn("-k test_real_", step["run"])
         self.assertIn("--launcher build/linux-gcc-control/tools/launch/vehicle_sil_launch", step["run"])
+        self.assertEqual(
+            (step.get("env") or {}).get("VEHICLE_SIL_CAN_LOG_LIB"),
+            "${{ github.workspace }}/build/linux-gcc-control/libs/can_log/libvehicle_sil_can_log_c.so",
+        )
         # Independent raw-launcher Events v4 parity stays on linux-gcc-debug without starting vehicle-sil-gui.
         events_step = next(
             s for s in JOBS["linux"]["steps"] if s.get("name") == "The GUI's Events v4 contract against this launcher"
@@ -863,6 +867,60 @@ class WorkflowInvariants(unittest.TestCase):
         linux_build = next(s for s in linux_steps if s.get("name") == "Configure, build and test")
         self.assertEqual(linux_build["env"]["SNAPSHOT_RESTORED"], "${{ steps.ccache-reader.outputs.snapshot_restored }}")
         self.assertIn("-DCMAKE_DISABLE_FIND_PACKAGE_gRPC=ON", linux_build["run"])
+
+    @unittest.skipUnless(BASH, "requires Bash")
+    def test_linux_gcc_control_uses_lld_without_affecting_other_gcc_presets(self):
+        linux_steps = JOBS["linux"]["steps"]
+        install_step = next(s for s in linux_steps if s.get("name") == "Install Ninja, ccache, lld, ethtool and libpcap")
+        self.assertNotIn("if", install_step)
+        self.assertIn("lld", install_step["run"])
+
+        build_step = next(s for s in linux_steps if s.get("name") == "Configure, build and test")
+        stubs = 'python3() { printf "%s\\0" "$@" > "$PY_LOG"; }\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            py_log = Path(tmp) / "verify.log"
+
+            def run_preset_case(preset: str) -> list[str]:
+                py_log.unlink(missing_ok=True)
+                env = {
+                    **os.environ,
+                    "PY_LOG": py_log.as_posix(),
+                    "PRESET": preset,
+                    "GRPC_SRC_HIT": "false",
+                    "SNAPSHOT_RESTORED": "false",
+                    "CTEST_FILTER": "",
+                    "GITHUB_EVENT_NAME": "push",
+                    "GITHUB_WORKSPACE": tmp,
+                }
+                proc = subprocess.run(
+                    [BASH, "-euo", "pipefail", "-c", stubs + build_step["run"]],
+                    cwd=ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 0, f"{preset}: {proc.stderr}")
+                argv = [a for a in py_log.read_bytes().decode("utf-8").split("\0") if a]
+                self.assertGreaterEqual(len(argv), 2)
+                self.assertEqual(argv[0], "scripts/verify.py")
+                return argv[1:]
+
+            ctrl = run_preset_case("linux-gcc-control")
+            self.assertIn("--cmake-arg=-DCMAKE_C_FLAGS_DEBUG=-g1", ctrl)
+            self.assertIn("--cmake-arg=-DCMAKE_CXX_FLAGS_DEBUG=-g1", ctrl)
+            self.assertIn("--cmake-arg=-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld", ctrl)
+            self.assertIn("--cmake-arg=-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld -Wl,--undefined-version", ctrl)
+
+            asan = run_preset_case("linux-clang-asan")
+            self.assertIn("--cmake-arg=-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld", asan)
+            self.assertIn("--cmake-arg=-DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld -Wl,--undefined-version", asan)
+
+            for other in ("linux-gcc-debug", "linux-gcc-release", "linux-gcc-static"):
+                args = run_preset_case(other)
+                self.assertFalse(
+                    any("-fuse-ld=lld" in a for a in args),
+                    f"{other} should keep GNU ld coverage, got {args}",
+                )
 
     @unittest.skipUnless(BASH, "requires Bash")
     def test_windows_verify_configure_only_omits_cmake_arg_with_no_build(self):
