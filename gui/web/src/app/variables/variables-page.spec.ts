@@ -12,6 +12,8 @@ import { BATCH_MS } from '@vehicle-sil/gui-client/low';
 import { FakeWebSockets, httpExamples } from '@vehicle-sil/gui-client/testing';
 import { authInterceptor } from '../core/auth/auth-interceptor';
 import { SOCKET_FACTORY } from '../core/session/gui-client';
+import { EcuVariables } from '../core/session/ecu-variables';
+import { ManualInputScreen } from '../core/session/manual-input-screen';
 import { RunCommands } from '../core/session/run-commands';
 import { VisibleNow, provideVisibleNow } from '../testing/visible-now';
 import { Visibility } from '../widgets/visibility';
@@ -1662,6 +1664,474 @@ describe('VariablesPage', () => {
       });
       await flush();
       expect(q(tid('variables-count'))!.textContent?.trim()).toBe('2 個の変数');
+    });
+
+    it('preserves focused DenseVariableRow input across live value updates while guarding bare-focus blur, Enter, Escape, and IME composition', async () => {
+      workbench();
+      await mount(
+        hello({
+          peers: [
+            peerOf(
+              'Engine',
+              input('engine.demand', { type: 'real', min: 0, max: 100, step: 0.5, unit: '%' }),
+            ),
+          ],
+          state: handedOver(),
+        }),
+      );
+      await pushValues(500, { Engine: { 'engine.demand': 20 } });
+
+      const row = rowOf('Engine/engine.demand');
+      const field = denseInput(row);
+      expect(field.value).toBe('20.0');
+
+      // Bare focus latches displayed text so incoming live updates do not overwrite DOM value.
+      field.focus();
+      field.dispatchEvent(new FocusEvent('focus'));
+      TestBed.tick();
+      await pushValues(500, { Engine: { 'engine.demand': 70 } });
+      expect(field.value).toBe('20.0');
+
+      // Bare-focus blur sends zero writes and refreshes to the live value.
+      field.blur();
+      field.dispatchEvent(new FocusEvent('blur'));
+      TestBed.tick();
+      expect(field.value).toBe('70.0');
+      expect(row.querySelector(tid('dense-unsent'))).toBeNull();
+      http.expectNone('api/write');
+
+      // Bare-focus Enter while paused sends zero writes and refreshes to the live value.
+      field.focus();
+      field.dispatchEvent(new FocusEvent('focus'));
+      TestBed.tick();
+      await pushValues(500, { Engine: { 'engine.demand': 80 } });
+      expect(field.value).toBe('70.0');
+      pressKey(field, 'Enter');
+      expect(field.value).toBe('80.0');
+      expect(row.querySelector(tid('dense-unsent'))).toBeNull();
+      http.expectNone('api/write');
+
+      // IME composition protects the field from live updates and ignores composing Enter/Escape.
+      field.dispatchEvent(new Event('compositionstart'));
+      typeInto(field, '50');
+      TestBed.tick();
+      await pushValues(500, { Engine: { 'engine.demand': 30 } });
+      expect(field.value).toBe('50');
+      const compEnter = pressKey(field, 'Enter', { isComposing: true });
+      expect(compEnter.defaultPrevented).toBe(false);
+      expect(field.value).toBe('50');
+      expect(row.querySelector(tid('dense-unsent'))).toBeNull();
+      pressKey(field, 'Escape', { isComposing: true });
+      expect(field.value).toBe('50');
+
+      // Non-composing Escape cancels draft, clears errors, refreshes to live value, and keeps focus protected.
+      enterDense(row, '999');
+      expect(row.getAttribute('data-error')).toBe('true');
+      await pushValues(500, { Engine: { 'engine.demand': 35 } });
+      pressKey(field, 'Escape');
+      expect(field.value).toBe('35.0');
+      expect(row.getAttribute('data-error')).toBeNull();
+      expect(row.querySelector(tid('dense-unsent'))).toBeNull();
+      await pushValues(500, { Engine: { 'engine.demand': 45 } });
+      expect(field.value).toBe('35.0');
+
+      // Editing and blurring commits cleanly while paused (staging the edited value).
+      typeInto(field, '62.5');
+      TestBed.tick();
+      field.blur();
+      field.dispatchEvent(new FocusEvent('blur'));
+      TestBed.tick();
+      expect(field.value).toBe('62.5');
+      expect(row.querySelector(tid('dense-unsent'))?.textContent).toContain(
+        '未送信（受信値 45.0）',
+      );
+      http.expectNone('api/write');
+
+      // Running: bare-focus Enter sends zero writes and refreshes; edit + blur sends exact write.
+      send(stateEvent(2, { paused: false, paused_at_ms: null, paused_at_ns: null, time_epoch: 2 }));
+      await flush();
+      await pushValues(600, { Engine: { 'engine.demand': 15 } });
+      expect(field.value).toBe('15.0');
+
+      field.focus();
+      field.dispatchEvent(new FocusEvent('focus'));
+      TestBed.tick();
+      await pushValues(610, { Engine: { 'engine.demand': 25 } });
+      expect(field.value).toBe('15.0');
+      pressKey(field, 'Enter');
+      expect(field.value).toBe('25.0');
+      http.expectNone('api/write');
+
+      typeInto(field, '40');
+      TestBed.tick();
+      field.blur();
+      field.dispatchEvent(new FocusEvent('blur'));
+      TestBed.tick();
+      const req = http.expectOne('api/write');
+      expect(req.request.body).toEqual(writeBody({ Engine: { 'engine.demand': 40 } }));
+      req.flush({ run_id: '1', operation: 1, all_queued: true });
+    });
+
+    it('discards stale DenseVariableRow draft and focus latch across step, peer restart, reconnect, run switch, and block', async () => {
+      workbench();
+      const demand = input('engine.demand', { type: 'real', min: 0, max: 100, unit: '%' });
+      await mount(
+        hello({
+          peers: [peerOf('Engine', demand)],
+          state: handedOver(),
+        }),
+      );
+      await pushValues(500, { Engine: { 'engine.demand': 20 } });
+
+      const row = rowOf('Engine/engine.demand');
+      const field = denseInput(row);
+
+      // Step (time_epoch / paused_at_ns change) discards uncommitted draft and focus latch.
+      field.focus();
+      field.dispatchEvent(new FocusEvent('focus'));
+      typeInto(field, '55');
+      TestBed.tick();
+      send(
+        stateEvent(
+          2,
+          handedOver({ paused_at_ms: 510, paused_at_ns: 510_000_000, time_epoch: 2 }),
+          510,
+        ),
+      );
+      await flush();
+      await pushValues(510, { Engine: { 'engine.demand': 70 } });
+      expect(field.value).toBe('70.00');
+      field.blur();
+      field.dispatchEvent(new FocusEvent('blur'));
+      TestBed.tick();
+      expect(row.querySelector(tid('dense-unsent'))).toBeNull();
+      http.expectNone('api/write');
+
+      // Resume to running so writes would fire immediately if a stale draft leaked.
+      send(stateEvent(3, { paused: false, paused_at_ms: null, paused_at_ns: null, time_epoch: 3 }));
+      await flush();
+
+      // Peer restart discards stale draft.
+      field.focus();
+      field.dispatchEvent(new FocusEvent('focus'));
+      typeInto(field, '33');
+      TestBed.tick();
+      send(
+        variablesMessage([
+          {
+            name: 'Engine',
+            connected: true,
+            step0_eligible: true,
+            incarnation: 'inc-Engine-2',
+            connection_id: 2,
+            variables: [demand],
+          },
+        ]),
+      );
+      await flush();
+      field.blur();
+      field.dispatchEvent(new FocusEvent('blur'));
+      TestBed.tick();
+      http.expectNone('api/write');
+
+      // WebSocket reconnect discards stale draft.
+      field.focus();
+      field.dispatchEvent(new FocusEvent('focus'));
+      typeInto(field, '44');
+      TestBed.tick();
+      fake.last().close(1006);
+      await flush(1_000);
+      fake.last().open();
+      streamSeq = 1;
+      send(
+        hello({
+          peers: [
+            {
+              name: 'Engine',
+              connected: true,
+              step0_eligible: true,
+              incarnation: 'inc-Engine-2',
+              connection_id: 2,
+              variables: [demand],
+            },
+          ],
+        }),
+      );
+      send(synced('1'));
+      await flush();
+      field.blur();
+      field.dispatchEvent(new FocusEvent('blur'));
+      TestBed.tick();
+      http.expectNone('api/write');
+
+      // Run switch discards stale draft.
+      field.focus();
+      field.dispatchEvent(new FocusEvent('focus'));
+      typeInto(field, '66');
+      TestBed.tick();
+      send(hello({ peers: [peerOf('Engine', demand)], session: { id: '2' } }));
+      send(synced('2'));
+      await flush();
+      field.blur();
+      field.dispatchEvent(new FocusEvent('blur'));
+      TestBed.tick();
+      http.expectNone('api/write');
+
+      // Blocked transition discards stale draft.
+      field.focus();
+      field.dispatchEvent(new FocusEvent('focus'));
+      typeInto(field, '77');
+      TestBed.tick();
+      send({
+        type: 'event',
+        run_id: '2',
+        event: {
+          event: 'state',
+          seq: 2,
+          t_ms: 200,
+          rev: 2,
+          ...launcherBody({ allowed: scenarioRunning }),
+        },
+      });
+      await flush();
+      expect(field.disabled).toBe(true);
+      field.blur();
+      field.dispatchEvent(new FocusEvent('blur'));
+      TestBed.tick();
+      http.expectNone('api/write');
+    });
+
+    it('keeps focusValue latched across async running write settlement while refreshing on paused discardPending and Step-0 unstage', async () => {
+      workbench();
+      const demand = input('engine.demand', { type: 'real', min: 0, max: 100, step: 1, unit: '%' });
+      await mount(hello({ peers: [peerOf('Engine', demand)] }));
+      await pushValues(100, { Engine: { 'engine.demand': 7 } });
+
+      const row = rowOf('Engine/engine.demand');
+      const field = denseInput(row);
+      expect(field.value).toBe('7');
+
+      // RUNNING: Enter 40 while focused -> async operation:applied settles before new values arrive ->
+      // focusValue stays latched at '40' across both stale pre-sample and live ticks.
+      field.focus();
+      field.dispatchEvent(new FocusEvent('focus'));
+      typeInto(field, '40');
+      pressKey(field, 'Enter');
+      const firstWrite = http.expectOne('api/write');
+      expect(firstWrite.request.body).toEqual(writeBody({ Engine: { 'engine.demand': 40 } }));
+      firstWrite.flush({ run_id: '1', operation: 1, all_queued: true });
+      await flush(0);
+      expect(field.value).toBe('40');
+
+      send({
+        type: 'operation',
+        run_id: '1',
+        seq: 1,
+        state: 'applied',
+        done: true,
+        peers: {
+          Engine: {
+            state: 'applied',
+            applied_at_ms: 110,
+            late: false,
+            reason: null,
+            applied_writes: 1,
+            failed_write: null,
+          },
+        },
+      });
+      await flush();
+      expect(field.value).toBe('40');
+
+      // Subsequent live ticks also keep focusValue latched until edit, blur, Escape, or bare Enter.
+      await pushValues(120, { Engine: { 'engine.demand': 41 } });
+      expect(field.value).toBe('40');
+
+      // Bare blur after write settlement sends zero writes and refreshes to live value '41'.
+      field.blur();
+      field.dispatchEvent(new FocusEvent('blur'));
+      TestBed.tick();
+      expect(field.value).toBe('41');
+      http.expectNone('api/write');
+
+      // RUNNING write refusal while focused keeps focusValue until blur/Escape, then refreshes cleanly.
+      field.focus();
+      field.dispatchEvent(new FocusEvent('focus'));
+      typeInto(field, '55');
+      pressKey(field, 'Enter');
+      const refusedWrite = http.expectOne('api/write');
+      refusedWrite.flush(
+        { error: { code: 'not-writable', message: 'server refused', detail: null } },
+        { status: 409, statusText: 'Conflict' },
+      );
+      await flush(0);
+      expect(field.value).toBe('55');
+      expect(row.getAttribute('data-error')).toBe('true');
+      field.blur();
+      field.dispatchEvent(new FocusEvent('blur'));
+      TestBed.tick();
+      expect(field.value).toBe('41');
+      http.expectNone('api/write');
+
+      // PAUSED: external ManualInputs.discardPending() resets focusValue and refreshes to live value.
+      send(stateEvent(2, handedOver(), 200));
+      await flush();
+      await pushValues(200, { Engine: { 'engine.demand': 20 } });
+      field.focus();
+      field.dispatchEvent(new FocusEvent('focus'));
+      typeInto(field, '75');
+      pressKey(field, 'Enter');
+      expect(field.value).toBe('75');
+      expect(row.querySelector(tid('dense-unsent'))?.textContent).toContain('未送信（受信値 20）');
+
+      const manualScreen = TestBed.inject(ManualInputScreen);
+      expect(manualScreen.inputs.discardPending()).toBe(true);
+      TestBed.tick();
+      expect(field.value).toBe('20');
+      expect(row.querySelector(tid('dense-unsent'))).toBeNull();
+
+      // Continuous focus after discardPending() (no blur/re-focus): keydown re-latches focusValue
+      // so subsequent live updates do not overwrite the active selection.
+      expect(document.activeElement).toBe(field);
+      pressKey(field, 'a', { ctrlKey: true });
+      await pushValues(200, { Engine: { 'engine.demand': 90 } });
+      expect(field.value).toBe('20');
+      field.blur();
+      field.dispatchEvent(new FocusEvent('blur'));
+      TestBed.tick();
+      expect(field.value).toBe('90');
+
+      // Window/tab blur during active edit (blur dispatched while document.activeElement === field)
+      // commits without re-latching focusValue, so live updates and 409 fallback values refresh cleanly.
+      send(stateEvent(3, { paused: false, paused_at_ms: null, paused_at_ns: null, time_epoch: 3 }));
+      await flush();
+      await pushValues(250, { Engine: { 'engine.demand': 25 } });
+      field.focus();
+      field.dispatchEvent(new FocusEvent('focus'));
+      typeInto(field, '55');
+      TestBed.tick();
+      expect(document.activeElement).toBe(field);
+      // Simulate window/tab blur: blur fires while activeElement remains the input.
+      field.dispatchEvent(new FocusEvent('blur'));
+      TestBed.tick();
+      const tabBlurWrite = http.expectOne('api/write');
+      expect(tabBlurWrite.request.body).toEqual(writeBody({ Engine: { 'engine.demand': 55 } }));
+      tabBlurWrite.flush({ run_id: '1', operation: 2, all_queued: true });
+      await flush(0);
+      send({
+        type: 'operation',
+        run_id: '1',
+        seq: 2,
+        state: 'applied',
+        done: true,
+        peers: {
+          Engine: {
+            state: 'applied',
+            applied_at_ms: 260,
+            late: false,
+            reason: null,
+            applied_writes: 1,
+            failed_write: null,
+          },
+        },
+      });
+      await flush();
+      await pushValues(270, { Engine: { 'engine.demand': 80 } });
+      expect(field.value).toBe('80');
+
+      // Same window/tab blur path when server refuses with 409: refreshes back to live reading.
+      typeInto(field, '55');
+      TestBed.tick();
+      field.dispatchEvent(new FocusEvent('blur'));
+      TestBed.tick();
+      const tabBlurRefused = http.expectOne('api/write');
+      tabBlurRefused.flush(
+        { error: { code: 'not-writable', message: 'server refused', detail: null } },
+        { status: 409, statusText: 'Conflict' },
+      );
+      await flush(0);
+      await pushValues(280, { Engine: { 'engine.demand': 25 } });
+      expect(field.value).toBe('25');
+
+      // Collapsed select event (0..0 on empty field after run switch) must never latch focusValue.
+      typeInto(field, '66');
+      TestBed.tick();
+      send(hello({ peers: [peerOf('Engine', demand)], session: { id: '2' } }));
+      send(synced('2'));
+      await flush();
+      expect(field.value).toBe('');
+      expect(document.activeElement).toBe(field);
+      field.setSelectionRange(0, 0);
+      field.dispatchEvent(new Event('select'));
+      TestBed.tick();
+      for (const watchId of activeWatches()) {
+        send({
+          type: 'values',
+          watch_id: watchId,
+          run_id: '2',
+          sim_ms: 100,
+          paused: false,
+          peers: { Engine: { sample_ms: 100, values: { 'engine.demand': 15 } } },
+        });
+      }
+      await flush();
+      expect(field.value).toBe('15');
+
+      // Step-0 staging mode: clearing staged parameter while focused resets focusValue and refreshes.
+      TestBed.resetTestingModule();
+      await mount(idleHello());
+      const runCommands = TestBed.inject(RunCommands);
+      for (const req of http.match('api/configs')) {
+        req.flush({
+          root: '/root',
+          files: [{ path: 'simulation.yaml', simulation: true, modified: '', size: 10 }],
+          truncated: false,
+        });
+      }
+      await flush(0);
+      for (const req of http.match((r) => r.url.startsWith('api/scenarios'))) {
+        if (!req.cancelled) {
+          req.flush({
+            file: 'simulation.yaml',
+            directory: 'scenarios',
+            found: true,
+            scenarios: [],
+            truncated: false,
+          });
+        }
+      }
+      runCommands.draft.setFile('simulation.yaml');
+      const checked = runCommands.draft.check();
+      http.expectOne('api/check').flush(
+        checkBody([
+          checkParticipant('Engine', [
+            {
+              name: 'engine.gain',
+              type: 'real',
+              causality: 'parameter',
+              min: 0,
+              max: 100,
+              step: 1,
+            },
+          ]),
+        ]),
+      );
+      await checked;
+      await flush(0);
+      await answerDashboards();
+      const paramRow = rowOf('Engine/engine.gain');
+      const paramField = denseInput(paramRow);
+      paramField.focus();
+      paramField.dispatchEvent(new FocusEvent('focus'));
+      typeInto(paramField, '42');
+      pressKey(paramField, 'Enter');
+      expect(paramField.value).toBe('42');
+      expect(paramRow.querySelector(tid('dense-staged'))).not.toBeNull();
+
+      TestBed.inject(EcuVariables).clearStagedParameters(['Engine.engine.gain']);
+      TestBed.tick();
+      expect(paramField.value).toBe('');
+      expect(paramRow.querySelector(tid('dense-staged'))).toBeNull();
     });
   });
 });
