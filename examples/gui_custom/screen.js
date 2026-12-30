@@ -1,17 +1,30 @@
 // Pure state-derivation helpers and screen controller for a custom HTML/CSS screen on
-// @vehicle-sil/gui-client (existing public API only, no <vsil-*> custom elements).
+// @vehicle-sil/gui-client + @vehicle-sil/gui-client/ui (no <vsil-*> custom elements).
+// With npm/bundlers import from `@vehicle-sil/gui-client` and `@vehicle-sil/gui-client/ui`;
+// under `vehicle-sil-gui --web`, main.js imports `/vsil/vehicle-sil-gui-client.mjs` and
+// `/vsil/vehicle-sil-gui-ui.mjs`.
 
 export const THROTTLE_REF = 'Engine.engine.throttle';
 export const SPEED_REF = 'Engine.engine.speed';
 
+function peerOf(ref) {
+  if (typeof ref === 'string') {
+    const dot = ref.indexOf('.');
+    return dot > 0 ? ref.slice(0, dot) : ref;
+  }
+  return ref.peer;
+}
+
 /**
  * Derives an honest measured-value display model from FrontStatus, FrontClock, and VariableView.
  *
- * - Always reads `view.value` (never `view.display_value`, which includes optimistic pending/sending values).
- * - Treats `0` and `false` as valid measured values (`view.value !== null`).
- * - Separates 0 ms initial hold (`holding`), awaiting stop point, resuming with a paused sample
- *   (`condition.kind === 'live' && condition.reading.paused === true`), peer disconnection, inactive I/O,
- *   and link disconnection from live readings.
+ * - Reads `view.current_value` directly (never `view.display_value`, and never hand-recomputing
+ *   provenance from `view.stale` / `peer_connected` / `availability`).
+ * - Preserves `0` and `false` as valid measured values (`view.current_value !== null`).
+ * - Keeps `view.value` strictly as `lastValue` for callers that intentionally display historical
+ *   or ended-run samples.
+ * - Derives `kind` for state/reason text (normal `ended` vs `ended-error`, `disconnected`,
+ *   0 ms initial hold `holding`, normal `paused`, `resuming`, `inactive`, etc.).
  */
 export function deriveReadingState(status, clock, view) {
   let kind = 'unavailable';
@@ -50,24 +63,23 @@ export function deriveReadingState(status, clock, view) {
       if (view.peer_connected === false) kind = 'peer-disconnected';
       else if (status.run === 'running') kind = 'resuming';
       else if (cond.reading.holding === true) kind = 'holding';
-      else kind = view.value === null ? 'no-value' : 'paused';
+      else kind = view.current_value === null ? 'no-value' : 'paused';
     } else if (cond.kind === 'live') {
       if (view.peer_connected === false) kind = 'peer-disconnected';
       else if (status.run === 'paused') kind = 'awaiting-stop-point';
       else if (cond.reading.paused === true) kind = 'resuming';
-      else kind = view.value === null ? 'no-value' : 'live';
+      else kind = view.current_value === null ? 'no-value' : 'live';
     }
   }
 
-  const hasValue = view.value !== null;
-  const activeAvailability = view.availability !== 'inactive';
-  const current = (kind === 'live' || kind === 'paused') && hasValue && activeAvailability;
+  const measuredValue = view.current_value;
+  const current = measuredValue !== null;
   return {
     kind,
     current,
-    live: kind === 'live' && hasValue && activeAvailability,
+    live: status.run === 'running' && current,
     initialHold: kind === 'holding',
-    measuredValue: current ? view.value : null,
+    measuredValue,
     lastValue: view.value,
     availability: view.availability,
     sampleMs: view.sample_ms,
@@ -77,16 +89,17 @@ export function deriveReadingState(status, clock, view) {
 
 /**
  * Separates the four ordinary-input axes:
- * 1. Local unsent paused edit (`manual.pending(ref)` / `manual.discarded`)
+ * 1. Local unsent paused edit (`manual.pending(ref)`, `manual.pendingTarget(ref)`, `manual.discarded`)
  * 2. Coalesced in-flight pending write (`view.pending_value`)
  * 3. Write lifecycle (`view.write_phase`, `view.write_status`, `view.problem` [strictly `Reason | null`])
- * 4. Time-command failure after confirmed write receipt (`manual.queuedFailure`)
+ * 4. Time-command failure after confirmed write receipt (`manual.queuedFailure` with `timeOutcome`)
  */
 export function deriveInputState(view, manual, ref) {
   const status = view.write_status;
   const problem = view.problem;
   return {
     draftValue: manual ? manual.pending(ref) : null,
+    pendingTarget: manual ? manual.pendingTarget(ref) : 'none',
     draftDiscarded: manual?.discarded === true,
     coalescedPending: view.pending_value,
     writePhase: view.write_phase,
@@ -126,15 +139,16 @@ export function copyPublicCanFrame(frame) {
   };
 }
 
-function formatMeasured(reading, unit) {
-  if (reading.measuredValue === null) return '—';
+function formatMeasured(view) {
+  const value = view.current_value;
+  if (value === null || value === undefined) return '—';
   const raw =
-    typeof reading.measuredValue === 'number'
-      ? Number.isInteger(reading.measuredValue)
-        ? String(reading.measuredValue)
-        : reading.measuredValue.toFixed(1)
-      : String(reading.measuredValue);
-  return unit ? `${raw} ${unit}` : raw;
+    typeof value === 'number'
+      ? Number.isInteger(value)
+        ? String(value)
+        : value.toFixed(1)
+      : String(value);
+  return view.unit ? `${raw} ${view.unit}` : raw;
 }
 
 function formatWriteSummary(input) {
@@ -170,7 +184,8 @@ function drawWaveformPoints(canvas, points, simMs, windowMs) {
 }
 
 /**
- * Mounts the custom HTML/CSS screen onto `doc` using a single `ManualInputs` and `RunInputLifetime`.
+ * Mounts the custom HTML/CSS screen onto `doc` using a single `ManualInputs` scope and the public
+ * `@vehicle-sil/gui-client/ui` binders (`bindActionButton`, `bindNumberInput`, `bindMomentary`).
  * Only closes `front` on dispose when `ownsFront: true` (never close a shared or borrowed `Front`).
  */
 export function mountCustomScreen(front, doc, deps) {
@@ -180,6 +195,8 @@ export function mountCustomScreen(front, doc, deps) {
     createWaveforms,
     createMomentary,
     bindMomentary,
+    bindActionButton,
+    bindNumberInput,
     ownsFront = false,
     throttleRef = THROTTLE_REF,
     speedRef = SPEED_REF,
@@ -222,8 +239,8 @@ export function mountCustomScreen(front, doc, deps) {
     momentaryStatus: byId('momentary-status'),
   };
 
+  const throttlePeer = peerOf(throttleRef);
   const manual = front.createManualInputs();
-  const lifetime = front.createRunInputLifetime();
   const throttleVar = front.variable(throttleRef);
   const speedVar = front.variable(speedRef);
   const waves = createWaveforms(front, { history: 600, periodMs: 50 });
@@ -238,8 +255,6 @@ export function mountCustomScreen(front, doc, deps) {
   let explicitAttempt = 0;
   let lastMomentaryOutcome = null;
   let actionMessageFromStatus = false;
-  let formPin = null;
-  let applyPointerActive = false;
 
   const setActionMessage = (text, fromStatus) => {
     actionMessageFromStatus = fromStatus;
@@ -309,10 +324,6 @@ export function mountCustomScreen(front, doc, deps) {
     } else if (!runTerminalOrAbsent) {
       explicitRunActive = true;
     }
-    if (runTerminalOrAbsent) {
-      formPin = null;
-      applyPointerActive = false;
-    }
 
     const online = status.link === 'online';
     const active = online && (status.run === 'running' || status.run === 'paused');
@@ -333,16 +344,17 @@ export function mountCustomScreen(front, doc, deps) {
       }
     }
 
+    // Current values come directly from `view.current_value` (null renders as '—'; 0 and false stay valid).
     if (els.rpmValue) {
-      els.rpmValue.textContent = formatMeasured(rpmReading, speedView.unit);
-      els.rpmValue.dataset.current = String(rpmReading.current);
+      els.rpmValue.textContent = formatMeasured(speedView);
+      els.rpmValue.dataset.current = String(speedView.current_value !== null);
     }
     if (els.rpmState) {
       els.rpmState.textContent = `${rpmReading.kind} · availability=${rpmReading.availability}`;
     }
     if (els.throttleMeasured) {
-      els.throttleMeasured.textContent = formatMeasured(thrReading, throttleView.unit);
-      els.throttleMeasured.dataset.current = String(thrReading.current);
+      els.throttleMeasured.textContent = formatMeasured(throttleView);
+      els.throttleMeasured.dataset.current = String(throttleView.current_value !== null);
     }
     if (els.throttleState) {
       els.throttleState.textContent = `${thrReading.kind} · availability=${thrReading.availability}`;
@@ -367,9 +379,12 @@ export function mountCustomScreen(front, doc, deps) {
       els.btnStop.disabled = stopBusy || !controls.stop.ok || status.target === null;
     }
 
+    // Single authoritative owner of disabled across opBusy and write_phase === 'sending'
+    // (`bindNumberInput` is bound with `syncDisabled: false` so it never conflicts with `render()`).
     const canEditOrdinary = online && inputState.canWrite && !opBusy;
-    if (els.numericInput) els.numericInput.disabled = !canEditOrdinary;
-    if (els.applyBtn) els.applyBtn.disabled = !canEditOrdinary;
+    const canEditNumeric = canEditOrdinary && throttleView.write_phase !== 'sending';
+    if (els.numericInput) els.numericInput.disabled = !canEditNumeric;
+    if (els.applyBtn) els.applyBtn.disabled = !canEditNumeric;
     for (const presetBtn of [els.preset15, els.preset75, els.preset85]) {
       if (presetBtn) presetBtn.disabled = !canEditOrdinary;
     }
@@ -381,12 +396,19 @@ export function mountCustomScreen(front, doc, deps) {
 
     // 4-axis ordinary input readout
     if (els.draftStatus) {
-      els.draftStatus.textContent =
-        inputState.draftValue !== null
-          ? `unsent ${inputState.draftValue} % (target fixed at edit time)`
-          : inputState.draftDiscarded
-            ? 'discarded (simulation left edited pause)'
-            : 'none';
+      if (inputState.draftValue !== null) {
+        const targetNote =
+          inputState.pendingTarget === 'mismatch'
+            ? 'target changed — inspect ECU before stepping'
+            : inputState.pendingTarget === 'unknown'
+              ? 'target unconfirmed'
+              : 'target fixed at edit time';
+        els.draftStatus.textContent = `unsent ${inputState.draftValue} % (${targetNote})`;
+      } else if (inputState.draftDiscarded) {
+        els.draftStatus.textContent = 'discarded (simulation left edited pause)';
+      } else {
+        els.draftStatus.textContent = 'none';
+      }
     }
     if (els.coalescedStatus) {
       els.coalescedStatus.textContent =
@@ -435,211 +457,179 @@ export function mountCustomScreen(front, doc, deps) {
     }
   };
 
-  // Pin-captured run/time button helper
-  const bindActionButton = (button, mode, runAction) => {
-    if (!button) return;
-    let capturedPin = null;
-    const capture = () => {
-      if (!button.disabled) capturedPin = lifetime.capture();
-    };
-    listen(button, 'pointerdown', capture);
-    listen(button, 'keydown', (e) => {
-      if (!e.repeat && (e.key === 'Enter' || e.key === ' ')) capture();
-    });
-    listen(button, 'click', async (e) => {
-      const pin = capturedPin ?? (e.detail === 0 ? lifetime.capture() : null);
-      capturedPin = null;
-      if (disposed || button.disabled || !pin) return;
-      const valid =
-        mode === 'stop'
-          ? lifetime.isSameRun(pin) && pin.target !== null
-          : mode === 'point'
-            ? lifetime.isCurrent(pin, 'point')
-            : lifetime.isCurrent(pin);
-      if (!valid) return;
-
-      const isStop = mode === 'stop';
-      if (isStop) stopBusy = true;
-      else opBusy = true;
-      clearActionMessage();
-      render();
-      try {
-        await runAction(pin);
-      } catch (err) {
-        if (!disposed) {
-          setActionMessage(
-            err instanceof ActionError
-              ? `[${err.outcome}/${err.code}] ${err.message}`
-              : String(err),
-            false,
-          );
-        }
-      } finally {
-        if (isStop) stopBusy = false;
-        else opBusy = false;
-        render();
+  const runAction = async (isStop, action) => {
+    if (isStop) stopBusy = true;
+    else opBusy = true;
+    clearActionMessage();
+    render();
+    try {
+      await action();
+    } catch (err) {
+      if (!disposed) {
+        setActionMessage(
+          err instanceof ActionError
+            ? `[${err.outcome}/${err.code}] ${err.message}`
+            : String(err),
+          false,
+        );
       }
-    });
+    } finally {
+      if (isStop) stopBusy = false;
+      else opBusy = false;
+      render();
+    }
   };
 
-  bindActionButton(els.btnStart, 'run', () =>
-    front.run.start({ speed: 1 }, { waitUntil: 'ready' }),
-  );
-  bindActionButton(els.btnStartPaused, 'run', () =>
-    front.run.start({ start_paused: true }, { waitUntil: 'ready' }),
-  );
-  bindActionButton(els.btnPause, 'run', (pin) => front.time.pause({ target: pin.target }));
-  bindActionButton(els.btnStep10, 'point', (pin) => manual.step(10, pin));
-  bindActionButton(els.btnStep100, 'point', (pin) => manual.step(100, pin));
-  bindActionButton(els.btnResume, 'point', (pin) => manual.resume(pin));
-  bindActionButton(els.btnStop, 'stop', (pin) => front.run.stop({ target: pin.target }));
+  // Start / Start Paused are intentionally NOT bound with `bindActionButton`: before a run starts
+  // there is no target Run to pin (`bindActionButton` only commits when `pin.target !== null`).
+  const bindStartButton = (button, intent) => {
+    if (!button) return;
+    listen(button, 'click', () => {
+      if (
+        disposed ||
+        button.disabled ||
+        opBusy ||
+        manual.busy ||
+        front.status.get().link !== 'online' ||
+        !front.controls.get().start.ok
+      ) {
+        return;
+      }
+      void runAction(false, () => front.run.start(intent, { waitUntil: 'ready' }));
+    });
+  };
+  bindStartButton(els.btnStart, { speed: 1 });
+  bindStartButton(els.btnStartPaused, { start_paused: true });
 
-  // Ordinary presets: capture at gesture start, write via ManualInputs
+  // Run-targeted buttons use the public `bindActionButton` from `@vehicle-sil/gui-client/ui`.
+  const bindRunButton = (button, scope, isStop, action) => {
+    if (!button) return;
+    cleanups.push(
+      bindActionButton(front, button, {
+        scope,
+        onCommit: (pin) => runAction(isStop, () => action(pin)),
+      }),
+    );
+  };
+  bindRunButton(els.btnPause, 'run', false, (pin) => front.time.pause({ target: pin.target }));
+  bindRunButton(els.btnStep10, 'point', false, (pin) => manual.step(10, pin));
+  bindRunButton(els.btnStep100, 'point', false, (pin) => manual.step(100, pin));
+  bindRunButton(els.btnResume, 'point', false, (pin) => manual.resume(pin));
+  bindRunButton(els.btnStop, 'same-run', true, (pin) => front.run.stop({ target: pin.target }));
+
+  // Ordinary presets share `manual` and pin both Run/pause-point and ECU `{ incarnation, connection_id }`.
   for (const presetBtn of [els.preset15, els.preset75, els.preset85]) {
     if (!presetBtn) continue;
     const presetVal = Number(presetBtn.dataset.preset);
-    let presetPin = null;
-    const capturePreset = () => {
-      if (!presetBtn.disabled) presetPin = manual.capture();
-    };
-    listen(presetBtn, 'pointerdown', capturePreset);
-    listen(presetBtn, 'keydown', (e) => {
-      if (!e.repeat && (e.key === 'Enter' || e.key === ' ')) capturePreset();
-    });
-    listen(presetBtn, 'click', (e) => {
-      const pin = presetPin ?? (e.detail === 0 ? manual.capture() : null);
-      presetPin = null;
-      if (disposed || presetBtn.disabled || !pin || !Number.isFinite(presetVal)) return;
-      clearActionMessage();
-      const accepted = manual.write(throttleRef, presetVal, pin);
-      if (!accepted) {
-        setActionMessage(`refused: could not accept ${presetVal} % at current state`, false);
-      }
-      render();
-    });
+    if (!Number.isFinite(presetVal)) continue;
+    cleanups.push(
+      bindActionButton(front, presetBtn, {
+        scope: 'point',
+        peer: throttlePeer,
+        onCommit: (pin, info) => {
+          if (disposed || !info.peerTarget) return;
+          clearActionMessage();
+          const accepted = manual.write(throttleRef, presetVal, pin);
+          if (!accepted) {
+            setActionMessage(`refused: could not accept ${presetVal} % at current state`, false);
+          }
+          render();
+        },
+      }),
+    );
   }
 
-  // Ordinary numeric form: submit-only (no duplicate Enter + change write), permits intentional same-value re-apply.
-  // Capture the edit pin once when editing starts (never overwrite mid-edit on subsequent keystrokes),
-  // and clear it when focus leaves the form without activating Apply, on Escape, on submit, or on run end.
-  const captureFormPinIfUnset = () => {
-    if (!formPin && !els.numericInput?.disabled) formPin = manual.capture();
-  };
-  listen(els.numericInput, 'focus', captureFormPinIfUnset);
-  listen(els.numericInput, 'keydown', (e) => {
-    if (e.key === 'Escape') {
-      formPin = null;
-      return;
-    }
-    if (!e.repeat && e.key !== 'Enter') captureFormPinIfUnset();
-  });
-  listen(els.numericInput, 'input', captureFormPinIfUnset);
-  listen(els.numericInput, 'blur', (e) => {
-    const movingToApply = e?.relatedTarget === els.applyBtn || applyPointerActive;
-    applyPointerActive = false;
-    if (!movingToApply) formPin = null;
-  });
-  listen(els.applyBtn, 'pointerdown', () => {
-    if (els.applyBtn?.disabled) return;
-    applyPointerActive = true;
-    if (!formPin) formPin = manual.capture();
-  });
-  listen(els.applyBtn, 'pointercancel', () => {
-    applyPointerActive = false;
-  });
-  listen(els.applyBtn, 'blur', (e) => {
-    applyPointerActive = false;
-    if (e?.relatedTarget !== els.numericInput) formPin = null;
-  });
-  listen(els.applyBtn, 'keydown', (e) => {
-    if (!e.repeat && (e.key === 'Enter' || e.key === ' ') && !formPin && !els.applyBtn?.disabled) {
-      formPin = manual.capture();
-    }
-  });
-  listen(els.form, 'submit', (e) => {
-    e.preventDefault();
-    applyPointerActive = false;
-    if (disposed || els.applyBtn?.disabled || !els.numericInput) return;
-    const raw = els.numericInput.value.trim();
-    const parsed = Number(raw);
-    const pin = formPin ?? manual.capture();
-    formPin = null;
-    if (raw === '' || !Number.isFinite(parsed)) {
-      setActionMessage('invalid-argument: enter a finite number', false);
-      return;
-    }
-    clearActionMessage();
-    const accepted = manual.write(throttleRef, parsed, pin);
-    if (!accepted) {
-      setActionMessage(`refused: ${parsed} % was not accepted`, false);
-    }
-    render();
-  });
+  // Ordinary numeric form delegates submit, Enter->blur deduplication, Esc cancel, run/pause/peer
+  // pinning, validation, and ManualInputs staging to the public `bindNumberInput`.
+  // `syncDisabled: false` keeps `render()` as the single writer of `disabled` (including `opBusy`).
+  if (els.numericInput) {
+    cleanups.push(
+      bindNumberInput(front, throttleRef, {
+        input: els.numericInput,
+        form: els.form,
+        submit: els.applyBtn,
+        manual,
+        periodMs: 50,
+        syncDisabled: false,
+        onInvalid: (detail) => {
+          if (!disposed) setActionMessage(`${detail.problem}: ${detail.message}`, false);
+        },
+        onError: (err) => {
+          if (!disposed) setActionMessage(`[${err.outcome}/${err.code}] ${err.message}`, false);
+        },
+        onCommit: () => {
+          if (!disposed) {
+            clearActionMessage();
+            render();
+          }
+        },
+      }),
+    );
+  }
 
-  // Explicit immediate send: separates receipt (`enqueue`) from application (`applied`) and interrupted wait (`unknown`).
+  // Explicit immediate send: pins Run/pause-point and ECU `{ incarnation, connection_id }`, and
+  // separates receipt (`enqueue`) from application (`applied`) and interrupted wait (`unknown`).
   if (els.btnEnqueue50) {
-    let explicitPin = null;
-    const captureExplicit = () => {
-      if (!els.btnEnqueue50.disabled) explicitPin = lifetime.capture();
-    };
-    listen(els.btnEnqueue50, 'pointerdown', captureExplicit);
-    listen(els.btnEnqueue50, 'keydown', (e) => {
-      if (!e.repeat && (e.key === 'Enter' || e.key === ' ')) captureExplicit();
-    });
-    listen(els.btnEnqueue50, 'click', async (e) => {
-      const pin = explicitPin ?? (e.detail === 0 ? lifetime.capture() : null);
-      explicitPin = null;
-      if (disposed || els.btnEnqueue50.disabled || !pin || !lifetime.isCurrent(pin) || !pin.target) {
-        return;
-      }
-      const attempt = ++explicitAttempt;
-      explicitBusy = true;
-      if (els.explicitStatus) els.explicitStatus.textContent = 'sending 50 %…';
-      render();
-      let queued = null;
-      try {
-        queued = await throttleVar.enqueue(50, { target: pin.target });
-        if (disposed || attempt !== explicitAttempt) return;
-        if (front.status.get().run === 'paused') {
-          if (els.explicitStatus) {
-            els.explicitStatus.textContent =
-              `queued #${queued.seq} (50 %) — accepted by ECU; applies on next virtual-time step`;
-          }
-          return;
-        }
-        if (els.explicitStatus) {
-          els.explicitStatus.textContent = `queued #${queued.seq} (50 %) — waiting for ECU application…`;
-        }
-        const applied = await queued.applied();
-        if (disposed || attempt !== explicitAttempt) return;
-        if (els.explicitStatus) {
-          els.explicitStatus.textContent =
-            `applied #${applied.seq} (50 %) at ${applied.applied_at_ms} ms`;
-        }
-      } catch (err) {
-        if (disposed || attempt !== explicitAttempt || !els.explicitStatus) return;
-        if (err instanceof ActionError) {
-          if (queued) {
-            els.explicitStatus.textContent =
-              err.outcome === 'unknown'
-                ? `queued #${queued.seq}; apply wait interrupted (unknown/${err.code}) — do not assume applied`
-                : `queued #${queued.seq}; not applied (${err.outcome}/${err.code}): ${err.message}`;
-          } else {
-            els.explicitStatus.textContent =
-              err.outcome === 'unknown'
-                ? `send outcome unknown (${err.code}) — inspect readings before retrying`
-                : `refused (${err.code}): ${err.message}`;
-          }
-        } else {
-          els.explicitStatus.textContent = String(err);
-        }
-      } finally {
-        if (attempt === explicitAttempt) {
-          explicitBusy = false;
+    cleanups.push(
+      bindActionButton(front, els.btnEnqueue50, {
+        scope: 'point',
+        peer: throttlePeer,
+        isValid: () => !explicitBusy,
+        onCommit: async (pin, info) => {
+          if (disposed || !info.peerTarget) return;
+          const attempt = ++explicitAttempt;
+          explicitBusy = true;
+          if (els.explicitStatus) els.explicitStatus.textContent = 'sending 50 %…';
           render();
-        }
-      }
-    });
+          let queued = null;
+          try {
+            queued = await throttleVar.enqueue(50, {
+              target: pin.target,
+              targets: { [throttlePeer]: info.peerTarget },
+            });
+            if (disposed || attempt !== explicitAttempt) return;
+            if (front.status.get().run === 'paused') {
+              if (els.explicitStatus) {
+                els.explicitStatus.textContent =
+                  `queued #${queued.seq} (50 %) — accepted by ECU; applies on next virtual-time step`;
+              }
+              return;
+            }
+            if (els.explicitStatus) {
+              els.explicitStatus.textContent = `queued #${queued.seq} (50 %) — waiting for ECU application…`;
+            }
+            const applied = await queued.applied();
+            if (disposed || attempt !== explicitAttempt) return;
+            if (els.explicitStatus) {
+              els.explicitStatus.textContent =
+                `applied #${applied.seq} (50 %) at ${applied.applied_at_ms} ms`;
+            }
+          } catch (err) {
+            if (disposed || attempt !== explicitAttempt || !els.explicitStatus) return;
+            if (err instanceof ActionError) {
+              if (queued) {
+                els.explicitStatus.textContent =
+                  err.outcome === 'unknown'
+                    ? `queued #${queued.seq}; apply wait interrupted (unknown/${err.code}) — do not assume applied`
+                    : `queued #${queued.seq}; not applied (${err.outcome}/${err.code}): ${err.message}`;
+              } else {
+                els.explicitStatus.textContent =
+                  err.outcome === 'unknown'
+                    ? `send outcome unknown (${err.code}) — inspect readings before retrying`
+                    : `refused (${err.code}): ${err.message}`;
+              }
+            } else {
+              els.explicitStatus.textContent = String(err);
+            }
+          } finally {
+            if (attempt === explicitAttempt) {
+              explicitBusy = false;
+              render();
+            }
+          }
+        },
+      }),
+    );
   }
 
   cleanups.push(

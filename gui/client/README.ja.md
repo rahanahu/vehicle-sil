@@ -63,7 +63,7 @@ import { connect } from './client/vehicle-sil-gui-client.mjs';
 | import パス                            | 用途                                                                                                                                                                                                                                                                                                                                                             |
 | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `@vehicle-sil/gui-client`              | DOM 非依存の高水準ルート: 実行時エクスポートは厳密に 5 個（`connect`、`createFront`、`watch`、`until`、`ActionError`）と `Front`、`RunHandle`、`ManualInputs`、`LaunchDraft`、`SpeedPreference`、`RunInputLifetime`、`RunTarget`、`WriteValue`、ライブ CAN（`front.can`、`front.canMonitor`）、`run.queryCanWindow` などの公開型（カスタム要素登録の副作用なし） |
-| `@vehicle-sil/gui-client/ui`           | 自作部品・画面向け補助（`createWaveforms`、`createVariableEditor`、`createMomentary`、`bindMomentary`、`createPeerOpTracker`、`createPeerControlView`、`parseExplicitInitialInputs`、数値検証、シナリオ引数・ケース補助、起動ドラフト・時間ロック規則、バス別ゲート補助）。カスタム要素登録の副作用なし                                                          |
+| `@vehicle-sil/gui-client/ui`           | 自作部品・画面向け補助（`createWaveforms`、`createVariableEditor`、`createMomentary`、`bindMomentary`、`bindActionButton`、`bindNumberInput`、`createPeerOpTracker`、`createPeerControlView`、`parseExplicitInitialInputs`、数値検証、シナリオ引数・ケース補助、起動ドラフト・時間ロック規則、バス別ゲート補助）。カスタム要素登録の副作用なし                   |
 | `@vehicle-sil/gui-client/can`          | 実行履歴 CAN ログ解析・デコード・エクスポート（`createCanQueryController`、`createCanRowDecodeCache`、`decodeCanBatch`、`exportCan`、`CanLatestAccumulator`、スクロールバック/バケット/最新値補助、J1939 補助、`matchesRawCanId`、`matchesJ1939Pgn`、コーデックエラー補助）。`Front` を借りて `ActionError` 変換を保持                                           |
 | `@vehicle-sil/gui-client/low`          | DOM 非依存の低水準入口（`createClient`、`createFrontWithTransport`、`getLowClient`、`diagnosticPeers`、同一 `ActionError`、生の `HttpError`/`WriteError`、`parseServerUrl`、`takeToken`、`fetchTransport`、`webSocketFactory`、セッション状態補助、タイムアウト/バッチ定数、`GuiClient` 直接呼び出し型）                                                         |
 | `@vehicle-sil/gui-client/protocol`     | DOM 非依存の公開プロトコル面（`PROTOCOL_VERSION`、`PHASES`、`ProtocolError`、公開ワイヤ型、`read*`/`build*` 補助、`normalizeCanMonitorRegistryUri`、`severityRank`）                                                                                                                                                                                             |
@@ -87,7 +87,7 @@ import { connect } from './client/vehicle-sil-gui-client.mjs';
 | 標準 Web Components（`<vsil-*>`）         | `<vsil-session>`・`<vsil-slider>`・`<vsil-value>`・`<vsil-time-controls>`・`<vsil-write>`・`<vsil-momentary>` の組込み部品で画面が収まるとき。                                      | [examples/gui_starter](../../examples/gui_starter/README.ja.md) と [部品（custom element）](#部品custom-element)               |
 | 独自 HTML/CSS（`Front` + `ManualInputs`） | `<vsil-*>` を使わず独自の HTML/CSS でスライダー・数値入力・メーター・波形・ボタンを作るとき。`bindRange(input, { manual })` と同じ `ManualInputs` の `step` / `resume` を使います。 | [examples/gui_custom](../../examples/gui_custom/README.ja.md) と [操作画面ごとに入力をまとめる](#操作画面ごとに入力をまとめる) |
 
-[examples/gui_custom](../../examples/gui_custom/README.ja.md) は、通常入力（`bindRange` + `ManualInputs`）、明示送信（`enqueue` / `applied`）、モーメンタリ（`createMomentary` / `bindMomentary`）、直近波形（`createWaveforms`）の違いを並べて確認できる、ビルド不要で実行可能な小さな作例です。
+[examples/gui_custom](../../examples/gui_custom/README.ja.md) は、`view.current_value`・`bindActionButton`・`bindNumberInput`・通常入力（`bindRange` + `ManualInputs`）・明示送信（`enqueue` / `applied`）・モーメンタリ（`createMomentary` / `bindMomentary`）・直近波形（`createWaveforms`）の違いを並べて確認できる、ビルド不要で実行可能な小さな作例です。
 
 ## `connect()`・`createFront()`・`createClient()` の使い分け
 
@@ -303,7 +303,7 @@ export function controls(front: Front, slider: RangeInputLike) {
     values: () => {
       const view = front.variable(throttle).get();
       return {
-        measured: view.value,
+        measured: view.current_value,
         unsent: inputs.pending(throttle),
         writePhase: view.write_phase,
         problem: view.problem, // Reason | null ({ code, message }; no .outcome)
@@ -1472,12 +1472,12 @@ export async function writeSafely(run: RunHandle): Promise<void> {
 
 ## 低水準 API と関連ドキュメント
 
-| 知りたいこと                                                                                                                                        | ドキュメント                                                                                               |
-| --------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| 低水準 `createClient()`、公開 API 全一覧、`variables.bind()`、`createWaveforms()`、`createVariableEditor()`、`raw` キー、ライフサイクル、開発テスト | [docs/ja/gui-client-low-level.md](../../docs/ja/gui-client-low-level.md)                                   |
-| 操作の `reason.code` / `caution.code` 一覧、CSP 制限、ライブポーリングと `--timeline`/`Spy` の境界、自作画面のルール                                | [docs/ja/gui-custom-screen.md](../../docs/ja/gui-custom-screen.md)、[docs/ja/gui.md](../../docs/ja/gui.md) |
-| 独自画面を作成して配信する手順ガイド                                                                                                                | [ブラウザの GUI に自分の画面を作る](../../docs/ja/howto/gui-screen.md)                                     |
-| サーバーの HTTP・WebSocket プロトコル仕様                                                                                                           | [gui/protocol/README.ja.md](../protocol/README.ja.md)                                                      |
-| ビルド不要の HTML/CSS/JS 独自画面スターター（`<vsil-*>` Web Components）                                                                            | [examples/gui_starter](../../examples/gui_starter/)                                                        |
-| `<vsil-*>` を使わない独自 HTML/CSS の実行可能な作例（`bindRange`・`ManualInputs`・`enqueue`・モーメンタリ・`createWaveforms`）                      | [examples/gui_custom](../../examples/gui_custom/)                                                          |
-| Node.js ヘッドレスクライアント例（`run.mjs`、`front.mjs`、`variables.mjs`）                                                                         | [examples/gui_client](../../examples/gui_client/)                                                          |
+| 知りたいこと                                                                                                                                                                                | ドキュメント                                                                                               |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| 低水準 `createClient()`、公開 API 全一覧、`variables.bind()`、`createWaveforms()`、`createVariableEditor()`、`raw` キー、ライフサイクル、開発テスト                                         | [docs/ja/gui-client-low-level.md](../../docs/ja/gui-client-low-level.md)                                   |
+| 操作の `reason.code` / `caution.code` 一覧、CSP 制限、ライブポーリングと `--timeline`/`Spy` の境界、自作画面のルール                                                                        | [docs/ja/gui-custom-screen.md](../../docs/ja/gui-custom-screen.md)、[docs/ja/gui.md](../../docs/ja/gui.md) |
+| 独自画面を作成して配信する手順ガイド                                                                                                                                                        | [ブラウザの GUI に自分の画面を作る](../../docs/ja/howto/gui-screen.md)                                     |
+| サーバーの HTTP・WebSocket プロトコル仕様                                                                                                                                                   | [gui/protocol/README.ja.md](../protocol/README.ja.md)                                                      |
+| ビルド不要の HTML/CSS/JS 独自画面スターター（`<vsil-*>` Web Components）                                                                                                                    | [examples/gui_starter](../../examples/gui_starter/)                                                        |
+| `<vsil-*>` を使わない独自 HTML/CSS の実行可能な作例（`view.current_value`・`bindActionButton`・`bindNumberInput`・`bindRange`・`ManualInputs`・`enqueue`・モーメンタリ・`createWaveforms`） | [examples/gui_custom](../../examples/gui_custom/)                                                          |
+| Node.js ヘッドレスクライアント例（`run.mjs`、`front.mjs`、`variables.mjs`）                                                                                                                 | [examples/gui_client](../../examples/gui_client/)                                                          |

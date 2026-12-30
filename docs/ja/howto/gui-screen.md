@@ -412,7 +412,9 @@ document.querySelector('#start').addEventListener('click', () => {
 });
 
 watch(client.variable('Engine.engine.speed'), (view) => {
-  document.querySelector('#speed').textContent = view.value === null ? '-' : `${view.text} ${view.unit}`;
+  const text = view.current_value ?? '—';
+  document.querySelector('#speed').textContent =
+    view.current_value !== null && view.unit ? `${text} ${view.unit}` : String(text);
 });
 ```
 
@@ -422,7 +424,7 @@ watch(client.variable('Engine.engine.speed'), (view) => {
 vehicle-sil-gui --web web simulation.yaml
 ```
 
-`<vsil-*>` を使わない独自 HTML/CSS で通常入力（`bindRange(input, { manual })` と同じ `ManualInputs` の `step` / `resume`）・明示送信（`enqueue` / `applied`）・モーメンタリ・`createWaveforms` を備えた実行可能な作例は [examples/gui_custom](../../../examples/gui_custom/README.ja.md) を参照してください。モーメンタリ操作（`true -> false`）や `paused` と `running` の状態の扱いは、[gui/client/README.ja.md のレシピ 6](../../../gui/client/README.ja.md#6-モーメンタリ-ui-ボタンtrue---falseと-paused--running-状態の扱い) を参照してください。
+`<vsil-*>` を使わない独自 HTML/CSS で `view.current_value`・`bindActionButton`・`bindNumberInput`・通常入力（`bindRange(input, { manual })` と同じ `ManualInputs` の `step` / `resume`）・明示送信（`enqueue` / `applied`）・モーメンタリ・`createWaveforms` を備えた実行可能な作例は [examples/gui_custom](../../../examples/gui_custom/README.ja.md) を参照してください。モーメンタリ操作（`true -> false`）や `paused` と `running` の状態の扱いは、[gui/client/README.ja.md のレシピ 6](../../../gui/client/README.ja.md#6-モーメンタリ-ui-ボタンtrue---falseと-paused--running-状態の扱い) を参照してください。
 
 ## 次に読むもの
 
