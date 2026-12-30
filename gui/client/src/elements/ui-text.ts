@@ -50,6 +50,7 @@ export const DEFAULT_UI_TEXT = {
   'peer-stopping': 'Stopping…',
   'peer-connected': 'Connected',
   'peer-stopped': 'Stopped',
+  'peer-offline': 'Offline',
   'peer-mode-reset': 'Reset inputs',
   'peer-mode-keep': 'Keep GUI inputs',
   'peer-mode-explicit': 'Explicit inputs',

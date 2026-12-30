@@ -228,11 +228,20 @@ import {
   caseOptionsFor,
   computeBusGateState,
   createMomentary,
+  createPeerControlView,
+  createPeerOpTracker,
   createVariableEditor,
   createWaveforms,
   parseBusGateVariable,
 } from '@vehicle-sil/gui-client/ui';
-import type { BusGateState, CaseOption, VariableEditor, Waveforms } from '@vehicle-sil/gui-client/ui';
+import type {
+  BusGateState,
+  CaseOption,
+  PeerActionPin,
+  PeerControlView,
+  VariableEditor,
+  Waveforms,
+} from '@vehicle-sil/gui-client/ui';
 import {
   MAX_CAN_CODEC_DECODE_BATCH_ITEMS,
   createCanQueryController,
@@ -255,6 +264,13 @@ async function checkDomSubpaths(): Promise<void> {
   const front: Front = await connect();
   const waves: Waveforms = createWaveforms(front);
   waves.setSignals(['Engine.engine.speed']);
+  const peerTracker = createPeerOpTracker(front);
+  const peerView: PeerControlView = createPeerControlView(front, { tracker: peerTracker });
+  const peerPin: PeerActionPin | null = peerView.captureAction('Engine');
+  const peerPinValid: boolean = peerView.isActionCurrent(peerPin);
+  peerView.close();
+  peerTracker.close();
+  void peerPinValid;
   const editor: VariableEditor = createVariableEditor(front, 'Engine.engine.throttle', { visible: true });
   const btn = document.createElement('button');
   const mom = createMomentary(front, 'Cab.cab.horn');
