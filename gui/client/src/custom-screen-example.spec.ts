@@ -1485,6 +1485,248 @@ describe('custom HTML/CSS screen example and contracts', () => {
     }
   });
 
+  it('splits strictly at pre-stop boundary when post-restart values(cid: 3) arrive before variables(connected: true, cid: 3)', async () => {
+    const rig = await startRig(stateEvent(1));
+    await rig.deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: makeEngineVariables({
+        connected: true,
+        connectionId: 2,
+        incarnation: 'inc-Engine-2',
+      }),
+    });
+    const doc = new FakeDocument();
+    const dispose = screenMod.mountCustomScreen(rig.front, doc, mountDeps());
+    try {
+      await sendValues(rig, {
+        simMs: 650,
+        paused: false,
+        throttle: 0,
+        speed: 800,
+        connectionId: 2,
+      });
+      await sendValues(rig, {
+        simMs: 700,
+        paused: false,
+        throttle: 0,
+        speed: 800,
+        connectionId: 2,
+      });
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(1);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(2);
+
+      // stopPeer disconnects Engine while keeping connection_id: 2 on variables.
+      await rig.deliver({
+        type: 'variables',
+        run_id: '1',
+        variables: makeEngineVariables({
+          connected: false,
+          connectionId: 2,
+          incarnation: 'inc-Engine-2',
+        }),
+      });
+      await rig.turn();
+      expect(doc.el('rpm-value').textContent).toBe('—');
+
+      // Defect 1A wire order: startPeer's first values(sample_ms: 2105, cid: 3) arrives BEFORE variables(connected: true, cid: 3).
+      await sendValues(rig, {
+        simMs: 2105,
+        paused: false,
+        throttle: 0,
+        speed: 800,
+        connectionId: 3,
+      });
+      // Break must already be recorded strictly after 700 (pre-stop [650, 700] stays 1 polyline, 2105 is isolated dot).
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(1);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnRects).toHaveLength(1);
+
+      // ~24 ms later, variables(connected: true, cid: 3) arrives, followed by values(2125, cid: 3).
+      await rig.deliver({
+        type: 'variables',
+        run_id: '1',
+        variables: makeEngineVariables({
+          connected: true,
+          connectionId: 3,
+          incarnation: 'inc-Engine-3',
+        }),
+      });
+      await rig.turn();
+      await sendValues(rig, {
+        simMs: 2125,
+        paused: false,
+        throttle: 0,
+        speed: 800,
+        connectionId: 3,
+      });
+      // Exactly 2 polylines ([650, 700] and [2105, 2125]): zero bridge across 700 -> 2105 and zero spurious break at 2105!
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnPolylines[1]).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnRects).toHaveLength(0);
+      expect(doc.el('wave-meta').textContent).toContain('2 segs');
+    } finally {
+      dispose();
+    }
+  });
+
+  it('splits strictly at pre-disconnect boundary when WS reconnect delivers multiple values frames before first live render', async () => {
+    const fake = new FakeWebSockets();
+    const http = new FakeHttp();
+    const p = connectWithTransport({
+      baseUrl: 'http://127.0.0.1:1/',
+      token: 'secret',
+      waitForSync: false,
+      http: http.transport,
+      socket: fake.factory,
+      answerTimeoutMs: 1000,
+    });
+    http.expectOne('api/app').flush(h.app());
+    const front = await p;
+    const sock1 = fake.last();
+    sock1.open();
+    sock1.send(
+      helloMsg({
+        stream_seq: 1,
+        session: summary({ launcher_state: stateEvent(1), variables: ENGINE_VARIABLES }),
+        allowed: serverAllowed(1, alreadyRunning),
+        runtime: defaultRuntime,
+      }),
+    );
+    sock1.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 10 });
+    await vi.advanceTimersByTimeAsync(100);
+
+    const doc = new FakeDocument();
+    const dispose = screenMod.mountCustomScreen(front, doc, mountDeps(true));
+    const watchIdsOf = (sock: ReturnType<FakeWebSockets['last']>) => {
+      const ids: number[] = [];
+      for (const raw of sock.sent) {
+        if (typeof raw !== 'object' || raw === null) continue;
+        const msg = raw as { type?: string; id?: number };
+        if (msg.type === 'watch' && typeof msg.id === 'number') ids.push(msg.id);
+      }
+      return ids;
+    };
+    const sendFrame = (
+      sock: ReturnType<FakeWebSockets['last']>,
+      simMs: number,
+      speed: number,
+      connectionId: number,
+    ) => {
+      for (const id of watchIdsOf(sock)) {
+        sock.send({
+          ...makeValuesMsg(id, simMs, false, {
+            Engine: {
+              sample_ms: simMs,
+              sample_ns: simMs * 1_000_000,
+              sample_seq: 1,
+              sample_connection_id: connectionId,
+              values: { 'engine.throttle': 0, 'engine.speed': speed },
+            },
+          }),
+          sim_ns: simMs * 1_000_000,
+          holding: false,
+        });
+      }
+    };
+
+    try {
+      await vi.advanceTimersByTimeAsync(60);
+      sendFrame(sock1, 1150, 800, 1);
+      await vi.advanceTimersByTimeAsync(60);
+      sendFrame(sock1, 1200, 800, 1);
+      await vi.advanceTimersByTimeAsync(60);
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(1);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(2);
+
+      // WS drops after 1200 ms.
+      sock1.close();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(0);
+
+      // Reconnect delivers hello + synced + 2 post-reconnect values frames (2520, 2570) in the same burst before live render.
+      await vi.advanceTimersByTimeAsync(1000);
+      const sock2 = fake.last();
+      sock2.open();
+      sock2.send(
+        helloMsg({
+          stream_seq: 1,
+          session: summary({ launcher_state: stateEvent(2), variables: ENGINE_VARIABLES }),
+          allowed: serverAllowed(2, alreadyRunning),
+          runtime: defaultRuntime,
+        }),
+      );
+      sock2.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 11 });
+      sendFrame(sock2, 2520, 800, 1);
+      sendFrame(sock2, 2570, 800, 1);
+      await vi.advanceTimersByTimeAsync(100);
+
+      // Exactly 2 polylines: [1150, 1200] and [2520, 2570] (zero bridge across 1200 -> 2520, zero split between 2520 and 2570!).
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnPolylines[1]).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnRects).toHaveLength(0);
+      expect(doc.el('wave-meta').textContent).toContain('2 segs');
+    } finally {
+      dispose();
+    }
+  });
+
+  it('keeps a single continuous waveform segment across Pause (awaiting-stop-point) and Resume (resuming) without disconnect', async () => {
+    const rig = await startRig(stateEvent(1));
+    const doc = new FakeDocument();
+    const dispose = screenMod.mountCustomScreen(rig.front, doc, mountDeps());
+    try {
+      await sendValues(rig, { simMs: 100, paused: false, throttle: 20, speed: 1200 });
+      await sendValues(rig, { simMs: 200, paused: false, throttle: 20, speed: 1200 });
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(1);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(2);
+
+      // Pause transition: awaiting-stop-point (current_value briefly null) -> confirmed paused sample at 250 ms.
+      await rig.deliver(
+        h.event({
+          ...pausedState(2, 250),
+          paused_at_ns: 250_000_000,
+          time_epoch: 2,
+          holding: false,
+        }),
+      );
+      await rig.turn();
+      expect(doc.el('rpm-state').textContent).toContain('awaiting-stop-point');
+      await sendValues(rig, {
+        simMs: 250,
+        paused: true,
+        holding: false,
+        throttle: 20,
+        speed: 1200,
+        timeEpoch: 2,
+      });
+      expect(doc.el('rpm-state').textContent).toContain('paused ·');
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(1);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(3);
+
+      // Resume transition: resuming (current_value briefly null) -> running sample at 300 ms.
+      await rig.deliver(h.event(stateEvent(3, { paused: false, holding: false, time_epoch: 3 })));
+      await rig.turn();
+      expect(doc.el('rpm-state').textContent).toContain('resuming');
+      await sendValues(rig, {
+        simMs: 300,
+        paused: false,
+        holding: false,
+        throttle: 20,
+        speed: 1200,
+        timeEpoch: 3,
+      });
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(1);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(4);
+      expect(doc.el('rpm-wave').drawnRects).toHaveLength(0);
+      expect(doc.el('wave-meta').textContent).toContain('1 segs');
+    } finally {
+      dispose();
+    }
+  });
+
   it('recovers full control when mounted mid-run (page reload simulation) with zero accidental starts or writes', async () => {
     const rig = await startRig(stateEvent(1));
     // Fresh screen mounted while Run 1 is ALREADY running (no front.run.start() called by this screen).

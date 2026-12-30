@@ -342,6 +342,8 @@ export function mountCustomScreen(front, doc, deps) {
   let explicitAttempt = 0;
   let waveRunKey = '';
   let lastWaveSampleMs = null;
+  let lastLiveConn = null;
+  let stoppedPeerConn = null;
   let lastSpeedPeerKey = '';
   let waveGapPending = false;
   const waveBreakAfterMs = new Set();
@@ -544,6 +546,8 @@ export function mountCustomScreen(front, doc, deps) {
       waveRunKey = runKey;
       waveBreakAfterMs.clear();
       lastWaveSampleMs = null;
+      lastLiveConn = null;
+      stoppedPeerConn = null;
       lastSpeedPeerKey = '';
       waveGapPending = false;
     }
@@ -560,29 +564,75 @@ export function mountCustomScreen(front, doc, deps) {
       : '';
     const speedPeerChanged = lastSpeedPeerKey !== '' && speedPeerKey !== lastSpeedPeerKey;
 
-    if (!online || speedView.current_value === null) {
+    const cond = speedView.condition;
+    const rawConn = 'reading' in cond ? cond.reading?.sampleConnection : null;
+    const readingConn =
+      typeof rawConn === 'number' && Number.isSafeInteger(rawConn) && rawConn > 0 ? rawConn : null;
+
+    // 1. Detect connection-ID change first (handles post-restart `values` arriving before `variables`).
+    const connChanged =
+      lastLiveConn !== null && readingConn !== null && readingConn !== lastLiveConn;
+    if (connChanged) {
+      if (lastWaveSampleMs !== null) {
+        waveBreakAfterMs.add(lastWaveSampleMs);
+      }
+      lastLiveConn = readingConn;
+      waveGapPending = false;
       if (latestMs !== null) {
+        lastWaveSampleMs = latestMs;
+      }
+    }
+
+    // 2. Detect genuine outages (never arm on Pause `awaiting-stop-point` / `resuming` / `holding`).
+    const wsDown =
+      !online ||
+      (cond.kind === 'stale' && (cond.why === 'connection' || cond.why === 'reconnecting'));
+    const peerConnId =
+      typeof speedPeerInfo?.connection_id === 'number' && speedPeerInfo.connection_id > 0
+        ? speedPeerInfo.connection_id
+        : null;
+    const rawPeerDown =
+      speedPeerInfo?.connected === false || (cond.kind === 'stale' && cond.why === 'peer');
+    if (!rawPeerDown) {
+      stoppedPeerConn = null;
+    }
+    const knownDownConn = peerConnId ?? stoppedPeerConn;
+    const aheadOfDownPeer =
+      readingConn !== null && knownDownConn !== null && readingConn > knownDownConn;
+    const peerDown = rawPeerDown && !aheadOfDownPeer;
+    if (peerDown && stoppedPeerConn === null) {
+      stoppedPeerConn = peerConnId ?? lastLiveConn;
+    }
+
+    // 3. Update gap-pending state and last observed pre-gap sample timestamp.
+    if (wsDown) {
+      // Freeze lastWaveSampleMs while offline/reconnecting so multi-frame reconnect bursts break at the real gap.
+      if (lastWaveSampleMs !== null) {
+        waveGapPending = true;
+      }
+    } else if (peerDown) {
+      // Allow a same-batch trailing pre-stop sample from the SAME old connection without bridging post-restart samples.
+      if (
+        latestMs !== null &&
+        (!waveGapPending || (readingConn !== null && readingConn === lastLiveConn))
+      ) {
         lastWaveSampleMs = latestMs;
       }
       if (lastWaveSampleMs !== null) {
         waveGapPending = true;
       }
-    } else {
-      if (waveGapPending || speedPeerChanged) {
-        let breakMs = lastWaveSampleMs;
-        if (typeof speedView.sample_ms === 'number' && Number.isFinite(speedView.sample_ms)) {
-          for (let i = points.length - 1; i >= 0; i -= 1) {
-            const ms = points[i]?.sampleMs;
-            if (typeof ms === 'number' && Number.isFinite(ms) && ms < speedView.sample_ms) {
-              if (breakMs === null || ms > breakMs) breakMs = ms;
-              break;
-            }
-          }
-        }
-        if (breakMs !== null) {
-          waveBreakAfterMs.add(breakMs);
-        }
+    } else if (aheadOfDownPeer) {
+      if (latestMs !== null) {
+        lastWaveSampleMs = latestMs;
+      }
+    } else if (speedView.current_value !== null) {
+      const fallbackPeerChange = readingConn === null && speedPeerChanged;
+      if ((waveGapPending || fallbackPeerChange) && lastWaveSampleMs !== null) {
+        waveBreakAfterMs.add(lastWaveSampleMs);
         waveGapPending = false;
+      }
+      if (readingConn !== null) {
+        lastLiveConn = readingConn;
       }
       if (latestMs !== null) {
         lastWaveSampleMs = latestMs;
