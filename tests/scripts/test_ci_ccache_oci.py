@@ -3,19 +3,25 @@
 """Offline tests of compiler snapshots, CI provenance and the single tag switch."""
 
 from contextlib import chdir, redirect_stdout
-from datetime import datetime, timedelta, timezone
+import base64
+import email.message
 import hashlib
+import http.client
+import http.server
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import ssl
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 from unittest import mock
+import urllib.parse
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,7 +38,6 @@ WINDOWS = "windows-mingw-release"
 D1 = "sha256:" + "1" * 64
 D2 = "sha256:" + "2" * 64
 SHA = "a" * 40
-NOW = datetime(2026, 9, 10, tzinfo=timezone.utc)
 NAME = "0/a/" + "b" * 30 + "R"
 
 
@@ -55,14 +60,13 @@ class Decisions(unittest.TestCase):
     def test_config(self):
         self.assertEqual(CONFIG, dict(schema=1, ccache_source="cache", publish_enabled=False,
                          publish_epoch=1, registry="ghcr.io/rahanahu/vehicle-sil-ccache-ci",
-                         channel_tag="current", retention_count=3, refresh_age_days=5))
-        self.assertEqual(CONFIG["refresh_age_days"], policy.DEFAULT_REFRESH_AGE_DAYS)
+                         channel_tag="current", retention_count=3))
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config"
             for key, invalid in (("schema", True), ("schema", 2), ("ccache_source", "oci"),
                                  ("registry", CONFIG["registry"] + ":evil"), ("channel_tag", "other"),
                                  ("publish_enabled", 1), ("publish_epoch", 0), ("publish_epoch", 1.0),
-                                 ("refresh_age_days", False), ("retention_count", 1), ("extra", True)):
+                                 ("refresh_age_days", 5), ("retention_count", 1), ("extra", True)):
                 with self.subTest(key=key, value=invalid), self.assertRaises(ValueError):
                     path.write_text(json.dumps({**CONFIG, key: invalid}))
                     oci.read_config(path)
@@ -70,24 +74,28 @@ class Decisions(unittest.TestCase):
             with self.assertRaises(ValueError):
                 oci.read_config(path)
 
-    def test_thresholds_and_missing_vs_failed_lookup(self):
+    def test_only_three_update_triggers(self):
         cap = policy.PRESET_SPECS[LINUX][0]
-        base = dict(identity=identity(), ref=oci.MAIN, ctest_filter="", entry=entry(), cacheable=1000,
-                    misses=0, measured_zstd_bytes=cap, now=NOW)
+        old = dict(entry(), published_at="2000-01-01T00:00:00Z")
+        base = dict(identity=identity(), ref=oci.MAIN, ctest_filter="", entry=old, cacheable=1000,
+                    current_cpp_hash=old["cpp_hash"], status="ok", misses=0, measured_zstd_bytes=cap)
 
         def decide(**delta):
-            return oci.decide_upload(CONFIG, **{**base, **delta})
+            return oci.decide_upload(**{**base, **delta})
 
-        for n, threshold in ((100, 20), (401, 21), (1000, 50), (2000, 60)):
-            self.assertFalse(decide(cacheable=n, misses=threshold - 1))
-            self.assertTrue(decide(cacheable=n, misses=threshold))
+        for changed in (False, True):
+            for misses in (0, 1, 4, 100, 1000):
+                for status in ("ok", "corrupt", "unknown", "unavailable"):
+                    cpp = "4" * 16 if changed else old["cpp_hash"]
+                    with self.subTest(changed=changed, misses=misses, status=status):
+                        self.assertEqual(decide(current_cpp_hash=cpp, misses=misses, status=status),
+                                         status == "ok" and changed and misses >= 1)
+                        self.assertEqual(decide(entry=None, status=status, misses=misses), status == "ok")
+                        self.assertEqual(decide(identity=dict(identity(), compiler_hash="2" * 12),
+                                                status=status, misses=misses), status == "ok")
         self.assertTrue(decide(entry=None, status="missing"))
-        self.assertTrue(decide(entry=None))
-        self.assertFalse(decide(entry=None, status="unknown"))
-        self.assertTrue(decide(entry=None, status="unknown", misses=50))
-        self.assertTrue(decide(identity=dict(identity(), compiler_hash="2" * 12)))
-        self.assertTrue(decide(now=NOW + timedelta(days=5)))
-        self.assertFalse(decide(now=NOW + timedelta(days=5, seconds=-1)))
+        self.assertFalse(decide(status="missing"))
+        self.assertFalse(decide(current_cpp_hash="", misses=1))
         for change in (dict(ref="refs/pull/1/merge"), dict(ctest_filter=" "), dict(cacheable=0),
                        dict(misses=-1), dict(misses=1001), dict(cacheable=True), dict(status="corrupt"),
                        dict(measured_zstd_bytes=cap + 1), dict(measured_zstd_bytes=-1)):
@@ -98,7 +106,8 @@ class Decisions(unittest.TestCase):
             plan = policy.plan_budget(repo=oci.REPO, ref=oci.MAIN, event="push", sha=SHA, token="test",
                                       remote_main_sha=SHA, http_get=lambda *_: (status, {}))
             self.assertEqual(plan.allow_map, {})
-            self.assertTrue(oci.decide_upload(CONFIG, identity=identity(), ref=oci.MAIN, ctest_filter="",
+            self.assertTrue(oci.decide_upload(identity=identity(), ref=oci.MAIN, ctest_filter="",
+                            current_cpp_hash="4" * 16, status="ok", entry=entry(),
                             cacheable=300, misses=200, measured_zstd_bytes=500))
 
     def test_compatibility(self):
@@ -162,32 +171,86 @@ class Decisions(unittest.TestCase):
     def test_restore_failure_and_read_only_seed(self):
         with tempfile.TemporaryDirectory() as tmp, chdir(tmp), redirect_stdout(io.StringIO()):
             dest = Path.cwd() / ".ccache"
-            registry = mock.Mock()
-            for status, item, error, seed, corrupt in (
-                ("missing", None, None, True, False), ("ok", entry(), None, True, False),
-                ("unknown", None, None, False, False), ("corrupt", None, None, False, True),
-                ("ok", entry(WINDOWS), ValueError("bad hash"), False, True),
-                ("ok", entry(WINDOWS), subprocess.TimeoutExpired("oras", 2), False, False),
+            archive_path = Path("bad.zst")
+            archive_path.touch()
+            for status, item, seed, corrupt in (
+                ("missing", None, True, False), ("ok", entry(), True, False),
+                ("unknown", None, False, False), ("corrupt", None, False, True),
+                ("ok", entry(WINDOWS), False, True),
+                ("unavailable", entry(WINDOWS), False, False),
             ):
                 dest.mkdir(exist_ok=True)
                 (dest / "partial").touch()
-                registry.snapshot.side_effect = error
-                with mock.patch.object(oci.time, "sleep"):
-                    result = oci.restore(registry, identity(WINDOWS), status, item, dest)
+                result = oci.restore(archive_path, identity(WINDOWS), status, item, dest)
                 self.assertEqual(result, dict(seed_allowed=seed, ccache_restore_corrupt=corrupt))
                 self.assertEqual(list(dest.iterdir()), [])
-            self.assertFalse(oci.restore(registry, identity(WINDOWS, "cache"), "missing", None, dest)["seed_allowed"])
+            self.assertFalse(oci.restore(archive_path, identity(WINDOWS, "cache"), "missing", None, dest)["seed_allowed"])
 
     def test_fetch_failures_are_not_bootstrap(self):
         registry = oci.Registry(CONFIG)
-        absent = subprocess.CalledProcessError(1, ["oras"], stderr=b"Error: not found\n")
-        down = subprocess.CalledProcessError(1, ["oras"], stderr=b"HTTP 503")
-        with mock.patch.object(registry, "run", side_effect=[absent, down]), self.assertRaises(type(down)):
+        def failure(message, *, status="404 Not Found", path=None):
+            url = "https://ghcr.io/v2/rahanahu/vehicle-sil-ccache-ci/" + (path or "manifests/current")
+            trace = (f'--> Request #2\n> Request URL: "{url}"\n> Request method: "HEAD"\n'
+                     f'<-- Response #2\n< Response Status: "{status}"\nError response from registry: {message}\n')
+            return subprocess.CalledProcessError(1, ["oras"], stderr=trace.encode())
+
+        absent = failure(f"failed to resolve digest: {registry.repo}:current: not found")
+        for message in ("HTTP 401", "HTTP 403", "denied: denied", "HTTP 429", "HTTP 500",
+                        "failed to fetch token: not found", "manifest unknown: denied", "HTTP 503: NAME_UNKNOWN",
+                        'GET "https://ghcr.io/token": response status code 404: Not Found'):
+            with self.subTest(message=message), mock.patch.object(registry, "run", side_effect=[failure(message)]), \
+                    self.assertRaises(subprocess.CalledProcessError):
+                registry.resolve()
+        for overrides in (dict(status="401 Unauthorized"), dict(status="403 Forbidden"),
+                          dict(status="429 Too Many Requests"), dict(status="500 Internal Server Error"),
+                          dict(path="token")):
+            error = failure("name unknown: repository name not known to registry", **overrides)
+            with self.subTest(**overrides), mock.patch.object(registry, "run", side_effect=[error]), \
+                    self.assertRaises(subprocess.CalledProcessError):
+                registry.resolve()
+        for head in (absent, failure("manifest unknown: manifest unknown")):
+            for tags in (["old"], []):
+                with mock.patch.object(registry, "run", side_effect=[head]), \
+                        mock.patch.object(registry, "list_tags", return_value=tags):
+                    self.assertEqual(registry.resolve(), "")
+        with mock.patch.object(registry, "run", side_effect=[absent]), \
+                mock.patch.object(registry, "list_tags", return_value=["current"]), \
+                self.assertRaises(ValueError):
             registry.resolve()
-        with mock.patch.object(registry, "run", side_effect=down), mock.patch.object(oci.time, "sleep"):
-            self.assertEqual(oci.resolve_channel(registry), dict(channel_json={}, channel_status="unknown"))
-        with mock.patch.object(registry, "run", side_effect=[absent, b"old\n"]):
-            self.assertEqual(registry.resolve(), "")
+        for error in (failure("HTTP 503"), subprocess.TimeoutExpired("oras", 2),
+                      oci.RegistryTransportError("registry HTTP 503", retryable=True)):
+            with mock.patch.object(registry, "run", side_effect=error), mock.patch.object(oci.time, "sleep"):
+                self.assertEqual(oci.resolve_channel(registry), dict(channel_json={}, channel_status="unavailable"))
+        with mock.patch.object(registry, "run", side_effect=[absent]), \
+                mock.patch.object(registry, "list_tags", side_effect=ValueError("registry returned errors in HTTP 200 tag list")):
+            self.assertEqual(oci.resolve_channel(registry), dict(channel_json={}, channel_status="corrupt"))
+
+    def test_fetch_only_scheduled_archives(self):
+        env = dict(DOCS_ONLY="false", PRESETS="[]", TSAN="false", FULL="false", WINDOWS="true",
+                   WINDOWS_CONTROL="false", CTEST_FILTER="scripts")
+        self.assertEqual(oci.scheduled_presets(env), set())
+        env.update(PRESETS=json.dumps([LINUX]), TSAN="true")
+        expected = {LINUX, WINDOWS, "linux-clang-tsan"}
+        self.assertEqual(oci.scheduled_presets(env), expected)
+        self.assertEqual(oci.scheduled_presets(dict(env, DOCS_ONLY="true")), set())
+        self.assertEqual(oci.scheduled_presets(dict(env, FULL="true", WINDOWS_CONTROL="true")),
+                         expected | {"linux-oldest-cmake", "windows-mingw-control"})
+        with self.assertRaises(ValueError):
+            oci.scheduled_presets(dict(env, PRESETS='["../other"]'))
+        registry = mock.Mock()
+        registry.channel.return_value = {"presets": {p: entry(p) for p in policy.PRESET_SPECS}}
+        registry.snapshot.side_effect = [None, ValueError("bad digest")] + [None] * 7
+        result = oci.fetch_snapshots(registry, expected, Path("fixture"))
+        self.assertEqual({call.args[0] for call in registry.snapshot.call_args_list}, expected)
+        self.assertTrue(all(call.kwargs.get("verify_zstd") is True for call in registry.snapshot.call_args_list))
+        self.assertEqual(result["rejected"], [sorted(expected)[1]])
+        self.assertEqual(len(result["ready"]), 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            registry.snapshot.reset_mock(side_effect=True)
+            registry.snapshot.return_value = None
+            oci.fetch_snapshots(registry, {WINDOWS}, Path(tmp), verify=True)
+            registry.snapshot.assert_called_once()
+            self.assertIs(registry.snapshot.call_args.kwargs.get("verify_zstd"), False)
 
     def test_anonymous_layout_keeps_local_transport(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(subprocess, "run") as run:
@@ -205,11 +268,11 @@ class Archives(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.cache = self.root / "original"
+        self.cache = self.root / ".ccache"
         self.path = self.root / oci.ARCHIVE
         self.dest = self.root / "restored"
         (self.cache / NAME).parent.mkdir(parents=True)
-        (self.cache / NAME).write_bytes(b"a" * 300)
+        (self.cache / NAME).write_bytes(b"\xcc\xac" + b"a" * 298)
         self.cap = 1000000
 
     def test_clean_round_trip(self):
@@ -276,6 +339,51 @@ class Archives(unittest.TestCase):
         with mock.patch.object(archive, "MAX_MEMBERS", 0), self.assertRaises(ValueError):
             archive.verify_archive(self.path, archive.sha256(self.path), self.cap)
 
+    def test_relay_sanitizes_and_rechecks_before_restore(self):
+        with chdir(self.root):
+            (self.cache / "0/stats").write_bytes(b"stats")
+            (self.cache / "ccache.conf").write_bytes(b"private")
+            (self.cache / "0/token").write_bytes(b"private")
+            info = archive.pack_archive(self.cache, self.path, self.cap, objects_only=True)
+            details = archive.verify_archive(self.path, info["archive_sha256"], self.cap, objects_only=True)
+            self.assertEqual(details["objects"], 1)
+            self.assertGreater(details["expanded_bytes"], 300)
+            result = oci.restore(self.path, identity(), "ok", dict(entry(), **info), self.cache)
+            self.assertFalse(result["ccache_restore_corrupt"])
+            self.assertEqual([p for p in self.cache.rglob("*") if p.is_file()], [self.cache / NAME])
+            (self.cache / NAME).write_bytes(b"arbitrary data with a cache filename")
+            with self.assertRaisesRegex(ValueError, "only ccache objects"):
+                archive.pack_archive(self.cache, self.root / "invalid.zst", self.cap, objects_only=True)
+            self.path.write_bytes(b"X" * info["size_bytes"])
+            result = oci.restore(self.path, identity(), "ok", dict(entry(), **info), self.cache)
+            self.assertTrue(result["ccache_restore_corrupt"])
+            self.assertEqual(list(self.cache.iterdir()), [])
+
+    @unittest.skipUnless(all(shutil.which(t) for t in ("gcc", "g++", "ccache")), "requires GCC and ccache")
+    def test_verify_restore_requires_first_compile_hits(self):
+        with self.assertRaisesRegex(ValueError, "restored direct hits"):
+            oci.probe(self.cache, LINUX, 1234, verify=True)
+        oci.probe(self.cache, LINUX, 2468, verify=False)
+        relay = self.root / LINUX
+        relay.mkdir()
+        data = archive.pack_archive(self.cache, relay / oci.ARCHIVE, self.cap, objects_only=True)
+        with mock.patch.dict(os.environ, RUNNER_OS="Linux", RUNNER_ARCH="X64"):
+            compiler = subprocess.check_output(["g++", "--version"]).splitlines()[0] + bytes([10])
+            os.environ.update(CCACHE_PRESET=LINUX, COMPILER_HASH=hashlib.sha256(compiler).hexdigest()[:12])
+            item = dict(entry(), compat=oci.runner_identity(), source_run_id=2468, **data)
+            (self.root / oci.CHANNEL).write_text(json.dumps({LINUX: item}))
+            self.assertEqual(oci.verify_restored(self.root, {LINUX}), {"verified": [LINUX]})
+            # Pre-warm the edited probe unit so the second compile gets 2/2 hits instead of 1 hit + 1 miss.
+            oci.probe(self.cache, LINUX, 2468, verify=True)
+            (relay / oci.ARCHIVE).unlink()
+            prewarmed = archive.pack_archive(self.cache, relay / oci.ARCHIVE, self.cap, objects_only=True)
+            (self.root / oci.CHANNEL).write_text(json.dumps({LINUX: dict(item, **prewarmed)}))
+            with self.assertRaisesRegex(ValueError, "expected exactly one edited miss"):
+                oci.verify_restored(self.root, {LINUX})
+            (relay / oci.ARCHIVE).unlink()
+            with self.assertRaises(FileNotFoundError):
+                oci.verify_restored(self.root, {LINUX})
+
     def test_validate_local(self):
         result = oci.validate_local()
         self.assertTrue(result["verified"])
@@ -304,6 +412,11 @@ class Archives(unittest.TestCase):
                           {"PUBLISH_EPOCH": "2"}):
             self.assertFalse(run("decide-upload", **overrides)["should_upload"])
         self.assertTrue(run("decide-upload")["should_upload"])
+        self.assertTrue(run("decide-upload", CHANNEL_STATUS="unavailable")["should_upload"])
+        config.write_text(json.dumps(dict(CONFIG, ccache_source="ghcr", publish_enabled=True)))
+        for status in ("unknown", "unavailable", "corrupt"):
+            self.assertFalse(run("decide-upload", CHANNEL_STATUS=status, MISSES="100")["should_upload"])
+        config.write_text(json.dumps(dict(CONFIG, publish_enabled=True)))
         self.assertTrue(run("pack-archive", "--candidate")["packed"])
         candidate = self.root / "ccache-candidate"
         meta = oci.validate_entry(LINUX, oci.load(candidate / "metadata.json"), staged=False)
@@ -346,28 +459,32 @@ class Archives(unittest.TestCase):
             directory.mkdir()
             info = archive.pack_archive(self.cache, directory / oci.ARCHIVE, self.cap)
             meta = dict(entry(preset, plan["number"]), **info)
-            if preset == WINDOWS:
-                package_hash = ci_msys2.config_outputs(ci_msys2.read_config())["release_pkg_hash"]
-                meta["compat"] = dict(identity(WINDOWS, "cache"), msys2_env_id_or_pkg_hash=package_hash)
+            if policy.PRESET_SPECS[preset][1]:
+                profile = preset.removeprefix("windows-mingw-")
+                package_hash = ci_msys2.config_outputs(ci_msys2.read_config())[profile + "_pkg_hash"]
+                meta["compat"] = dict(identity(preset, "cache"), msys2_env_id_or_pkg_hash=package_hash)
             del meta["digest"], meta["published_at"]
             return meta
 
         def publish(number, preset=None, target=None, guard=lambda: None):
             root = self.root / str(number)
             root.mkdir()
-            plan = dict(number=number, epoch=1, artifacts={preset: 123})
+            plan = dict(number=number, epoch=1, artifacts={preset: 123}, action="publish-from-run")
+            if number == 1:
+                plan.update(action="bootstrap", artifacts={p: i for i, p in enumerate(policy.PRESET_SPECS, 1)})
             if target:
-                plan["target"] = target
+                plan.update(action="rollback", target=target)
             settings = dict(ci_msys2.read_config(), ci_source="cache")
             with mock.patch.object(ci_msys2, "read_config", return_value=settings), \
                     mock.patch.dict(os.environ, GITHUB_RUN_ID=str(number), GITHUB_RUN_ATTEMPT="1",
                                  GITHUB_STEP_SUMMARY=""), mock.patch.object(writer, "download", side_effect=download):
-                writer.publish(registry, CONFIG, plan, root, guard)
+                writer.publish(registry, dict(CONFIG, ccache_source="cache" if number == 1 else "ghcr"),
+                               plan, root, guard)
             return registry.resolve()
 
         first = publish(1, LINUX)
         second = publish(2, WINDOWS)
-        self.assertEqual(set(registry.channel(second)["presets"]), {LINUX, WINDOWS})
+        self.assertEqual(set(registry.channel(second)["presets"]), set(policy.PRESET_SPECS))
         with self.assertRaisesRegex(ValueError, "changed"):
             publish(3, LINUX, guard=mock.Mock(side_effect=[None, None, ValueError("changed")]))
         self.assertEqual(registry.resolve(), second)
@@ -415,14 +532,20 @@ class PublisherBoundaries(unittest.TestCase):
                 publish.assert_not_called()
             check.reset_mock()
             check.side_effect = [plan, plan, changed]
-            writer.main()
-            publish.assert_called_once()
-            self.assertEqual(check.call_count, 1)
-            guard = publish.call_args.args[-1]
-            guard()
-            with self.assertRaisesRegex(ValueError, "changed"):
+            with mock.patch.object(writer, "live_config", side_effect=[(SHA, CONFIG), ("b" * 40, CONFIG)]) as live:
+                writer.main()
+                publish.assert_called_once()
+                self.assertEqual(check.call_count, 1)
+                guard = publish.call_args.args[-1]
+                check_tip = publish.call_args.kwargs["check_tip"]
                 guard()
-            self.assertEqual(check.call_count, 3)
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    guard()
+                self.assertEqual(check.call_count, 3)
+                check_tip()
+                with self.assertRaisesRegex(ValueError, "main tip or configuration changed"):
+                    check_tip()
+                self.assertEqual(live.call_count, 2)
 
     def test_candidate_stream_is_bounded_even_if_zip_size_is_wrong(self):
         for actual, error in ((10000, "oversized"), (4000, "truncated")):
@@ -441,7 +564,7 @@ class PublisherBoundaries(unittest.TestCase):
         first = oci.build_channel_manifest(CONFIG, None, "", {WINDOWS: entry(WINDOWS)})
         staged = "sha256:" + "3" * 64
         tag = "stage-101-1-channel"
-        plan = dict(number=11, epoch=1, artifacts={LINUX: 35})
+        plan = dict(number=11, epoch=1, artifacts={LINUX: 35}, action="publish-from-run")
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
                 os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
                 mock.patch.object(writer, "summary"), mock.patch.object(writer, "download") as download:
@@ -456,15 +579,17 @@ class PublisherBoundaries(unittest.TestCase):
                     kind = "channel" if args[1].endswith("-channel") else "snapshot"
                     calls.append(kind)
                     return json.dumps({"digest": staged if kind == "channel" else D2}).encode()
-                if args[:2] == ("repo", "tags"):
-                    calls.append("tags")
-                    return tags.encode()
                 self.assertEqual(args, ("tag", f"{registry.repo}@{staged}", "current"))
                 calls.append("switch")
 
-            registry.run = run
+            def list_tags():
+                calls.append("tags")
+                return list(tags)
 
-            def attempt(base="", live="", fail_at=0):
+            registry.run = run
+            registry.list_tags = list_tags
+
+            def attempt(base=D1, live=D1, fail_at=0, fail_tip=False):
                 calls.clear()
                 registry.resolve = mock.Mock(side_effect=[base, live])
                 download.return_value = entry(number=11)
@@ -474,9 +599,15 @@ class PublisherBoundaries(unittest.TestCase):
                     if calls.count("guard") == fail_at:
                         raise ValueError("stale main")
 
-                writer.publish(registry, CONFIG, plan, root, guard)
+                def check_tip():
+                    calls.append("tip")
+                    if fail_tip:
+                        raise ValueError("main tip moved")
 
-            tags = tag + "\n"
+                settings = dict(CONFIG, ccache_source="cache" if plan["action"] == "bootstrap" else "ghcr")
+                writer.publish(registry, settings, plan, root, guard, check_tip=check_tip)
+
+            tags = [tag]
             expected = ["guard", "snapshot", "guard", "channel", "guard"]
             for n in (1, 2, 3):
                 with self.subTest(guard=n), self.assertRaisesRegex(ValueError, "stale main"):
@@ -485,15 +616,42 @@ class PublisherBoundaries(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "live channel changed"):
                 attempt(D1, D2)
             self.assertEqual(calls, expected)
+            with self.assertRaisesRegex(ValueError, "main tip moved"):
+                attempt(D1, D1, fail_tip=True)
+            self.assertEqual(calls, [*expected, "tip"])
             attempt(D1, D1)
-            self.assertEqual(calls, [*expected, "switch"])
-            for tags in ("", "other\n", tag + "\ncurrent\n"):
-                with self.subTest(tags=tags), self.assertRaisesRegex(ValueError, "bootstrap"):
-                    attempt()
-                self.assertEqual(calls, [*expected, "tags"])
-            tags = tag + "\n"
-            attempt()
-            self.assertEqual(calls, [*expected, "tags", "switch"])
+            self.assertEqual(calls, [*expected, "tip", "switch"])
+            with self.assertRaisesRegex(ValueError, "existing channel"):
+                attempt("", "")
+            self.assertEqual(calls, [])
+            plan["action"] = "bootstrap"
+            with self.assertRaisesRegex(ValueError, "nine distinct"):
+                attempt("", "")
+            self.assertEqual(calls, [])
+            plan["artifacts"] = {p: i for i, p in enumerate(policy.PRESET_SPECS, 1)}
+            download.reset_mock()
+            with mock.patch.object(writer, "require_adopted_windows"), self.assertRaisesRegex(ValueError, "absent current"):
+                attempt()
+            download.assert_not_called()
+            self.assertEqual(calls, [])
+            with mock.patch.object(registry, "resolve", side_effect=subprocess.TimeoutExpired("oras", 1)), \
+                    self.assertRaises(subprocess.TimeoutExpired):
+                writer.publish(registry, CONFIG, plan, root, mock.Mock())
+            self.assertEqual(calls, [])
+            download.side_effect = lambda directory, p, *args: entry(p, 11)
+            expected = ["guard", "snapshot"] * 9 + ["guard", "channel", "guard", "tags"]
+            with mock.patch.object(writer, "require_adopted_windows"):
+                for tags in ([], ["other"], [tag, "current"]):
+                    with self.subTest(tags=tags), self.assertRaisesRegex(ValueError, "bootstrap"):
+                        attempt("", "")
+                    self.assertEqual(calls, expected)
+                tags = [tag]
+                with self.assertRaisesRegex(ValueError, "main tip moved"):
+                    attempt("", "", fail_tip=True)
+                self.assertEqual(calls, [*expected, "tip"])
+                attempt("", "")
+                self.assertEqual(calls, [*expected, "tip", "switch"])
+                self.assertEqual(oci.load(root / oci.CHANNEL)["sequence"], 1)
 
 
 class Provenance(unittest.TestCase):
@@ -508,7 +666,7 @@ class Provenance(unittest.TestCase):
                              workflow_run=dict(id=100, head_sha=SHA, head_branch="main", head_repository_id=123))
         self.runs = [self.run_data]
         self.event = {"workflow_run": self.run_data.copy()}
-        self.settings = dict(CONFIG, publish_enabled=True)
+        self.settings = dict(CONFIG, publish_enabled=True, ccache_source="ghcr")
         self.enterContext(mock.patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_run", GITHUB_EVENT_PATH="event",
                                           GITHUB_SHA=SHA))
         self.enterContext(mock.patch.object(writer, "load", return_value=self.event))
@@ -557,6 +715,41 @@ class Provenance(unittest.TestCase):
         self.runs.append(dict(self.run_data, id=101, run_number=18))
         self.assertEqual(writer.preflight(), {})
 
+    def test_inspection_and_bootstrap_require_all_nine_without_automatic_writes(self):
+        self.settings["ccache_source"] = "cache"
+        self.assertEqual(writer.preflight(), {})
+        self.api.assert_not_called()
+        os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
+        self.event["inputs"] = dict(action="publish-from-run", run_id="100")
+        with self.assertRaisesRegex(ValueError, "wrong phase"):
+            writer.preflight()
+        ids = {p: i for i, p in enumerate(oci.PRESET_SPECS, 1)}
+        for action in ("bootstrap", "inspect-from-run"):
+            self.event["inputs"] = dict(action=action)
+            with self.assertRaisesRegex(ValueError, "source run ID"):
+                writer.preflight()
+            self.event["inputs"]["source_run_id"] = "100"
+            for bad in ({}, {k: v for k, v in ids.items() if k != LINUX}, dict(ids, **{LINUX: ids[WINDOWS]})):
+                with mock.patch.object(writer, "artifacts", return_value=bad), self.assertRaisesRegex(
+                        ValueError, "nine distinct"):
+                    writer.preflight()
+            with mock.patch.object(writer, "artifacts", return_value=ids):
+                self.assertEqual(writer.preflight()["artifacts"], ids)
+                with mock.patch.dict(os.environ, GITHUB_SHA="b" * 40), self.assertRaises(ValueError):
+                    writer.preflight()
+        batch = {p: entry(p) for p in ids}
+        with (mock.patch.object(writer, "artifacts", return_value=ids),
+              mock.patch.object(sys, "argv", ["publisher", "preflight"]),
+              mock.patch.object(writer, "verified_batch", return_value=batch) as inspect,
+              mock.patch.object(oci, "write_outputs") as output, mock.patch.object(writer, "summary"),
+              mock.patch.object(oci, "Registry") as registry):
+            writer.main()
+            inspect.assert_called_once()
+            registry.assert_not_called()
+            output.assert_called_once_with(dict(should_publish=False, plan={}))
+        self.event["inputs"] = dict(action="verify-restore")
+        self.assertEqual(writer.preflight(), {})
+
     def test_manual_paths(self):
         os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
         self.event["inputs"] = dict(action="validate")
@@ -578,6 +771,1064 @@ class Provenance(unittest.TestCase):
         self.assertIn("ref: refs/heads/main", before)
         self.assertNotIn("actions: write", workflow)
         self.assertIn('workflows: ["ci"]', before)
+
+
+@unittest.skipUnless(shutil.which("openssl"), "requires openssl for local HTTPS mock registry")
+class RegistryTagListHTTPS(unittest.TestCase):
+    REPO_PATH = "rahanahu/vehicle-sil-ccache-ci"
+    EXPECTED_BASIC = base64.b64encode(b"ci-actor:secret-token").decode("ascii")
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        root = Path(cls._tmp.name)
+        cls.cert = root / "cert.pem"
+        cls.key = root / "key.pem"
+        subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", str(cls.key), "-out", str(cls.cert),
+                "-days", "1", "-subj", "/CN=127.0.0.1",
+                "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        cls.oras_config = root / "oras.json"
+        cls.oras_config.write_text(
+            json.dumps({"auths": {"ghcr.io": {"auth": cls.EXPECTED_BASIC}}}),
+            encoding="utf-8",
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def _start_server(self, handler_fn):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                status, headers, body = handler_fn(self.path, self.headers)
+                if isinstance(body, str):
+                    body = body.encode("utf-8")
+                self.send_response(status)
+                has_framing = any(k.lower() in ("content-length", "transfer-encoding") for k, _ in headers)
+                for k, v in headers:
+                    self.send_header(k, v)
+                if not has_framing:
+                    self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(certfile=str(self.cert), keyfile=str(self.key))
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def cleanup():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        self.addCleanup(cleanup)
+        port = server.server_address[1]
+        return f"https://127.0.0.1:{port}"
+
+    def _registry(self, base_url, *, use_token_env=False):
+        env_patch = {
+            "SSL_CERT_FILE": str(self.cert),
+            "NO_PROXY": "127.0.0.1,localhost",
+            "no_proxy": "127.0.0.1,localhost",
+        }
+        if use_token_env:
+            env_patch.update(ORAS_CONFIG="", GHCR_TOKEN="secret-token", GITHUB_ACTOR="ci-actor")
+        else:
+            env_patch.update(ORAS_CONFIG=str(self.oras_config), GHCR_TOKEN="")
+        patcher = mock.patch.dict(os.environ, env_patch)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        reg = oci.Registry(CONFIG)
+        reg.api_base = base_url
+        return reg
+
+    def _bearer_handler(self, tag_responder):
+        token = "valid-bearer-token"
+        state = {"base": ""}
+
+        def handle(path, headers):
+            if path.startswith("/token"):
+                if headers.get("Authorization") != f"Basic {self.EXPECTED_BASIC}":
+                    return 401, [("Content-Type", "application/json")], '{"errors":[{"code":"UNAUTHORIZED"}]}'
+                return 200, [("Content-Type", "application/json")], json.dumps({"token": token})
+            if headers.get("Authorization") != f"Bearer {token}":
+                challenge = (
+                    f'Bearer realm="{state["base"]}/token",service="ghcr.io",'
+                    f'scope="repository:{self.REPO_PATH}:pull"'
+                )
+                return 401, [("WWW-Authenticate", challenge), ("Content-Type", "application/json")], (
+                    '{"errors":[{"code":"UNAUTHORIZED"}]}'
+                )
+            return tag_responder(path, headers)
+
+        return handle, state
+
+    def test_rejects_http_200_error_envelopes_malformed_json_and_bad_404s(self):
+        cases = [
+            ("200 DENIED error envelope", 200, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "DENIED", "message": "denied"}]}), ValueError),
+            ("200 empty object", 200, [("Content-Type", "application/json")], "{}", ValueError),
+            ("200 missing tags", 200, [("Content-Type", "application/json")],
+             json.dumps({"name": self.REPO_PATH}), ValueError),
+            ("200 null tags", 200, [("Content-Type", "application/json")],
+             json.dumps({"name": self.REPO_PATH, "tags": None}), ValueError),
+            ("200 wrong name", 200, [("Content-Type", "application/json")],
+             json.dumps({"name": "other/repo", "tags": []}), ValueError),
+            ("200 errors alongside tags", 200, [("Content-Type", "application/json")],
+             json.dumps({"name": self.REPO_PATH, "tags": ["stage-1-1-channel"],
+                         "errors": [{"code": "DENIED"}]}), ValueError),
+            ("200 non-string tag", 200, [("Content-Type", "application/json")],
+             json.dumps({"name": self.REPO_PATH, "tags": [123]}), ValueError),
+            ("200 plain text", 200, [("Content-Type", "text/plain")],
+             json.dumps({"name": self.REPO_PATH, "tags": []}), ValueError),
+            ("200 malformed json", 200, [("Content-Type", "application/json")], "{not-json", ValueError),
+            ("404 plain text", 404, [("Content-Type", "text/plain")], "404 page not found", ValueError),
+            ("404 MANIFEST_UNKNOWN", 404, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "MANIFEST_UNKNOWN"}]}), ValueError),
+            ("404 NAME_UNKNOWN + DENIED", 404, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "NAME_UNKNOWN"}, {"code": "DENIED"}]}), ValueError),
+            ("404 NAME_UNKNOWN + UNAUTHORIZED", 404, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "NAME_UNKNOWN"}, {"code": "UNAUTHORIZED"}]}), ValueError),
+            ("404 NAME_UNKNOWN + MANIFEST_UNKNOWN", 404, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "NAME_UNKNOWN"}, {"code": "MANIFEST_UNKNOWN"}]}), ValueError),
+            ("404 NAME_UNKNOWN + TOOMANYREQUESTS", 404, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "NAME_UNKNOWN"}, {"code": "TOOMANYREQUESTS"}]}), ValueError),
+            ("404 NAME_UNKNOWN + UNKNOWN", 404, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "NAME_UNKNOWN"}, {"code": "UNKNOWN"}]}), ValueError),
+            ("404 NAME_UNKNOWN + missing code", 404, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "NAME_UNKNOWN"}, {"message": "partial"}]}), ValueError),
+            ("404 NAME_UNKNOWN alongside tags", 404, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "NAME_UNKNOWN"}], "tags": ["current"]}), ValueError),
+            ("404 NAME_UNKNOWN alongside name", 404, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "NAME_UNKNOWN"}], "name": self.REPO_PATH}), ValueError),
+            ("403 NAME_UNKNOWN", 403, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "NAME_UNKNOWN"}]}), oci.RegistryTransportError),
+            ("429 rate limit", 429, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "TOOMANYREQUESTS"}]}), oci.RegistryTransportError),
+            ("500 internal error", 500, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "UNKNOWN"}]}), oci.RegistryTransportError),
+        ]
+        current_resp = {"value": (500, [], "")}
+        handler, state = self._bearer_handler(lambda path, headers: current_resp["value"])
+        base = self._start_server(handler)
+        state["base"] = base
+        reg = self._registry(base)
+        for label, status, headers, body, exc_type in cases:
+            with self.subTest(label=label):
+                current_resp["value"] = (status, headers, body)
+                with self.assertRaises(exc_type):
+                    reg.list_tags()
+
+    def test_rejects_401_after_auth_and_unauthenticated_absence(self):
+        # 401 persisting after bearer auth must fail closed.
+        def always_401(path, headers):
+            if path.startswith("/token"):
+                return 200, [("Content-Type", "application/json")], '{"token":"tok"}'
+            return 401, [("WWW-Authenticate", f'Bearer realm="{base}/token"')], '{"errors":[{"code":"UNAUTHORIZED"}]}'
+
+        base = self._start_server(always_401)
+        reg = self._registry(base)
+        with self.assertRaises(oci.RegistryTransportError) as cm:
+            reg.list_tags()
+        self.assertFalse(cm.exception.retryable)
+
+        # Unauthenticated 404 NAME_UNKNOWN or 200 empty tags (no auth challenge) must not prove absence.
+        for status, body in (
+            (404, json.dumps({"errors": [{"code": "NAME_UNKNOWN"}]})),
+            (200, json.dumps({"name": self.REPO_PATH, "tags": []})),
+        ):
+            with self.subTest(unauthenticated_status=status):
+                unauth_base = self._start_server(
+                    lambda path, headers, s=status, b=body: (s, [("Content-Type", "application/json")], b)
+                )
+                with self.assertRaisesRegex(ValueError, "unauthenticated"):
+                    self._registry(unauth_base).list_tags()
+
+    def test_valid_404_name_unknown_basic_auth_ghcr_token_and_pagination(self):
+        # Valid 404 NAME_UNKNOWN with application/json and +json content types.
+        for ct in ("application/json; charset=utf-8", "application/vnd.oci.error.v1+json"):
+            with self.subTest(content_type=ct):
+                handler, state = self._bearer_handler(
+                    lambda path, headers, c=ct: (
+                        404, [("Content-Type", c)],
+                        json.dumps({"errors": [{"code": "NAME_UNKNOWN", "message": "not found"}]}),
+                    )
+                )
+                base = self._start_server(handler)
+                state["base"] = base
+                self.assertEqual(self._registry(base).list_tags(), [])
+
+        # Valid Basic auth + GHCR_TOKEN fallback.
+        def basic_handler(path, headers):
+            if headers.get("Authorization") != f"Basic {self.EXPECTED_BASIC}":
+                return 401, [("WWW-Authenticate", 'Basic realm="ghcr.io"')], ""
+            return 200, [("Content-Type", "application/json")], json.dumps({"name": self.REPO_PATH, "tags": ["old"]})
+
+        basic_base = self._start_server(basic_handler)
+        self.assertEqual(self._registry(basic_base, use_token_env=True).list_tags(), ["old"])
+
+        # Valid multi-page pagination (including empty trailing page with no Link header).
+        def paged_handler(path, headers):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+            last = query.get("last", [""])[0]
+            if not last:
+                return 200, [
+                    ("Content-Type", "application/json"),
+                    ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t2&n=2>; rel="next"'),
+                ], json.dumps({"name": self.REPO_PATH, "tags": ["t1", "t2"]})
+            if last == "t2":
+                return 200, [
+                    ("Content-Type", "application/json"),
+                    ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t3&n=2>; rel="next"'),
+                ], json.dumps({"name": self.REPO_PATH, "tags": ["t3"]})
+            return 200, [("Content-Type", "application/json")], json.dumps({"name": self.REPO_PATH, "tags": []})
+
+        handler, state = self._bearer_handler(paged_handler)
+        base = self._start_server(handler)
+        state["base"] = base
+        self.assertEqual(self._registry(base).list_tags(), ["t1", "t2", "t3"])
+
+        # Inconsistent pagination cases must fail closed.
+        bad_pages = {
+            "page2-denied": lambda last: (
+                (200, [("Content-Type", "application/json"),
+                       ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel="next"')],
+                 json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}))
+                if not last else
+                (200, [("Content-Type", "application/json")], json.dumps({"errors": [{"code": "DENIED"}]}))
+            ),
+            "page2-404": lambda last: (
+                (200, [("Content-Type", "application/json"),
+                       ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel="next"')],
+                 json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}))
+                if not last else
+                (404, [("Content-Type", "application/json")], json.dumps({"errors": [{"code": "NAME_UNKNOWN"}]}))
+            ),
+            "cycle": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", f'</v2/{self.REPO_PATH}/tags/list>; rel="next"')],
+                json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
+            ),
+            "duplicate-tag": lambda last: (
+                (200, [("Content-Type", "application/json"),
+                       ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel="next"')],
+                 json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}))
+                if not last else
+                (200, [("Content-Type", "application/json")], json.dumps({"name": self.REPO_PATH, "tags": ["t1", "t2"]}))
+            ),
+            "empty-with-next": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=none>; rel="next"')],
+                json.dumps({"name": self.REPO_PATH, "tags": []}),
+            ),
+            "cross-host-link": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", f'<https://evil.example/v2/{self.REPO_PATH}/tags/list?last=t1>; rel="next"')],
+                json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
+            ),
+            "missing-rel": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>')],
+                json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
+            ),
+            "empty-rel": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel=""')],
+                json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
+            ),
+            "valueless-rel": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel')],
+                json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
+            ),
+            "unrecognized-rel": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel="continuation"')],
+                json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
+            ),
+            "extended-rel-star": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel*=utf-8\'\'next')],
+                json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
+            ),
+            "duplicate-rel-param": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel="prev"; rel="next"')],
+                json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
+            ),
+            "duplicate-next-links": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel="next", '
+                               f'</v2/{self.REPO_PATH}/tags/list?last=t2>; rel="next"')],
+                json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
+            ),
+            "malformed-link-garbage": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", "not-a-valid-link")],
+                json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
+            ),
+            "malformed-trailing-comma": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel="prev",')],
+                json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
+            ),
+            "malformed-unclosed-quote": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel="next')],
+                json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
+            ),
+        }
+        for label, fn in bad_pages.items():
+            with self.subTest(pagination=label):
+                h, st = self._bearer_handler(
+                    lambda path, headers, f=fn: f(urllib.parse.parse_qs(urllib.parse.urlsplit(path).query).get("last", [""])[0])
+                )
+                b = self._start_server(h)
+                st["base"] = b
+                with self.assertRaises(ValueError):
+                    self._registry(b).list_tags()
+
+        # Valid Link headers with whitespace around '=', unquoted rel, and recognized non-next relations.
+        for link_hdr in (
+            f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel = "next"',
+            f'</v2/{self.REPO_PATH}/tags/list?last=t1>; REL = NEXT',
+            f'</v2/{self.REPO_PATH}/tags/list?last=t0>; rel="prev", '
+            f'</v2/{self.REPO_PATH}/tags/list?last=t1>; title="a,b;c"; rel = "next"',
+        ):
+            with self.subTest(valid_link=link_hdr):
+                def spaced_handler(path, headers, hdr=link_hdr):
+                    query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+                    if not query.get("last"):
+                        return 200, [("Content-Type", "application/json"), ("Link", hdr)], (
+                            json.dumps({"name": self.REPO_PATH, "tags": ["t1"]})
+                        )
+                    return 200, [
+                        ("Content-Type", "application/json"),
+                        ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel="prev", '
+                                 f'</v2/{self.REPO_PATH}/tags/list>; rel="first", '
+                                 f'</v2/{self.REPO_PATH}/tags/list?last=t2>; rel="last"'),
+                    ], json.dumps({"name": self.REPO_PATH, "tags": ["t2"]})
+
+                h, st = self._bearer_handler(spaced_handler)
+                b = self._start_server(h)
+                st["base"] = b
+                self.assertEqual(self._registry(b).list_tags(), ["t1", "t2"])
+
+    def test_bootstrap_rejects_spaced_rel_next_with_current_on_page_2(self):
+        # Both initial and final bootstrap tag-list checks must follow `rel = "next"`
+        # and detect `current` on page 2, failing closed with zero writes / zero tag switches.
+        head_404_trace = (
+            f'--> Request #2\n> Request URL: "https://ghcr.io/v2/{self.REPO_PATH}/manifests/current"\n'
+            f'> Request method: "HEAD"\n<-- Response #2\n< Response Status: "404 Not Found"\n'
+            f'Error response from registry: failed to resolve digest: ghcr.io/{self.REPO_PATH}:current: not found\n'
+        )
+        plan = dict(action="bootstrap", number=10, epoch=1,
+                    artifacts={p: i for i, p in enumerate(policy.PRESET_SPECS, 1)})
+
+        # Case 1: Initial absence proof sees `rel = "next"` leading to `current` on page 2 -> zero pushes.
+        def initial_paged(path, headers):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+            if not query.get("last"):
+                return 200, [
+                    ("Content-Type", "application/json"),
+                    ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=old>; rel = "next"'),
+                ], json.dumps({"name": self.REPO_PATH, "tags": ["old"]})
+            return 200, [("Content-Type", "application/json")], json.dumps({"name": self.REPO_PATH, "tags": ["current"]})
+
+        h1, st1 = self._bearer_handler(initial_paged)
+        b1 = self._start_server(h1)
+        st1["base"] = b1
+        reg1 = self._registry(b1)
+        writes1 = []
+
+        def run1(*args, **kwargs):
+            if args[0] == "resolve":
+                raise subprocess.CalledProcessError(1, ["oras", *args], stderr=head_404_trace.encode())
+            writes1.append(args)
+            raise AssertionError(f"unexpected write: {args}")
+
+        reg1.run = run1
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                mock.patch.object(writer, "download") as download:
+            with self.assertRaisesRegex(ValueError, "inconsistent current tag"):
+                writer.publish(reg1, CONFIG, plan, Path(tmp), lambda: None)
+            download.assert_not_called()
+            self.assertEqual(writes1, [])
+
+        # Case 2: Final bootstrap tag-list check sees `rel = "next"` leading to `current` on page 2 -> zero tag switch.
+        calls = {"page1": 0}
+
+        def final_paged(path, headers):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+            if query.get("last"):
+                return 200, [("Content-Type", "application/json")], json.dumps({"name": self.REPO_PATH, "tags": ["current"]})
+            calls["page1"] += 1
+            if calls["page1"] <= 2:
+                return 404, [("Content-Type", "application/json")], json.dumps({"errors": [{"code": "NAME_UNKNOWN"}]})
+            return 200, [
+                ("Content-Type", "application/json"),
+                ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=stage-101-1-channel>; rel = "next"'),
+            ], json.dumps({"name": self.REPO_PATH, "tags": ["stage-101-1-channel"]})
+
+        h2, st2 = self._bearer_handler(final_paged)
+        b2 = self._start_server(h2)
+        st2["base"] = b2
+        reg2 = self._registry(b2)
+        staged = "sha256:" + "3" * 64
+        switched = []
+
+        def run2(*args, **kwargs):
+            if args[0] == "resolve":
+                raise subprocess.CalledProcessError(1, ["oras", *args], stderr=head_404_trace.encode())
+            if args[0] == "push":
+                return json.dumps({"digest": staged if args[1].endswith("-channel") else D2}).encode()
+            switched.append(args)
+            raise AssertionError(f"unexpected tag switch: {args}")
+
+        reg2.run = run2
+        reg2.snapshot = mock.Mock()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                mock.patch.object(writer, "summary"), \
+                mock.patch.object(writer, "require_adopted_windows"), \
+                mock.patch.object(writer, "download", side_effect=lambda d, p, *a: entry(p, 10)):
+            root = Path(tmp)
+            reg2.channel = lambda digest: oci.load(root / oci.CHANNEL)
+            with self.assertRaisesRegex(ValueError, "bootstrap"):
+                writer.publish(reg2, CONFIG, plan, root, lambda: None)
+            self.assertEqual(calls["page1"], 3)
+            self.assertEqual(switched, [])
+
+    def test_rejects_premature_eof_short_content_length_and_bad_framing(self):
+        # Premature EOF when declared Content-Length > delivered bytes must fail closed
+        # on HTTP 200 (initial & final bootstrap) and HTTP 404.
+        short_200_body = json.dumps({"name": self.REPO_PATH, "tags": []})
+        short_404_body = json.dumps({"errors": [{"code": "NAME_UNKNOWN"}]})
+        for label, status, headers, body, exc_type in (
+            ("200 short Content-Length", 200,
+             [("Content-Type", "application/json"), ("Content-Length", "500")],
+             short_200_body, oci.RegistryTransportError),
+            ("404 short Content-Length", 404,
+             [("Content-Type", "application/json"), ("Content-Length", "500")],
+             short_404_body, oci.RegistryTransportError),
+            ("200 truncated chunked body", 200,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")],
+             f"{len(short_200_body):x}\r\n{short_200_body}\r\n", oci.RegistryTransportError),
+            ("404 truncated chunked body", 404,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")],
+             f"{len(short_404_body):x}\r\n{short_404_body}\r\n", oci.RegistryTransportError),
+            ("200 conflicting Content-Length", 200,
+             [("Content-Type", "application/json"),
+              ("Content-Length", str(len(short_200_body))), ("Content-Length", "500")],
+             short_200_body, oci.RegistryTransportError),
+            ("200 negative Content-Length", 200,
+             [("Content-Type", "application/json"), ("Content-Length", "-1")],
+             short_200_body, oci.RegistryTransportError),
+            ("200 non-decimal Content-Length", 200,
+             [("Content-Type", "application/json"), ("Content-Length", "abc")],
+             short_200_body, oci.RegistryTransportError),
+            ("200 oversized Content-Length", 200,
+             [("Content-Type", "application/json"), ("Content-Length", str(oci.MAX_TAG_PAGE_BYTES + 1))],
+             short_200_body, oci.RegistryTransportError),
+            ("404 oversized Content-Length", 404,
+             [("Content-Type", "application/json"), ("Content-Length", str(oci.MAX_TAG_PAGE_BYTES + 1))],
+             short_404_body, oci.RegistryTransportError),
+            ("200 chunked TE with Content-Length", 200,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked"),
+              ("Content-Length", str(len(short_200_body)))],
+             f"{len(short_200_body):x}\r\n{short_200_body}\r\n0\r\n\r\n", oci.RegistryTransportError),
+            ("200 empty TE with Content-Length", 200,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", ""),
+              ("Content-Length", str(len(short_200_body)))],
+             short_200_body, oci.RegistryTransportError),
+            ("404 empty TE with Content-Length", 404,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", ""),
+              ("Content-Length", str(len(short_404_body)))],
+             short_404_body, oci.RegistryTransportError),
+            ("200 whitespace TE with Content-Length", 200,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", "   "),
+              ("Content-Length", str(len(short_200_body)))],
+             short_200_body, oci.RegistryTransportError),
+            ("200 empty TE alone", 200,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", "")],
+             short_200_body, oci.RegistryTransportError),
+            ("404 empty TE alone", 404,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", "")],
+             short_404_body, oci.RegistryTransportError),
+            ("200 unsupported TE", 200,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", "gzip, chunked")],
+             f"{len(short_200_body):x}\r\n{short_200_body}\r\n0\r\n\r\n", oci.RegistryTransportError),
+            ("200 duplicate chunked TE", 200,
+             [("Content-Type", "application/json"),
+              ("Transfer-Encoding", "chunked"), ("Transfer-Encoding", "chunked")],
+             f"{len(short_200_body):x}\r\n{short_200_body}\r\n0\r\n\r\n", oci.RegistryTransportError),
+            ("200 bare LF chunked terminator", 200,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")],
+             f"{len(short_200_body):x}\r\n{short_200_body}\r\n0\n\n", oci.RegistryTransportError),
+            ("200 invalid chunk data terminator", 200,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")],
+             f"{len(short_200_body):x}\r\n{short_200_body}XX0\r\n\r\n", oci.RegistryTransportError),
+            ("200 truncated chunked trailer", 200,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")],
+             f"{len(short_200_body):x}\r\n{short_200_body}\r\n0\r\nTrailer: foo\r\n", oci.RegistryTransportError),
+            ("200 invalid chunked trailer syntax", 200,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")],
+             f"{len(short_200_body):x}\r\n{short_200_body}\r\n0\r\nnot-a-header\r\n\r\n", oci.RegistryTransportError),
+        ):
+            with self.subTest(label=label):
+                h, st = self._bearer_handler(
+                    lambda path, hdrs, s=status, rh=headers, b=body: (s, rh, b)
+                )
+                b = self._start_server(h)
+                st["base"] = b
+                with self.assertRaises(exc_type):
+                    self._registry(b).list_tags()
+
+        # Final bootstrap /tags/list returning short Content-Length 200 with staged tag must reject before oras tag.
+        calls = {"n": 0}
+        staged_body = json.dumps({"name": self.REPO_PATH, "tags": ["stage-101-1-channel"]})
+
+        def final_short(path, headers):
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                return 404, [("Content-Type", "application/json")], short_404_body
+            return 200, [
+                ("Content-Type", "application/json"),
+                ("Content-Length", str(len(staged_body) + 100)),
+            ], staged_body
+
+        h, st = self._bearer_handler(final_short)
+        b = self._start_server(h)
+        st["base"] = b
+        reg = self._registry(b)
+        head_404_trace = (
+            f'--> Request #2\n> Request URL: "https://ghcr.io/v2/{self.REPO_PATH}/manifests/current"\n'
+            f'> Request method: "HEAD"\n<-- Response #2\n< Response Status: "404 Not Found"\n'
+            f'Error response from registry: failed to resolve digest: {reg.repo}:current: not found\n'
+        )
+        staged = "sha256:" + "3" * 64
+        switched = []
+
+        def fake_run(*args, **kwargs):
+            if args[0] == "resolve":
+                raise subprocess.CalledProcessError(1, ["oras", *args], stderr=head_404_trace.encode())
+            if args[0] == "push":
+                return json.dumps({"digest": staged if args[1].endswith("-channel") else D2}).encode()
+            switched.append(args)
+            raise AssertionError(f"unexpected tag switch: {args}")
+
+        reg.run = fake_run
+        reg.snapshot = mock.Mock()
+        plan = dict(action="bootstrap", number=10, epoch=1,
+                    artifacts={p: i for i, p in enumerate(policy.PRESET_SPECS, 1)})
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                mock.patch.object(writer, "summary"), \
+                mock.patch.object(writer, "require_adopted_windows"), \
+                mock.patch.object(writer, "download", side_effect=lambda d, p, *a: entry(p, 10)):
+            root = Path(tmp)
+            reg.channel = lambda digest: oci.load(root / oci.CHANNEL)
+            with self.assertRaisesRegex(oci.RegistryTransportError, "incomplete HTTP response"):
+                writer.publish(reg, CONFIG, plan, root, lambda: None)
+            self.assertEqual(calls["n"], 3)
+            self.assertEqual(switched, [])
+
+        # Direct _http_get IncompleteRead on both 200 and HTTPError 404 converts to RegistryTransportError.
+        for kind in ("200", "404"):
+            with self.subTest(incomplete_read=kind):
+                hdrs = email.message.Message()
+                hdrs["Content-Type"] = "application/json"
+
+                class _BadStream:
+                    status = 200
+                    headers = hdrs
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *exc):
+                        return False
+
+                    def read(self, n=-1):
+                        raise http.client.IncompleteRead(b'{"name":', 50)
+
+                    def close(self):
+                        return None
+
+                opener = mock.Mock()
+                if kind == "200":
+                    opener.open.return_value = _BadStream()
+                else:
+                    err = urllib.error.HTTPError("https://ghcr.io/v2/x/tags/list", 404, "Not Found", hdrs, _BadStream())
+                    opener.open.side_effect = err
+                with self.assertRaises(oci.RegistryTransportError):
+                    oci._http_get(opener, "https://ghcr.io/v2/x/tags/list", {})
+
+    def test_rejects_404_with_link_header_zero_writes(self):
+        # Any Link header on an authenticated 404 NAME_UNKNOWN contradicts repository absence.
+        body_404 = json.dumps({"errors": [{"code": "NAME_UNKNOWN"}]})
+        head_404_trace = (
+            f'--> Request #2\n> Request URL: "https://ghcr.io/v2/{self.REPO_PATH}/manifests/current"\n'
+            f'> Request method: "HEAD"\n<-- Response #2\n< Response Status: "404 Not Found"\n'
+            f'Error response from registry: failed to resolve digest: ghcr.io/{self.REPO_PATH}:current: not found\n'
+        )
+        plan = dict(action="bootstrap", number=10, epoch=1,
+                    artifacts={p: i for i, p in enumerate(policy.PRESET_SPECS, 1)})
+        for label, link_value in (
+            ("next-link", f'</v2/{self.REPO_PATH}/tags/list?page=2>; rel="next"'),
+            ("relative-next-link", '<?page=2>; rel="next"'),
+            ("prev-link", '<?page=1>; rel="prev"'),
+            ("empty-link", ""),
+        ):
+            with self.subTest(label=label):
+                handler, state = self._bearer_handler(
+                    lambda path, hdrs, lv=link_value: (
+                        404, [("Content-Type", "application/json"), ("Link", lv)], body_404
+                    )
+                )
+                base = self._start_server(handler)
+                state["base"] = base
+                reg = self._registry(base)
+                with self.assertRaisesRegex(ValueError, "contradictory Link header on 404"):
+                    reg.list_tags()
+
+                writes = []
+
+                def fake_run(*args, **kwargs):
+                    if args[0] == "resolve":
+                        raise subprocess.CalledProcessError(1, ["oras", *args], stderr=head_404_trace.encode())
+                    writes.append(args)
+                    raise AssertionError(f"unexpected write: {args}")
+
+                reg.run = fake_run
+                with tempfile.TemporaryDirectory() as tmp, \
+                        mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                        mock.patch.object(writer, "download") as download:
+                    with self.assertRaisesRegex(ValueError, "contradictory Link header on 404"):
+                        writer.publish(reg, CONFIG, plan, Path(tmp), lambda: None)
+                    download.assert_not_called()
+                    self.assertEqual(writes, [])
+
+    def test_strict_chunked_decoding_valid_and_truncated_terminators(self):
+        body_200 = json.dumps({"name": self.REPO_PATH, "tags": ["t1", "t2"]})
+        body_200_empty = json.dumps({"name": self.REPO_PATH, "tags": []})
+        body_404 = json.dumps({"errors": [{"code": "NAME_UNKNOWN"}]})
+        split_at = len(body_200) // 2
+        part1, part2 = body_200[:split_at], body_200[split_at:]
+
+        # Valid chunked responses (single-chunk, multi-chunk, chunk-ext, with & without trailers) pass.
+        valid_cases = [
+            ("200-no-trailers", 200, f"{len(body_200):x}\r\n{body_200}\r\n0\r\n\r\n", ["t1", "t2"]),
+            ("200-with-trailers", 200,
+             f"{len(part1):x};ext=1\r\n{part1}\r\n{len(part2):x}\r\n{part2}\r\n0\r\nTrailer: foo\r\nX-Tag: ok\r\n\r\n",
+             ["t1", "t2"]),
+            ("404-no-trailers", 404, f"{len(body_404):x}\r\n{body_404}\r\n0\r\n\r\n", []),
+            ("404-with-trailers", 404, f"{len(body_404):x}\r\n{body_404}\r\n0\r\nTrailer: foo\r\n\r\n", []),
+        ]
+        for label, status, wire, expected in valid_cases:
+            with self.subTest(valid=label):
+                h, st = self._bearer_handler(
+                    lambda path, hdrs, s=status, w=wire: (
+                        s, [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")], w
+                    )
+                )
+                b = self._start_server(h)
+                st["base"] = b
+                self.assertEqual(self._registry(b).list_tags(), expected)
+
+        head_404_trace = (
+            f'--> Request #2\n> Request URL: "https://ghcr.io/v2/{self.REPO_PATH}/manifests/current"\n'
+            f'> Request method: "HEAD"\n<-- Response #2\n< Response Status: "404 Not Found"\n'
+            f'Error response from registry: failed to resolve digest: ghcr.io/{self.REPO_PATH}:current: not found\n'
+        )
+        plan = dict(action="bootstrap", number=10, epoch=1,
+                    artifacts={p: i for i, p in enumerate(policy.PRESET_SPECS, 1)})
+
+        # Removing 1, 2, 3, or 4 bytes from terminal "0\r\n\r\n" must raise RegistryTransportError
+        # on HTTP 200 (initial & final bootstrap) and HTTP 404, with zero writes / zero tag switch.
+        for trim in (1, 2, 3, 4):
+            tail = "0\r\n\r\n"[:-trim]
+            for status, payload in ((200, body_200_empty), (404, body_404)):
+                wire = f"{len(payload):x}\r\n{payload}\r\n{tail}"
+                with self.subTest(initial_bootstrap_status=status, trim=trim):
+                    h, st = self._bearer_handler(
+                        lambda path, hdrs, s=status, w=wire: (
+                            s, [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")], w
+                        )
+                    )
+                    b = self._start_server(h)
+                    st["base"] = b
+                    reg = self._registry(b)
+                    with self.assertRaisesRegex(oci.RegistryTransportError, "truncated chunked"):
+                        reg.list_tags()
+
+                    writes = []
+
+                    def fake_run(*args, **kwargs):
+                        if args[0] == "resolve":
+                            raise subprocess.CalledProcessError(1, ["oras", *args], stderr=head_404_trace.encode())
+                        writes.append(args)
+                        raise AssertionError(f"unexpected write: {args}")
+
+                    reg.run = fake_run
+                    with tempfile.TemporaryDirectory() as tmp, \
+                            mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                            mock.patch.object(writer, "download") as download:
+                        with self.assertRaisesRegex(oci.RegistryTransportError, "truncated chunked"):
+                            writer.publish(reg, CONFIG, plan, Path(tmp), lambda: None)
+                        download.assert_not_called()
+                        self.assertEqual(writes, [])
+
+            # Final bootstrap /tags/list returning truncated chunked HTTP 200 -> zero tag switch.
+            with self.subTest(final_bootstrap_trim=trim):
+                calls = {"n": 0}
+                staged_body = json.dumps({"name": self.REPO_PATH, "tags": ["stage-101-1-channel"]})
+                wire_final = f"{len(staged_body):x}\r\n{staged_body}\r\n{tail}"
+
+                def final_truncated(path, hdrs, wf=wire_final):
+                    calls["n"] += 1
+                    if calls["n"] <= 2:
+                        return 404, [("Content-Type", "application/json")], body_404
+                    return 200, [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")], wf
+
+                h, st = self._bearer_handler(final_truncated)
+                b = self._start_server(h)
+                st["base"] = b
+                reg = self._registry(b)
+                staged = "sha256:" + "3" * 64
+                switched = []
+
+                def fake_run_final(*args, **kwargs):
+                    if args[0] == "resolve":
+                        raise subprocess.CalledProcessError(1, ["oras", *args], stderr=head_404_trace.encode())
+                    if args[0] == "push":
+                        return json.dumps({"digest": staged if args[1].endswith("-channel") else D2}).encode()
+                    switched.append(args)
+                    raise AssertionError(f"unexpected tag switch: {args}")
+
+                reg.run = fake_run_final
+                reg.snapshot = mock.Mock()
+                with tempfile.TemporaryDirectory() as tmp, \
+                        mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                        mock.patch.object(writer, "summary"), \
+                        mock.patch.object(writer, "require_adopted_windows"), \
+                        mock.patch.object(writer, "download", side_effect=lambda d, p, *a: entry(p, 10)):
+                    root = Path(tmp)
+                    reg.channel = lambda digest: oci.load(root / oci.CHANNEL)
+                    with self.assertRaisesRegex(oci.RegistryTransportError, "truncated chunked"):
+                        writer.publish(reg, CONFIG, plan, root, lambda: None)
+                    self.assertEqual(calls["n"], 3)
+                    self.assertEqual(switched, [])
+
+        # Empty Transfer-Encoding + Content-Length during bootstrap -> RegistryTransportError, zero writes.
+        h_te, st_te = self._bearer_handler(
+            lambda path, hdrs: (
+                200,
+                [("Content-Type", "application/json"), ("Transfer-Encoding", ""),
+                 ("Content-Length", str(len(body_200_empty)))],
+                body_200_empty,
+            )
+        )
+        b_te = self._start_server(h_te)
+        st_te["base"] = b_te
+        reg_te = self._registry(b_te)
+        writes_te = []
+
+        def fake_run_te(*args, **kwargs):
+            if args[0] == "resolve":
+                raise subprocess.CalledProcessError(1, ["oras", *args], stderr=head_404_trace.encode())
+            writes_te.append(args)
+            raise AssertionError(f"unexpected write: {args}")
+
+        reg_te.run = fake_run_te
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                mock.patch.object(writer, "download") as download:
+            with self.assertRaisesRegex(oci.RegistryTransportError, "conflicting Transfer-Encoding and Content-Length"):
+                writer.publish(reg_te, CONFIG, plan, Path(tmp), lambda: None)
+            download.assert_not_called()
+            self.assertEqual(writes_te, [])
+
+    def test_strict_chunk_ext_link_trailer_and_oversized_content_length_digits(self):
+        body_200 = json.dumps({"name": self.REPO_PATH, "tags": ["t1", "t2"]})
+        body_404 = json.dumps({"errors": [{"code": "NAME_UNKNOWN"}]})
+        head_404_trace = (
+            f'--> Request #2\n> Request URL: "https://ghcr.io/v2/{self.REPO_PATH}/manifests/current"\n'
+            f'> Request method: "HEAD"\n<-- Response #2\n< Response Status: "404 Not Found"\n'
+            f'Error response from registry: failed to resolve digest: ghcr.io/{self.REPO_PATH}:current: not found\n'
+        )
+        plan = dict(action="bootstrap", number=10, epoch=1,
+                    artifacts={p: i for i, p in enumerate(policy.PRESET_SPECS, 1)})
+
+        # Direct unit checks of RFC 9112 §7.1.1 chunk-ext syntax on 5-byte chunks.
+        for valid_line in (
+            b"5;flag",
+            b"5;ext=val",
+            b'5 ; ext = "a \\"b\\";c"',
+            b'5 ; ext = "a \\"quoted\\";b"',
+            b'5;flag;k="v";empty=""',
+        ):
+            with self.subTest(valid_chunk_ext=valid_line):
+                raw = io.BytesIO(valid_line + b"\r\nhello\r\n0\r\n\r\n")
+                self.assertEqual(oci._read_chunked_strict(raw, 1024), b"hello")
+
+        malformed_exts = (
+            ("bare-semicolon", ";"),
+            ("missing-name", ";=v"),
+            ("missing-value", ";ext="),
+            ("unclosed-quote", ';ext="unclosed'),
+            ("escaped-closing-quote", ';ext="bad\\"'),
+            ("unclosed-after-backslash-pair", ';ext="a\\\\'),
+            ("space-in-name", ";a b=1"),
+            ("trailing-garbage", ';ext="ok"junk'),
+            ("trailing-whitespace", ';ext="ok" '),
+            ("del-in-quoted-pair", ';ext="\\\x7f"'),
+        )
+        for label, ext in malformed_exts:
+            with self.subTest(direct_malformed=label):
+                raw = io.BytesIO(f"5{ext}\r\nhello\r\n0\r\n\r\n".encode("latin-1"))
+                with self.assertRaisesRegex(oci.RegistryTransportError, "malformed chunk extension"):
+                    oci._read_chunked_strict(raw, 1024)
+
+        # Valid chunk extensions over HTTPS pass cleanly.
+        for label, ext in (
+            ("flag", ";flag"),
+            ("spaced-quoted", ' ; ext = "a \\"b\\";c"'),
+            ("token-val", ";ext=val"),
+        ):
+            with self.subTest(https_valid_ext=label):
+                wire = f"{len(body_200):x}{ext}\r\n{body_200}\r\n0;done=\"ok\"\r\n\r\n"
+                h, st = self._bearer_handler(
+                    lambda path, hdrs, w=wire: (
+                        200, [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")], w
+                    )
+                )
+                b = self._start_server(h)
+                st["base"] = b
+                self.assertEqual(self._registry(b).list_tags(), ["t1", "t2"])
+
+        # Malformed chunk extensions over HTTPS fail closed with RegistryTransportError and zero writes.
+        for label, ext in malformed_exts:
+            if "\x7f" in ext:
+                continue
+            with self.subTest(https_malformed_ext=label):
+                wire = f"{len(body_404):x}{ext}\r\n{body_404}\r\n0\r\n\r\n"
+                h, st = self._bearer_handler(
+                    lambda path, hdrs, w=wire: (
+                        404, [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")], w
+                    )
+                )
+                b = self._start_server(h)
+                st["base"] = b
+                reg = self._registry(b)
+                with self.assertRaisesRegex(oci.RegistryTransportError, "malformed chunk extension"):
+                    reg.list_tags()
+
+                writes = []
+
+                def fake_run(*args, **kwargs):
+                    if args[0] == "resolve":
+                        raise subprocess.CalledProcessError(1, ["oras", *args], stderr=head_404_trace.encode())
+                    writes.append(args)
+                    raise AssertionError(f"unexpected write: {args}")
+
+                reg.run = fake_run
+                with tempfile.TemporaryDirectory() as tmp, \
+                        mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                        mock.patch.object(writer, "download") as download:
+                    with self.assertRaisesRegex(oci.RegistryTransportError, "malformed chunk extension"):
+                        writer.publish(reg, CONFIG, plan, Path(tmp), lambda: None)
+                    download.assert_not_called()
+                    self.assertEqual(writes, [])
+
+        # Link trailer on chunked 404 or 200 must raise RegistryTransportError (case-insensitive).
+        for status, payload, trailer in (
+            (404, body_404, f'Link: </v2/{self.REPO_PATH}/tags/list?page=2>; rel="next"'),
+            (404, body_404, f'link: </v2/{self.REPO_PATH}/tags/list?page=2>; rel="next"'),
+            (200, body_200, f'LINK: </v2/{self.REPO_PATH}/tags/list?last=t2>; rel="next"'),
+        ):
+            with self.subTest(link_trailer_status=status, trailer=trailer):
+                wire = f"{len(payload):x}\r\n{payload}\r\n0\r\n{trailer}\r\n\r\n"
+                h, st = self._bearer_handler(
+                    lambda path, hdrs, s=status, w=wire: (
+                        s, [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")], w
+                    )
+                )
+                b = self._start_server(h)
+                st["base"] = b
+                with self.assertRaisesRegex(oci.RegistryTransportError, "unexpected Link trailer"):
+                    self._registry(b).list_tags()
+
+        # 4,301-digit Content-Length exceeds Python's int() limit inside opener.open():
+        # must normalize to RegistryTransportError, classify as unavailable (not corrupt), with zero writes.
+        huge_cl = "9" * 4301
+        for status, payload in ((200, body_200), (404, body_404)):
+            with self.subTest(huge_content_length_status=status):
+                h, st = self._bearer_handler(
+                    lambda path, hdrs, s=status, p=payload: (
+                        s, [("Content-Type", "application/json"), ("Content-Length", huge_cl)], p
+                    )
+                )
+                b = self._start_server(h)
+                st["base"] = b
+                reg = self._registry(b)
+                with self.assertRaisesRegex(oci.RegistryTransportError, "invalid (HTTP response|Content-Length header)"):
+                    reg.list_tags()
+
+                writes = []
+
+                def fake_run_cl(*args, **kwargs):
+                    if args[0] == "resolve":
+                        raise subprocess.CalledProcessError(1, ["oras", *args], stderr=head_404_trace.encode())
+                    writes.append(args)
+                    raise AssertionError(f"unexpected write: {args}")
+
+                reg.run = fake_run_cl
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(oci.resolve_channel(reg), dict(channel_json={}, channel_status="unavailable"))
+                with tempfile.TemporaryDirectory() as tmp, \
+                        mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                        mock.patch.object(writer, "download") as download:
+                    with self.assertRaisesRegex(oci.RegistryTransportError, "invalid (HTTP response|Content-Length header)"):
+                        writer.publish(reg, CONFIG, plan, Path(tmp), lambda: None)
+                    download.assert_not_called()
+                    self.assertEqual(writes, [])
+
+    def test_bootstrap_zero_writes_on_http_200_denied(self):
+        # End-to-end reproducer: HEAD manifests/current returns 404 AND GET /tags/list returns
+        # HTTP 200 {"errors":[{"code":"DENIED"}]}. Bootstrap must fail closed with zero oras pushes.
+        handler, state = self._bearer_handler(
+            lambda path, headers: (
+                200, [("Content-Type", "application/json")],
+                json.dumps({"errors": [{"code": "DENIED", "message": "denied"}]}),
+            )
+        )
+        base = self._start_server(handler)
+        state["base"] = base
+        reg = self._registry(base)
+        head_404_trace = (
+            f'--> Request #2\n> Request URL: "https://ghcr.io/v2/{self.REPO_PATH}/manifests/current"\n'
+            f'> Request method: "HEAD"\n<-- Response #2\n< Response Status: "404 Not Found"\n'
+            f'Error response from registry: failed to resolve digest: {reg.repo}:current: not found\n'
+        )
+        pushes = []
+
+        def fake_run(*args, **kwargs):
+            if args[0] == "resolve":
+                raise subprocess.CalledProcessError(1, ["oras", *args], stderr=head_404_trace.encode())
+            pushes.append(args)
+            raise AssertionError(f"unexpected write call: {args}")
+
+        reg.run = fake_run
+        plan = dict(action="bootstrap", number=10, epoch=1,
+                    artifacts={p: i for i, p in enumerate(policy.PRESET_SPECS, 1)})
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                mock.patch.object(writer, "download") as download:
+            with self.assertRaisesRegex(ValueError, "errors in HTTP 200"):
+                writer.publish(reg, CONFIG, plan, Path(tmp), lambda: None)
+            download.assert_not_called()
+            self.assertEqual(pushes, [])
+
+    def test_bootstrap_final_list_tags_rejects_errors_alongside_staged_tag(self):
+        # Even if initial absence check passes (404 NAME_UNKNOWN), a final /tags/list returning
+        # HTTP 200 with both the staged tag AND "errors" must fail closed before `oras tag`.
+        phase = {"step": 0}
+
+        def respond(path, headers):
+            phase["step"] += 1
+            if phase["step"] <= 2:
+                return 404, [("Content-Type", "application/json")], json.dumps({"errors": [{"code": "NAME_UNKNOWN"}]})
+            return 200, [("Content-Type", "application/json")], json.dumps({
+                "name": self.REPO_PATH,
+                "tags": ["stage-101-1-channel"],
+                "errors": [{"code": "DENIED", "message": "denied"}],
+            })
+
+        handler, state = self._bearer_handler(respond)
+        base = self._start_server(handler)
+        state["base"] = base
+        reg = self._registry(base)
+        head_404_trace = (
+            f'--> Request #2\n> Request URL: "https://ghcr.io/v2/{self.REPO_PATH}/manifests/current"\n'
+            f'> Request method: "HEAD"\n<-- Response #2\n< Response Status: "404 Not Found"\n'
+            f'Error response from registry: failed to resolve digest: {reg.repo}:current: not found\n'
+        )
+        staged = "sha256:" + "3" * 64
+        switched = []
+
+        def fake_run(*args, **kwargs):
+            if args[0] == "resolve":
+                raise subprocess.CalledProcessError(1, ["oras", *args], stderr=head_404_trace.encode())
+            if args[0] == "push":
+                return json.dumps({"digest": staged if args[1].endswith("-channel") else D2}).encode()
+            switched.append(args)
+            raise AssertionError(f"unexpected tag switch: {args}")
+
+        reg.run = fake_run
+        reg.snapshot = mock.Mock()
+        plan = dict(action="bootstrap", number=10, epoch=1,
+                    artifacts={p: i for i, p in enumerate(policy.PRESET_SPECS, 1)})
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                mock.patch.object(writer, "summary"), \
+                mock.patch.object(writer, "require_adopted_windows"), \
+                mock.patch.object(writer, "download", side_effect=lambda d, p, *a: entry(p, 10)):
+            root = Path(tmp)
+            reg.channel = lambda digest: oci.load(root / oci.CHANNEL)
+            with self.assertRaisesRegex(ValueError, "errors in HTTP 200"):
+                writer.publish(reg, CONFIG, plan, root, lambda: None)
+            self.assertEqual(switched, [])
+
+    def test_list_tags_honors_https_proxy_env(self):
+        # Verify urllib.request ProxyHandler honors HTTPS_PROXY by routing through a local HTTP proxy.
+        seen_connect = []
+
+        class ProxyHandler(http.server.BaseHTTPRequestHandler):
+            def do_CONNECT(self):
+                seen_connect.append(self.path)
+                self.send_error(502, "proxy reached")
+
+            def log_message(self, format, *args):
+                return
+
+        proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+        thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        thread.start()
+
+        def cleanup():
+            proxy.shutdown()
+            proxy.server_close()
+            thread.join(timeout=5)
+
+        self.addCleanup(cleanup)
+        proxy_url = f"http://127.0.0.1:{proxy.server_address[1]}"
+        with mock.patch.dict(
+            os.environ,
+            ORAS_CONFIG=str(self.oras_config),
+            HTTPS_PROXY=proxy_url,
+            https_proxy=proxy_url,
+            NO_PROXY="",
+            no_proxy="",
+        ):
+            reg = oci.Registry(CONFIG)
+            with self.assertRaises(oci.RegistryTransportError):
+                reg.list_tags(timeout=5)
+        self.assertEqual(seen_connect, ["ghcr.io:443"])
 
 
 if __name__ == "__main__":

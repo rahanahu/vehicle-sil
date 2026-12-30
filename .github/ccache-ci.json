@@ -5,6 +5,5 @@
   "publish_epoch": 1,
   "registry": "ghcr.io/rahanahu/vehicle-sil-ccache-ci",
   "channel_tag": "current",
-  "retention_count": 3,
-  "refresh_age_days": 5
+  "retention_count": 3
 }
