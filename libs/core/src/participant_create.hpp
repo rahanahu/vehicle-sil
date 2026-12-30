@@ -49,6 +49,7 @@ struct RetryClock
                                                                               const std::string& name,
                                                                               std::chrono::milliseconds name_in_use_wait,
                                                                               const Notice& notice,
-                                                                              const RetryClock& clock = {});
+                                                                              const RetryClock& clock = {},
+                                                                              const std::function<std::string()>& cancel = {});
 
 } // namespace vehicle_sil::detail

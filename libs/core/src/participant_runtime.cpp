@@ -138,7 +138,8 @@ bool is_join_timeout(std::string_view what) noexcept
 
 std::unique_ptr<SilKit::IParticipant> create_participant_retrying(const ParticipantFactory& create, const std::string& name,
                                                                   std::chrono::milliseconds name_in_use_wait,
-                                                                  const Notice& notice, const RetryClock& clock)
+                                                                  const Notice& notice, const RetryClock& clock,
+                                                                  const std::function<std::string()>& cancel)
 {
     if (name_in_use_wait < std::chrono::milliseconds::zero())
     {
@@ -148,6 +149,13 @@ std::unique_ptr<SilKit::IParticipant> create_participant_retrying(const Particip
     bool join_retried = false;
     for (;;)
     {
+        if (cancel)
+        {
+            if (auto reason = cancel(); !reason.empty())
+            {
+                throw std::runtime_error(reason);
+            }
+        }
         const auto attempt_start = clock.now();
         try
         {
@@ -188,7 +196,8 @@ std::unique_ptr<SilKit::IParticipant> create_participant_retrying(const Particip
             else if (attempt_end >= give_up)
             {
                 throw NameInUseError(
-                    what + " (the registry refused the name \"" + name + "\" for " + std::to_string(name_in_use_wait.count()) +
+                    what + " (the registry refused the name \"" + name + "\", name retry budget " +
+                    std::to_string(name_in_use_wait.count()) +
                     " ms: another participant of this simulation uses it, or the registry has not yet seen the end of "
                     "an earlier participant with this name; give each participant a name of its own, or end the other "
                     "one)");
@@ -200,9 +209,12 @@ std::unique_ptr<SilKit::IParticipant> create_participant_retrying(const Particip
 
 } // namespace detail
 
-std::unique_ptr<SilKit::IParticipant> create_participant(std::shared_ptr<SilKit::Config::IParticipantConfiguration> config,
-                                                         const std::string& name, const std::string& registry_uri,
-                                                         std::chrono::milliseconds name_in_use_wait)
+namespace {
+
+std::unique_ptr<SilKit::IParticipant> create_with_cancellation(
+    const std::shared_ptr<SilKit::Config::IParticipantConfiguration>& config, const std::string& name,
+    const std::string& registry_uri, std::chrono::milliseconds name_in_use_wait,
+    const std::function<std::string()>& give_up)
 {
     return detail::create_participant_retrying(
         [&] { return SilKit::CreateParticipant(config, name, registry_uri); }, name, name_in_use_wait,
@@ -211,10 +223,25 @@ std::unique_ptr<SilKit::IParticipant> create_participant(std::shared_ptr<SilKit:
             std::string line = "vehicle_sil: ";
             line.append(text).push_back('\n');
             std::cerr << line;
-        });
+        },
+        {}, give_up);
+}
+
+} // namespace
+
+std::unique_ptr<SilKit::IParticipant> create_participant(std::shared_ptr<SilKit::Config::IParticipantConfiguration> config,
+                                                         const std::string& name, const std::string& registry_uri,
+                                                         std::chrono::milliseconds name_in_use_wait)
+{
+    return create_with_cancellation(config, name, registry_uri, name_in_use_wait, {});
 }
 
 ParticipantRuntime::ParticipantRuntime(ParticipantRuntimeOptions options) :
+  ParticipantRuntime(std::move(options), {})
+{
+}
+
+ParticipantRuntime::ParticipantRuntime(ParticipantRuntimeOptions options, const std::function<std::string()>& give_up) :
   options_(std::move(options))
 {
     if (options_.participant_name.empty())
@@ -254,7 +281,8 @@ ParticipantRuntime::ParticipantRuntime(ParticipantRuntimeOptions options) :
 
     auto config = SilKit::Config::ParticipantConfigurationFromString(merged_participant_configuration(
         options_.participant_configuration, options_.participant_name, options_.registry_uri, options_.listen_on_network));
-    participant_ = create_participant(config, options_.participant_name, options_.registry_uri, options_.name_in_use_wait);
+    participant_ = create_with_cancellation(config, options_.participant_name, options_.registry_uri,
+                                            options_.name_in_use_wait, give_up);
 
     // Handlers registered below capture `this`. If a later call throws, destroy the
     // participant (which removes them) before the members they use go away.

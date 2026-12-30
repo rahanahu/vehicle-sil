@@ -9,17 +9,20 @@
 
 #include "launch_test_util.hpp"
 #include "run_can_recorder.hpp"
+#include "silkit_test_util.hpp"
 
 #include "vehicle_sil/core/registry_uri.hpp"
 #include "vehicle_sil/launch/command_input.hpp"
 #include "vehicle_sil/launch/error_result.hpp"
 #include "vehicle_sil/launch/monitor.hpp"
+#include "vehicle_sil/runner/detail/can_monitor_session.hpp"
 
 #include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -48,6 +51,26 @@ sk::CanFrameEvent make_silkit_frame(std::chrono::nanoseconds ts, std::uint32_t i
 }
 
 } // namespace
+
+TEST_CASE(can_monitor_checks_for_stop_between_name_retries_and_reports_its_own_budget)
+{
+    unit::InProcessRegistry registry;
+    const ParticipantRuntime holder(ParticipantRuntimeOptions{"Taken", registry.uri});
+    runner::detail::CanMonitorSessionOptions options;
+    options.participant_name = "Taken";
+    options.registry_uri = registry.uri;
+    options.can_networks = {"CAN1"};
+    runner::detail::CanMonitorSession session;
+    int checks = 0;
+    CHECK(unit::throws_with<std::runtime_error>([&] { session.start(options, [&] { return ++checks == 2; }); },
+                                                "CAN monitor stop requested"));
+    CHECK_EQ(checks, 2);
+    CHECK(!session.connected());
+
+    options.name_in_use_wait = 60ms;
+    CHECK(unit::throws_with<NameInUseError>([&] { session.start(options); }, "name retry budget 60 ms"));
+    CHECK(!session.connected());
+}
 
 TEST_CASE(can_recorder_accept_untimed_controls_capture_vs_rejection_and_ring_eviction)
 {

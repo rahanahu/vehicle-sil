@@ -202,6 +202,9 @@ public:
     /// Connects to the registry (see ParticipantRuntimeOptions::name_in_use_wait). Throws
     /// SilKit::SilKitError (or a subclass) on failure.
     explicit ParticipantRuntime(ParticipantRuntimeOptions options);
+    /// As above, but checks give_up on the calling thread before each creation attempt.
+    /// A nonempty reason throws std::runtime_error. Does not interrupt a call in progress.
+    ParticipantRuntime(ParticipantRuntimeOptions options, const std::function<std::string()>& give_up);
     ~ParticipantRuntime();
 
     ParticipantRuntime(const ParticipantRuntime&) = delete;
