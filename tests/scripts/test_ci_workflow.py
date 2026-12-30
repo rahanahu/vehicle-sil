@@ -679,7 +679,7 @@ class WorkflowInvariants(unittest.TestCase):
         self.assertEqual(verify["strategy"]["matrix"]["os"], ["ubuntu-24.04", "windows-2025"])
         self.assertIn("inputs.action == 'verify-restore'", verify["if"])
         commands = [step["run"] for step in verify["steps"] if "run" in step]
-        self.assertEqual(sum("ci_ccache_oci.py verify-restore" in c for c in commands), 2)
+        self.assertEqual(sum("ci_ccache_oci.py verify-restore" in c for c in commands), 4)
         verify_fetch = next(s for s in verify["steps"] if s.get("name") == "Fetch real private snapshots for this OS")
         self.assertNotIn("python3 -S scripts/ci_ccache_oci.py fetch-verification", verify_fetch["run"])
         self.assertIn('if [ "${RUNNER_OS:-}" = "Windows" ]; then py=python; fi', verify_fetch["run"])
@@ -692,7 +692,15 @@ class WorkflowInvariants(unittest.TestCase):
         verify_linux = next(s for s in verify["steps"] if s.get("name") == "Check first compile and one edited unit on Linux")
         self.assertIn("ccache zstd", verify_linux["run"])
         verify_msys2 = next(s for s in verify["steps"] if str(s.get("uses", "")).startswith("msys2/setup-msys2@"))
+        self.assertIn("steps.msys2-config.outputs.ci_source == 'cache'", verify_msys2["if"])
         self.assertIn("mingw-w64-ucrt-x86_64-zstd", verify_msys2["with"]["install"].split())
+        lock_env_steps = [s for s in verify["steps"] if s.get("uses") == MSYS2_ACTION]
+        self.assertEqual([s["with"]["profile"] for s in lock_env_steps], ["release", "control"])
+        for s in lock_env_steps:
+            self.assertIn("steps.msys2-config.outputs.ci_source == 'lockfile'", s["if"])
+            self.assertEqual(s["with"]["source"], "lockfile")
+            self.assertEqual(s["with"]["cache-restore"], "false")
+            self.assertEqual(s["with"]["save-cache"], "false")
         self.assertNotIn("continue-on-error", json.dumps(verify))
         inputs = events["workflow_dispatch"]["inputs"]
         self.assertIn("source_run_id", inputs)
@@ -705,7 +713,10 @@ class WorkflowInvariants(unittest.TestCase):
             self.assertFalse(checkout["persist-credentials"])
             for step in job["steps"]:
                 if "uses" in step:
-                    self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
+                    if step["uses"].startswith("./"):
+                        self.assertEqual(step["uses"], MSYS2_ACTION)
+                    else:
+                        self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
                 lint.append(step)
         changes = JOBS["changes"]["steps"]
         self.assertEqual(JOBS["changes"]["outputs"]["ccache_publish_epoch"],

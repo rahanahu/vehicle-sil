@@ -146,6 +146,91 @@ class Decisions(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing"):
                 writer.require_adopted_windows({WINDOWS: entry(WINDOWS)})
 
+    def test_verify_restored_windows_lockfile_requires_real_pacman_and_id_parity(self):
+        base = ci_msys2.build_base_entry("20261216", "1" * 64)
+        rel_inv = "bash 5.2.037-2\nmingw-w64-ucrt-x86_64-gcc 15.1.0-1\n"
+        ctrl_inv = "bash 5.2.037-2\nmingw-w64-ucrt-x86_64-grpc 1.71.0-1\n"
+
+        def pkg(name, ver, repo):
+            fn = f"{name}-{ver}-x86_64.pkg.tar.zst"
+            url = ci_msys2.build_package_url(repo, fn)
+            return dict(name=name, version=ver, repo=repo, filename=fn,
+                        url=url, sig_url=url + ".sig", sha256="2" * 64)
+
+        def prof_data(profile, inv, pkgs):
+            ph = ci_msys2.sha(ci_msys2.encode(ci_msys2.normalize_packages(inv, profile, 2)))
+            d = dict(packages_hash=ph, removed_base_packages=[], packages=pkgs)
+            d["lock_hash"] = ci_msys2.compute_profile_lock_hash(profile, d, base["sha256"], 2)
+            return d
+
+        profiles = {
+            "release": prof_data("release", rel_inv, [pkg("mingw-w64-ucrt-x86_64-gcc", "15.1.0-1", "ucrt64")]),
+            "control": prof_data("control", ctrl_inv, [pkg("mingw-w64-ucrt-x86_64-grpc", "1.71.0-1", "ucrt64")]),
+        }
+        env_id = ci_msys2.compute_env_id({p: profiles[p]["lock_hash"] for p in ci_msys2.PROFILES}, 2)
+        lock = ci_msys2.validate_lock(dict(
+            schema=1, sequence=1, generation_id=f"lock-1-{env_id[:12]}",
+            published_at="2026-12-30T00:00:00Z", source_sha=SHA, recipe_version=2,
+            env_id=env_id, base=base, profiles=profiles,
+        ))
+        banner = b"g++.exe (Rev1) 15.1.0\n"
+        compiler_hash = hashlib.sha256(banner).hexdigest()[:12]
+        compat = dict(identity(WINDOWS, "lockfile"), compiler_hash=compiler_hash, msys2_env_id_or_pkg_hash=env_id)
+        item = dict(entry(WINDOWS), compat=compat)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / oci.CHANNEL).write_text(json.dumps({WINDOWS: item}), encoding="utf-8")
+            lock_path = root / "lock.json"
+            lock_path.write_text(ci_msys2.encode(lock), encoding="utf-8")
+            settings = dict(ci_msys2.read_config(), ci_source="lockfile")
+
+            def fake_check_output(cmd, **kwargs):
+                if cmd == ["g++", "--version"]:
+                    return banner
+                if cmd == ["ccache", "--version"]:
+                    return "ccache version 4.10\n"
+                if cmd == ["pacman", "-Q"]:
+                    return current_inv["text"]
+                raise AssertionError(f"unexpected command: {cmd}")
+
+            base_env = {"RUNNER_OS": "Windows", "RUNNER_ARCH": "X64"}
+
+            # 1) Mismatched installed pacman -Q fails closed and never sets MSYS2_ID.
+            current_inv = {"text": "bash 5.2.037-2\nmingw-w64-ucrt-x86_64-gcc 14.0.0-1\n"}
+            with mock.patch.dict(os.environ, base_env, clear=True), \
+                    mock.patch.object(ci_msys2, "read_config", return_value=settings), \
+                    mock.patch.object(subprocess, "check_output", side_effect=fake_check_output), \
+                    mock.patch.object(oci, "verify_archive"), mock.patch.object(oci, "probe"):
+                with self.assertRaisesRegex(ValueError, "packages_hash"):
+                    oci.verify_restored(root, {WINDOWS}, msys2_lockfile=lock_path)
+                self.assertNotIn("MSYS2_ID", os.environ)
+                self.assertNotIn("ADOPTED_ID", os.environ)
+
+            # 2) Pre-set MSYS2_ID disagreeing with adopted lockfile fails closed.
+            current_inv["text"] = rel_inv
+            wrong_id = "f" * 16 if env_id != "f" * 16 else "e" * 16
+            with mock.patch.dict(os.environ, {**base_env, "MSYS2_ID": wrong_id}, clear=True), \
+                    mock.patch.object(ci_msys2, "read_config", return_value=settings), \
+                    mock.patch.object(subprocess, "check_output", side_effect=fake_check_output), \
+                    mock.patch.object(oci, "verify_archive"), mock.patch.object(oci, "probe"):
+                with self.assertRaisesRegex(ValueError, "MSYS2_ID mismatch"):
+                    oci.verify_restored(root, {WINDOWS}, msys2_lockfile=lock_path)
+                self.assertEqual(os.environ["MSYS2_ID"], wrong_id)
+
+            # 3) Matching pacman -Q + MSYS2_LOCKFILE env var succeeds and sets MSYS2_ID/ADOPTED_ID.
+            with mock.patch.dict(os.environ, {**base_env, "MSYS2_LOCKFILE": str(lock_path)}, clear=True), \
+                    mock.patch.object(ci_msys2, "read_config", return_value=settings), \
+                    mock.patch.object(subprocess, "check_output", side_effect=fake_check_output), \
+                    mock.patch.object(oci, "verify_archive") as va, mock.patch.object(oci, "probe") as pr:
+                res = oci.verify_restored(root, {WINDOWS})
+                self.assertEqual(res, {"verified": [WINDOWS]})
+                self.assertEqual(os.environ["MSYS2_SOURCE"], "lockfile")
+                self.assertEqual(os.environ["MSYS2_ID"], env_id)
+                self.assertEqual(os.environ["ADOPTED_ID"], env_id)
+                va.assert_called_once()
+                pr.assert_called_once()
+
     def test_channel_preservation_guard_and_rollback(self):
         first = oci.build_channel_manifest(CONFIG, None, "", {p: entry(p) for p in policy.PRESET_SPECS})
         oci.validate_publish_guard(CONFIG, None, "", "", 0, first)

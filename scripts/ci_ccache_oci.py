@@ -976,7 +976,22 @@ def probe(cache, preset, run_id, *, verify):
             print(f"{preset}: restored 2/2 direct hits, edit 1 hit + 1 miss")
 
 
-def verify_restored(root, presets):
+def _load_adopted_msys2_lock(settings, msys2_lockfile=None):
+    lock_path = msys2_lockfile or os.environ.get("MSYS2_LOCKFILE")
+    if lock_path:
+        lock = ci_msys2.load(Path(lock_path))
+    else:
+        _sha, lock, _hist = ci_msys2.fetch_lock_from_git(branch=settings["lock_branch"])
+        require(lock is not None, "missing adopted MSYS2 lockfile")
+    return ci_msys2.validate_lock(
+        lock,
+        expected_recipe_version=settings["recipe_version"],
+        repo_base_url=settings["repo_base_url"],
+        fallback_base_url=settings["base_installer_fallback_base_url"],
+    )
+
+
+def verify_restored(root, presets, *, msys2_lockfile=None):
     entries = load(root / CHANNEL)
     for preset in sorted(presets):
         entry = validate_entry(preset, entries[preset])
@@ -987,10 +1002,28 @@ def verify_restored(root, presets):
             settings = ci_msys2.read_config()
             profile = preset.removeprefix("windows-mingw-")
             if settings["ci_source"] == "lockfile":
-                _sha, lock, _hist = ci_msys2.fetch_lock_from_git(branch=settings["lock_branch"])
-                require(lock is not None, "missing adopted MSYS2 lockfile")
-                env_id = lock["env_id"]
-                os.environ.update(MSYS2_SOURCE="lockfile", MSYS2_ID=env_id, ADOPTED_ID=env_id)
+                lock = _load_adopted_msys2_lock(settings, msys2_lockfile=msys2_lockfile)
+                adopted_id = lock["env_id"]
+                existing_source = os.environ.get("MSYS2_SOURCE")
+                if existing_source is not None:
+                    require(existing_source == "lockfile",
+                            f"MSYS2_SOURCE mismatch: env has {existing_source!r}, expected 'lockfile'")
+                existing_msys2_id = os.environ.get("MSYS2_ID")
+                if existing_msys2_id is not None:
+                    require(existing_msys2_id == adopted_id,
+                            f"MSYS2_ID mismatch: env has {existing_msys2_id!r}, adopted lockfile has {adopted_id!r}")
+                existing_adopted_id = os.environ.get("ADOPTED_ID")
+                if existing_adopted_id is not None:
+                    require(existing_adopted_id == adopted_id,
+                            f"ADOPTED_ID mismatch: env has {existing_adopted_id!r}, adopted lockfile has {adopted_id!r}")
+                installed = subprocess.check_output(["pacman", "-Q"], text=True)
+                actual_packages_hash = ci_msys2.sha(ci_msys2.encode(
+                    ci_msys2.normalize_packages(installed, profile, lock["recipe_version"])
+                ))
+                expected_packages_hash = lock["profiles"][profile]["packages_hash"]
+                require(actual_packages_hash == expected_packages_hash,
+                        f"installed MSYS2 packages_hash {actual_packages_hash} != adopted {profile} {expected_packages_hash}")
+                os.environ.update(MSYS2_SOURCE="lockfile", MSYS2_ID=adopted_id, ADOPTED_ID=adopted_id)
             else:
                 require(settings["ci_source"] == "cache", "expected the bootstrap Windows toolchain")
                 os.environ.update(MSYS2_SOURCE="cache", MSYS2_ID=ci_msys2.config_outputs(settings)[profile + "_pkg_hash"])
@@ -1066,9 +1099,16 @@ def execute(args):
             require(config["ccache_source"] == "ghcr" or config["publish_enabled"], "snapshots disabled")
             presets = scheduled_presets(os.environ) if config["ccache_source"] == "ghcr" else set()
         else:
-            presets = {p for p, (_, win) in PRESET_SPECS.items() if win == (os.environ["RUNNER_OS"] == "Windows")}
+            os_presets = {p for p, (_, win) in PRESET_SPECS.items() if win == (os.environ["RUNNER_OS"] == "Windows")}
             if cmd == "verify-restore":
-                return verify_restored(root, presets)
+                if args.preset:
+                    selected = set(args.preset)
+                    require(selected <= os_presets, "preset does not match runner OS")
+                    presets = selected
+                else:
+                    presets = os_presets
+                return verify_restored(root, presets, msys2_lockfile=args.msys2_lockfile)
+            presets = os_presets
         root.mkdir()
         return fetch_snapshots(Registry(config), presets, root, verify=cmd == "fetch-verification")
     if cmd == "verify-archive":
@@ -1144,9 +1184,12 @@ def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--config", type=Path, default=CONFIG)
     commands = cli.add_subparsers(dest="command", required=True)
-    for name in ("read-config", "fetch", "fetch-verification", "verify-restore", "restore",
+    for name in ("read-config", "fetch", "fetch-verification", "restore",
                  "decide-upload", "validate-local"):
         commands.add_parser(name)
+    vr = commands.add_parser("verify-restore")
+    vr.add_argument("--preset", action="append", choices=sorted(PRESET_SPECS))
+    vr.add_argument("--msys2-lockfile", type=Path)
     pack = commands.add_parser("pack-archive")
     mode = pack.add_mutually_exclusive_group(required=True)
     mode.add_argument("--candidate", action="store_true")

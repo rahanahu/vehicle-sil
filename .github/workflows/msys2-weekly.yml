@@ -69,7 +69,7 @@ jobs:
       - name: Require current main for adoption
         if: steps.mode.outputs.action != 'validate' && steps.mode.outputs.action != 'skip'
         shell: bash
-        run: &require-main |
+        run: |
           set -euo pipefail
           main=$(git ls-remote origin refs/heads/main)
           [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ && $main == "$GITHUB_SHA"$'\trefs/heads/main' ]] || {
@@ -110,7 +110,7 @@ jobs:
           [[ $(git -C "$dir" rev-parse FETCH_HEAD) == "$base_commit" ]]
           git -C "$dir" show "$base_commit:lock.json" > "$dir/lock.json"
           git -C "$dir" show "$base_commit:history.json" > "$dir/history.json"
-          info=$(GITHUB_OUTPUT='' python3 -S scripts/ci_msys2.py read-lock --lock "$dir/lock.json" --history "$dir/history.json")
+          info=$(GITHUB_OUTPUT='' python3 -S scripts/ci_msys2.py read-lock --lock "$dir/lock.json" --history "$dir/history.json" --allow-historical-recipe)
           seq=$(printf '%s\n' "$info" | jq -er '.sequence')
           printf 'base_commit=%s\nbase_sequence=%s\n' "$base_commit" "$seq" >> "$GITHUB_OUTPUT"
       - name: Resolve latest official MSYS2 base tarball once for both profiles
@@ -169,7 +169,7 @@ jobs:
             'IF NOT DEFINED MSYSTEM set MSYSTEM=UCRT64',
             'IF NOT DEFINED MSYS2_PATH_TYPE set MSYS2_PATH_TYPE=minimal',
             'set CHERE_INVOKING=1',
-            "$msysRoot\usr\bin\bash.exe -leo pipefail %*"
+            "`"$msysRoot\usr\bin\bash.exe`" -leo pipefail %*"
           ) -join "`r`n"
           Set-Content -Path (Join-Path $wrapDir 'msys2.cmd') -Value ($cmd + "`r`n") -Encoding Ascii -NoNewline
           $wrapDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append

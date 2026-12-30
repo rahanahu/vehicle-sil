@@ -262,8 +262,16 @@ class OfflineLockfileTests(unittest.TestCase):
         self.assertEqual(out["release_cache_key"], f"msys64-ucrt64-lock-v1-release-{lock['profiles']['release']['lock_hash']}")
         self.assertEqual(out["control_cache_key"], f"msys64-ucrt64-lock-v1-control-{lock['profiles']['control']['lock_hash']}")
 
-        # Recipe mismatch fails closed.
+        # Default read-lock enforces configured recipe_version (2); historical recipe requires explicit opt-in.
         self.cli("read-lock", "--lock", self.root / "lock.json", "--expected-recipe-version", "99", fails=True)
+        old_recipe_lock = make_lock(1, recipe=1)
+        old_path = self.write("old-recipe-lock.json", old_recipe_lock)
+        self.cli("read-lock", "--lock", old_path, fails=True)
+        old_out = self.cli("read-lock", "--lock", old_path, "--allow-historical-recipe")
+        self.assertEqual(old_out["recipe_version"], 1)
+        self.assertEqual(old_out["env_id"], old_recipe_lock["env_id"])
+        self.cli("read-lock", "--lock", old_path, "--allow-historical-recipe",
+                 "--expected-recipe-version", "1", fails=True)
 
         # Bad sig_url, bad sha256, bad base URL, missing control profile all fail closed.
         bad_sig = copy.deepcopy(lock)
@@ -285,6 +293,187 @@ class OfflineLockfileTests(unittest.TestCase):
         del missing_ctrl["profiles"]["control"]
         with self.assertRaises(ValueError):
             ci.validate_lock(missing_ctrl)
+
+    def test_resolve_latest_base_fetches_sha256_from_github_releases_fallback(self):
+        # Production repo.msys2.org/distrib/x86_64/ hosts .tar.zst and .sig only (zero .sha256 sidecars).
+        index_html = textwrap.dedent("""\
+            <html><body>
+            <a href="msys2-base-x86_64-20260927.tar.zst">msys2-base-x86_64-20260927.tar.zst</a>
+            <a href="msys2-base-x86_64-20260927.tar.zst.sig">msys2-base-x86_64-20260927.tar.zst.sig</a>
+            <a href="msys2-base-x86_64-20261216.tar.zst">msys2-base-x86_64-20261216.tar.zst</a>
+            <a href="msys2-base-x86_64-20261216.tar.zst.sig">msys2-base-x86_64-20261216.tar.zst.sig</a>
+            </body></html>
+        """).encode("utf-8")
+        digest = "a" * 64
+        filename = "msys2-base-x86_64-20261216.tar.zst"
+        expected_sha_url = (
+            f"{ci.BASE_FALLBACK_URL}/2026-12-16/{filename}.sha256"
+        )
+        seen_urls = []
+
+        class FakeResp(io.BytesIO):
+            status = 200
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                self.close()
+
+        def make_opener(sha_body):
+            def opener(req, timeout=60):
+                url = req.full_url
+                seen_urls.append(url)
+                if url == f"{ci.REPO_BASE_URL}/distrib/x86_64/":
+                    return FakeResp(index_html)
+                if url == expected_sha_url:
+                    return FakeResp(sha_body)
+                raise OSError(f"unexpected URL {url}")
+            return opener
+
+        with mock.patch.object(ci.time, "sleep"):
+            entry = ci.resolve_latest_base(opener=make_opener(f"{digest}  {filename}\n".encode("utf-8")))
+        self.assertEqual(seen_urls, [f"{ci.REPO_BASE_URL}/distrib/x86_64/", expected_sha_url])
+        self.assertEqual(entry["version"], "20261216")
+        self.assertEqual(entry["filename"], filename)
+        self.assertEqual(entry["url"], f"{ci.REPO_BASE_URL}/distrib/x86_64/{filename}")
+        self.assertEqual(entry["fallback_url"], f"{ci.BASE_FALLBACK_URL}/2026-12-16/{filename}")
+        self.assertEqual(entry["sha256"], digest)
+
+        # Missing filename, wrong filename, uppercase hex, or disallowed fallback base must fail closed.
+        for bad_body in (
+            f"{digest}\n".encode("utf-8"),
+            f"{digest}  msys2-base-x86_64-20260927.tar.zst\n".encode("utf-8"),
+            f"{'A' * 64}  {filename}\n".encode("utf-8"),
+            b"not-a-checksum\n",
+        ):
+            with self.subTest(bad_body=bad_body), mock.patch.object(ci.time, "sleep"), \
+                    self.assertRaises(ValueError):
+                ci.resolve_latest_base(opener=make_opener(bad_body))
+        with self.assertRaises(ValueError):
+            ci.resolve_latest_base(fallback_base_url="https://github.com/evil/repo/releases/download",
+                                   opener=make_opener(b""))
+
+    def test_pin_mirrorlists_rewrites_mirrorlist_mingw_and_removes_all_third_party_mirrors(self):
+        msys_root = self.root / "msys64"
+        pacman_d = msys_root / "etc/pacman.d"
+        pacman_d.mkdir(parents=True)
+        (msys_root / "etc/pacman.conf").write_text(
+            "[ucrt64]\nInclude = /etc/pacman.d/mirrorlist.mingw\n"
+            "[msys]\nInclude = /etc/pacman.d/mirrorlist.msys\n",
+            encoding="utf-8",
+        )
+        dirty = (
+            "Server = https://mirror.msys2.org/mingw/$repo/\n"
+            "Server = https://fastmirror.example/msys2/mingw/$repo/\n"
+        )
+        for name in ("mirrorlist.mingw", "mirrorlist.msys", "mirrorlist.ucrt64",
+                     "mirrorlist.clang32", "mirrorlist.extra"):
+            (pacman_d / name).write_text(dirty, encoding="utf-8")
+
+        ci.pin_mirrorlists(msys_root)
+
+        self.assertEqual((pacman_d / "mirrorlist.mingw").read_text(encoding="utf-8"),
+                         "Server = https://repo.msys2.org/mingw/$repo/\n")
+        self.assertEqual((pacman_d / "mirrorlist.msys").read_text(encoding="utf-8"),
+                         "Server = https://repo.msys2.org/msys/$arch/\n")
+        for mf in sorted(pacman_d.glob("mirrorlist*")):
+            text = mf.read_text(encoding="utf-8")
+            self.assertNotIn("mirror.msys2.org", text, mf.name)
+            self.assertNotIn("fastmirror.example", text, mf.name)
+            self.assertTrue(text.startswith("Server = https://repo.msys2.org/"), mf.name)
+
+    def test_install_lock_kills_gpg_and_msys_before_cleanup_even_without_core_pkgs(self):
+        base_tar = self.root / "base-nocore.tar"
+        base_sha = make_base_tar(base_tar)
+        base = ci.build_base_entry(BASE_VER, base_sha)
+
+        p_gcc = make_pkg("mingw-w64-ucrt-x86_64-gcc", "15.1.0-1", "ucrt64", content=b"gcc-only")
+        p_grpc = make_pkg("mingw-w64-ucrt-x86_64-grpc", "1.71.0-1", "ucrt64", content=b"grpc-only")
+        rel_inv = "bash 5.2.037-1\nmingw-w64-ucrt-x86_64-gcc 15.1.0-1\nmsys2-runtime 3.5.4-1\npacman 6.1.0-5\n"
+        ctrl_inv = "bash 5.2.037-1\nmingw-w64-ucrt-x86_64-grpc 1.71.0-1\nmsys2-runtime 3.5.4-1\npacman 6.1.0-5\n"
+        profiles = {
+            "release": make_profile_data("release", rel_inv, [p_gcc], (), base_sha=base_sha, recipe=2),
+            "control": make_profile_data("control", ctrl_inv, [p_grpc], (), base_sha=base_sha, recipe=2),
+        }
+        env_id = ci.compute_env_id({p: profiles[p]["lock_hash"] for p in ci.PROFILES}, 2)
+        lock = ci.validate_lock({
+            "schema": 1, "sequence": 1, "generation_id": f"lock-1-{env_id[:12]}",
+            "published_at": "2026-12-30T00:00:00Z", "source_sha": SHA_A, "recipe_version": 2,
+            "env_id": env_id, "base": base, "profiles": profiles,
+        })
+
+        blobs = {
+            base["url"]: base_tar.read_bytes(),
+            p_gcc["url"]: b"gcc-only",
+            p_gcc["sig_url"]: b"sig-gcc",
+        }
+
+        class FakeResp(io.BytesIO):
+            status = 200
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                self.close()
+
+        def fake_opener(req, timeout=60):
+            return FakeResp(blobs[req.full_url])
+
+        events = []
+
+        def fake_runner(cmd, **kwargs):
+            if cmd[0] == "taskkill":
+                events.append("taskkill")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            script = cmd[-1]
+            events.append(script)
+            if script == "pacman -Q":
+                return subprocess.CompletedProcess(cmd, 0, rel_inv, "")
+            if "gpgconf" in script:
+                # Best-effort: even non-zero gpgconf exit must not abort install_lock.
+                return subprocess.CompletedProcess(cmd, 1, "", "no daemon")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        real_clean = ci._clean_msys_caches
+
+        def spy_clean(msys_root):
+            events.append("clean")
+            return real_clean(msys_root)
+
+        dest = self.root / "inst-nocore" / "msys64"
+        with mock.patch.object(ci.time, "sleep"), mock.patch.object(ci, "_is_windows", return_value=True), \
+                mock.patch.object(ci, "_to_msys_path", side_effect=lambda p: str(Path(p).resolve())), \
+                mock.patch.object(ci, "_clean_msys_caches", side_effect=spy_clean):
+            res = ci.install_lock(lock, "release", dest, opener=fake_opener, runner=fake_runner, max_workers=1)
+        self.assertTrue(res["installed"])
+        gpg_idx = events.index("gpgconf --homedir /etc/pacman.d/gnupg --kill all")
+        kill_idx = events.index("taskkill")
+        clean_idx = events.index("clean")
+        self.assertLess(gpg_idx, kill_idx)
+        self.assertLess(kill_idx, clean_idx)
+
+        # _clean_msys_caches retries transient PermissionError and fails cleanly if persistently locked.
+        retry_root = self.root / "retry-msys64"
+        (retry_root / "etc/pacman.d/gnupg").mkdir(parents=True)
+        (retry_root / "etc/pacman.d/gnupg/pubring.gpg").write_bytes(b"gpg")
+        calls = {"n": 0}
+        real_rmtree = ci.shutil.rmtree
+
+        def flaky_rmtree(path):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise PermissionError("locked by gpg-agent")
+            return real_rmtree(path)
+
+        with mock.patch.object(ci.time, "sleep"), mock.patch.object(ci.shutil, "rmtree", side_effect=flaky_rmtree):
+            ci._clean_msys_caches(retry_root, retries=5, delay=0.01)
+        self.assertEqual(calls["n"], 3)
+        self.assertFalse((retry_root / "etc/pacman.d/gnupg").exists())
+
+        locked_root = self.root / "locked-msys64"
+        (locked_root / "etc/pacman.d/gnupg").mkdir(parents=True)
+        with mock.patch.object(ci.time, "sleep"), \
+                mock.patch.object(ci.shutil, "rmtree", side_effect=PermissionError("still locked")), \
+                self.assertRaisesRegex(OSError, "after 3 attempts"):
+            ci._clean_msys_caches(locked_root, retries=3, delay=0.01)
 
     def test_strict_pacman_conf_forces_local_file_sig_level_required(self):
         orig = textwrap.dedent("""\
@@ -527,36 +716,58 @@ class OfflineLockfileTests(unittest.TestCase):
         l3_cand = make_lock(3, base_sha=BASE_SHA_2, rel_extra="mingw-w64-ucrt-x86_64-headers-git 12.0-3\n")
         l4_cand = make_lock(4, base_sha=BASE_SHA_2, rel_extra="mingw-w64-ucrt-x86_64-headers-git 12.0-4\n")
 
+        enabled_cfg = {**self.config, "publish_enabled": True}
+        disabled_cfg = {**self.config, "publish_enabled": False}
+
         g1, h1 = ci.build_adopted_lock(l1, None, None, source_sha=SHA_A, retention_count=3, bootstrap=True)
+        # Disabled publish_enabled fails closed in both function and CLI.
+        with self.assertRaisesRegex(ValueError, "adoption is disabled"):
+            ci.validate_adopt_guard(
+                config=disabled_cfg, expected_main_sha=SHA_A, live_main_sha=SHA_A, base_commit="", live_commit="",
+                base_sequence=0, live_lock=None, live_history=None,
+                candidate_lock=g1, candidate_history=h1, retention_count=3, bootstrap=True,
+            )
+        g1_path = self.write("g1.json", g1)
+        h1_path = self.write("h1.json", h1)
+        enabled_cfg_path = self.write("enabled-msys2-ci.json", enabled_cfg)
+        self.cli("validate-adopt-guard", "--expected-main-sha", SHA_A, "--live-main-sha", SHA_A,
+                 "--base-sequence", "0", "--candidate-lock", str(g1_path),
+                 "--candidate-history", str(h1_path), "--bootstrap", fails=True)
+        allowed = self.cli("--config", str(enabled_cfg_path), "validate-adopt-guard",
+                           "--expected-main-sha", SHA_A, "--live-main-sha", SHA_A,
+                           "--base-sequence", "0", "--candidate-lock", str(g1_path),
+                           "--candidate-history", str(h1_path), "--bootstrap")
+        self.assertIs(allowed["adopt_allowed"], True)
+
         ci.validate_adopt_guard(
-            expected_main_sha=SHA_A, live_main_sha=SHA_A, base_commit="", live_commit="",
+            config=enabled_cfg, expected_main_sha=SHA_A, live_main_sha=SHA_A, base_commit="", live_commit="",
             base_sequence=0, live_lock=None, live_history=None,
             candidate_lock=g1, candidate_history=h1, retention_count=3, bootstrap=True,
         )
         # Bootstrap rejected if branch already exists or main is stale.
         with self.assertRaisesRegex(ValueError, "origin/main"):
             ci.validate_adopt_guard(
-                expected_main_sha=SHA_A, live_main_sha=SHA_B, base_commit="", live_commit="",
+                config=enabled_cfg, expected_main_sha=SHA_A, live_main_sha=SHA_B, base_commit="", live_commit="",
                 base_sequence=0, live_lock=None, live_history=None,
                 candidate_lock=g1, candidate_history=h1, retention_count=3, bootstrap=True,
             )
         with self.assertRaisesRegex(ValueError, "absent lock branch"):
             ci.validate_adopt_guard(
-                expected_main_sha=SHA_A, live_main_sha=SHA_A, base_commit="", live_commit=SHA_B,
+                config=enabled_cfg, expected_main_sha=SHA_A, live_main_sha=SHA_A, base_commit="", live_commit=SHA_B,
                 base_sequence=0, live_lock=None, live_history=None,
                 candidate_lock=g1, candidate_history=h1, retention_count=3, bootstrap=True,
             )
 
         g2, h2 = ci.build_adopted_lock(l2_cand, g1, h1, source_sha=SHA_A, retention_count=3)
         ci.validate_adopt_guard(
-            expected_main_sha=SHA_A, live_main_sha=SHA_A, base_commit=SHA_A, live_commit=SHA_A,
+            config=enabled_cfg, expected_main_sha=SHA_A, live_main_sha=SHA_A, base_commit=SHA_A, live_commit=SHA_A,
             base_sequence=1, live_lock=g1, live_history=h1,
             candidate_lock=g2, candidate_history=h2, retention_count=3,
         )
         # Drifted ci-data/msys2-lock commit rejected!
         with self.assertRaisesRegex(ValueError, "drifted"):
             ci.validate_adopt_guard(
-                expected_main_sha=SHA_A, live_main_sha=SHA_A, base_commit=SHA_A, live_commit=SHA_B,
+                config=enabled_cfg, expected_main_sha=SHA_A, live_main_sha=SHA_A, base_commit=SHA_A, live_commit=SHA_B,
                 base_sequence=1, live_lock=g1, live_history=h1,
                 candidate_lock=g2, candidate_history=h2, retention_count=3,
             )
@@ -577,7 +788,7 @@ class OfflineLockfileTests(unittest.TestCase):
         self.assertEqual(g5["base"], g2["base"])
         self.assertEqual([g["sequence"] for g in h5["generations"]], [5, 4, 3])
         ci.validate_adopt_guard(
-            expected_main_sha=SHA_A, live_main_sha=SHA_A, base_commit=SHA_A, live_commit=SHA_A,
+            config=enabled_cfg, expected_main_sha=SHA_A, live_main_sha=SHA_A, base_commit=SHA_A, live_commit=SHA_A,
             base_sequence=4, live_lock=g4, live_history=h4,
             candidate_lock=g5, candidate_history=h5, retention_count=3,
         )
@@ -726,6 +937,12 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("msys64-ucrt64-lock-v1-${{ inputs.profile }}-${{ steps.lock-meta.outputs[format('{0}_lock_hash', inputs.profile)] }}", ENV)
         self.assertIn("install-lock", ENV)
         self.assertIn("read-lock", ENV)
+        self.assertIn("taskkill /F /FI 'MODULES eq msys-2.0.dll'", ENV)
+        self.assertIn("Failed to remove corrupt MSYS2 cache directory", ENV)
+        self.assertIn('"`"$msysRoot\\usr\\bin\\bash.exe`" -leo pipefail %*"', ENV)
+        self.assertIn('"`"$msysRoot\\usr\\bin\\bash.exe`" -leo pipefail %*"', WORKFLOW)
+        self.assertNotIn("&require-main", WORKFLOW)
+        self.assertIn("--allow-historical-recipe", self.job("plan"))
         self.assertNotIn("continue-on-error", ENV + WORKFLOW)
 
 

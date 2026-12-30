@@ -670,12 +670,14 @@ def plan_rollback(current_lock, current_history, target_generation, *, source_sh
                               retention_count=retention_count, bootstrap=False, published_at=published_at)
 
 
-def validate_adopt_guard(*, expected_main_sha, live_main_sha, base_commit, live_commit, base_sequence,
-                         live_lock, live_history, candidate_lock, candidate_history, retention_count,
+def validate_adopt_guard(*, config, expected_main_sha, live_main_sha, base_commit, live_commit, base_sequence,
+                         live_lock, live_history, candidate_lock, candidate_history, retention_count=None,
                          bootstrap=False):
+    require(isinstance(config, dict) and config.get("publish_enabled") is True,
+            "MSYS2 lockfile adoption is disabled in config")
     require(matches(SHA_RE, expected_main_sha) and matches(SHA_RE, live_main_sha)
             and expected_main_sha == live_main_sha, "origin/main does not match GITHUB_SHA")
-    keep = integer(retention_count, 2)
+    keep = integer(retention_count if retention_count is not None else config["retention_count"], 2)
     validate_history(candidate_history, candidate_lock, max_retention=keep)
     require(candidate_lock["source_sha"] == expected_main_sha, "candidate source_sha does not match main")
     integer(base_sequence, 0)
@@ -767,6 +769,9 @@ def _download_file(url, dest, *, retries=3, timeout=120, opener=urlopen):
 
 
 def resolve_latest_base(*, repo_base_url=REPO_BASE_URL, fallback_base_url=BASE_FALLBACK_URL, opener=urlopen):
+    require(repo_base_url == REPO_BASE_URL, f"unexpected repo_base_url: {repo_base_url!r}")
+    require(fallback_base_url == BASE_FALLBACK_URL,
+            f"unexpected base_installer_fallback_base_url: {fallback_base_url!r}")
     index_url = f"{repo_base_url}/distrib/x86_64/"
     _check_https_url_hygiene(index_url, "repo.msys2.org")
     html = _http_get_bytes(index_url, opener=opener).decode("utf-8", errors="replace")
@@ -774,10 +779,11 @@ def resolve_latest_base(*, repo_base_url=REPO_BASE_URL, fallback_base_url=BASE_F
     require(versions, f"no msys2-base-x86_64-YYYYMMDD.tar.zst found at {index_url}")
     version = versions[-1]
     filename = f"msys2-base-x86_64-{version}.tar.zst"
-    sha_url = f"{repo_base_url}/distrib/x86_64/{filename}.sha256"
-    _check_https_url_hygiene(sha_url, "repo.msys2.org")
+    tag = f"{version[:4]}-{version[4:6]}-{version[6:8]}"
+    sha_url = f"{fallback_base_url}/{tag}/{filename}.sha256"
+    _check_https_url_hygiene(sha_url, "github.com")
     sha_text = _http_get_bytes(sha_url, opener=opener).decode("utf-8", errors="replace").strip()
-    match = re.fullmatch(rf"({HEX})(?:[ \t]+\*?{re.escape(filename)})?", sha_text)
+    match = re.fullmatch(rf"({HEX})[ \t]+\*?{re.escape(filename)}", sha_text)
     require(match, f"malformed base checksum at {sha_url}: {sha_text!r}")
     return build_base_entry(version, match.group(1), repo_base_url=repo_base_url,
                             fallback_base_url=fallback_base_url)
@@ -822,19 +828,29 @@ def _extract_tar_zst(archive_path, dest_parent, *, runner=subprocess.run):
 
 
 def pin_mirrorlists(msys_root, *, repo_base_url=REPO_BASE_URL):
-    """Rewrite pacman mirrorlists to point exclusively to official repo.msys2.org."""
+    """Rewrite all pacman mirrorlists to point exclusively to official repo.msys2.org."""
     mirror_dir = Path(msys_root) / "etc/pacman.d"
     mirror_dir.mkdir(parents=True, exist_ok=True)
     targets = {
         "mirrorlist.msys": f"Server = {repo_base_url}/msys/$arch/\n",
+        "mirrorlist.mingw": f"Server = {repo_base_url}/mingw/$repo/\n",
         "mirrorlist.ucrt64": f"Server = {repo_base_url}/mingw/ucrt64/\n",
         "mirrorlist.mingw64": f"Server = {repo_base_url}/mingw/mingw64/\n",
         "mirrorlist.mingw32": f"Server = {repo_base_url}/mingw/mingw32/\n",
+        "mirrorlist.clang32": f"Server = {repo_base_url}/mingw/clang32/\n",
         "mirrorlist.clang64": f"Server = {repo_base_url}/mingw/clang64/\n",
         "mirrorlist.clangarm64": f"Server = {repo_base_url}/mingw/clangarm64/\n",
     }
     for filename, content in targets.items():
         (mirror_dir / filename).write_text(content, encoding="utf-8", newline="\n")
+    for existing in mirror_dir.glob("mirrorlist*"):
+        if existing.is_file() and existing.name not in targets:
+            content = (
+                f"Server = {repo_base_url}/msys/$arch/\n"
+                if existing.name.startswith("mirrorlist.msys")
+                else f"Server = {repo_base_url}/mingw/$repo/\n"
+            )
+            existing.write_text(content, encoding="utf-8", newline="\n")
 
 
 def _is_windows():
@@ -861,18 +877,33 @@ def _kill_msys_processes(*, runner=subprocess.run):
                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def _clean_msys_caches(msys_root):
+def _remove_path_retry(path, *, retries=5, delay=0.5):
+    last_error = None
+    for attempt in range(1, retries + 1):
+        try:
+            if not path.exists() and not path.is_symlink():
+                return
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+            return
+        except (PermissionError, OSError) as exc:
+            last_error = exc
+            if attempt < retries:
+                time.sleep(delay * attempt)
+    raise OSError(f"failed to remove {path} after {retries} attempts: {last_error}") from last_error
+
+
+def _clean_msys_caches(msys_root, *, retries=5, delay=0.5):
     root = Path(msys_root)
     pkg_cache = root / "var/cache/pacman/pkg"
     if pkg_cache.is_dir():
-        for entry in pkg_cache.iterdir():
-            if entry.is_dir() and not entry.is_symlink():
-                shutil.rmtree(entry)
-            else:
-                entry.unlink()
+        for entry in list(pkg_cache.iterdir()):
+            _remove_path_retry(entry, retries=retries, delay=delay)
     gnupg_dir = root / "etc/pacman.d/gnupg"
-    if gnupg_dir.exists():
-        shutil.rmtree(gnupg_dir)
+    if gnupg_dir.exists() or gnupg_dir.is_symlink():
+        _remove_path_retry(gnupg_dir, retries=retries, delay=delay)
 
 
 def prepare_base_env(base, dest, *, work_dir=None, opener=urlopen, runner=subprocess.run):
@@ -903,14 +934,14 @@ def install_lock(lock, profile, dest, *, expected_recipe_version=None, work_dir=
 
     msys_env = {**os.environ, "MSYSTEM": "UCRT64", "MSYS2_PATH_TYPE": "minimal", "CHERE_INVOKING": "1"}
 
-    def run_bash(script, *, cwd=None, capture=False, extra_env=None):
+    def run_bash(script, *, cwd=None, capture=False, extra_env=None, allow_failure=False):
         cmd = _msys_bash_cmd(dest, script)
         env = {**msys_env, **(extra_env or {})}
         proc = runner(cmd, cwd=cwd, env=env, check=False,
                       stdout=subprocess.PIPE if capture else None,
                       stderr=subprocess.PIPE if capture else None,
                       text=capture)
-        if proc.returncode != 0:
+        if proc.returncode != 0 and not allow_failure:
             err = (proc.stderr or "") if capture else ""
             raise RuntimeError(f"MSYS2 command failed (rc={proc.returncode}): {script} {err}".strip())
         return proc
@@ -995,6 +1026,9 @@ def install_lock(lock, profile, dest, *, expected_recipe_version=None, work_dir=
         require(actual_hash == prof["packages_hash"],
                 f"post-install pacman -Q hash mismatch: got {actual_hash}, expected {prof['packages_hash']}")
 
+    # Shut down GnuPG daemons and lingering MSYS2 processes so NTFS handles are released before cache cleanup.
+    run_bash("gpgconf --homedir /etc/pacman.d/gnupg --kill all", allow_failure=True)
+    _kill_msys_processes(runner=runner)
     _clean_msys_caches(dest)
     return {
         "installed": True,
@@ -1006,18 +1040,31 @@ def install_lock(lock, profile, dest, *, expected_recipe_version=None, work_dir=
     }
 
 
+def _git_executable():
+    for candidate in (
+        shutil.which("git"),
+        "/usr/bin/git",
+        r"C:\Program Files\Git\cmd\git.exe",
+        r"C:\Program Files\Git\bin\git.exe",
+    ):
+        if candidate and Path(candidate).is_file():
+            return candidate
+    return "git"
+
+
 def fetch_lock_from_git(repo_url=CANONICAL_REPO_URL, branch=LOCK_BRANCH, *, commit_sha=None,
                         runner=subprocess.run):
     """Fetch and validate lock.json (+ history.json if present) from the metadata branch.
 
     Distinguishes confirmed branch absence (returns (None, None, None)) from git/network errors (raises).
     """
+    git_bin = _git_executable() if runner is subprocess.run else "git"
     ref = f"refs/heads/{branch}"
     if commit_sha is not None:
         require(matches(SHA_RE, commit_sha), f"invalid lock commit SHA {commit_sha!r}")
         target = commit_sha
     else:
-        ls = runner(["git", "ls-remote", "--", repo_url, ref],
+        ls = runner([git_bin, "ls-remote", "--", repo_url, ref],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
         require(ls.returncode == 0, f"git ls-remote failed for {ref}: {ls.stderr.strip()}")
         lines = [line for line in ls.stdout.splitlines() if line.strip()]
@@ -1030,20 +1077,20 @@ def fetch_lock_from_git(repo_url=CANONICAL_REPO_URL, branch=LOCK_BRANCH, *, comm
         target = parts[0]
 
     with tempfile.TemporaryDirectory() as tmp:
-        init = runner(["git", "-C", tmp, "init", "-q"],
+        init = runner([git_bin, "-C", tmp, "init", "-q"],
                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
         require(init.returncode == 0, f"git init failed: {init.stderr.strip()}")
-        fetch = runner(["git", "-C", tmp, "fetch", "--depth=1", "--no-tags", "--", repo_url, target],
+        fetch = runner([git_bin, "-C", tmp, "fetch", "--depth=1", "--no-tags", "--", repo_url, target],
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
         require(fetch.returncode == 0, f"git fetch failed for {target}: {fetch.stderr.strip()}")
-        rev = runner(["git", "-C", tmp, "rev-parse", "FETCH_HEAD"],
+        rev = runner([git_bin, "-C", tmp, "rev-parse", "FETCH_HEAD"],
                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
         require(rev.returncode == 0 and rev.stdout.strip() == target, "FETCH_HEAD mismatch")
-        show_lock = runner(["git", "-C", tmp, "show", f"{target}:lock.json"],
+        show_lock = runner([git_bin, "-C", tmp, "show", f"{target}:lock.json"],
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False, timeout=30)
         require(show_lock.returncode == 0, f"missing lock.json in {target}: {show_lock.stderr.decode(errors='replace')}")
         lock = validate_lock(json.loads(show_lock.stdout, object_pairs_hook=unique))
-        show_hist = runner(["git", "-C", tmp, "show", f"{target}:history.json"],
+        show_hist = runner([git_bin, "-C", tmp, "show", f"{target}:history.json"],
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False, timeout=30)
         history = None
         if show_hist.returncode == 0:
@@ -1077,7 +1124,9 @@ def parser():
         rl = commands.add_parser(name, help="validate lock.json (and optional history.json) and emit fields")
         rl.add_argument("--lock", type=Path, required=True)
         rl.add_argument("--history", type=Path)
-        rl.add_argument("--expected-recipe-version", type=int)
+        recipe_group = rl.add_mutually_exclusive_group()
+        recipe_group.add_argument("--expected-recipe-version", type=int)
+        recipe_group.add_argument("--allow-historical-recipe", action="store_true")
 
     commands.add_parser("resolve-base", help="resolve latest official msys2-base-x86_64 tarball and SHA-256")
 
@@ -1168,7 +1217,13 @@ def execute(args):
         return {"packages_hash": packages_hash}
 
     if cmd in ("read-lock", "validate-lock"):
-        lock = validate_lock(load(args.lock), expected_recipe_version=args.expected_recipe_version,
+        if args.allow_historical_recipe:
+            expected_recipe = None
+        elif args.expected_recipe_version is not None:
+            expected_recipe = args.expected_recipe_version
+        else:
+            expected_recipe = c["recipe_version"]
+        lock = validate_lock(load(args.lock), expected_recipe_version=expected_recipe,
                              repo_base_url=c["repo_base_url"],
                              fallback_base_url=c["base_installer_fallback_base_url"])
         if args.history:
@@ -1270,6 +1325,7 @@ def execute(args):
         live_lock = load(args.live_lock) if args.live_lock else None
         live_history = load(args.live_history) if args.live_history else None
         validate_adopt_guard(
+            config=c,
             expected_main_sha=args.expected_main_sha,
             live_main_sha=args.live_main_sha,
             base_commit=args.base_commit,
