@@ -735,7 +735,8 @@ class Provenance(unittest.TestCase):
                     writer.preflight()
             with mock.patch.object(writer, "artifacts", return_value=ids):
                 self.assertEqual(writer.preflight()["artifacts"], ids)
-                with mock.patch.dict(os.environ, GITHUB_SHA="b" * 40), self.assertRaises(ValueError):
+                with mock.patch.dict(os.environ, GITHUB_SHA="b" * 40), self.assertRaisesRegex(
+                        ValueError, "wrong phase or stale main tip"):
                     writer.preflight()
         batch = {p: entry(p) for p in ids}
         with (mock.patch.object(writer, "artifacts", return_value=ids),
@@ -749,6 +750,54 @@ class Provenance(unittest.TestCase):
             output.assert_called_once_with(dict(should_publish=False, plan={}))
         self.event["inputs"] = dict(action="verify-restore")
         self.assertEqual(writer.preflight(), {})
+
+    def test_inspection_and_bootstrap_accept_latest_eligible_main_ancestor(self):
+        self.settings["ccache_source"] = "cache"
+        os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
+        ancestor = "d" * 40
+        self.run_data["head_sha"] = ancestor
+        for job in self.jobs:
+            job["head_sha"] = ancestor
+        ids = {p: i for i, p in enumerate(oci.PRESET_SPECS, 1)}
+        candidate_artifacts = [
+            dict(id=aid, name=writer.PREFIX + preset, expired=False, size_in_bytes=123,
+                 workflow_run=dict(id=100, head_sha=ancestor, head_branch="main", head_repository_id=123))
+            for preset, aid in ids.items()
+        ]
+        base_response = self.response
+
+        def response_with_all_nine(endpoint):
+            if endpoint.startswith("runs/100/artifacts?"):
+                return dict(total_count=len(candidate_artifacts), artifacts=candidate_artifacts)
+            return base_response(endpoint)
+
+        self.api.side_effect = response_with_all_nine
+        for action in ("inspect-from-run", "bootstrap"):
+            self.event["inputs"] = dict(action=action, source_run_id="100")
+            self.git.reset_mock()
+            self.git.side_effect = None
+            plan = writer.preflight()
+            self.assertEqual(plan["action"], action)
+            self.assertEqual(plan["head"], SHA)
+            self.assertEqual(plan["sha"], ancestor)
+            self.assertEqual(plan["artifacts"], ids)
+            self.git.assert_called_once_with("merge-base", "--is-ancestor", ancestor, "origin/main")
+            with self.subTest(action=action, case="non-ancestor"):
+                self.git.side_effect = subprocess.CalledProcessError(1, ["git", "merge-base"])
+                with self.assertRaises(subprocess.CalledProcessError):
+                    writer.preflight()
+                self.git.side_effect = None
+            with self.subTest(action=action, case="superseded"):
+                self.runs.append(dict(self.run_data, id=101, run_number=18, head_sha=SHA))
+                try:
+                    with self.assertRaisesRegex(ValueError, "newer successful main CI supersedes this run"):
+                        writer.preflight()
+                finally:
+                    self.runs.pop()
+            with self.subTest(action=action, case="stale-checkout"), \
+                    mock.patch.dict(os.environ, GITHUB_SHA="b" * 40), \
+                    self.assertRaisesRegex(ValueError, "wrong phase or stale main tip"):
+                writer.preflight()
 
     def test_manual_paths(self):
         os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"

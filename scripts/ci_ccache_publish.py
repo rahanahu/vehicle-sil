@@ -126,7 +126,6 @@ def preflight():
     require_checks(run)
     ids = artifacts(run)
     if initial:
-        require(run["head_sha"] == head, "initial candidates must come from current main")
         require_complete(ids)
     if not ids:
         return {}
