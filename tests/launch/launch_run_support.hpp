@@ -812,6 +812,7 @@ void pre_start_pause_and_epoch_cas(const Options& o);
 // launch_run_scenario.cpp
 void scenario(const Options& o);
 void scenario_after_steps(const Options& o);
+void scenario_repeat(const Options& o);
 void scenario_parallel(const Options& o);
 void scenario_same(const Options& o);
 void scenario_each_write(const Options& o);

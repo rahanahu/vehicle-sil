@@ -1244,7 +1244,7 @@ void Reader::read_steps(const YamlNode& node, std::optional<InheritedTiming> fir
     for (const auto& childPtr : node.sequence_items)
     {
         const YamlNode& child = *childPtr;
-        if (!scopes_.is_root())
+        if (scopes_.in_expansion())
         {
             if (scopes_.expanded_steps >= kMaxExpandedSteps)
             {
@@ -1252,8 +1252,8 @@ void Reader::read_steps(const YamlNode& node, std::optional<InheritedTiming> fir
                 {
                     scopes_.too_many_expanded_steps = true;
                     error_at("scenario-template-steps", child,
-                             "template expansion exceeded the maximum of " + std::to_string(kMaxExpandedSteps) +
-                                 " steps: reduce template nesting or step counts");
+                             "template/repeat expansion exceeded the maximum of " + std::to_string(kMaxExpandedSteps) +
+                                 " steps: reduce template/repeat nesting or step counts");
                 }
                 scopes_.caller_template_params_incomplete = true;
                 mark_timeline_unknown();
@@ -1303,7 +1303,7 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
         const std::string& key = entry.key;
         if (!seen.insert(key).second)
         {
-            if (key == "template" || key == "params")
+            if (key == "template" || key == "params" || key == "repeat" || key == "steps")
             {
                 scopes_.caller_template_params_incomplete = true;
             }
@@ -1343,7 +1343,8 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
     if (actions.size() != 1)
     {
         ++out_.steps;
-        if (nodes.count("template") > 0 || nodes.count("params") > 0)
+        if (nodes.count("template") > 0 || nodes.count("params") > 0 || nodes.count("repeat") > 0 ||
+            nodes.count("steps") > 0)
         {
             scopes_.caller_template_params_incomplete = true;
         }
@@ -1357,8 +1358,9 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
     const std::string& action = actions.front();
     const bool isTemplate = action == "template";
     const bool isParallel = action == "parallel";
+    const bool isRepeat = action == "repeat";
 
-    // Inside a parallel branch (including after template expansion), enforce fixed-time branch rules.
+    // Inside a parallel branch (including after template or repeat expansion), enforce fixed-time branch rules.
     if (parallel_.active)
     {
         if (isParallel)
@@ -1370,13 +1372,13 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
             parallel_.branch_time_unknown = true;
             return;
         }
-        if (!isTemplate && action != "set" && action != "ramp" && action != "wave")
+        if (!isTemplate && !isRepeat && action != "set" && action != "ramp" && action != "wave")
         {
             ++out_.steps;
             error_at("value", *nodes.at(action),
                      action +
                          " cannot be used inside a parallel branch: parallel branches support only fixed-time set, "
-                         "ramp, wave, and template steps");
+                         "ramp, wave, repeat, and template steps");
             parallel_.branch_error = true;
             parallel_.branch_time_unknown = true;
             return;
@@ -1393,7 +1395,7 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
         }
     }
 
-    if (!isTemplate && !isParallel)
+    if (!isTemplate && !isParallel && !isRepeat)
     {
         ++out_.steps;
         step.kind = action == "set"          ? StepKind::Set
@@ -1471,22 +1473,29 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
         }
     }
     only_with("after_steps",
-              !isTemplate && !isParallel &&
+              !isTemplate && !isParallel && !isRepeat &&
                   (step.kind == StepKind::Set || step.kind == StepKind::Ramp || step.kind == StepKind::Wave),
               "set, ramp and wave");
-    only_with("timeout_ms", !isTemplate && !isParallel && step.kind == StepKind::WaitUntil, "wait_until");
+    only_with("timeout_ms", !isTemplate && !isParallel && !isRepeat && step.kind == StepKind::WaitUntil, "wait_until");
     only_with("within_ms",
-              !isTemplate && !isParallel && (step.kind == StepKind::Expect || step.kind == StepKind::ExpectCan),
+              !isTemplate && !isParallel && !isRepeat &&
+                  (step.kind == StepKind::Expect || step.kind == StepKind::ExpectCan),
               "expect and expect_can");
-    only_with("hold_for_ms", !isTemplate && !isParallel && step.kind == StepKind::Expect, "expect");
+    only_with("hold_for_ms", !isTemplate && !isParallel && !isRepeat && step.kind == StepKind::Expect, "expect");
     only_with("undersampled",
-              !isTemplate && !isParallel && (step.kind == StepKind::Wave || step.kind == StepKind::Dither),
+              !isTemplate && !isParallel && !isRepeat &&
+                  (step.kind == StepKind::Wave || step.kind == StepKind::Dither),
               "wave and dither");
     if (!isTemplate && nodes.count("params") > 0)
     {
         scopes_.caller_template_params_incomplete = true;
     }
     only_with("params", isTemplate, "template");
+    if (!isRepeat && nodes.count("steps") > 0)
+    {
+        scopes_.caller_template_params_incomplete = true;
+    }
+    only_with("steps", isRepeat, "repeat");
     bool undersampledOk = false;
     if (nodes.count("undersampled") > 0)
     {
@@ -1554,7 +1563,7 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
                     parallel_.branch_time_unknown = true;
                 }
             }
-            else if (hasAfterSteps && !isTemplate && !isParallel &&
+            else if (hasAfterSteps && !isTemplate && !isParallel && !isRepeat &&
                      (step.kind == StepKind::Set || step.kind == StepKind::Ramp || step.kind == StepKind::Wave))
             {
                 const YamlNode& afterStepsNode = *nodes.at("after_steps");
@@ -1613,6 +1622,16 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
                 callTiming = InheritedTiming{std::nullopt, step.after_ms};
             }
             read_template_step(nodes, step.name, callTiming, validCallTime, line);
+            return;
+        }
+        if (isRepeat)
+        {
+            std::optional<InheritedTiming> callTiming;
+            if (validCallTime)
+            {
+                callTiming = InheritedTiming{std::nullopt, step.after_ms};
+            }
+            read_repeat_step(nodes, callTiming, validCallTime, line);
             return;
         }
         branchLeafOffsetKnown = !parallel_.branch_time_unknown && !unverifiedAfterSteps;
@@ -1688,42 +1707,81 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
     else if (hasAt)
     {
         const YamlNode& atNode = *nodes.at("at_ms");
-        const auto ownAt = millis(atNode, "at_ms", 0, "the virtual time of the step in milliseconds");
-        const std::string templateHint =
-            !scopes_.is_root()
-                ? " (inside a template, at_ms is still the scenario's absolute time; use after_ms for time from the previous step)"
-                : "";
-        if (!ownAt)
-        {
-            validCallTime = false;
-        }
-        else if (inherited && inherited->at_ms && *ownAt < *inherited->at_ms)
+        if (scopes_.repeat_depth > 0)
         {
             error_at("scenario-time", atNode,
-                     "at_ms is " + std::to_string(*ownAt) + ", before the template call's at_ms (" +
-                         std::to_string(*inherited->at_ms) + " ms)" + templateHint);
+                     "at_ms cannot be used inside a repeat block: repeated steps are relative to the previous step; "
+                     "use after_ms or after_steps instead" +
+                         (!scopes_.is_root() ? std::string(" (even inside a template called from repeat)")
+                                             : std::string{}));
             validCallTime = false;
+            mark_timeline_unknown();
         }
-        else if (!timeline_.end_known)
+        else
         {
-            if (timeline_.wait_line > 0)
+            const auto ownAt = millis(atNode, "at_ms", 0, "the virtual time of the step in milliseconds");
+            const std::string templateHint =
+                !scopes_.is_root()
+                    ? " (inside a template, at_ms is still the scenario's absolute time; use after_ms for time from the previous step)"
+                    : "";
+            if (!ownAt)
             {
-                error_at("scenario-time", atNode,
-                         "at_ms after a step that waits (" + loc_text(timeline_.wait_file, timeline_.wait_line) +
-                             "): when that step ends is not known before the run; give this step after_ms (from the "
-                             "end of the step before it) instead" +
-                             templateHint);
                 validCallTime = false;
             }
-            else if (timeline_.unverified_after_steps)
+            else if (inherited && inherited->at_ms && *ownAt < *inherited->at_ms)
             {
-                const std::int64_t minPrev =
-                    saturating_add_i64(timeline_.min_end_ms, inherited ? inherited->after_ms : 0);
-                if (*ownAt < minPrev)
+                error_at("scenario-time", atNode,
+                         "at_ms is " + std::to_string(*ownAt) + ", before the template call's at_ms (" +
+                             std::to_string(*inherited->at_ms) + " ms)" + templateHint);
+                validCallTime = false;
+            }
+            else if (!timeline_.end_known)
+            {
+                if (timeline_.wait_line > 0)
+                {
+                    error_at("scenario-time", atNode,
+                             "at_ms after a step that waits (" + loc_text(timeline_.wait_file, timeline_.wait_line) +
+                                 "): when that step ends is not known before the run; give this step after_ms (from the "
+                                 "end of the step before it) instead" +
+                                 templateHint);
+                    validCallTime = false;
+                }
+                else if (timeline_.unverified_after_steps)
+                {
+                    const std::int64_t minPrev =
+                        saturating_add_i64(timeline_.min_end_ms, inherited ? inherited->after_ms : 0);
+                    if (*ownAt < minPrev)
+                    {
+                        error_at("scenario-time", atNode,
+                                 "at_ms is " + std::to_string(*ownAt) + ", before the end of the step before it (" +
+                                     std::to_string(minPrev) +
+                                     " ms): the steps run in the order of the file, and time does not go back; reorder the "
+                                     "steps or raise at_ms" +
+                                     templateHint);
+                        validCallTime = false;
+                    }
+                    else
+                    {
+                        step.at_ms = ownAt;
+                        time = *ownAt;
+                        timeline_.end_known = true;
+                        timeline_.unverified_after_steps = false;
+                        timeline_.phase_time_known = true;
+                    }
+                }
+                else
+                {
+                    validCallTime = false;
+                }
+            }
+            else
+            {
+                const std::int64_t prevEnd = saturating_add_i64(timeline_.end_ms, inherited ? inherited->after_ms : 0);
+                if (*ownAt < prevEnd)
                 {
                     error_at("scenario-time", atNode,
                              "at_ms is " + std::to_string(*ownAt) + ", before the end of the step before it (" +
-                                 std::to_string(minPrev) +
+                                 std::to_string(prevEnd) +
                                  " ms): the steps run in the order of the file, and time does not go back; reorder the "
                                  "steps or raise at_ms" +
                                  templateHint);
@@ -1733,33 +1791,7 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
                 {
                     step.at_ms = ownAt;
                     time = *ownAt;
-                    timeline_.end_known = true;
-                    timeline_.unverified_after_steps = false;
-                    timeline_.phase_time_known = true;
                 }
-            }
-            else
-            {
-                validCallTime = false;
-            }
-        }
-        else
-        {
-            const std::int64_t prevEnd = saturating_add_i64(timeline_.end_ms, inherited ? inherited->after_ms : 0);
-            if (*ownAt < prevEnd)
-            {
-                error_at("scenario-time", atNode,
-                         "at_ms is " + std::to_string(*ownAt) + ", before the end of the step before it (" +
-                             std::to_string(prevEnd) +
-                             " ms): the steps run in the order of the file, and time does not go back; reorder the "
-                             "steps or raise at_ms" +
-                             templateHint);
-                validCallTime = false;
-            }
-            else
-            {
-                step.at_ms = ownAt;
-                time = *ownAt;
             }
         }
     }
@@ -1778,7 +1810,7 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
                 validCallTime = false;
             }
         }
-        else if (hasAfterSteps && !isTemplate && !isParallel &&
+        else if (hasAfterSteps && !isTemplate && !isParallel && !isRepeat &&
                  (step.kind == StepKind::Set || step.kind == StepKind::Ramp || step.kind == StepKind::Wave))
         {
             const YamlNode& afterStepsNode = *nodes.at("after_steps");
@@ -1843,6 +1875,17 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
     {
         read_parallel_step(node, *nodes.at("parallel"), step.name, step.at_ms, step.after_ms, time, inherited,
                            validCallTime, line);
+        return;
+    }
+
+    if (isRepeat)
+    {
+        std::optional<InheritedTiming> callTiming;
+        if (validCallTime)
+        {
+            callTiming = InheritedTiming{step.at_ms, step.after_ms};
+        }
+        read_repeat_step(nodes, callTiming, validCallTime, line);
         return;
     }
 

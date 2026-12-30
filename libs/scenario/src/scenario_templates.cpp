@@ -931,11 +931,11 @@ void Reader::read_template_step(const std::map<std::string, const YamlNode*>& no
         mark_timeline_unknown();
         return;
     }
-    if (scopes_.active_templates.size() >= kMaxTemplateDepth)
+    if (scopes_.expansion_depth() >= kMaxTemplateDepth)
     {
         error_at("scenario-template-depth", tplNode,
-                 "template nesting exceeds the maximum depth of " + std::to_string(kMaxTemplateDepth) +
-                     ": flatten nested template calls");
+                 "template/repeat nesting exceeds the maximum depth of " + std::to_string(kMaxTemplateDepth) +
+                     ": flatten nested template or repeat blocks");
         scopes_.caller_template_params_incomplete = true;
         mark_timeline_unknown();
         return;
@@ -995,6 +995,119 @@ void Reader::read_template_step(const std::map<std::string, const YamlNode*>& no
     if (aborted)
     {
         mark_timeline_unknown();
+    }
+}
+
+void Reader::read_repeat_step(const std::map<std::string, const YamlNode*>& nodes,
+                              std::optional<InheritedTiming> inherited, bool valid_call_time, std::size_t step_line)
+{
+    const YamlNode& repeatNode = *nodes.at("repeat");
+    record_direct_param_usage(repeatNode, ParamType::Integer);
+
+    std::int64_t count = 0;
+    bool countOk = false;
+    if (!has_contract_error_at(repeatNode))
+    {
+        if (!plain_integer(repeatNode, count))
+        {
+            error_at("value", repeatNode,
+                     "repeat must be a positive whole number (1 or more), not " + shown_value(repeatNode) +
+                         (quoted(repeatNode) ? ": write the number without quotes" : overflow_hint(repeatNode)));
+        }
+        else if (count <= 0)
+        {
+            error_at("value", repeatNode,
+                     "repeat is " + std::to_string(count) + ", but it must be a positive whole number (1 or more)");
+        }
+        else
+        {
+            countOk = true;
+        }
+    }
+
+    const YamlNode* stepsNode = nullptr;
+    bool stepsOk = false;
+    if (const auto it = nodes.find("steps"); it == nodes.end())
+    {
+        error("missing-key", step_line, "repeat needs steps: a non-empty list of relative-time steps to repeat");
+    }
+    else
+    {
+        stepsNode = it->second;
+        if (!stepsNode->is_sequence() || stepsNode->sequence_items.empty())
+        {
+            error_at("value", *stepsNode,
+                     "repeat steps must be a non-empty list of steps (- set: ..., - expect: ...), not " +
+                         (stepsNode->is_sequence() ? std::string("an empty list") : shown_value(*stepsNode)));
+        }
+        else
+        {
+            stepsOk = true;
+        }
+    }
+
+    if (scopes_.expansion_depth() >= kMaxTemplateDepth)
+    {
+        error_at("scenario-template-depth", repeatNode,
+                 "template/repeat nesting exceeds the maximum depth of " + std::to_string(kMaxTemplateDepth) +
+                     ": flatten nested template or repeat blocks");
+        scopes_.caller_template_params_incomplete = true;
+        mark_timeline_unknown();
+        return;
+    }
+
+    if (countOk)
+    {
+        const std::size_t remaining =
+            scopes_.expanded_steps >= kMaxExpandedSteps ? 0 : (kMaxExpandedSteps - scopes_.expanded_steps);
+        const std::size_t bodySteps = stepsOk ? stepsNode->sequence_items.size() : std::size_t{1};
+        if (static_cast<std::uint64_t>(count) > static_cast<std::uint64_t>(remaining / bodySteps))
+        {
+            if (!scopes_.too_many_expanded_steps)
+            {
+                scopes_.too_many_expanded_steps = true;
+                error_at("scenario-template-steps", repeatNode,
+                         "template/repeat expansion exceeded the maximum of " + std::to_string(kMaxExpandedSteps) +
+                             " steps: reduce repeat counts or nesting");
+            }
+            scopes_.caller_template_params_incomplete = true;
+            mark_timeline_unknown();
+            return;
+        }
+    }
+
+    if (!countOk || !stepsOk)
+    {
+        scopes_.caller_template_params_incomplete = true;
+        mark_timeline_unknown();
+        return;
+    }
+
+    if (!valid_call_time)
+    {
+        mark_timeline_unknown();
+    }
+
+    ++scopes_.repeat_depth;
+    ScopeGuard popRepeat([this]() { --scopes_.repeat_depth; });
+
+    for (std::int64_t iter = 0; iter < count; ++iter)
+    {
+        const std::size_t findingsBefore = findings_.size();
+        bool aborted = false;
+        read_steps(*stepsNode, iter == 0 ? inherited : std::nullopt, &aborted);
+        const bool hasNewError =
+            std::any_of(findings_.begin() + static_cast<std::ptrdiff_t>(findingsBefore), findings_.end(),
+                        [](const config::Finding& f) { return f.severity == config::Severity::Error; });
+        if (aborted || scopes_.too_many_expanded_steps || hasNewError || !valid_call_time)
+        {
+            if (aborted || scopes_.too_many_expanded_steps)
+            {
+                scopes_.caller_template_params_incomplete = true;
+            }
+            mark_timeline_unknown();
+            break;
+        }
     }
 }
 
@@ -1177,6 +1290,14 @@ void Reader::walk_steps_ast(const YamlNode& steps_node, const StepAstVisitor& vi
                     visitor.on_key_entry(fieldEntry);
                 }
                 walk_expect_can_ast(field, visitor);
+            }
+            else if (fieldKey == "steps" && field.is_sequence())
+            {
+                if (visitor.on_key_entry)
+                {
+                    visitor.on_key_entry(fieldEntry);
+                }
+                walk_steps_ast(field, visitor);
             }
             else if (fieldKey == "parallel" && field.is_mapping())
             {

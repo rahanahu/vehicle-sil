@@ -185,6 +185,7 @@ steps:
 | `start` | `start: <participant>` | 停止中または待機中（`enabled: false`）の管理下仮想時間 ECU を新しい世代として起動します。登録済み participant のリテラル名のみ指定できます（[ECU の個別起動と停止（`start`、`stop`）](#ecu-の個別起動と停止startstop)）。 |
 | `stop` | `stop: <participant>` | 稼働中の管理下仮想時間 ECU を正常停止し、その ECU に対するシナリオの操作状態を終了します。登録済み participant のリテラル名のみ指定できます（[ECU の個別起動と停止（`start`、`stop`）](#ecu-の個別起動と停止startstop)）。 |
 | `parallel` | `parallel: { branches: [ { steps: [ ... ] }, ... ] }` | 固定長の枝を同じ開始時刻から同時に実行します（[固定時間の並列枝（`parallel`）](#固定時間の並列枝parallel)を参照）。 |
+| `repeat` | `repeat: <回数>` と `steps: [ ... ]` | 相対時間の手順リストを、固定の正整数回数だけ読込時に事前展開します（[手順の反復（`repeat`）](#手順の反復repeat)を参照）。 |
 | `template` | `template: <パス>` | シナリオテンプレートファイル（`vehicle_sil_scenario_template: 2`）の手順を展開します。[手順テンプレート](#手順テンプレートtemplatevehicle_sil_scenario_template)にあります。 |
 
 | 動作と一緒に書くキー | 書ける動作 | 意味 |
@@ -194,6 +195,7 @@ steps:
 | `after_ms` | どれでも | 手順の時刻を、前の手順が終わった時刻からのミリ秒（0 以上）で書きます。 |
 | `after_steps` | `set`、`ramp`、`wave` | 手順の時刻を、前の手順の予定終了時刻からの対象 ECU ステップ数（0 以上の整数、`n × P` の固定ミリ秒遅延へ変換）で書きます。`at_ms`・`after_ms` と同時指定できません（[時刻](#時刻)）。 |
 | `params` | `template` | テンプレートが宣言した `parameters` へ渡す引数（`名前: 値`）です。 |
+| `steps` | `repeat`（必須） | `repeat` で繰り返す空でない相対時間の手順リストです（内部に `at_ms` は書けません）。 |
 | `timeout_ms: <ms>` | `wait_until`（必須） | この間に条件が成り立たなければ、失敗です。 |
 | `within_ms: <ms>` | `expect`、`expect_can`（必須） | `expect` では `[T, T + within_ms]` の間に 1 度でも成り立てば成功です。`expect_can` では一致する CAN・J1939 メッセージを待つ両端含む仮想時刻区間 `[T, T + within_ms]` を指定します。どちらも成功した時点で次の手順へ進みます。 |
 | `hold_for_ms: <ms>` | `expect` | `[T, T + hold_for_ms]`（両端を含む）のすべてのサンプルで成り立つことを確認します。直後に監視対象の変数を `set` で変える場合は 1 ECU ステップ以上の `after_ms` を付けてください（[値の見え方](#値の見え方)）。 |
@@ -498,6 +500,30 @@ steps:
 - **`after_steps` との関係**: 枝内の手順にも `after_steps` を指定でき、その枝の直前の予定終了時刻からの固定遅延（`n × P`）に変換されます。1 手順内での混在周期は拒否されるため、周期ごとに異なる遅れにする場合は別枝へ分けてください。`parallel` の直後に `after_steps: 1` を置く場合（上記 10 ms 周期 ECU の `Body.complete` など）は、先行確認を待たず `3010 ms` を要求します。
 - **枝間の競合検出**: 異なる枝から同じ実 ECU 入力への書き込みが、実効周期での反映時刻 `A(t)` 上で重なり得る場合は、同じ値であっても `scenario-parallel-conflict` で拒否します。読み込み・`check` 時には 0 起点の ECU ステップ格子を前提に、固定／0 起点整合グループ（`Q = 0`）と待つ手順の後のグループ（`Q = C`、controller ステップ）を GCD 格子で検査します。たとえば 10 ms 周期の `501 ms` と `509 ms` は起点 `0` ではどちらも `510 ms` へ反映されるため拒否され、親に `after_ms: 5` を付けると `510 ms` と `520 ms` に分かれて許可されます。実行時に実初回ステップが 0 以外の ECU（途中参加・再起動した participant など、0 起点では分離している名目時刻が同じ `first_step + k × step` サイクルへ反映され得る場合）があるときは、エンジンが `parallel` グループを開く直前に具体起点 `G` と各相手の実初回ステップで全枝の有効書き込みを再検査します。競合時はグループを開かずに `scenario-parallel-conflict` で失敗し、その `parallel` グループのどの枝にも後続手順にも書き込みを発行しません（`G` より厳密に前の手順はすでに実行済みですが、シナリオ起点のグループであれば全体の書き込みは 0 件です。実初回ステップが未観測の書き込み先は 0 とみなさず `scenario-write` で失敗します）。設定ファイルなしの `check --scenario-only` では構文と既知長のみを検証し、未照合の競合・周期・実 I/O を注記 `scenario-parallel-unverified` として報告します（実行許可には使えません）。
 - **予定合流・適用確認・失敗後の続行**: 予定合流 `G + L` と適用確認は別です。たとえば `3000 ms` のランプ終端で合流し、その時点で最後の書き込みの結果を確認する場合、ランチャーは結果を確認してから `3010 ms` の `Body.complete` を送ります。拒否されていれば、後続の `3010 ms` と `3020 ms` はどちらも `not_run`（`issued: false`）のままです。最初の確定失敗で当該試験の新規発行を止め、診断のためだけの追加照会・自動取消・再送・状態復元は行わず、親・シナリオ・Run を `failed` にします。`--allow-scenarios` の `serve` 実行では、失敗した試験の終了と排他解除を確認できれば、手動書き込みや次の動的試験を続行できます（各試験を個別の `scenario_id` で判定し、先の失敗と Run 全体の `FAILED` は残ります）。既発行入力が後から反映され得るため、状態独立な再試験には新しい Run を使用してください。
+
+### 手順の反復（`repeat`）
+
+`repeat` 手順は、空でない相対時間の `steps` を固定の正整数回数（`repeat: <回数>`、または正整数に解決される `"${param}"`）だけシナリオ読込時に事前展開します。実行エンジンは展開済みの手順列をそのまま実行し、実行時のループ状態を持たないため、時刻・判定・失敗した展開位置・失敗後の未実行（`not_run`）・書き込み順は手書きで並べる場合と同一になります（[examples/ecu_main/scenarios/throttle_repeat.yaml](../../examples/ecu_main/scenarios/throttle_repeat.yaml)）。
+
+```yaml
+vehicle_sil_scenario: 2
+name: repeated throttle
+steps:
+  - at_ms: 0
+    repeat: 2
+    steps:
+      - set: { Engine.engine.throttle: 50 }
+      - after_ms: 100
+        expect: { Engine.engine.speed: { ge: 0 } }
+      - set: { Engine.engine.throttle: 0 }
+      - after_ms: 100
+        expect: { Engine.engine.speed: { ge: 0 } }
+```
+
+- **回数と本文の検証**: `repeat` は固定の正整数（`1` 以上。0・負数・小数・真偽値・引用符つき文字列・桁あふれは拒否）とし、`steps` は空でないリストにします。無効な回数、空の本文、展開上限を超える回数は反復せず即時に拒否します。
+- **時刻の規則**: 外側の `repeat` 手順自身に付けた `at_ms` または `after_ms` は、1 回目の先頭展開手順にだけ 1 度適用されます（その手順自身の相対遅延と合算）。2 回目以降は前回の終わり（待機手順の後は実際の完了境界）から続きます。`repeat` 本文内（`repeat` から呼んだ `template` の中を含む）の絶対 `at_ms` は拒否されます。
+- **展開予算と入れ子**: `repeat` と `template` は、入れ子深さ上限 `16`（`scenario-template-depth`）と展開総手順数上限 `10,000`（`scenario-template-steps`）の予算を共有します。`repeat` も `template` も使わない既存シナリオには新しい上限を課しません。`parallel` の枝内では固定時間枝の既存制約をそのまま適用します。
+- **発生元の保持**: 展開後の各手順は元のファイル名・行番号・テンプレート呼び出し元（`call_stack`）を保持します。
 
 ## 値の見え方
 
@@ -1495,9 +1521,9 @@ failed: 5 errors, 0 warnings, 0 notes
 | `scenario-not-writable` | エラー | 出力に書いている。Parameter を時刻 0 の `set` 以外で書いている。 |
 | `scenario-value` | エラー | 値が型、範囲、enum の項目に合わない。`ramp` や大小の比較を、数でない変数に使っている。`wave` の波形が変数の型に合わない、明示した `integer` 波形のレベルや振幅が `int32_t` 外、基準を要する `ramp`/`wave` の直前の変更元が `int32_t` 外の `integer` `set`（間にリセットなし）、または `real` 変数で `around` ± `amplitude` が範囲の外。`dither` を bool か enum の変数に書いている。 |
 | `scenario-param` | エラー | `${name}` に値がない、テンプレート呼び出し引数が `type`・`values`・必須指定に違反している、または `${...}` がキー・変数名・`template` パス・許可されない部分文字列にある（シナリオにない名前の `--param` は、引数のエラー `usage`）。 |
-| `scenario-template-file`、`scenario-template-cycle`、`scenario-template-depth`、`scenario-template-steps` | エラー | テンプレートファイルが読めないかシナリオディレクトリ外へ出る（`scenario-template-file`）、循環呼び出しになる（`scenario-template-cycle`）、入れ子深さ 16 を超える（`scenario-template-depth`）、または展開後の手順数が 10,000 を超える（`scenario-template-steps`）。 |
+| `scenario-template-file`、`scenario-template-cycle`、`scenario-template-depth`、`scenario-template-steps` | エラー | テンプレートファイルが読めないかシナリオディレクトリ外へ出る（`scenario-template-file`）、循環呼び出しになる（`scenario-template-cycle`）、`template`/`repeat` の入れ子深さ 16 を超える（`scenario-template-depth`）、または `template`/`repeat` の展開手順数が 10,000 を超える（`scenario-template-steps`）。 |
 | `scenario-variant` | エラー | シナリオの `only`（または `cases.<名前>.only` との積集合）に選んだ機種がない、`cases.<名前>.only` との積集合が空、または `only` の名前が設定ファイルの機種にない。 |
-| `scenario-time` | エラー | `at_ms` が前の手順の終わりより前、待つ手順より後ろに `at_ms` がある、`end_ms` が手順の終わりうる最も早い時刻より前、手順の時間を合計すると時刻の上限（1000000000000 ms）を超える、または `after_steps` で対象周期の混在・周期不明・整数ミリ秒へ変換できない `n × P`・乗算オーバーフロー（`n × P > 1000000000000 ms`）がある。 |
+| `scenario-time` | エラー | `at_ms` が前の手順の終わりより前、待つ手順より後ろに `at_ms` がある、`repeat` または `parallel` の中で `at_ms` を使っている、`end_ms` が手順の終わりうる最も早い時刻より前、手順の時間を合計すると時刻の上限（1000000000000 ms）を超える、または `after_steps` で対象周期の混在・周期不明・整数ミリ秒へ変換できない `n × P`・乗算オーバーフロー（`n × P > 1000000000000 ms`）がある。 |
 | `scenario-parallel-conflict` | エラー | `parallel` の異なる枝から同じ実 ECU 入力への書き込みが同一の ECU ステップに反映される（照合時の 0 起点検査、または実行時の実初回ステップに基づく検査での確定競合）、または待つ手順の後の開始位相によって重なりを否定できない。 |
 | `scenario-parallel-unverified` | 注記 | 設定ファイルなしの `check --scenario-only` で、`parallel` の枝間競合・ECU 周期・実 I/O 対応を検証できない。`--strict` では失敗せず実行許可にもならないため、`check <config> --scenario <file>` を実行する。 |
 | `scenario-after-steps-unverified` | 注記 | 設定ファイルなしの単独照合（`check --scenario-only`）では対象 ECU の周期が不明なため、`after_steps` をミリ秒遅延へ変換せず未照合として報告する。`--strict` では失敗しない。周期と時刻の検証には `check <config> --scenario <file>` を実行する。 |
