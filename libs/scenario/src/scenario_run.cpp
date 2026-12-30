@@ -48,13 +48,13 @@ using detail::at_ms;
 namespace {
 
 template <class ExtraVar>
-void bind_extra_variable(ExtraVar& ev, std::optional<std::size_t> peer_index, const std::vector<EnginePeer>& peers)
+void bind_extra_variable(ExtraVar& ev, const EnginePeer& peer)
 {
-    if (!peer_index || *peer_index >= peers.size() || !peers[*peer_index].connected)
+    if (!peer.connected)
     {
         return;
     }
-    const auto& schema = peers[*peer_index].schema;
+    const auto& schema = peer.schema;
     const auto it = std::find_if(schema.begin(), schema.end(),
                                  [&ev](const control::VariableInfo& info) { return info.name == ev.name; });
     if (it != schema.end() && it->type == ev.type &&
@@ -552,6 +552,7 @@ ScenarioEngine::ScenarioEngine(const Scenario& scenario, SimDuration tick, Scena
         throw std::invalid_argument("ScenarioEngine: the tick must be > 0");
     }
     run_ = scenario_not_run(scenario);
+    peer_connected_.assign(scenario.participants.size(), false);
     peer_first_step_.assign(scenario.participants.size(), SimTime{});
     sampling_.resize(scenario.participants.size());
     variables_.resize(scenario.variables.size());
@@ -714,46 +715,256 @@ SimTime ScenarioEngine::next_tick_after(SimTime t) const
     return SimTime{SimDuration{t_ns + add}};
 }
 
+void ScenarioEngine::bind_variable(std::size_t index, const EnginePeer* peer)
+{
+    const ScenarioVariable& v = scenario_.variables[index];
+    const std::string& participant = scenario_.participants[v.participant].name;
+    if (peer == nullptr || !peer->connected)
+    {
+        variables_[index].peer_disconnected_at_bind = true;
+        variables_[index].problem = "participant '" + participant +
+                                    "' has no control link in this run: its agent did not connect before the simulation "
+                                    "started (the run's control-link findings and its lines say why)";
+        return;
+    }
+    const auto& schema = peer->schema;
+    const auto it = std::find_if(schema.begin(), schema.end(),
+                                 [&v](const control::VariableInfo& info) { return info.name == v.name; });
+    if (it == schema.end() || it->type != v.type ||
+        (v.type == control::ValueType::Enum && !enum_items_match(it->items, v.items)))
+    {
+        variables_[index].problem = "participant '" + participant + "' does not offer the variable '" + v.name +
+                                    "' as --describe said it would (is the executable the one that was checked?)";
+        return;
+    }
+    variables_[index].index = static_cast<std::size_t>(it - schema.begin());
+    variables_[index].availability_supported = it->availability.has_value();
+}
+
 void ScenarioEngine::bind_peers(const std::vector<EnginePeer>& peers)
 {
+    peer_connected_.assign(scenario_.participants.size(), false);
     peer_first_step_.assign(scenario_.participants.size(), std::nullopt);
     sampling_.assign(scenario_.participants.size(), ParticipantSampling{});
     for (std::size_t p = 0; p < scenario_.participants.size(); ++p)
     {
         if (p < peers.size())
         {
-            peer_first_step_[p] = peers[p].first_step;
-            sampling_[p].observed_first_step = peers[p].first_step;
+            peer_connected_[p] = peers[p].connected;
+            if (peers[p].connected || !scenario_.has_peer_actions)
+            {
+                peer_first_step_[p] = peers[p].first_step;
+                sampling_[p].observed_first_step = peers[p].first_step;
+            }
         }
     }
     for (std::size_t i = 0; i < scenario_.variables.size(); ++i)
     {
-        const ScenarioVariable& v = scenario_.variables[i];
-        const std::string& participant = scenario_.participants[v.participant].name;
-        if (v.participant >= peers.size() || !peers[v.participant].connected)
-        {
-            variables_[i].peer_disconnected_at_bind = true;
-            variables_[i].problem = "participant '" + participant +
-                                    "' has no control link in this run: its agent did not connect before the simulation "
-                                    "started (the run's control-link findings and its lines say why)";
-            continue;
-        }
-        const auto& schema = peers[v.participant].schema;
-        const auto it = std::find_if(schema.begin(), schema.end(), [&v](const control::VariableInfo& info) { return info.name == v.name; });
-        if (it == schema.end() || it->type != v.type ||
-            (v.type == control::ValueType::Enum && !enum_items_match(it->items, v.items)))
-        {
-            variables_[i].problem = "participant '" + participant + "' does not offer the variable '" + v.name +
-                                    "' as --describe said it would (is the executable the one that was checked?)";
-            continue;
-        }
-        variables_[i].index = static_cast<std::size_t>(it - schema.begin());
-        variables_[i].availability_supported = it->availability.has_value();
+        const std::size_t p = scenario_.variables[i].participant;
+        bind_variable(i, p < peers.size() ? &peers[p] : nullptr);
     }
     for (ExtraVariable& ev : extra_variables_)
     {
-        bind_extra_variable(ev, ev.scenario_participant, peers);
+        if (ev.scenario_participant && *ev.scenario_participant < peers.size())
+        {
+            bind_extra_variable(ev, peers[*ev.scenario_participant]);
+        }
     }
+}
+
+void ScenarioEngine::peer_started(std::string_view name, const EnginePeer& peer)
+{
+    for (std::size_t p = 0; p < scenario_.participants.size(); ++p)
+    {
+        if (scenario_.participants[p].name != name)
+        {
+            continue;
+        }
+        samples_[p].clear();
+        availabilities_[p].clear();
+        disconnects_[p].clear();
+        sampling_[p] = {};
+        if (p < peer_connected_.size())
+        {
+            peer_connected_[p] = peer.connected;
+        }
+        const std::optional<SimTime> first_step = peer.connected ? peer.first_step : std::nullopt;
+        peer_first_step_[p] = first_step;
+        sampling_[p].observed_first_step = first_step;
+        if (p < settled_participants_at_p_.size())
+        {
+            settled_participants_at_p_[p] = false;
+        }
+        if (p < unsettleable_participants_at_p_.size())
+        {
+            unsettleable_participants_at_p_[p] = false;
+        }
+        for (std::size_t v = 0; v < variables_.size(); ++v)
+        {
+            if (scenario_.variables[v].participant != p)
+            {
+                continue;
+            }
+            variables_[v] = {};
+            bind_variable(v, &peer);
+        }
+    }
+    for (std::size_t ep = 0; ep < extra_participants_.size(); ++ep)
+    {
+        if (extra_participants_[ep] == name)
+        {
+            extra_samples_[ep].clear();
+        }
+    }
+    for (ExtraVariable& ev : extra_variables_)
+    {
+        const bool match_scenario =
+            ev.scenario_participant && *ev.scenario_participant < scenario_.participants.size() &&
+            scenario_.participants[*ev.scenario_participant].name == name;
+        const bool match_extra =
+            ev.extra_participant && *ev.extra_participant < extra_participants_.size() &&
+            extra_participants_[*ev.extra_participant] == name;
+        if (match_scenario || match_extra)
+        {
+            ev.index.reset();
+            bind_extra_variable(ev, peer);
+        }
+    }
+}
+
+void ScenarioEngine::retire_peer(std::string_view name)
+{
+    // All prior steps have passed, and the stop barrier has judged every outstanding ticket
+    // touching this peer (including mixed-peer tickets).
+    if (stopping_ == name)
+    {
+        stopping_ = {};
+    }
+    for (std::size_t p = 0; p < scenario_.participants.size(); ++p)
+    {
+        if (scenario_.participants[p].name != name)
+        {
+            continue;
+        }
+        if (record_ != nullptr)
+        {
+            for (const auto& sample : samples_[p])
+            {
+                if (sample && sample->time <= now_)
+                {
+                    detail::record_scenario_participant_sample(scenario_, variables_, extra_variables_, *record_, p,
+                                                               sample->time, *sample);
+                }
+            }
+            if (uses_availability_)
+            {
+                for (const auto& snap : availabilities_[p])
+                {
+                    if (!snap || snap->time > now_)
+                    {
+                        continue;
+                    }
+                    for (std::size_t v = 0; v < variables_.size(); ++v)
+                    {
+                        const Variable& variable = variables_[v];
+                        if (scenario_.variables[v].participant == p && variable.availability_supported &&
+                            variable.index && *variable.index < snap->states.size() &&
+                            (!variable.disconnected_at || snap->time > *variable.disconnected_at))
+                        {
+                            record_->availability(v, snap->time, snap->states[*variable.index]);
+                        }
+                    }
+                }
+            }
+        }
+        samples_[p].clear();
+        availabilities_[p].clear();
+        disconnects_[p].clear();
+        sampling_[p] = {};
+        peer_first_step_[p].reset();
+        if (p < peer_connected_.size())
+        {
+            peer_connected_[p] = false;
+        }
+        if (p < settled_participants_at_p_.size())
+        {
+            settled_participants_at_p_[p] = false;
+        }
+        if (p < unsettleable_participants_at_p_.size())
+        {
+            unsettleable_participants_at_p_[p] = false;
+        }
+        for (std::size_t v = 0; v < variables_.size(); ++v)
+        {
+            if (scenario_.variables[v].participant != p)
+            {
+                continue;
+            }
+            variables_[v] = {};
+            variables_[v].peer_disconnected_at_bind = true;
+            variables_[v].problem = "participant '" + scenario_.participants[p].name + "' is stopped";
+            lines_->lines[v] = detail::Line(scenario_.variables[v].type, origin_);
+            lines_->dither[v] = nullptr;
+            if (record_ != nullptr)
+            {
+                record_->clear_waiting_dither(v);
+            }
+        }
+        for (std::size_t m = 0; m < lines_->placed.size(); ++m)
+        {
+            if (m < motions_.size() && scenario_.variables[motions_[m].motion.variable].participant == p)
+            {
+                lines_->placed[m].reset();
+            }
+        }
+    }
+    for (std::size_t ep = 0; ep < extra_participants_.size(); ++ep)
+    {
+        if (extra_participants_[ep] != name)
+        {
+            continue;
+        }
+        if (record_ != nullptr)
+        {
+            for (const auto& sample : extra_samples_[ep])
+            {
+                if (sample && sample->time <= now_)
+                {
+                    detail::record_extra_participant_sample(extra_variables_, *record_, ep, sample->time, *sample);
+                }
+            }
+        }
+        extra_samples_[ep].clear();
+    }
+    for (ExtraVariable& ev : extra_variables_)
+    {
+        const bool match_scenario =
+            ev.scenario_participant && *ev.scenario_participant < scenario_.participants.size() &&
+            scenario_.participants[*ev.scenario_participant].name == name;
+        const bool match_extra =
+            ev.extra_participant && *ev.extra_participant < extra_participants_.size() &&
+            extra_participants_[*ev.extra_participant] == name;
+        if (match_scenario || match_extra)
+        {
+            ev.index.reset();
+        }
+    }
+}
+
+bool ScenarioEngine::grid_enabled(std::size_t variable) const
+{
+    if (!scenario_.has_peer_actions)
+    {
+        return true;
+    }
+    const bool work_remaining =
+        end_ms_.has_value() || done_ != run_.steps.size() || active_group_.has_value() ||
+        (max_parallel_join_.has_value() && now_ < *max_parallel_join_);
+    if (!work_remaining)
+    {
+        return false;
+    }
+    return scenario_.participants[scenario_.variables[variable].participant].name != stopping_;
 }
 
 void ScenarioEngine::begin(const std::vector<EnginePeer>& peers)
@@ -765,6 +976,26 @@ void ScenarioEngine::begin(const std::vector<EnginePeer>& peers)
     begun_ = true;
     bind_peers(peers);
     run_.status = ScenarioStatus::Incomplete;
+    if (scenario_.has_peer_actions)
+    {
+        for (const ScenarioOverlay& input : scenario_.inputs)
+        {
+            if (variables_[input.variable].peer_disconnected_at_bind)
+            {
+                run_.code = "scenario-peer";
+                run_.message = "cannot install an input for a stopped ECU: " + scenario_.variables[input.variable].text;
+                run_.failed_file = input.file;
+                run_.failed_line = input.line;
+                run_.failed_name = input.name;
+                run_.failed_call_stack = input.call_stack;
+                run_.failed_at = origin_;
+                independent_failure_established_ = true;
+                finish(ScenarioStatus::Failed);
+                close_record();
+                return;
+            }
+        }
+    }
     if (scenario_.steps.empty())
     {
         if (!end_ms_ || *end_ms_ <= SimTime{})
@@ -881,7 +1112,10 @@ void ScenarioEngine::begin_extra(const std::vector<EnginePeer>& peers)
 {
     for (ExtraVariable& ev : extra_variables_)
     {
-        bind_extra_variable(ev, ev.extra_participant, peers);
+        if (ev.extra_participant && *ev.extra_participant < peers.size())
+        {
+            bind_extra_variable(ev, peers[*ev.extra_participant]);
+        }
     }
 }
 
@@ -958,7 +1192,7 @@ bool ScenarioEngine::has_write_in_window(SimTime from_exclusive, SimTime to_incl
     for (const std::size_t v : lines_->dithered)
     {
         const detail::Line& line = lines_->lines[v];
-        if (!line.overlay())
+        if (!line.overlay() || !grid_enabled(v))
         {
             continue;
         }
@@ -1288,7 +1522,8 @@ void ScenarioEngine::settle_and_check_passed(SimTime p)
     {
         settle_at(p);
     }
-    if (phase_ == Phase::Running && (end_ms_ || max_parallel_join_) &&
+    if (phase_ == Phase::Running && (end_ms_ || max_parallel_join_ || scenario_.has_peer_actions) &&
+        writes_drained() &&
         (!end_ms_ || (p >= *end_ms_ && sent_.empty())) &&
         (!max_parallel_join_ || p >= *max_parallel_join_) &&
         done_ == run_.steps.size() && to_send_.empty() &&
@@ -1564,6 +1799,21 @@ bool ScenarioEngine::tick_after_settle(SimTime p, SettleRequest* next_settle,
     return phase_ == Phase::Over;
 }
 
+void ScenarioEngine::settle_peer_failure()
+{
+    if (phase_ == Phase::Running && next_ < scenario_.steps.size() &&
+        detail::is_peer_action(scenario_.steps[next_].kind) && run_.steps[next_].status == StepStatus::Running)
+    {
+        const PeerActionResult result = port_.peer_action(scenario_.steps[next_], /*submit=*/false);
+        if (result.status == PeerActionStatus::Failure)
+        {
+            fail(next_, now_, "scenario-peer",
+                 result.reason.empty() ? std::string("peer action failed") : result.reason, {},
+                 /*allow_tail=*/false, /*independent_failure=*/true);
+        }
+    }
+}
+
 void ScenarioEngine::stopped_at(SimTime p)
 {
     settled_at_now_ = false;
@@ -1589,7 +1839,11 @@ void ScenarioEngine::stopped_at(SimTime p)
         drain_tail_at_stop();
         return;
     }
-    judge(p);
+    settle_peer_failure();
+    if (phase_ == Phase::Running)
+    {
+        judge(p);
+    }
     if (phase_ == Phase::Running)
     {
         observe(p, true);
@@ -1636,15 +1890,27 @@ void ScenarioEngine::cut_short()
         finish_failing_tail(to);
         return;
     }
-    finish(ScenarioStatus::Incomplete);
+    settle_peer_failure();
+    if (phase_ == Phase::Running)
+    {
+        finish(ScenarioStatus::Incomplete);
+    }
     close_record();
 }
 
 void ScenarioEngine::superseded()
 {
-    if (!begun_ || run_.status == ScenarioStatus::Passed || tail_entered_ ||
-        (!scenario_.parallel_groups.empty() && independent_failure_established_))
+    if (!begun_ || run_.status == ScenarioStatus::Passed || tail_entered_)
     {
+        return;
+    }
+    if (phase_ == Phase::Running)
+    {
+        settle_peer_failure();
+    }
+    if ((scenario_.has_peer_actions || !scenario_.parallel_groups.empty()) && independent_failure_established_)
+    {
+        close_record();
         return;
     }
     for (ScenarioStepRun& step : run_.steps)

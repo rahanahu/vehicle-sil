@@ -20,6 +20,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -82,11 +83,52 @@ struct EnginePeer;
 [[nodiscard]] bool scenario_fits_within_max_time(const Scenario& scenario, SimTime origin,
                                                  const std::vector<EnginePeer>& peers) noexcept;
 
+/// Status of a ScenarioPort::peer_action() submission or poll.
+enum class PeerActionStatus
+{
+    Pending,   ///< Action is in flight; keep polling on subsequent ticks without blocking.
+    Success,   ///< Action completed cleanly (confirmed start or confirmed clean stop).
+    Failure,   ///< Action failed; `reason` describes why (fails the step with `scenario-peer`).
+    Cancelled, ///< Action was cancelled (e.g. operator stop/shutdown); cannot pass or retire state.
+};
+
+/// Explicit outcome returned by ScenarioPort::peer_action().
+struct PeerActionResult
+{
+    PeerActionStatus status = PeerActionStatus::Pending;
+    std::string reason{};
+
+    [[nodiscard]] static PeerActionResult pending() noexcept
+    {
+        return PeerActionResult{PeerActionStatus::Pending, {}};
+    }
+    [[nodiscard]] static PeerActionResult success() noexcept
+    {
+        return PeerActionResult{PeerActionStatus::Success, {}};
+    }
+    [[nodiscard]] static PeerActionResult failure(std::string reason)
+    {
+        return PeerActionResult{PeerActionStatus::Failure, std::move(reason)};
+    }
+    [[nodiscard]] static PeerActionResult cancelled(std::string reason = {})
+    {
+        return PeerActionResult{PeerActionStatus::Cancelled, std::move(reason)};
+    }
+};
+
 /// What the engine writes through (the run: the hub; a test: a model).
 class ScenarioPort
 {
 public:
     virtual ~ScenarioPort() = default;
+    /// Submits a peer lifecycle action (`submit == true`, called once when due) or polls an
+    /// already submitted action (`submit == false`) without blocking the virtual-time gate.
+    virtual PeerActionResult peer_action(const ScenarioStep& step, bool submit)
+    {
+        (void)step;
+        (void)submit;
+        return PeerActionResult::failure("this run does not support scenario peer actions");
+    }
     /// Hands the writes to their agents, to take effect in each agent's first step at or after
     /// `at`, and returns without waiting for the agents. Writes of one time to one agent take
     /// effect in the order they were handed out, once they are queued (settle()).
@@ -307,6 +349,10 @@ public:
     /// Provides control-agent schemas for extra_participants() (same order). Disconnected or
     /// mismatched peers are skipped cleanly without affecting scenario steps or verdicts.
     void begin_extra(const std::vector<EnginePeer>& peers);
+    /// Rebinds only `name` after a confirmed mid-run start without disturbing other peers.
+    /// Must be called on the scenario thread at a drain boundary, before delivering any sample of
+    /// the new peer and before `peer_action()` reports `PeerActionStatus::Success`.
+    void peer_started(std::string_view name, const EnginePeer& peer);
     void sample(std::size_t participant, std::shared_ptr<const control::Snapshot> sample);
     /// Queues one accepted availability snapshot of a scenario participant (ignored when
     /// `!scenario.uses_availability()` so availability-free scenarios are completely unaffected).
@@ -468,7 +514,12 @@ private:
     };
 
     void bind_peers(const std::vector<EnginePeer>& peers);
-    void issue(std::optional<SimTime> window_end = std::nullopt);
+    void bind_variable(std::size_t index, const EnginePeer* peer);
+    void retire_peer(std::string_view name);
+    [[nodiscard]] bool grid_enabled(std::size_t variable) const;
+    [[nodiscard]] bool writes_drained() const noexcept { return !scenario_.has_peer_actions || sent_.empty(); }
+    void settle_peer_failure();
+    void issue(std::optional<SimTime> window_end = std::nullopt, bool observing = false);
     void issue_step(std::size_t index, SimTime time, bool update_base = true);
     void submit(SimTime from_exclusive, SimTime to_inclusive, bool at_start);
     /// Puts on the lines what `write` begins, if it is the first write of its step for a
@@ -628,6 +679,7 @@ private:
     std::vector<bool> participants_read_; ///< participants whose samples scenario conditions or motions read
     bool any_read_ = false;          ///< true if any scenario participant is read by conditions or sample-based motions
     bool uses_availability_ = false; ///< true if any non-skipped scenario condition checks availability
+    std::vector<bool> peer_connected_; ///< per participant: currently connected in this generation
     std::vector<std::optional<SimTime>> peer_first_step_; ///< per participant: observed first step (nullopt if unobserved)
     std::vector<ParticipantSampling> sampling_;           ///< per participant: accepted sample/sequence tracking
     std::vector<Variable> variables_;
@@ -637,6 +689,7 @@ private:
     std::vector<std::string> extra_participants_;
     std::vector<ExtraVariable> extra_variables_;
     std::vector<std::deque<std::shared_ptr<const control::Snapshot>>> extra_samples_;
+    std::string_view stopping_{}; ///< stop barrier reached: suppresses new background grid writes for this ECU
     std::size_t next_ = 0;           ///< the next step to issue (or start_order row inside active_group_)
     std::optional<SimTime> base_{SimTime{}}; ///< the end of the step before it; empty while that step waits
     /// Active `parallel` group currently being progressively registered across windows (Plan A cursor).

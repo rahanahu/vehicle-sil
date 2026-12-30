@@ -46,6 +46,11 @@ namespace detail {
 
 constexpr std::int64_t kNanosPerMilli = 1'000'000;
 
+[[nodiscard]] inline constexpr bool is_peer_action(StepKind kind) noexcept
+{
+    return kind == StepKind::Start || kind == StepKind::Stop;
+}
+
 [[nodiscard]] inline SimTime at_ms(std::int64_t ms) noexcept
 {
     return SimTime{} + std::chrono::milliseconds(ms);
