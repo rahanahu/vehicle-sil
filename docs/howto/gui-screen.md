@@ -422,7 +422,7 @@ Serve `web/` alongside your configuration file:
 vehicle-sil-gui --web web simulation.yaml
 ```
 
-For momentary controls (`true -> false`) and handling `paused` vs `running` states, see [Recipe 6 in `gui/client/README.md`](../../gui/client/README.md#6-momentary-ui-buttons-true---false-and-paused-vs-running).
+For a complete runnable custom HTML/CSS screen without `<vsil-*>` showing ordinary input (`bindRange(input, { manual })` + shared `ManualInputs` `step`/`resume`), explicit immediate send (`enqueue`/`applied`), momentary press-and-hold, and `createWaveforms`, see [examples/gui_custom](../../examples/gui_custom/README.md). For momentary controls (`true -> false`) and handling `paused` vs `running` states, see [Recipe 6 in `gui/client/README.md`](../../gui/client/README.md#6-momentary-ui-buttons-true---false-and-paused-vs-running).
 
 ## What to read next
 

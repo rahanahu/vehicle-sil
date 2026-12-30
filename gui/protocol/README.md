@@ -123,7 +123,7 @@ Every `api/` request has these conditions:
 | `POST api/can-codecs/decode` `{kind: "raw" \| "j1939", ...}` | Decode a selected Raw CAN frame or reconstructed J1939 message against registered codecs on its bus (`CanCodecDecodeResponse`, including `codec_revision`) | — |
 | `POST api/can-codecs/decode-batch` `{items: [{kind: "raw" \| "j1939", ...}, ...], max_signals?: 1..64}` | Decode compact row summaries for up to 2,000 Raw CAN frame and/or reconstructed J1939 message rows in input order in one C ABI batch (`{codec_revision, items: [CanRowDecodeSummary \| null, ...]}`) | — |
 
-- The `api/app` response holds the server version, `instance` (changes on every start), the root, `initial_file`, the launcher (`usable`, `problems`, the contents of `version --json`), and the limits (`limits`). `limits` includes `speed_min`, `speed_max`, `speed_default` (the speed of a run that starts without `speed`: `1`), `step_ms_max`, for variables `watches`, `watch_variables`, `watch_period_ms_min`, `watch_period_ms_max`, `writes_per_request`, `write_at_ms_max`, `write_timeout_s`, and for live CAN trace `can` (`max_frames`, `max_frames_per_network`, `max_bytes`, `ws_batch_frames`, `ws_period_ms_min`, `ws_period_ms_default`, `ws_period_ms_max`) and others.
+- The `api/app` response holds the server version, `instance` (changes on every start), the root, `initial_file`, the launcher (`usable`, `problems`, the contents of `version --json`), the limits (`limits`), and optional `features` (server capability strings, currently including `"sample-provenance-v1"`). `limits` includes `speed_min`, `speed_max`, `speed_default` (the speed of a run that starts without `speed`: `1`), `step_ms_max`, for variables `watches`, `watch_variables`, `watch_period_ms_min`, `watch_period_ms_max`, `writes_per_request`, `write_at_ms_max`, `write_timeout_s`, and for live CAN trace `can` (`max_frames`, `max_frames_per_network`, `max_bytes`, `ws_batch_frames`, `ws_period_ms_min`, `ws_period_ms_default`, `ws_period_ms_max`) and others.
 - Each file in `api/configs` has `path` (relative to the root, separated by `/`), `modified`, `size` and `simulation` (whether it starts with `vehicle_sil_simulation`). The list as a whole has `truncated`.
 - `check` in the `api/check` response is the result of `check --json` as is. The response is 200 even if the check fails.
 - For `api/write`, see "ECU variables" below; for `api/runs/<run_id>/can/exports`, "Saved CAN log ASC export (`api/runs/<run_id>/can/exports`)"; for `api/can-monitor`, "Standalone external CAN monitor (`api/can-monitor`)"; for `api/can-codecs*`, "Runtime CAN/J1939 signal codecs (`api/can-codecs*`)"; for `api/scenarios` and `scenario`, "Scenarios"; for `api/recording`, "Recording actions (`api/recording`)"; for `api/timeline`, "Timeline of a scenario run (`api/timeline`)"; for `api/dashboard`, "Dashboard files". The `file` of `api/dashboard` goes through the same checks as for `api/check` (`invalid-path`, `outside-root`, `not-a-configuration`, `file-not-found`).
@@ -410,7 +410,7 @@ After connecting, first send `{"type": "auth", "token": "...", "instance": "..."
 
 After authentication, the server sends, in this order:
 
-1. `hello`: `instance`, `stream_seq`, `session` (the summary, or `null`), `allowed` (the same as `session.allowed` when there is a run; with no run, what the server accepts), `replay` (`after_stream_seq`: where the replay starts; `null` means from the beginning), `runtime` (`{mode, state, config, reason, message}`), optional `can_monitor` (`CanMonitorSummary | null`: populated when a standalone external CAN monitor is the active CAN source), and `timelines` (the list of retained `RetainedTimelineSummary` entries, oldest first). The screen rebuilds its state from this summary.
+1. `hello`: `instance`, `stream_seq`, `session` (the summary, or `null`), `allowed` (the same as `session.allowed` when there is a run; with no run, what the server accepts), `replay` (`after_stream_seq`: where the replay starts; `null` means from the beginning), `runtime` (`{mode, state, config, reason, message}`), optional `can_monitor` (`CanMonitorSummary | null`: populated when a standalone external CAN monitor is the active CAN source), `timelines` (the list of retained `RetainedTimelineSummary` entries, oldest first), and optional `features` (server capability strings, currently including `"sample-provenance-v1"`). The screen rebuilds its state from this summary.
 2. `dropped` (if any): the number of log lines after `after_stream_seq` that the server cannot send because it no longer keeps them (per source).
 3. `event`: the kept log lines after `after_stream_seq`, in `stream_seq` and `seq` order.
 4. `synced`: `{stream_seq, run_id, last_seq}`. The end of the replay.
@@ -670,7 +670,7 @@ After authentication, a screen sends:
 - When the connection drops, all its watches are gone (send them again after reconnecting).
 - A watch continues across runs. Nothing arrives while there is no run, while the variable state is neither `ready` nor `ended`, or for variables the current run does not have (only for those). Naming a variable the current run does not have is not an error (you can watch before the run).
 
-The server sends `{"type": "values", "watch_id", "run_id", "sim_ms", "sim_ns", "time_epoch", "paused", "holding"?, "peers": {"<peer>": {"sample_ms", "sample_ns"?, "sample_seq"?, "values": {"<name>": <value>}}}}`.
+The server sends `{"type": "values", "watch_id", "run_id", "sim_ms", "sim_ns", "time_epoch", "paused", "holding"?, "peers": {"<peer>": {"sample_ms", "sample_ns"?, "sample_connection_id"?, "sample_seq"?, "values": {"<name>": <value>}}}}`.
 
 **When values arrive**
 
@@ -682,6 +682,7 @@ The server sends `{"type": "values", "watch_id", "run_id", "sim_ms", "sim_ns", "
 **Shape of the values**
 
 - `sample_ms` is the virtual time of the step in which that participant's values were read.
+- `sample_connection_id` (optional non-negative integer; advertised via `"sample-provenance-v1"` in `features` of `GET api/app` and WebSocket `hello`) is the Control Server `connection_id` of the connection from which that cached sample was acquired (`0` when unattributed or from a disconnected sample). It stays pinned to the acquisition connection and is never backfilled with a newer `variables.peers[].connection_id` after a same-incarnation reconnect.
 - Values: bool as a boolean, integers and enums as numbers, reals as numbers; non-finite reals (NaN, infinity) are `null`. Integers above 2^53 may not be exact as JSON numbers.
 - A participant whose values have never been read is not in `peers`.
 - Values are "the last values", not the full series (in a fast simulation, the values of the steps in between do not arrive). The server reads from the launcher only the values of watched participants, at the requested rate. The server keeps no history; a screen that needs one keeps it.

@@ -155,6 +155,7 @@ def test_check_stubs_validates_initial_control_v1_wire_descriptors(control_env: 
         messages["PingReply"].fields_by_name["run"] = make_field(4, control._PB_TYPE_STRING)
         messages["PingReply"].fields_by_name["features"] = make_field(5, control._PB_TYPE_STRING, repeated=True)
         messages["PeerInfo"].fields_by_name["connection_id"] = make_field(11, control._PB_TYPE_UINT64)
+        messages["PeerValues"].fields_by_name["connection_id"] = make_field(8, control._PB_TYPE_UINT64)
         messages["WatchRequest"].fields_by_name["start_catalog"] = make_field(10, control._PB_TYPE_BOOL)
         messages["Update"].fields_by_name["initial"] = make_field(
             11, control._PB_TYPE_MESSAGE, oneof="kind", msg_type=start_catalog_desc,
@@ -198,6 +199,11 @@ def test_check_stubs_validates_initial_control_v1_wire_descriptors(control_env: 
             "connection_id", make_field(99, control._PB_TYPE_UINT64))),
         ("PeerInfo.connection_id wrong type", lambda m: m["PeerInfo"].fields_by_name.__setitem__(
             "connection_id", make_field(11, control._PB_TYPE_STRING))),
+        ("PeerValues.connection_id missing", lambda m: m["PeerValues"].fields_by_name.pop("connection_id")),
+        ("PeerValues.connection_id wrong number", lambda m: m["PeerValues"].fields_by_name.__setitem__(
+            "connection_id", make_field(9, control._PB_TYPE_UINT64))),
+        ("PeerValues.connection_id wrong type", lambda m: m["PeerValues"].fields_by_name.__setitem__(
+            "connection_id", make_field(8, control._PB_TYPE_STRING))),
         ("WatchRequest.start_catalog wrong number", lambda m: m["WatchRequest"].fields_by_name.__setitem__(
             "start_catalog", make_field(12, control._PB_TYPE_BOOL))),
         ("WatchRequest.start_catalog wrong type", lambda m: m["WatchRequest"].fields_by_name.__setitem__(

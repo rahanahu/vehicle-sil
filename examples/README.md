@@ -34,7 +34,8 @@ The further down the list, the lower the layer an example uses.
 | Combine `parallel` scenarios (static + dynamic + post-failure recovery) with `Control` API (`sample`, `step_until`) | [launch_control](launch_control) | `parallel_and_control.py` |
 | Export a selected bus and time range from `.canlog` / `.timeline.json` to a custom TSV format (`CanFrameWriter`, `python -S`) | [can_export](can_export) | `export_tsv.py` |
 | Call the browser GUI server without the screens | [gui_client](gui_client) | `run.mjs`, `time-and-stop.mjs`, `front.mjs`, `run-with-library.mjs`, `variables.mjs` (plain JavaScript) |
-| Build your own screen for the browser GUI | [gui_starter](gui_starter) | HTML of parts and a short script (no build) |
+| Build your own screen for the browser GUI with standard `<vsil-*>` Web Components | [gui_starter](gui_starter) | HTML of `<vsil-*>` parts and a short script (no build) |
+| Build a custom HTML/CSS screen without `<vsil-*>` (`bindRange`, `ManualInputs`, `enqueue`, momentary, `createWaveforms`) | [gui_custom](gui_custom) | Plain HTML/CSS + `main.js` / `screen.js` (no build) |
 | Assemble the layers yourself (bus, host, driver, network) | [low_level](low_level) | `vehicle_sil_low_level` |
 
 ## How to run the examples
@@ -168,6 +169,10 @@ It is not part of the CMake build (`scripts/verify-gui.py` runs it against a sta
 Read this to build your own screen, served by the GUI server (`vehicle-sil-gui --web <dir>`), with or without a framework. It is a screen of parts (`<vsil-run-controls>`, `<vsil-slider>`, `<vsil-value>` and others) that you change to your own ECU's variables, with a short script of your own for what the parts do not have. The page loads the parts and the library from the GUI server, so there is nothing to copy. Its [README](gui_starter/README.md) also explains how to use the library package (`.tgz`) with TypeScript and the framework of your choice.
 
 It is not part of the CMake build (`scripts/verify-gui.py` serves it with `--web` against a stand-in launcher that replays the output of the real one, and checks it in a browser). For how to use it, see "Build your own screen" in [docs/gui-custom-screen.md](../docs/gui-custom-screen.md#build-your-own-screen).
+
+### gui_custom
+
+Read this when you want a custom HTML/CSS screen without `<vsil-*>` Web Components, served by `vehicle-sil-gui --web examples/gui_custom <config>`. It demonstrates ordinary input (`bindRange(input, { manual })` + shared `ManualInputs` `step`/`resume`), explicit immediate send (`enqueue`/`applied`), momentary press-and-hold (`createMomentary`/`bindMomentary`), recent live waveforms (`createWaveforms`), and explicit public CAN frame copying. See [examples/gui_custom/README.md](gui_custom/README.md).
 
 ### low_level
 

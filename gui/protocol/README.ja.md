@@ -123,7 +123,7 @@ API のバージョンは `vehicle_sil_gui`（今は 7）です。サーバー�
 | `POST api/can-codecs/decode` `{kind: "raw" \| "j1939", ...}` | 選択した Raw CAN フレームまたは再構成 J1939 メッセージを該当バスの登録済みコーデックでデコードする（`codec_revision` を含む `CanCodecDecodeResponse`） | — |
 | `POST api/can-codecs/decode-batch` `{items: [{kind: "raw" \| "j1939", ...}, ...], max_signals?: 1..64}` | 最大 2,000 件の Raw CAN フレーム／再構成 J1939 メッセージの行要約を入力順のまま単一 C ABI バッチで一括デコードする（`{codec_revision, items: [CanRowDecodeSummary \| null, ...]}`） | — |
 
-- `api/app` のレスポンスは、サーバーのバージョン、`instance`（起動ごとに変わる）、root、`initial_file`、ランチャー（`usable`、`problems`、`version --json` の内容）、上限（`limits`）です。`limits` には `speed_min`、`speed_max`、`speed_default`（`speed` なしで始めた実行の速さ。`1`）、`step_ms_max`、変数の `watches`、`watch_variables`、`watch_period_ms_min`、`watch_period_ms_max`、`writes_per_request`、`write_at_ms_max`、`write_timeout_s`、ライブ CAN トレースの `can`（`max_frames`、`max_frames_per_network`、`max_bytes`、`ws_batch_frames`、`ws_period_ms_min`、`ws_period_ms_default`、`ws_period_ms_max`）などがあります。
+- `api/app` のレスポンスは、サーバーのバージョン、`instance`（起動ごとに変わる）、root、`initial_file`、ランチャー（`usable`、`problems`、`version --json` の内容）、上限（`limits`）、および任意の `features`（サーバー機能の文字列配列。現在は `"sample-provenance-v1"` を含む）です。`limits` には `speed_min`、`speed_max`、`speed_default`（`speed` なしで始めた実行の速さ。`1`）、`step_ms_max`、変数の `watches`、`watch_variables`、`watch_period_ms_min`、`watch_period_ms_max`、`writes_per_request`、`write_at_ms_max`、`write_timeout_s`、ライブ CAN トレースの `can`（`max_frames`、`max_frames_per_network`、`max_bytes`、`ws_batch_frames`、`ws_period_ms_min`、`ws_period_ms_default`、`ws_period_ms_max`）などがあります。
 - `api/configs` の各ファイルは、`path`（root からの相対で `/` 区切り）、`modified`、`size`、`simulation`（先頭に `vehicle_sil_simulation` があるか）を持ちます。一覧の全体に `truncated` があります。
 - `api/check` の `check` は `check --json` の結果そのままです。照合が失敗しても 200 です。
 - `api/write` は下の「ECU の変数」、`api/runs/<run_id>/can/exports` は下の「保存済み CAN ログの ASC エクスポート（`api/runs/<run_id>/can/exports`）」、`api/can-monitor` は下の「スタンドアロン外部 CAN モニター（`api/can-monitor`）」、`api/can-codecs*` は下の「ランタイム CAN／J1939 信号デコード（`api/can-codecs*`）」、`api/scenarios` と `scenario` は下の「シナリオ」、`api/recording` は下の「操作の記録（`api/recording`）」、`api/timeline` は下の「シナリオの実行の時間の軸（`api/timeline`）」、`api/dashboard` は下の「ダッシュボードのファイル」にあります。`api/dashboard` の `file` は `api/check` と同じ検査を通ります（`invalid-path`、`outside-root`、`not-a-configuration`、`file-not-found`）。
@@ -410,7 +410,7 @@ GUI Client は `api/session` と `api/run` の成功応答に `instance` を必�
 
 認証の後、サーバーは次の順に送ります。
 
-1. `hello`: `instance`、`stream_seq`、`session`（要約。なければ `null`）、`allowed`（実行があれば `session.allowed` と同じ。なければ、サーバーが受け付けること）、`replay`（`after_stream_seq`: 再送の始まり。`null` は最初から）、`runtime`（`{mode, state, config, reason, message}`）、任意の `can_monitor`（`CanMonitorSummary | null`: スタンドアロン外部 CAN モニターが有効な CAN ソースのときに入る）、および `timelines`（保持中の `RetainedTimelineSummary` 一覧・古い順）。画面は状態をこの要約で作り直す。
+1. `hello`: `instance`、`stream_seq`、`session`（要約。なければ `null`）、`allowed`（実行があれば `session.allowed` と同じ。なければ、サーバーが受け付けること）、`replay`（`after_stream_seq`: 再送の始まり。`null` は最初から）、`runtime`（`{mode, state, config, reason, message}`）、任意の `can_monitor`（`CanMonitorSummary | null`: スタンドアロン外部 CAN モニターが有効な CAN ソースのときに入る）、`timelines`（保持中の `RetainedTimelineSummary` 一覧・古い順）、および任意の `features`（サーバー機能の文字列配列。現在は `"sample-provenance-v1"` を含む）。画面は状態をこの要約で作り直す。
 2. `dropped`（あれば）: `after_stream_seq` より後の log の行のうち、サーバーが覚えていないので送れない数（source ごと）。
 3. `event`: 覚えている log の行のうち `after_stream_seq` より後のものを、`stream_seq` と `seq` の順に。
 4. `synced`: `{stream_seq, run_id, last_seq}`。再送の終わり。
@@ -670,7 +670,7 @@ ECU は、動いている間に、いま変数のそれぞれを使っている�
 - 接続が切断されると、その接続の watch は全部なくなります（再接続したら送り直します）。
 - watch は実行をまたいで続きます。実行がないとき、変数の状態が `ready` と `ended` のどちらでもないとき、いまの実行にない変数（その分だけ）には、何も届きません。いまの実行にない名前を挙げてもエラーではありません（実行の前に watch できます）。
 
-サーバーは `{"type": "values", "watch_id", "run_id", "sim_ms", "sim_ns", "time_epoch", "paused", "holding"?, "peers": {"<peer>": {"sample_ms", "sample_ns"?, "sample_seq"?, "values": {"<name>": <value>}}}}` を送ります。
+サーバーは `{"type": "values", "watch_id", "run_id", "sim_ms", "sim_ns", "time_epoch", "paused", "holding"?, "peers": {"<peer>": {"sample_ms", "sample_ns"?, "sample_connection_id"?, "sample_seq"?, "values": {"<name>": <value>}}}}` を送ります。
 
 **いつ届くか**
 
@@ -682,6 +682,7 @@ ECU は、動いている間に、いま変数のそれぞれを使っている�
 **値の形**
 
 - `sample_ms` は、その participant の値を読んだステップの仮想時間です。
+- `sample_connection_id`（任意の非負整数。`GET api/app` および WebSocket `hello` の `features` に `"sample-provenance-v1"` として通知）は、そのキャッシュ済み標本を取得した接続の Control Server `connection_id` です（出所未付与または切断時の標本は `0`）。取得時の接続に固定され、同一世代の再接続後に新しい `variables.peers[].connection_id` で後付け上書きされることはありません。
 - 値は、bool は真偽、整数と列挙は数、実数は数で、有限でない実数（NaN、無限大）は `null` です。2^53 を超える整数は、JSON の数として正確でないことがあります。
 - まだ 1 回も値を読んでいない participant は `peers` にありません。
 - 値は「最後の値」です。全部の値の列ではありません（速いシミュレーションでは、間のステップの値は届きません）。サーバーは、watch されている participant の値だけを、頼まれた頻度でランチャーから読みます。履歴はサーバーが持たないので、必要な画面が自分で持ちます。

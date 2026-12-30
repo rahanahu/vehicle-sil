@@ -2,7 +2,10 @@
 
 [日本語](README.ja.md)
 
-A screen of your own for the GUI server (`vehicle-sil-gui`) to serve, made of parts: you place elements such as `<vsil-slider variable="Engine.engine.throttle">` in an HTML file and they work, with no script and no build step. Copy it and change the variable names to your ECU's. The guide [Build your own screen for the browser GUI](../../docs/howto/gui-screen.md) walks you through that.
+A screen of your own for the GUI server (`vehicle-sil-gui`) to serve, made of standard `<vsil-*>` Web Components: you place elements such as `<vsil-slider variable="Engine.engine.throttle">` in an HTML file and they work, with no script and no build step. Copy it and change the variable names to your ECU's. The guide [Build your own screen for the browser GUI](../../docs/howto/gui-screen.md) walks you through that.
+
+> [!TIP]
+> **Standard Web Components vs custom HTML/CSS**: stay with this starter (`examples/gui_starter`) when `<vsil-*>` elements fit your layout. If you want your own HTML/CSS sliders, numeric fields, gauges, waveforms, and buttons without `<vsil-*>`, start from the runnable custom HTML/CSS example in [examples/gui_custom](../gui_custom/README.md) (`bindRange(input, { manual })` + shared `ManualInputs` `step`/`resume`, explicit `enqueue`, momentary, and `createWaveforms`).
 
 | File | Contents |
 |---|---|

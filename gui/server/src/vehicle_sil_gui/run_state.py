@@ -14,6 +14,7 @@ from .allowed import RunFacts
 from .can_trace import CAN_LIMITS, CanLimits
 from .contracts import (
     PROTOCOL,
+    SERVER_FEATURES,
     RunStartCondition,
     StopSessionRequest,
     parse_time_command_request,
@@ -188,6 +189,7 @@ def build_app_payload(
                    "writes_per_request": v.writes_per_request, "write_at_ms_max": AT_MS_MAX,
                    "write_timeout_s": v.write_timeout_s,
                    "can": can_limits.to_dict()},
+        "features": list(SERVER_FEATURES),
     }
 
 

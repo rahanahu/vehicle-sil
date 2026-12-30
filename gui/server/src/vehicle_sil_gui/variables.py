@@ -666,6 +666,8 @@ class Variables:
                 same_incarnation = was_existing and peer.incarnation == info.incarnation
                 if peer.incarnation != info.incarnation:  # another process under the name: its values are not these
                     peer.sample, peer.decoded, peer.read = None, None, None
+                    peer.last_positive_connection_id = 0
+                    peer.require_sample_origin = False
                     # nor its availability: it starts from what it declares, or from what the source told of it already
                     told = self._told_availability.get(info.name)
                     peer.states = list(told[1]) if told is not None and told[0] == info.incarnation else None
@@ -674,6 +676,15 @@ class Variables:
                     self._awaiting_live_sample.pop(peer.name, None)
                     self._unsettled_attempts.pop(peer.name, None)
                     self._quarantined_peers.discard(peer.name)
+                if (
+                    same_incarnation
+                    and info_conn_id > 0
+                    and peer.last_positive_connection_id > 0
+                    and info_conn_id != peer.last_positive_connection_id
+                ):
+                    peer.require_sample_origin = True
+                if info_conn_id > 0:
+                    peer.last_positive_connection_id = info_conn_id
                 peer.incarnation, peer.connected = info.incarnation, info.connected
                 peer.connection_id = info_conn_id
                 peer.has_agent = info_has_agent
@@ -897,12 +908,54 @@ class Variables:
                     self._awaiting_live_sample.pop(name, None)
 
     def _take_sample(self, name: str, sample: Sample) -> _Peer | None:
-        """The peer whose latest sample this now is (None: not taken)."""
+        """The peer whose latest sample this now is (None: not taken).
+
+        Provenance contract:
+        - `GrpcSource` runs with `WatchRequest(values=False)` and reads live values via `GetSnapshot`,
+          stamping `_Snapshot.origin` from `PeerValues.connection_id` (`> 0` for live rows, `0` when
+          disconnected or on unsolicited `Watch` `Update.values`).
+        - Explicit `origin` (`int >= 0`) must match `peer.connection_id`, so unsolicited `origin == 0`
+          Watch samples are intentionally dropped whenever `peer.connection_id > 0`.
+        - When `peer.connection_id == 0` (e.g. after `on_lost` or a zero-id placeholder), `origin == 0`
+          still cannot downgrade a previously captured positive `origin > 0`.
+        - Unattributed test samples (`origin is None`) cannot overwrite a positive `origin > 0` and
+          are rejected once the same incarnation advances to a new positive `connection_id`.
+        - At the same `sequence`, an authoritative positive `origin == peer.connection_id` may upgrade
+          an unattributed (`origin is None` or `0`) sample only before a same-incarnation positive
+          `connection_id` advance (`not peer.require_sample_origin`), never across distinct positive
+          origins.
+        """
         peer = self.peers.get(name)
         if peer is None or sample.incarnation != peer.incarnation or sample.count != len(peer.types):
             return None  # of a peer or a schema not known (yet): the next one fits
-        if peer.sample is not None and sample.sequence <= peer.sample.sequence:
-            return None
+        raw_origin = getattr(sample, "origin", None)
+        prev = peer.sample
+        prev_origin = getattr(prev, "origin", None) if prev is not None else None
+        prev_positive = type(prev_origin) is int and prev_origin > 0
+        if raw_origin is None:
+            if prev_positive or peer.require_sample_origin:
+                return None
+            origin: int | None = None
+        else:
+            if type(raw_origin) is not int or raw_origin < 0:
+                return None
+            origin = raw_origin
+            if origin != peer.connection_id:
+                return None
+            if origin == 0 and prev_positive:
+                return None
+        if prev is not None:
+            if sample.sequence < prev.sequence:
+                return None
+            if sample.sequence == prev.sequence:
+                can_upgrade_origin = (
+                    origin is not None
+                    and origin > 0
+                    and not prev_positive
+                    and not peer.require_sample_origin
+                )
+                if not can_upgrade_origin:
+                    return None
         peer.sample, peer.decoded = sample, None
         peer.version += 1
         return peer
@@ -1426,7 +1479,23 @@ class Variables:
                     and (not peer.connected or name in self._awaiting_live_sample)
                 )
             else:
-                same = mine is not None and (mine.incarnation, mine.sequence) == (sample.incarnation, sample.sequence)
+                sample_origin = getattr(sample, "origin", None)
+                mine_origin = getattr(mine, "origin", None) if mine is not None else None
+                mine_positive = type(mine_origin) is int and mine_origin > 0
+                if sample_origin is None:
+                    origin_ok = not peer.require_sample_origin and not mine_positive
+                else:
+                    origin_ok = (
+                        type(sample_origin) is int
+                        and sample_origin >= 0
+                        and sample_origin == peer.connection_id
+                        and mine_origin == sample_origin
+                    )
+                same = (
+                    mine is not None
+                    and origin_ok
+                    and (mine.incarnation, mine.sequence) == (sample.incarnation, sample.sequence)
+                )
                 armed_gen = self._awaiting_live_sample.get(name)
                 if same and peer.connected and armed_gen is not None and read_gen >= armed_gen:
                     self._awaiting_live_sample.pop(name, None)
