@@ -19,6 +19,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 import urllib.parse
@@ -275,10 +276,10 @@ class Decisions(unittest.TestCase):
                 dest.mkdir(exist_ok=True)
                 (dest / "partial").touch()
                 result = oci.restore(archive_path, identity(WINDOWS), status, item, dest)
-                self.assertEqual(result, dict(ccache_restore_corrupt=corrupt))
+                self.assertEqual(result, dict(ccache_restore_corrupt=corrupt, snapshot_restored=False))
                 self.assertEqual(list(dest.iterdir()), [])
             self.assertEqual(oci.restore(archive_path, identity(WINDOWS, "cache"), "missing", None, dest),
-                             dict(ccache_restore_corrupt=False))
+                             dict(ccache_restore_corrupt=False, snapshot_restored=False))
 
     def test_fetch_failures_are_not_bootstrap(self):
         registry = oci.Registry(CONFIG)
@@ -646,16 +647,72 @@ class Archives(unittest.TestCase):
             details = archive.verify_archive(self.path, info["archive_sha256"], self.cap, objects_only=True)
             self.assertEqual(details["objects"], 1)
             self.assertGreater(details["expanded_bytes"], 300)
+            before_restore = time.time()
             result = oci.restore(self.path, identity(), "ok", dict(entry(), **info), self.cache)
-            self.assertFalse(result["ccache_restore_corrupt"])
+            self.assertEqual(result, dict(ccache_restore_corrupt=False, snapshot_restored=True))
             self.assertEqual([p for p in self.cache.rglob("*") if p.is_file()], [self.cache / NAME])
+            restored_mtime = (self.cache / NAME).stat().st_mtime
+            self.assertLessEqual(restored_mtime, before_restore - oci.RESTORE_BACKDATE_SECONDS + 5)
+            for bad_backdate in (-1, True, "60"):
+                with self.assertRaisesRegex(ValueError, "invalid backdate_seconds"):
+                    archive.verify_archive(self.path, info["archive_sha256"], self.cap,
+                                           objects_only=True, backdate_seconds=bad_backdate)
             (self.cache / NAME).write_bytes(b"arbitrary data with a cache filename")
             with self.assertRaisesRegex(ValueError, "only ccache objects"):
                 archive.pack_archive(self.cache, self.root / "invalid.zst", self.cap, objects_only=True)
             self.path.write_bytes(b"X" * info["size_bytes"])
             result = oci.restore(self.path, identity(), "ok", dict(entry(), **info), self.cache)
-            self.assertTrue(result["ccache_restore_corrupt"])
+            self.assertEqual(result, dict(ccache_restore_corrupt=True, snapshot_restored=False))
             self.assertEqual(list(self.cache.iterdir()), [])
+
+    @unittest.skipUnless(all(shutil.which(t) for t in ("gcc", "g++", "ccache")), "requires GCC and ccache")
+    def test_restored_backdated_cache_prunes_stale_entries_and_keeps_hits(self):
+        import ci_cache_policy as policy
+
+        with chdir(self.root):
+            src_dir = self.root / "src"
+            src_dir.mkdir()
+            settings = self.root / "empty.conf"
+            settings.touch()
+            build_env = {k: v for k, v in os.environ.items() if not k.startswith("CCACHE_")}
+            build_env.update(
+                CCACHE_DIR=str(self.cache),
+                CCACHE_CONFIGPATH=str(settings),
+                CCACHE_TEMPDIR=str(self.root / "tmp"),
+                CCACHE_MAXSIZE="0",
+            )
+            (src_dir / "keep.c").write_text("int keep(void) { return 1; }\n", encoding="utf-8")
+            (src_dir / "stale.c").write_text("int stale(void) { return 2; }\n", encoding="utf-8")
+            for src in ("keep.c", "stale.c"):
+                subprocess.run(["ccache", "gcc", "-c", src], cwd=src_dir, env=build_env, check=True)
+            info = archive.pack_archive(self.cache, self.path, self.cap, objects_only=True)
+
+            result = oci.restore(self.path, identity(), "ok", dict(entry(), **info), self.cache)
+            self.assertEqual(result, dict(ccache_restore_corrupt=False, snapshot_restored=True))
+            before_objs = sorted(p for p in self.cache.rglob("*") if p.is_file() and archive.is_object(p.relative_to(self.cache).as_posix()))
+            self.assertGreaterEqual(len(before_objs), 2)
+
+            # Build only keep.c (hits restored cache -> refreshes mtime) and edit stale.c (new miss).
+            subprocess.run(["ccache", "-z"], env=build_env, check=True, capture_output=True)
+            build_start = int(time.time())
+            (src_dir / "stale.c").write_text("int stale(void) { return 99; }\n", encoding="utf-8")
+            for src in ("keep.c", "stale.c"):
+                subprocess.run(["ccache", "gcc", "-c", src], cwd=src_dir, env=build_env, check=True)
+            st1 = policy.read_ccache_stats(env=build_env)
+            self.assertIsNotNone(st1)
+            self.assertEqual((st1.direct_hits, st1.misses), (1, 1))
+
+            evict_age = policy.compute_evict_age(build_start_epoch=build_start, now_epoch=int(time.time()))
+            effective_age = policy.run_ccache_prune(ccache_bin="ccache", evict_age=evict_age, env=build_env)
+            if effective_age != "unsupported":
+                after_objs = sorted(p for p in self.cache.rglob("*") if p.is_file() and archive.is_object(p.relative_to(self.cache).as_posix()))
+                # Old stale.c entry was evicted; active keep.c + new stale.c remain and hit 2/2.
+                self.assertLess(len(after_objs), len(before_objs) + 2)
+                subprocess.run(["ccache", "-z"], env=build_env, check=True, capture_output=True)
+                for src in ("keep.c", "stale.c"):
+                    subprocess.run(["ccache", "gcc", "-c", src], cwd=src_dir, env=build_env, check=True)
+                st2 = policy.read_ccache_stats(env=build_env)
+                self.assertEqual((st2.direct_hits, st2.misses), (2, 0))
 
     @unittest.skipUnless(all(shutil.which(t) for t in ("gcc", "g++", "ccache")), "requires GCC and ccache")
     def test_verify_restore_requires_first_compile_hits(self):

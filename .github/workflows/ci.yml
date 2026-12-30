@@ -566,8 +566,6 @@ jobs:
             matrix.preset == 'linux-clang-asan' && '1000M' ||
             matrix.preset == 'linux-gcc-debug' && '800M' ||
             matrix.preset == 'linux-gcc-static' && '400M' || '700M' }}
-      CMAKE_C_COMPILER_LAUNCHER: ccache
-      CMAKE_CXX_COMPILER_LAUNCHER: ccache
       VEHICLE_SIL_LOG_ARTIFACT: logs-${{ matrix.preset }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -615,99 +613,6 @@ jobs:
           fi
       - name: Python environment (PyYAML for the code generator, gRPC for the Python tests)
         run: uv sync --locked
-      # A pull request builds the control server against Ubuntu's gRPC (find_package finds it), so that it does
-      # not wait for the build of gRPC when the compiler cache has gone. A push to main installs nothing here
-      # and builds the pinned version with FetchContent, as a user without gRPC does, while warming the
-      # apt-grpc cache (download-only) so first pushes of pull requests hit main's cache instead of apt mirrors.
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: apt-grpc
-        if: matrix.preset == 'linux-gcc-control' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
-        with:
-          path: ~/.cache/apt-debs/grpc
-          key: apt-grpc-ubuntu2404-${{ steps.runner-img.outputs.version }}
-          lookup-only: ${{ github.event_name != 'pull_request' }}
-      - name: Warm gRPC package cache (main)
-        if: matrix.preset == 'linux-gcc-control' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.apt-grpc.outputs.cache-hit != 'true'
-        run: |
-          deb_dir="$HOME/.cache/apt-debs/grpc"
-          rm -rf "$deb_dir"
-          mkdir -p "$deb_dir/partial"
-          sudo apt-get update -q -o Acquire::Languages=none
-          sudo env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -q --download-only --no-install-recommends \
-            -o Dir::Cache::archives="$deb_dir" \
-            -o APT::Keep-Downloaded-Packages=true \
-            libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc
-          sudo rm -rf "$deb_dir/partial" "$deb_dir/lock"
-          sudo chown -R "$(id -u):$(id -g)" "$deb_dir"
-          compgen -G "$deb_dir/*.deb" > /dev/null
-      - name: gRPC of the distribution (pull requests)
-        if: matrix.preset == 'linux-gcc-control' && github.event_name == 'pull_request'
-        env:
-          APT_CACHE_HIT: ${{ steps.apt-grpc.outputs.cache-hit }}
-        run: |
-          deb_dir="$HOME/.cache/apt-debs/grpc"
-          mkdir -p "$deb_dir"
-          ok=false
-          if [ "$APT_CACHE_HIT" = "true" ] && compgen -G "$deb_dir/*.deb" > /dev/null; then
-            if sudo env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive dpkg -i --no-triggers "$deb_dir"/*.deb &&
-               sudo ldconfig &&
-               dpkg -s libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc > /dev/null 2>&1; then
-              ok=true
-            fi
-          fi
-          if [ "$ok" != "true" ]; then
-            rm -f "$deb_dir"/*.deb
-            sudo rm -rf "$deb_dir/partial" "$deb_dir/lock"
-            mkdir -p "$deb_dir/partial"
-            sudo apt-get update -q -o Acquire::Languages=none
-            sudo env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -f -y -q --no-install-recommends \
-              -o Dir::Cache::archives="$deb_dir" \
-              -o APT::Keep-Downloaded-Packages=true \
-              libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc
-            sudo rm -rf "$deb_dir/partial" "$deb_dir/lock"
-            sudo chown -R "$(id -u):$(id -g)" "$deb_dir"
-          fi
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: matrix.preset == 'linux-gcc-control' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && steps.apt-grpc.outputs.cache-hit != 'true'
-        with:
-          path: ~/.cache/apt-debs/grpc
-          key: apt-grpc-ubuntu2404-${{ steps.runner-img.outputs.version }}
-      # The sanitizers cannot map their shadow memory when the kernel randomizes addresses with more bits.
-      - name: Address space layout for the sanitizers
-        if: matrix.preset == 'linux-clang-asan'
-        run: sudo sysctl -w vm.mmap_rnd_bits=28 && clang++ --version | head -n 1
-      # multi_host.two_hosts makes two computers as network namespaces in a user namespace, which Ubuntu's AppArmor
-      # does not let a user make by default; with VEHICLE_SIL_REQUIRE_MULTI_HOST=1 the test fails rather than skips.
-      - name: User namespaces for the test of two computers
-        if: matrix.preset == 'linux-gcc-debug'
-        run: |
-          if sysctl -n kernel.apparmor_restrict_unprivileged_userns > /dev/null 2>&1; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-          unshare -Urnm true
-      # socketcan_bridge.netns.* makes a virtual CAN interface (vcan0) in a network namespace: the kernel needs the
-      # modules vcan and can_raw. Where the image does not have them, linux-modules-extra of the running kernel does.
-      - name: Virtual CAN for the SocketCAN bridge tests
-        if: matrix.preset == 'linux-gcc-debug'
-        run: |
-          sudo modprobe -a vcan can_raw || {
-            sudo apt-get update -q
-            sudo apt-get install -y -q "linux-modules-extra-$(uname -r)"
-            sudo modprobe -a vcan can_raw
-          }
-      - name: gRPC version
-        id: grpc-ver
-        if: matrix.preset == 'linux-gcc-control' && github.event_name != 'pull_request'
-        run: |
-          ver=$(sed -n 's/^set(VEHICLE_SIL_GRPC_VERSION "\([^"]*\)".*/\1/p' cmake/VehicleSilGrpc.cmake)
-          test -n "$ver"
-          echo "version=$ver" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: grpc-src
-        if: matrix.preset == 'linux-gcc-control' && github.event_name != 'pull_request'
-        with:
-          path: ~/.cache/grpc-src
-          key: grpc-src-${{ steps.grpc-ver.outputs.version }}
       # The compiler cache: SIL Kit and everything else compiles once per cache, then comes from here.
       # Hash the compiler version instead of runner ImageVersion so runner patch rollouts with the same
       # compiler do not duplicate uploads, while actual compiler upgrades still rotate the cache key.
@@ -763,7 +668,112 @@ jobs:
             rm -rf -- .ccache
             mkdir .ccache
             echo "ccache_restore_corrupt=true" >> "$GITHUB_OUTPUT"
+            echo "snapshot_restored=false" >> "$GITHUB_OUTPUT"
           fi
+      # Main builds pinned gRPC with FetchContent and caches the source tree; warm same-repo pull requests
+      # reuse the same FetchContent gRPC tree when both the verified GHCR snapshot and grpc-src cache hit so
+      # control-server TUs hit main's snapshot. Cold or fork pull requests fall back to Ubuntu's apt gRPC
+      # instead of building gRPC from scratch.
+      - name: gRPC version
+        id: grpc-ver
+        if: matrix.preset == 'linux-gcc-control' && (github.event_name != 'pull_request' || steps.ccache-reader.outputs.snapshot_restored == 'true')
+        run: |
+          ver=$(sed -n 's/^set(VEHICLE_SIL_GRPC_VERSION "\([^"]*\)".*/\1/p' cmake/VehicleSilGrpc.cmake)
+          test -n "$ver"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: grpc-src
+        if: matrix.preset == 'linux-gcc-control' && (github.event_name != 'pull_request' || steps.ccache-reader.outputs.snapshot_restored == 'true')
+        with:
+          path: ~/.cache/grpc-src
+          key: grpc-src-${{ steps.grpc-ver.outputs.version }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: apt-grpc
+        if: >-
+          matrix.preset == 'linux-gcc-control' &&
+          ((github.event_name == 'pull_request' &&
+            (steps.ccache-reader.outputs.snapshot_restored != 'true' || steps.grpc-src.outputs.cache-hit != 'true')) ||
+           (github.event_name != 'pull_request' && github.ref == 'refs/heads/main'))
+        with:
+          path: ~/.cache/apt-debs/grpc
+          key: apt-grpc-ubuntu2404-${{ steps.runner-img.outputs.version }}
+          lookup-only: ${{ github.event_name != 'pull_request' }}
+      - name: Warm gRPC package cache (main)
+        if: matrix.preset == 'linux-gcc-control' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.apt-grpc.outputs.cache-hit != 'true'
+        run: |
+          deb_dir="$HOME/.cache/apt-debs/grpc"
+          rm -rf "$deb_dir"
+          mkdir -p "$deb_dir/partial"
+          sudo apt-get update -q -o Acquire::Languages=none
+          sudo env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -q --download-only --no-install-recommends \
+            -o Dir::Cache::archives="$deb_dir" \
+            -o APT::Keep-Downloaded-Packages=true \
+            libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc
+          sudo rm -rf "$deb_dir/partial" "$deb_dir/lock"
+          sudo chown -R "$(id -u):$(id -g)" "$deb_dir"
+          compgen -G "$deb_dir/*.deb" > /dev/null
+      - name: gRPC of the distribution (pull requests)
+        if: >-
+          matrix.preset == 'linux-gcc-control' && github.event_name == 'pull_request' &&
+          (steps.ccache-reader.outputs.snapshot_restored != 'true' || steps.grpc-src.outputs.cache-hit != 'true')
+        env:
+          APT_CACHE_HIT: ${{ steps.apt-grpc.outputs.cache-hit }}
+        run: |
+          deb_dir="$HOME/.cache/apt-debs/grpc"
+          mkdir -p "$deb_dir"
+          ok=false
+          if [ "$APT_CACHE_HIT" = "true" ] && compgen -G "$deb_dir/*.deb" > /dev/null; then
+            if sudo env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive dpkg -i --no-triggers "$deb_dir"/*.deb &&
+               sudo ldconfig &&
+               dpkg -s libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc > /dev/null 2>&1; then
+              ok=true
+            fi
+          fi
+          if [ "$ok" != "true" ]; then
+            rm -f "$deb_dir"/*.deb
+            sudo rm -rf "$deb_dir/partial" "$deb_dir/lock"
+            mkdir -p "$deb_dir/partial"
+            sudo apt-get update -q -o Acquire::Languages=none
+            sudo env NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -f -y -q --no-install-recommends \
+              -o Dir::Cache::archives="$deb_dir" \
+              -o APT::Keep-Downloaded-Packages=true \
+              libgrpc++-dev libprotobuf-dev protobuf-compiler protobuf-compiler-grpc
+            sudo rm -rf "$deb_dir/partial" "$deb_dir/lock"
+            sudo chown -R "$(id -u):$(id -g)" "$deb_dir"
+          fi
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: >-
+          matrix.preset == 'linux-gcc-control' &&
+          ((github.event_name == 'pull_request' &&
+            (steps.ccache-reader.outputs.snapshot_restored != 'true' || steps.grpc-src.outputs.cache-hit != 'true')) ||
+           (github.event_name != 'pull_request' && github.ref == 'refs/heads/main')) &&
+          steps.apt-grpc.outputs.cache-hit != 'true'
+        with:
+          path: ~/.cache/apt-debs/grpc
+          key: apt-grpc-ubuntu2404-${{ steps.runner-img.outputs.version }}
+      # The sanitizers cannot map their shadow memory when the kernel randomizes addresses with more bits.
+      - name: Address space layout for the sanitizers
+        if: matrix.preset == 'linux-clang-asan'
+        run: sudo sysctl -w vm.mmap_rnd_bits=28 && clang++ --version | head -n 1
+      # multi_host.two_hosts makes two computers as network namespaces in a user namespace, which Ubuntu's AppArmor
+      # does not let a user make by default; with VEHICLE_SIL_REQUIRE_MULTI_HOST=1 the test fails rather than skips.
+      - name: User namespaces for the test of two computers
+        if: matrix.preset == 'linux-gcc-debug'
+        run: |
+          if sysctl -n kernel.apparmor_restrict_unprivileged_userns > /dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          unshare -Urnm true
+      # socketcan_bridge.netns.* makes a virtual CAN interface (vcan0) in a network namespace: the kernel needs the
+      # modules vcan and can_raw. Where the image does not have them, linux-modules-extra of the running kernel does.
+      - name: Virtual CAN for the SocketCAN bridge tests
+        if: matrix.preset == 'linux-gcc-debug'
+        run: |
+          sudo modprobe -a vcan can_raw || {
+            sudo apt-get update -q
+            sudo apt-get install -y -q "linux-modules-extra-$(uname -r)"
+            sudo modprobe -a vcan can_raw
+          }
       - name: Zero compiler cache statistics
         run: |
           ccache -z
@@ -772,6 +782,7 @@ jobs:
         env:
           PRESET: ${{ matrix.preset }}
           GRPC_SRC_HIT: ${{ steps.grpc-src.outputs.cache-hit }}
+          SNAPSHOT_RESTORED: ${{ steps.ccache-reader.outputs.snapshot_restored }}
           CTEST_FILTER: ${{ needs.changes.outputs.ctest_filter }}
           VEHICLE_SIL_REQUIRE_MULTI_HOST: ${{ matrix.preset == 'linux-gcc-debug' && '1' || '' }}
           # The Ethernet bridge on real interfaces (ethernet_bridge.netns.*): where the TAP device, the veth pair or
@@ -782,7 +793,12 @@ jobs:
           # namespace, the test fails rather than skips.
           VEHICLE_SIL_REQUIRE_SOCKETCAN: ${{ matrix.preset == 'linux-gcc-debug' && '1' || '' }}
         run: |
-          extra=()
+          # Pass ccache as CMake cache variables rather than job env vars so CMake 3.28+ try_compile
+          # scratch probes do not pollute ccache or generate recurring misses on every configure.
+          extra=(
+            --cmake-arg=-DCMAKE_C_COMPILER_LAUNCHER=ccache
+            --cmake-arg=-DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          )
           case "$PRESET" in
             linux-gcc-debug|linux-gcc-control)
               extra+=(--cmake-arg=-DCMAKE_C_FLAGS_DEBUG=-g1 --cmake-arg=-DCMAKE_CXX_FLAGS_DEBUG=-g1)
@@ -817,11 +833,22 @@ jobs:
                 ;;
             esac
           fi
-          if [ "$PRESET" = "linux-gcc-control" ] && [ "$GITHUB_EVENT_NAME" != "pull_request" ] && [ "$GRPC_SRC_HIT" = "true" ]; then
-            mkdir -p build/linux-gcc-control/_deps
-            rm -rf build/linux-gcc-control/_deps/grpc-src
-            mv "$HOME/.cache/grpc-src" build/linux-gcc-control/_deps/grpc-src
-            extra+=(--cmake-arg="-DFETCHCONTENT_SOURCE_DIR_GRPC=$GITHUB_WORKSPACE/build/linux-gcc-control/_deps/grpc-src")
+          use_fetchcontent_grpc=false
+          if [ "$PRESET" = "linux-gcc-control" ]; then
+            if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
+              use_fetchcontent_grpc=true
+            elif [ "$SNAPSHOT_RESTORED" = "true" ] && [ "$GRPC_SRC_HIT" = "true" ]; then
+              use_fetchcontent_grpc=true
+            fi
+          fi
+          if [ "$use_fetchcontent_grpc" = "true" ]; then
+            extra+=(--cmake-arg=-DCMAKE_DISABLE_FIND_PACKAGE_gRPC=ON)
+            if [ "$GRPC_SRC_HIT" = "true" ]; then
+              mkdir -p build/linux-gcc-control/_deps
+              rm -rf build/linux-gcc-control/_deps/grpc-src
+              mv "$HOME/.cache/grpc-src" build/linux-gcc-control/_deps/grpc-src
+              extra+=(--cmake-arg="-DFETCHCONTENT_SOURCE_DIR_GRPC=$GITHUB_WORKSPACE/build/linux-gcc-control/_deps/grpc-src")
+            fi
           fi
           python3 scripts/verify.py "$PRESET" --tag ci "${extra[@]}"
       - name: Populate gRPC source cache
@@ -845,7 +872,7 @@ jobs:
       - name: The template built with FetchContent
         if: matrix.preset == 'linux-gcc-release'
         run: |
-          cmake --preset linux-gcc-release -DVEHICLE_SIL_WARNINGS_AS_ERRORS=ON -DVEHICLE_SIL_TEST_FETCHCONTENT=ON -DCMAKE_C_FLAGS_DEBUG=-g1 -DCMAKE_CXX_FLAGS_DEBUG=-g1
+          cmake --preset linux-gcc-release -DVEHICLE_SIL_WARNINGS_AS_ERRORS=ON -DVEHICLE_SIL_TEST_FETCHCONTENT=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_C_FLAGS_DEBUG=-g1 -DCMAKE_CXX_FLAGS_DEBUG=-g1
           python3 scripts/verify.py linux-gcc-release --no-configure --tests '^fetchcontent\.template$' --tag ci-fetchcontent
       # Raw launcher Events v4 contract parity against a non-control launcher build (no GUI server;
       # linux-gcc-control runs the full GUI server test_real_launcher.py and test_real_variables.py suites).
@@ -987,8 +1014,6 @@ jobs:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_COMPRESSLEVEL: "6"
       CCACHE_MAXSIZE: 1000M
-      CMAKE_C_COMPILER_LAUNCHER: ccache
-      CMAKE_CXX_COMPILER_LAUNCHER: ccache
       # Empty (not set): the preset's default factor (4) applies.
       VEHICLE_SIL_TEST_TIMEOUT_SCALE: ""
       VEHICLE_SIL_LOG_ARTIFACT: logs-linux-clang-tsan
@@ -1084,6 +1109,8 @@ jobs:
       - name: Configure, build and test
         run: >-
           python3 scripts/verify.py linux-clang-tsan --tag ci
+          --cmake-arg=-DCMAKE_C_COMPILER_LAUNCHER=ccache
+          --cmake-arg=-DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           --cmake-arg="-DCMAKE_C_FLAGS_DEBUG=-O1 -g1"
           --cmake-arg="-DCMAKE_CXX_FLAGS_DEBUG=-O1 -g1"
           --cmake-arg=-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld
@@ -1177,8 +1204,6 @@ jobs:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_COMPRESSLEVEL: "6"
       CCACHE_MAXSIZE: 400M
-      CMAKE_C_COMPILER_LAUNCHER: ccache
-      CMAKE_CXX_COMPILER_LAUNCHER: ccache
       CMAKE_OLDEST: 3.21.7
       CMAKE_OLDEST_SHA256: f84e209d903a96e54f398bb8760693969b13fc50bce2f8278a9ee9dca01406b2
     steps:
@@ -1267,7 +1292,7 @@ jobs:
         run: |
           cmake --version | head -n 1
           cmake --version | grep -qxF "cmake version $CMAKE_OLDEST"
-          python3 scripts/verify.py linux-gcc-release --tag ci --cmake-arg=-DVEHICLE_SIL_BATCH_UNIT_TESTS=ON --exclude '^(scripts\.|template\.get_tools$|schema\.files_and_launcher$|can_log\..*python_unit$)'
+          python3 scripts/verify.py linux-gcc-release --tag ci --cmake-arg=-DCMAKE_C_COMPILER_LAUNCHER=ccache --cmake-arg=-DCMAKE_CXX_COMPILER_LAUNCHER=ccache --cmake-arg=-DVEHICLE_SIL_BATCH_UNIT_TESTS=ON --exclude '^(scripts\.|template\.get_tools$|schema\.files_and_launcher$|can_log\..*python_unit$)'
       - name: Compiler cache statistics
         if: ${{ !cancelled() }}
         run: ccache -s
@@ -1324,8 +1349,6 @@ jobs:
       CCACHE_PRESET: windows-mingw-release
       CCACHE_COMPRESSLEVEL: "6"
       CCACHE_MAXSIZE: 800M
-      CMAKE_C_COMPILER_LAUNCHER: ccache
-      CMAKE_CXX_COMPILER_LAUNCHER: ccache
       VEHICLE_SIL_LOG_ARTIFACT: logs-windows-mingw-release
       WINDOWS_PRESET: windows-mingw-release
     steps:
@@ -1540,8 +1563,6 @@ jobs:
       CCACHE_PRESET: windows-mingw-control
       CCACHE_COMPRESSLEVEL: "6"
       CCACHE_MAXSIZE: 600M
-      CMAKE_C_COMPILER_LAUNCHER: ccache
-      CMAKE_CXX_COMPILER_LAUNCHER: ccache
       VEHICLE_SIL_LOG_ARTIFACT: logs-windows-mingw-control
       WINDOWS_PRESET: windows-mingw-control
     steps:
