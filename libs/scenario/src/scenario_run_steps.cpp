@@ -1157,7 +1157,6 @@ void ScenarioEngine::finish(ScenarioStatus status)
     phase_ = Phase::Over;
     run_.status = status;
     pending_conditions_.clear();
-    pending_false_sets_.clear();
     detail::finalize_open_steps(run_);
     detail::finalize_parallel_groups(run_, scenario_, std::max(now_, origin_), lines_->deferred_skipped_steps);
     if (record_ != nullptr && !record_closed_)

@@ -442,11 +442,6 @@ private:
         std::size_t step = 0;
         SimTime at{};
     };
-    struct PendingFalseSet
-    {
-        std::size_t step = 0;
-        SimTime at{};
-    };
     struct BeforePVariable
     {
         std::optional<control::Value> value{};
@@ -557,7 +552,7 @@ private:
     [[nodiscard]] bool grid_enabled(std::size_t variable) const;
     [[nodiscard]] bool writes_drained() const noexcept
     {
-        return (!scenario_.has_peer_actions || sent_.empty()) && pending_false_sets_.empty();
+        return !scenario_.has_peer_actions || sent_.empty();
     }
     void snapshot_before_p(SimTime p);
     struct ConditionEvalOutcome
@@ -744,7 +739,6 @@ private:
     std::vector<BeforePVariable> before_p_vars_;
     std::vector<BeforePParticipant> before_p_peers_;
     std::deque<PendingCondition> pending_conditions_;
-    std::deque<PendingFalseSet> pending_false_sets_;
     std::vector<Variable> variables_;
     std::vector<std::deque<std::shared_ptr<const control::Snapshot>>> samples_; ///< per participant, not looked at yet
     std::vector<std::deque<std::shared_ptr<const control::AvailabilitySnapshot>>> availabilities_; ///< per participant

@@ -663,4 +663,167 @@ TEST_CASE(scenario_if_same_window_chronological_ordering)
         CHECK(!run.steps[1].issued);
         CHECK(applied(w, "Door.level").find("99@20") == std::string::npos);
     }
+
+    // Helper to record on_step transitions as "step<1-based>:<status>".
+    const auto status_name = [](StepStatus st) -> std::string {
+        switch (st)
+        {
+        case StepStatus::NotRun: return "not_run";
+        case StepStatus::Running: return "running";
+        case StepStatus::Passed: return "passed";
+        case StepStatus::Failed: return "failed";
+        case StepStatus::Unfinished: return "unfinished";
+        case StepStatus::Skipped: return "skipped";
+        }
+        return "?";
+    };
+    const auto join_events = [](const std::vector<std::string>& evs) {
+        std::string out;
+        for (std::size_t i = 0; i < evs.size(); ++i)
+        {
+            if (i > 0) out += " -> ";
+            out += evs[i];
+        }
+        return out;
+    };
+
+    // Regression 4A: Delayed ECU apply-time rejection at judge(20 ms) after earlier `if: false` at 15 ms:
+    // Step 0 (`if: false`) MUST pass at 15 ms with its `condition` intact before Step 1 (`Body.level: 13`) fails.
+    {
+        const ScenarioCatalog cat = catalog(5ms, 5ms);
+        const Scenario s = read(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 15\n"
+            "    if: { Body.level: 999 }\n"
+            "    set: { Door.level: 77 }\n"
+            "  - at_ms: 15\n"
+            "    set: { Body.level: 13 }\n",
+            cat);
+        World w;
+        w.tick = 10ms;
+        w.ecus[0].step = 5ms;
+        w.ecus[1].step = 5ms;
+        std::vector<std::string> evs;
+        w.on_step = [&](const ScenarioStepRun& st) {
+            evs.push_back("step" + std::to_string(st.index) + ":" + status_name(st.status));
+        };
+        const ScenarioRun run = w.run(s);
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].status == StepStatus::Passed);
+        CHECK(!run.steps[0].issued);
+        CHECK(run.steps[0].at == SimTime{15ms});
+        CHECK(run.steps[0].condition != nullptr);
+        CHECK(!run.steps[0].condition->matched);
+        CHECK(run.steps[1].status == StepStatus::Failed);
+        CHECK(join_events(evs) == "step1:running -> step2:running -> step1:passed -> step2:failed");
+    }
+
+    // Regression 4B: Same-window 3-step failure (Step 0 @ 15 ms `if: false` + Step 1 @ 16 ms valid `set` +
+    // Step 2 @ 20 ms `FailClosed`) -> Step 0 is Unfinished (NOT not_run) with `condition` intact.
+    {
+        const ScenarioCatalog cat = catalog(5ms, 5ms);
+        const Scenario s = read(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 15\n"
+            "    if: { Body.level: 999 }\n"
+            "    set: { Door.level: 77 }\n"
+            "  - at_ms: 16\n"
+            "    set: { Body.level: 42 }\n"
+            "  - at_ms: 20\n"
+            "    if: { Door.level: 1 }\n"
+            "    set: { Door.level: 99 }\n",
+            cat);
+        World w;
+        w.tick = 10ms;
+        w.ecus[0].step = 5ms;
+        w.ecus[1].step = 5ms;
+        w.ecus[1].sample_period = 50ms;
+        std::vector<std::string> evs;
+        w.on_step = [&](const ScenarioStepRun& st) {
+            evs.push_back("step" + std::to_string(st.index) + ":" + status_name(st.status));
+        };
+        const ScenarioRun run = w.run(s);
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].status == StepStatus::Unfinished);
+        CHECK(run.steps[0].condition != nullptr);
+        CHECK(!run.steps[0].condition->matched);
+        CHECK(run.steps[1].status == StepStatus::Unfinished);
+        CHECK(run.steps[1].issued);
+        CHECK(run.steps[2].status == StepStatus::Failed);
+        CHECK(join_events(evs) == "step1:running -> step2:running -> step3:running -> step3:failed");
+    }
+
+    // Regression 4C: Same-timestamp t = 20 ms (Step 0 `if: true` + Step 1 `if: false` + Step 2 `if: FailClosed`)
+    // -> Step 0 and Step 1 both started in step order and finalize Unfinished with `condition` intact.
+    {
+        const ScenarioCatalog cat = catalog(5ms, 5ms);
+        const Scenario s = read(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 20\n"
+            "    if: { Body.level: 0 }\n"
+            "    set: { Body.level: 42 }\n"
+            "  - at_ms: 20\n"
+            "    if: { Body.level: 999 }\n"
+            "    set: { Door.level: 77 }\n"
+            "  - at_ms: 20\n"
+            "    if: { Door.level: 1 }\n"
+            "    set: { Door.level: 99 }\n",
+            cat);
+        World w;
+        w.tick = 10ms;
+        w.ecus[0].step = 5ms;
+        w.ecus[1].step = 5ms;
+        w.ecus[1].sample_period = 50ms;
+        std::vector<std::string> evs;
+        w.on_step = [&](const ScenarioStepRun& st) {
+            evs.push_back("step" + std::to_string(st.index) + ":" + status_name(st.status));
+        };
+        const ScenarioRun run = w.run(s);
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].status == StepStatus::Unfinished);
+        CHECK(run.steps[0].condition != nullptr);
+        CHECK(run.steps[0].condition->matched);
+        CHECK(run.steps[1].status == StepStatus::Unfinished);
+        CHECK(run.steps[1].condition != nullptr);
+        CHECK(!run.steps[1].condition->matched);
+        CHECK(run.steps[2].status == StepStatus::Failed);
+        CHECK(join_events(evs) == "step1:running -> step2:running -> step3:running -> step3:failed");
+    }
+
+    // Regression 4D: Passing sequential `if: false` + valid `set` emits strictly ordered `on_step_` events
+    // in both legacy single-phase `tick()` and two-phase `settle_before_write` modes (at 15 ms and 20 ms).
+    for (const bool two_phase : {false, true})
+    {
+        for (const int t_ms : {15, 20})
+        {
+            const ScenarioCatalog cat = catalog(5ms, 5ms);
+            const std::string t = std::to_string(t_ms);
+            const Scenario s = read(
+                "vehicle_sil_scenario: 2\n"
+                "steps:\n"
+                "  - at_ms: " + t + "\n"
+                "    if: { Body.level: 999 }\n"
+                "    set: { Door.level: 77 }\n"
+                "  - at_ms: " + t + "\n"
+                "    set: { Body.level: 42 }\n",
+                cat);
+            World w;
+            w.tick = 10ms;
+            w.ecus[0].step = 5ms;
+            w.ecus[1].step = 5ms;
+            w.settle_before_write = two_phase;
+            std::vector<std::string> evs;
+            w.on_step = [&](const ScenarioStepRun& st) {
+                evs.push_back("step" + std::to_string(st.index) + ":" + status_name(st.status));
+            };
+            const ScenarioRun run = w.run(s);
+            CHECK(run.status == ScenarioStatus::Passed);
+            CHECK(run.steps[0].condition != nullptr);
+            CHECK(!run.steps[0].condition->matched);
+            CHECK(join_events(evs) == "step1:running -> step2:running -> step1:passed -> step2:passed");
+        }
+    }
 }

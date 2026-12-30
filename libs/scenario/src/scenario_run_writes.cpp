@@ -1777,32 +1777,51 @@ void ScenarioEngine::submit(SimTime from_exclusive, SimTime to_inclusive, bool a
                 }
             }
         }
+        std::vector<PendingCondition> not_matched_at_t;
         for (const auto& [pc, outcome] : deferred_conds)
         {
             run_.steps[pc.step].condition = outcome.result;
             if (outcome.kind == ConditionEvalOutcome::Kind::NotMatched)
             {
-                pending_false_sets_.push_back(PendingFalseSet{pc.step, pc.at});
+                not_matched_at_t.push_back(pc);
             }
         }
-        for (; first < end; ++first)
+        std::size_t nm = 0;
+        while (first < end || nm < not_matched_at_t.size())
         {
+            const bool take_nm = nm < not_matched_at_t.size() &&
+                                 (first >= end || not_matched_at_t[nm].step < due[first].step);
+            if (take_nm)
+            {
+                const PendingCondition& pc = not_matched_at_t[nm++];
+                Write sentinel;
+                sentinel.step = pc.step;
+                sentinel.at = pc.at;
+                sentinel.due_at = pc.at;
+                sentinel.judge = next_tick_after(pc.at);
+                open_writes_[pc.step] = 1;
+                sent_.push_back(std::move(sentinel));
+                continue;
+            }
             lines_->pending_due_cursor = first;
             if (suppressed_step[due[first].step])
             {
-                lines_->pending_due_cursor = first + 1;
+                ++first;
+                lines_->pending_due_cursor = first;
                 continue;
             }
             if (fail_step_limit && due[first].step >= *fail_step_limit)
             {
-                lines_->pending_due_cursor = first + 1;
+                ++first;
+                lines_->pending_due_cursor = first;
                 continue;
             }
             if (!submit_one(std::move(due[first]), unchecked))
             {
                 return;
             }
-            lines_->pending_due_cursor = first + 1;
+            ++first;
+            lines_->pending_due_cursor = first;
         }
         if (fail_step_limit)
         {
@@ -2088,27 +2107,15 @@ void ScenarioEngine::judge(SimTime p, bool inclusive)
     {
         // In the order sent; the judge times of one participant's writes follow that order.
         const auto it = std::find_if(sent_.begin(), sent_.end(), [this, p, inclusive](const Write& w) {
-            return w.judge <= p || (inclusive && !w.writes.empty() && applied_step(w) <= p);
+            return w.judge <= p || (inclusive && applied_step(w) <= p);
         });
         if (it == sent_.end())
         {
-            break;
+            return;
         }
         const Write write = std::move(*it);
         sent_.erase(it);
         judge_write(write, write.writes.empty() ? std::nullopt : port_.result(write.ticket), p);
-    }
-    while (phase_ == Phase::Running && !pending_false_sets_.empty())
-    {
-        const auto it = std::find_if(pending_false_sets_.begin(), pending_false_sets_.end(),
-                                     [p](const PendingFalseSet& pf) { return pf.at <= p; });
-        if (it == pending_false_sets_.end())
-        {
-            break;
-        }
-        const PendingFalseSet pf = *it;
-        pending_false_sets_.erase(it);
-        pass(pf.step, pf.at, pf.at);
     }
 }
 
