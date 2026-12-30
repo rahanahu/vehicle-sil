@@ -223,7 +223,9 @@ const DOM_SUBPATHS_EXAMPLE = `
 import { ActionError, connect } from '@vehicle-sil/gui-client';
 import type { Front } from '@vehicle-sil/gui-client';
 import {
+  bindActionButton,
   bindMomentary,
+  bindNumberInput,
   busGateWritesForMode,
   caseOptionsFor,
   computeBusGateState,
@@ -235,8 +237,14 @@ import {
   parseBusGateVariable,
 } from '@vehicle-sil/gui-client/ui';
 import type {
+  ActionButtonCommitInfo,
+  ActionButtonPin,
+  ActionButtonScope,
+  BindActionButtonOptions,
+  BindNumberInputOptions,
   BusGateState,
   CaseOption,
+  NumberInputInvalidDetail,
   PeerActionPin,
   PeerControlView,
   VariableEditor,
@@ -273,8 +281,31 @@ async function checkDomSubpaths(): Promise<void> {
   void peerPinValid;
   const editor: VariableEditor = createVariableEditor(front, 'Engine.engine.throttle', { visible: true });
   const btn = document.createElement('button');
+  btn.type = 'button';
   const mom = createMomentary(front, 'Cab.cab.horn');
   const unbind = bindMomentary(mom, btn);
+  const manual = front.createManualInputs();
+  const actionScope: ActionButtonScope = 'same-run';
+  const actionOpts: BindActionButtonOptions = {
+    scope: actionScope,
+    onCommit: (pin: ActionButtonPin, info: ActionButtonCommitInfo) => {
+      void info.peerTarget;
+      return front.run.stop({ target: pin.target });
+    },
+  };
+  const unbindAction = bindActionButton(front, btn, actionOpts);
+  const numForm = document.createElement('form');
+  const numInput = document.createElement('input');
+  const numSubmit = document.createElement('button');
+  const numOpts: BindNumberInputOptions = {
+    input: numInput,
+    form: numForm,
+    submit: numSubmit,
+    manual,
+    onInvalid: (detail: NumberInputInvalidDetail) => void detail.problem,
+    onError: (err: ActionError) => void err.code,
+  };
+  const unbindNum = bindNumberInput(front, 'Engine.engine.throttle', numOpts);
   const parsedBus = parseBusGateVariable('ecu.bus.CAN1.rx');
   const busState: BusGateState = computeBusGateState(true, true, true, false);
   const busWrites = busGateWritesForMode('CAN1', 'rx-cut');
@@ -285,6 +316,9 @@ async function checkDomSubpaths(): Promise<void> {
   const low = getLowClient(front);
   const checked = await front.check();
   const cases: CaseOption[] = caseOptionsFor(checked.scenario, checked.variant);
+  unbindAction();
+  unbindNum();
+  manual.close();
   unbind();
   mom.close();
   editor.close();

@@ -18,6 +18,17 @@ export type {
   MomentaryState,
 } from './momentary';
 
+export { bindActionButton } from './action-button';
+export type {
+  ActionButtonCommitInfo,
+  ActionButtonPin,
+  ActionButtonScope,
+  BindActionButtonOptions,
+} from './action-button';
+
+export { bindNumberInput } from './number-input';
+export type { BindNumberInputOptions, NumberInputInvalidDetail } from './number-input';
+
 export { createPeerOpTracker, parseExplicitInitialInputs } from './peer-control-state';
 export type { PeerOpPhase, PeerOpProblem, PeerOpState, PeerOpTracker } from './peer-control-state';
 export { createPeerControlView } from './peer-control-view';
