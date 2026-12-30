@@ -124,11 +124,18 @@ def rel(path: Path) -> str:
     return verify_common.rel(path, ROOT)
 
 
-def first_lines(log: Path) -> list[str]:
-    """The end of a failed step's output, where the error is (the start is the command lines)."""
-    lines = [ln for ln in log.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
-    lines = lines[-OUTPUT_LINES:]
-    return [ln if len(ln) <= LINE_CHARS else ln[:LINE_CHARS] + " ..." for ln in lines]
+def first_lines(log: Path, *, block: str | None = None) -> list[str]:
+    """Summarize the authoritative failing command block (or full log fallback) with explicit elision and tail."""
+    text = log.read_text(encoding="utf-8", errors="replace") if block is None else block
+    non_empty = [ln for ln in text.splitlines() if ln.strip()]
+    return verify_common.summarize_failure_lines(
+        non_empty,
+        head_lines=5,
+        tail_lines=OUTPUT_LINES,
+        max_marked=5,
+        line_chars=LINE_CHARS,
+        clip_ellipsis=True,
+    )
 
 
 class Step:
@@ -136,6 +143,7 @@ class Step:
         self.log = log
         self.env = env
         self.file = open(log, "w", encoding="utf-8", errors="replace")
+        self.last_failed_block: str | None = None
 
     def _run_buffered(self, cmd: list[str], cwd: Path = ROOT, env: dict[str, str] | None = None) -> tuple[bool, str]:
         proc = subprocess.run(
@@ -157,13 +165,20 @@ class Step:
         return proc.returncode == 0, header + body + footer
 
     def run(self, cmd: list[str], cwd: Path = ROOT, env: dict[str, str] | None = None) -> bool:
+        self.file.flush()
+        start_byte = self.log.stat().st_size if self.log.exists() else 0
         self.file.write("$ " + " ".join(cmd) + "\n")
         self.file.flush()
         code = subprocess.run(cmd, cwd=cwd, env=self.env if env is None else env, stdout=self.file,
                               stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
         if code != 0:
             self.file.write(f"(exit code {code})\n")
-        self.file.flush()
+            self.file.flush()
+            with open(self.log, "rb") as rf:
+                rf.seek(start_byte)
+                self.last_failed_block = rf.read().decode("utf-8", errors="replace").replace("\r\n", "\n")
+        else:
+            self.file.flush()
         return code == 0
 
     def run_parallel(
@@ -205,6 +220,8 @@ class Step:
         for chunk in passed + failed:
             self.file.write(chunk)
         self.file.flush()
+        if failed:
+            self.last_failed_block = failed[-1]
         return not failed
 
     def note(self, text: str) -> None:
@@ -493,7 +510,7 @@ def check_version(uv: str, version: str, tag: str, files: list[str],
             step.close()
         times.append(f"{step_name} {time.monotonic() - start:.0f} s")
         if not ok:
-            return False, f"FAILED ({step_name})", first_lines(log), log
+            return False, f"FAILED ({step_name})", first_lines(log, block=step.last_failed_block), log
     text = f"ok ({', '.join(times)})"
     if resolved:
         text += "\n  with " + ", ".join(resolved)
@@ -595,7 +612,7 @@ def main() -> int:
             print(f"python {label}: {text}")
             if not ok:
                 failed.append(label)
-                print("  ---")
+                print(f"  --- (full output: {rel(log)})")
                 for ln in lines:
                     print("    " + ln)
                 print(f"  log: {rel(log)}")

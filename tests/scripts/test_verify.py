@@ -76,19 +76,114 @@ def run_verify_inprocess(*argv: str) -> tuple[int, str, str]:
 
 
 def test_fail_line_summary_boundaries() -> None:
-    output = [f"[launch_run] step {i}" for i in range(40)]
-    output[30] = "FAIL: the JSON has no traffic before the findings"
-    output[35] = "Error: Engine left the simulation"
+    output = [f"[launch_run] step {i}" for i in range(60)]
+    output[20] = "FAIL: the JSON has no traffic before the findings"
+    output[25] = "Error: Engine left the simulation"
     rc, out, _ = summarize(ctest_log(output))
     check(rc == 1, f"failed test exit 1, got {rc}")
-    check("    [launch_run] step 0\n" in out and "    [launch_run] step 14\n" in out and "    [launch_run] step 15\n" not in out, out)
-    check("    ...\n    FAIL: the JSON has no traffic before the findings\n    Error: Engine left the simulation\n" in out, out)
+    check("1 failed, 1 passed" in out, out)
+    check("  --- launch_run.long (full output: " in out and "verify-linux-gcc-debug-test.log)" in out, out)
+    check("    [launch_run] step 0\n" in out and "    [launch_run] step 9\n" in out and "    [launch_run] step 10\n" not in out, out)
+    check("    ... (10 lines omitted) ...\n    FAIL: the JSON has no traffic before the findings\n    ... (4 lines omitted) ...\n    Error: Engine left the simulation\n" in out, out)
+    check("    ... (19 lines omitted) ...\n    [launch_run] step 45\n" in out and "    [launch_run] step 59\n" in out, out)
 
     _, short_out, _ = summarize(ctest_log(["FAIL: Hand ended with 3", "[launch_run] the logs:"]))
-    check(short_out.count("FAIL: Hand ended with 3") == 1 and "    ...\n" not in short_out, short_out)
+    check(short_out.count("FAIL: Hand ended with 3") == 1 and "omitted" not in short_out, short_out)
 
-    _, cap_out, _ = summarize(ctest_log([f"[launch_run] step {i}" for i in range(15)] + [f"FAIL: check {i}" for i in range(8)]))
+    # Cap middle FAIL_MARK lines at MAX_FAIL_LINES (5) while still preserving the tail.
+    capped = [f"[launch_run] step {i}" for i in range(10)] + [f"FAIL: check {i}" for i in range(8)] + [f"[launch_run] tail {i}" for i in range(20)]
+    _, cap_out, _ = summarize(ctest_log(capped))
     check("FAIL: check 4\n" in cap_out and "FAIL: check 5" not in cap_out, cap_out)
+    check("    ... (8 lines omitted) ...\n    [launch_run] tail 5\n" in cap_out and "    [launch_run] tail 19\n" in cap_out, cap_out)
+
+
+def test_batch_abort_and_python_traceback_diagnostics_preserve_counts_and_exit() -> None:
+    # 1. CTest batch abort ("Subprocess aborted***Exception:") with 14 passing cases then a crash on case 15.
+    batch_lines: list[str] = []
+    for i in range(14):
+        batch_lines.append(f"[ RUN  ] passing_case_{i:02d}_handles_Error_and_Exception")
+        batch_lines.append(f"[ PASS ] passing_case_{i:02d}_handles_Error_and_Exception")
+    batch_lines.append("[ RUN  ] crashing_case_final_generation_guard")
+    batch_lines.append("terminate called without an active exception")
+    abort_log = "\n".join([
+        "Test project /work/build/linux-gcc-release",
+        "    Start 1: launch.batch.test_run_watch_wiring",
+        "    Start 2: launch.fine",
+        "1/2 Test #2: launch.fine .......................   Passed    0.10 sec",
+        "2/2 Test #1: launch.batch.test_run_watch_wiring ....Subprocess aborted***Exception:   1.21 sec",
+        *batch_lines,
+        "",
+        "50% tests passed, 1 tests failed out of 2",
+        "",
+        "The following tests FAILED:",
+        "\t  1 - launch.batch.test_run_watch_wiring (Subprocess aborted)",
+        "Errors while running CTest",
+        "",
+    ])
+    rc, out, _ = summarize(abort_log)
+    check(rc == 1, f"abort_log expected exit 1, got {rc}")
+    check("FAILED (test) - 1 failed, 1 passed" in out, out)
+    check("  --- launch.batch.test_run_watch_wiring (full output: " in out, out)
+    check("    ... (5 lines omitted) ...\n" in out, out)
+    check("    [ RUN  ] crashing_case_final_generation_guard\n" in out, out)
+    check("    terminate called without an active exception\n" in out, out)
+
+    # JUnit XML path must produce identical summarized lines to outputs_from_log.
+    with tempfile.TemporaryDirectory() as d:
+        junit_path = Path(d) / "ci.junit.xml"
+        escaped = "\n".join(batch_lines)
+        junit_path.write_text(
+            f'<testsuite><testcase name="launch.batch.test_run_watch_wiring" status="fail">'
+            f'<system-out>{escaped}</system-out></testcase></testsuite>',
+            encoding="utf-8",
+        )
+        from_log = verify.outputs_from_log(abort_log, ["launch.batch.test_run_watch_wiring"])
+        from_junit = verify.outputs_from_junit(junit_path, ["launch.batch.test_run_watch_wiring"])
+        check(from_log == from_junit, f"log vs junit mismatch: {from_log} != {from_junit}")
+
+    # 2. Last [ RUN  ] pushed above the tail window by 25 noisy teardown lines must still be anchored.
+    teardown_lines = (
+        [f"[ RUN  ] ok_{i}" for i in range(6)]
+        + [f"[ PASS ] ok_{i}" for i in range(6)]
+        + ["[ RUN  ] late_abort_target"]
+        + [f"teardown trace {i}" for i in range(25)]
+        + ["Aborted (core dumped)"]
+    )
+    rc_td, out_td, _ = summarize(ctest_log(teardown_lines))
+    check(rc_td == 1, f"teardown expected exit 1, got {rc_td}")
+    check("    [ RUN  ] late_abort_target\n" in out_td, out_td)
+    check("    Aborted (core dumped)\n" in out_td, out_td)
+    check("lines omitted) ..." in out_td, out_td)
+
+    # 3. CTest Python unittest failure with noisy middle Error lines (exhausting MAX_FAIL_LINES), docstring, and deep traceback.
+    py_lines = (
+        [f"test_ok_{i:02d} (test_mod.Suite.test_ok_{i:02d}) ... ok" for i in range(12)]
+        + [f"expected Error probe {i}" for i in range(6)]
+        + [
+            "======================================================================",
+            "ERROR: test_deep_boom (test_mod.Suite.test_deep_boom)",
+            "Short docstring line for test_deep_boom.",
+            "----------------------------------------------------------------------",
+            "Traceback (most recent call last):",
+        ]
+        + [f'  File "mod_{i}.py", line {10 + i}, in frame_{i}' for i in range(20)]
+        + [
+            "RuntimeError: injected control boom",
+            "",
+            "----------------------------------------------------------------------",
+            "Ran 13 tests in 0.42s",
+            "",
+            "FAILED (errors=1)",
+        ]
+    )
+    rc_py, out_py, _ = summarize(ctest_log(py_lines))
+    check(rc_py == 1, f"python ctest expected exit 1, got {rc_py}")
+    check("FAILED (test) - 1 failed, 1 passed" in out_py, out_py)
+    check("    ERROR: test_deep_boom (test_mod.Suite.test_deep_boom)\n" in out_py, out_py)
+    check("    Traceback (most recent call last):\n" in out_py, out_py)
+    check("    RuntimeError: injected control boom\n" in out_py, out_py)
+    check("    FAILED (errors=1)\n" in out_py, out_py)
+    check("lines omitted) ..." in out_py, out_py)
 
 
 def _make_fake_cmake_ctest(bin_dir: Path, cmake_calls: Path, ctest_calls: Path) -> None:
