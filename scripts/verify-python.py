@@ -52,6 +52,7 @@ Requires Python 3.11+ (standard library only) and uv; runs on Linux and in MSYS2
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import os
 import re
 import shutil
@@ -70,8 +71,13 @@ ENV_DIR = ROOT / "build" / "python-envs"
 LOWEST = "3.11"
 ALL_STEPS = ("syntax", "codegen", "knowledge", "template", "schema", "scripts", "control", "gui", "openapi")
 LOWEST_STEPS = ("codegen", "schema", "control", "gui")
+DEFAULT_MAX_JOBS = 4
 OUTPUT_LINES = 15
 LINE_CHARS = 400
+
+
+def default_jobs() -> int:
+    return max(1, min(DEFAULT_MAX_JOBS, os.cpu_count() or 1))
 
 
 def die_usage(message: str) -> None:
@@ -131,6 +137,25 @@ class Step:
         self.env = env
         self.file = open(log, "w", encoding="utf-8", errors="replace")
 
+    def _run_buffered(self, cmd: list[str], cwd: Path = ROOT, env: dict[str, str] | None = None) -> tuple[bool, str]:
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd,
+            env=self.env if env is None else env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        header = "$ " + " ".join(cmd) + "\n"
+        body = proc.stdout or ""
+        if body and not body.endswith("\n"):
+            body += "\n"
+        footer = f"(exit code {proc.returncode})\n" if proc.returncode != 0 else ""
+        return proc.returncode == 0, header + body + footer
+
     def run(self, cmd: list[str], cwd: Path = ROOT, env: dict[str, str] | None = None) -> bool:
         self.file.write("$ " + " ".join(cmd) + "\n")
         self.file.flush()
@@ -141,12 +166,56 @@ class Step:
         self.file.flush()
         return code == 0
 
+    def run_parallel(
+        self,
+        tasks: list[tuple[list[str], Path, dict[str, str] | None]],
+        max_workers: int,
+    ) -> bool:
+        if not tasks:
+            return True
+        if type(self).run is not _DEFAULT_STEP_RUN or "run" in self.__dict__:
+            results_ok: list[bool] = []
+            for cmd, cwd, env in tasks:
+                if env is not None:
+                    results_ok.append(self.run(cmd, cwd=cwd, env=env))
+                elif cwd != ROOT:
+                    results_ok.append(self.run(cmd, cwd=cwd))
+                else:
+                    results_ok.append(self.run(cmd))
+            return all(results_ok)
+
+        workers = max(1, min(max_workers, len(tasks)))
+        if workers == 1:
+            results = [self._run_buffered(cmd, cwd, env) for cmd, cwd, env in tasks]
+        else:
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+            try:
+                futures = [pool.submit(self._run_buffered, cmd, cwd, env) for cmd, cwd, env in tasks]
+                results = [f.result() for f in futures]
+            except BaseException:
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            else:
+                pool.shutdown(wait=True)
+
+        # Write passing outputs first in deterministic task order, then failing outputs last so
+        # first_lines(log) (the tail of the log) always captures a failing command's diagnostics.
+        passed = [text for ok, text in results if ok]
+        failed = [text for ok, text in results if not ok]
+        for chunk in passed + failed:
+            self.file.write(chunk)
+        self.file.flush()
+        return not failed
+
     def note(self, text: str) -> None:
         self.file.write(text + "\n")
         self.file.flush()
 
     def close(self) -> None:
         self.file.close()
+
+
+_DEFAULT_STEP_RUN = Step.run
 
 
 def normalize(name: str) -> str:
@@ -201,12 +270,15 @@ def resolve_can_log_lib() -> Path | None:
 
 def check_version(uv: str, version: str, tag: str, files: list[str],
                   lowest: bool = False,
-                  selected: list[str] | None = None) -> tuple[bool, str, list[str], Path | None]:
+                  selected: list[str] | None = None,
+                  skip_repo_rules: bool = False,
+                  jobs: int | None = None) -> tuple[bool, str, list[str], Path | None]:
     """Runs selected steps (or every step) for one Python version. Returns (ok, description, failure lines, failed log).
 
     With lowest, the environment gets the lower bounds of pyproject.toml (uv's lowest-direct resolution,
     not uv.lock), and the sync step fails unless each declared lower bound is what was installed.
     """
+    max_workers = default_jobs() if jobs is None else max(1, jobs)
     name = f"{version}-lowest" if lowest else version
     env_dir = ENV_DIR / name
     python = str(env_python(env_dir))
@@ -269,106 +341,114 @@ def check_version(uv: str, version: str, tag: str, files: list[str],
         return s.run([python, "tests/schema/test_schemas.py"])
 
     def scripts(s: Step) -> bool:
-        return all([s.run([python, p, "--help"]) for p in files if is_cli_script(p)] +
-                   [s.run([python, "tests/scripts/test_run_gui.py"]),
-                    s.run([python, "tests/scripts/test_doctor.py"]),
-                    s.run([python, "tests/scripts/test_job_summary.py"]),
-                    s.run([python, "tests/scripts/test_check_docs.py"]),
-                    s.run([python, "tests/scripts/test_check_commits.py"]),
-                    s.run([python, "scripts/check-repo-rules.py"]),
-                    s.run([python, "tests/scripts/test_check_repo_rules.py"]),
-                    s.run([python, "-B", "-S", "tests/scripts/test_ci_ccache_oci.py"]),
-                    s.run([python, "-B", "-S", "tests/scripts/test_ci_msys2.py"]),
-                    s.run([python, "tests/scripts/test_ci_workflow.py"]),
-                    s.run([python, "tests/scripts/test_ci_cache_policy.py"]),
-                    s.run([python, "tests/scripts/test_verify.py"]),
-                    s.run([python, "tests/scripts/test_verify_web.py"]),
-                    s.run([python, "tests/scripts/test_verify_common.py"]),
-                    s.run([python, "tests/scripts/test_hotspots.py"]),
-                    s.run([python, "tests/scripts/test_trace_report.py"]),
-                    s.run([python, "tests/scripts/test_benchmark_vtime.py"]),
-                    s.run([python, "tests/scripts/test_package.py"]),
-                    s.run([python, "tests/scripts/test_watch_prs.py"]),
-                    s.run([python, "tests/unit/test_timeout_scale.py"])])
+        tasks: list[tuple[list[str], Path, dict[str, str] | None]] = [
+            ([python, "tests/scripts/test_hotspots.py"], ROOT, None),
+            ([python, "tests/scripts/test_ci_workflow.py"], ROOT, None),
+            ([python, "-B", "-S", "tests/scripts/test_ci_ccache_oci.py"], ROOT, None),
+            ([python, "tests/scripts/test_package.py"], ROOT, None),
+            ([python, "tests/scripts/test_run_gui.py"], ROOT, None),
+            ([python, "tests/scripts/test_doctor.py"], ROOT, None),
+            ([python, "tests/scripts/test_job_summary.py"], ROOT, None),
+            ([python, "tests/scripts/test_check_docs.py"], ROOT, None),
+            ([python, "tests/scripts/test_check_commits.py"], ROOT, None),
+            ([python, "tests/scripts/test_check_repo_rules.py"], ROOT, None),
+            ([python, "-B", "-S", "tests/scripts/test_ci_msys2.py"], ROOT, None),
+            ([python, "tests/scripts/test_ci_cache_policy.py"], ROOT, None),
+            ([python, "tests/scripts/test_verify.py"], ROOT, None),
+            ([python, "tests/scripts/test_verify_web.py"], ROOT, None),
+            ([python, "tests/scripts/test_verify_common.py"], ROOT, None),
+            ([python, "tests/scripts/test_trace_report.py"], ROOT, None),
+            ([python, "tests/scripts/test_benchmark_vtime.py"], ROOT, None),
+            ([python, "tests/scripts/test_watch_prs.py"], ROOT, None),
+            ([python, "tests/unit/test_timeout_scale.py"], ROOT, None),
+        ]
+        if not skip_repo_rules:
+            tasks.insert(0, ([python, "scripts/check-repo-rules.py"], ROOT, None))
+        tasks.extend(([python, p, "--help"], ROOT, None) for p in files if is_cli_script(p))
+        return s.run_parallel(tasks, max_workers=max_workers)
 
     def control(s: Step) -> bool:
         if not s.run([python, "-m", "vehicle_sil_control.generate", "--out", str(stubs)]):
             return False
-        can_log_tests: list[bool] = []
+        can_log_tasks: list[tuple[list[str], Path, dict[str, str] | None]] = []
         if can_log_lib is not None:
             can_log_env = {**env, "VEHICLE_SIL_CAN_LOG_LIB": str(can_log_lib)}
-            can_log_tests = [
-                s.run([python, "-S", "-m", "unittest", "-v", "test_can_log_unit"],
-                      cwd=ROOT / "tests" / "control_server", env=can_log_env),
-                s.run([python, "-S", "-m", "unittest", "-v", "test_timeline_canlog_unit"],
-                      cwd=ROOT / "tests" / "can_log", env=can_log_env),
-                s.run([python, "-S", "-m", "unittest", "-v", "test_can_export_unit"],
-                      cwd=ROOT / "tests" / "can_log", env=can_log_env),
-                s.run([python, "-m", "unittest", "-v", "test_can_codec_unit"],
-                      cwd=ROOT / "tests" / "can_log", env=can_log_env),
-                s.run([python, "-m", "unittest", "-v", "test_cli_j1939_codec_unit"],
-                      cwd=ROOT / "tests" / "can_log", env=can_log_env),
+            can_log_tasks = [
+                ([python, "-S", "-m", "unittest", "-v", "test_can_log_unit"],
+                 ROOT / "tests" / "control_server", can_log_env),
+                ([python, "-S", "-m", "unittest", "-v", "test_timeline_canlog_unit"],
+                 ROOT / "tests" / "can_log", can_log_env),
+                ([python, "-S", "-m", "unittest", "-v", "test_can_export_unit"],
+                 ROOT / "tests" / "can_log", can_log_env),
+                ([python, "-m", "unittest", "-v", "test_can_codec_unit"],
+                 ROOT / "tests" / "can_log", can_log_env),
+                ([python, "-m", "unittest", "-v", "test_cli_j1939_codec_unit"],
+                 ROOT / "tests" / "can_log", can_log_env),
             ]
         else:
             s.note("skipping C ABI Python tests: VEHICLE_SIL_CAN_LOG_LIB not set and build/can-log-c missing")
-        return all([
-            s.run([python, "-S", "-c",
-                   "import sys, vehicle_sil_control as c, vehicle_sil_control.can_log, "
-                   "vehicle_sil_control.can_export, vehicle_sil_control._native_can_log, "
-                   "vehicle_sil_control._timeline_diff, "
-                   "vehicle_sil_control.can_codec, vehicle_sil_control.dbc_convert, vehicle_sil_control.codec_yaml, "
-                   "vehicle_sil_control.yaml_contract, vehicle_sil_control.yaml_migrate_check; "
-                   "from vehicle_sil_control import Serve, RunHandle, ServeError, Launch, LaunchError, control_address, "
-                   "Timeline, TimelineError, decode_j1939_id, diff_timelines, "
-                   "CanCodecRegistry, CanCodecError, CanCodecConflictError, CanCodecDbcError, dbc_to_codec_json, "
-                   "SimTime, ms, ns, s, check_config, CheckResult; "
-                   "assert 'grpc' not in sys.modules and 'yaml' not in sys.modules "
-                   "and 'vehicle_sil_control.client' not in sys.modules; "
-                   "print('stdlib-only ok')"]),
-            s.run([python, "-c", "import vehicle_sil_control as c; c.Control; print('imported', c.__name__)"]),
-            s.run([python, "-c",
-                   "import test_python_client, test_launcher, test_guide_operate_signals, test_serve_unit, "
-                   "test_serve_peer_unit, test_serve_client, test_startup_preparation_unit, test_control_observation_unit, "
-                   "test_control_a5_unit, test_control_a6_unit, test_write_receipt_unit, test_peer_handles_unit, test_cli_a5_unit, "
-                   "test_timeline_unit, test_timeline_diff_evidence_unit, "
-                   "test_sim_time_unit, test_cli_live_can_unit"],
-                  cwd=ROOT / "tests" / "control_server"),
-            s.run([python, "-m", "unittest", "-v", "test_sim_time_unit"], cwd=ROOT / "tests" / "control_server"),
-            s.run([python, "-m", "unittest", "-v", "test_serve_unit"], cwd=ROOT / "tests" / "control_server"),
-            s.run([python, "-S", "-m", "unittest", "-v", "test_serve_peer_unit"],
-                  cwd=ROOT / "tests" / "control_server"),
-            s.run([python, "-m", "unittest", "-v", "test_startup_preparation_unit"], cwd=ROOT / "tests" / "control_server"),
-            s.run([python, "-m", "unittest", "-v", "test_control_observation_unit"], cwd=ROOT / "tests" / "control_server"),
-            s.run([python, "-m", "unittest", "-v", "test_control_a5_unit"], cwd=ROOT / "tests" / "control_server"),
-            s.run([python, "-m", "unittest", "-v", "test_control_a6_unit"], cwd=ROOT / "tests" / "control_server"),
-            s.run([python, "-m", "unittest", "-v", "test_write_receipt_unit"], cwd=ROOT / "tests" / "control_server"),
-            s.run([python, "-m", "unittest", "-v", "test_peer_handles_unit"], cwd=ROOT / "tests" / "control_server"),
-            s.run([python, "-m", "unittest", "-v", "test_cli_a5_unit"], cwd=ROOT / "tests" / "control_server"),
-            s.run([python, "-m", "unittest", "-v", "test_timeline_unit"], cwd=ROOT / "tests" / "control_server"),
-            s.run([python, "-S", "-m", "unittest", "-v", "test_timeline_diff_evidence_unit"],
-                  cwd=ROOT / "tests" / "control_server"),
-            s.run([python, "-S", "-m", "unittest", "-v", "test_first_cycle_recovery_unit"],
-                  cwd=ROOT / "tests" / "control_server"),
-            s.run([python, "-m", "unittest", "-v", "test_cli_live_can_unit"], cwd=ROOT / "tests" / "control_server"),
-            s.run([python, "-S", "-m", "unittest", "-v", "test_dbc_convert_unit"], cwd=ROOT / "tests" / "can_log"),
-            s.run([python, "-m", "unittest", "-v", "test_codec_yaml_unit"], cwd=ROOT / "tests" / "can_log"),
-            s.run([python, "-m", "unittest", "discover", "-s", "tests/yaml_contract", "-v"]),
-            s.run([python, "-S", "-m", "vehicle_sil_control", "--help"]),
-            s.run([python, "-S", "-m", "vehicle_sil_control", "migrate-check", "--help"]),
-            s.run([python, "-S", "-m", "vehicle_sil_control", "can", "--help"]),
-            s.run([python, "-S", "-m", "vehicle_sil_control", "j1939", "--help"]),
-            s.run([python, "-S", "-m", "vehicle_sil_control", "timeline", "--help"]),
-            s.run([python, "-S", "-m", "vehicle_sil_control", "timeline", "can", "--help"]),
-            s.run([python, "-S", "-m", "vehicle_sil_control", "timeline", "j1939", "--help"]),
-            s.run([python, "-S", "-m", "vehicle_sil_control", "timeline", "export", "--help"]),
-            s.run([python, "-S", "examples/can_export/export_tsv.py", "--help"]),
-            s.run([python, "-S", "examples/first_cycle_recovery/check_first_active_sample.py", "--help"]),
-            s.run([python, "-m", "py_compile", "examples/launch_control/write_and_read.py"]),
-            s.run([python, "examples/launch_control/write_before_start.py", "--help"]),
-            s.run([python, "examples/launch_control/pause_and_step.py", "--help"]),
-            s.run([python, "examples/launch_control/serve_runs.py", "--help"]),
-            *can_log_tests,
-        ])
+        tasks: list[tuple[list[str], Path, dict[str, str] | None]] = [
+            ([python, "-m", "unittest", "-v", "test_serve_unit"], ROOT / "tests" / "control_server", None),
+            ([python, "-m", "unittest", "-v", "test_timeline_unit"], ROOT / "tests" / "control_server", None),
+            ([python, "-m", "unittest", "-v", "test_peer_handles_unit"], ROOT / "tests" / "control_server", None),
+            ([python, "-m", "unittest", "-v", "test_control_a6_unit"], ROOT / "tests" / "control_server", None),
+            ([python, "-m", "unittest", "-v", "test_control_a5_unit"], ROOT / "tests" / "control_server", None),
+            ([python, "-m", "unittest", "-v", "test_write_receipt_unit"], ROOT / "tests" / "control_server", None),
+            ([python, "-m", "unittest", "-v", "test_cli_a5_unit"], ROOT / "tests" / "control_server", None),
+            ([python, "-m", "unittest", "-v", "test_cli_live_can_unit"], ROOT / "tests" / "control_server", None),
+            ([python, "-m", "unittest", "-v", "test_sim_time_unit"], ROOT / "tests" / "control_server", None),
+            ([python, "-S", "-m", "unittest", "-v", "test_serve_peer_unit"],
+             ROOT / "tests" / "control_server", None),
+            ([python, "-m", "unittest", "-v", "test_startup_preparation_unit"],
+             ROOT / "tests" / "control_server", None),
+            ([python, "-m", "unittest", "-v", "test_control_observation_unit"],
+             ROOT / "tests" / "control_server", None),
+            ([python, "-S", "-m", "unittest", "-v", "test_timeline_diff_evidence_unit"],
+             ROOT / "tests" / "control_server", None),
+            ([python, "-S", "-m", "unittest", "-v", "test_first_cycle_recovery_unit"],
+             ROOT / "tests" / "control_server", None),
+            ([python, "-S", "-m", "unittest", "-v", "test_dbc_convert_unit"], ROOT / "tests" / "can_log", None),
+            ([python, "-m", "unittest", "-v", "test_codec_yaml_unit"], ROOT / "tests" / "can_log", None),
+            ([python, "-m", "unittest", "discover", "-s", "tests/yaml_contract", "-v"], ROOT, None),
+            *can_log_tasks,
+            ([python, "-S", "-c",
+              "import sys, vehicle_sil_control as c, vehicle_sil_control.can_log, "
+              "vehicle_sil_control.can_export, vehicle_sil_control._native_can_log, "
+              "vehicle_sil_control._timeline_diff, "
+              "vehicle_sil_control.can_codec, vehicle_sil_control.dbc_convert, vehicle_sil_control.codec_yaml, "
+              "vehicle_sil_control.yaml_contract, vehicle_sil_control.yaml_migrate_check; "
+              "from vehicle_sil_control import Serve, RunHandle, ServeError, Launch, LaunchError, control_address, "
+              "Timeline, TimelineError, decode_j1939_id, diff_timelines, "
+              "CanCodecRegistry, CanCodecError, CanCodecConflictError, CanCodecDbcError, dbc_to_codec_json, "
+              "SimTime, ms, ns, s, check_config, CheckResult; "
+              "assert 'grpc' not in sys.modules and 'yaml' not in sys.modules "
+              "and 'vehicle_sil_control.client' not in sys.modules; "
+              "print('stdlib-only ok')"], ROOT, None),
+            ([python, "-c", "import vehicle_sil_control as c; c.Control; print('imported', c.__name__)"],
+             ROOT, None),
+            ([python, "-c",
+              "import test_python_client, test_launcher, test_guide_operate_signals, test_serve_unit, "
+              "test_serve_peer_unit, test_serve_client, test_startup_preparation_unit, test_control_observation_unit, "
+              "test_control_a5_unit, test_control_a6_unit, test_write_receipt_unit, test_peer_handles_unit, test_cli_a5_unit, "
+              "test_timeline_unit, test_timeline_diff_evidence_unit, "
+              "test_sim_time_unit, test_cli_live_can_unit"],
+             ROOT / "tests" / "control_server", None),
+            ([python, "-S", "-m", "vehicle_sil_control", "--help"], ROOT, None),
+            ([python, "-S", "-m", "vehicle_sil_control", "migrate-check", "--help"], ROOT, None),
+            ([python, "-S", "-m", "vehicle_sil_control", "can", "--help"], ROOT, None),
+            ([python, "-S", "-m", "vehicle_sil_control", "j1939", "--help"], ROOT, None),
+            ([python, "-S", "-m", "vehicle_sil_control", "timeline", "--help"], ROOT, None),
+            ([python, "-S", "-m", "vehicle_sil_control", "timeline", "can", "--help"], ROOT, None),
+            ([python, "-S", "-m", "vehicle_sil_control", "timeline", "j1939", "--help"], ROOT, None),
+            ([python, "-S", "-m", "vehicle_sil_control", "timeline", "export", "--help"], ROOT, None),
+            ([python, "-S", "examples/can_export/export_tsv.py", "--help"], ROOT, None),
+            ([python, "-S", "examples/first_cycle_recovery/check_first_active_sample.py", "--help"], ROOT, None),
+            ([python, "-m", "py_compile", "examples/launch_control/write_and_read.py"], ROOT, None),
+            ([python, "examples/launch_control/write_before_start.py", "--help"], ROOT, None),
+            ([python, "examples/launch_control/pause_and_step.py", "--help"], ROOT, None),
+            ([python, "examples/launch_control/serve_runs.py", "--help"], ROOT, None),
+        ]
+        return s.run_parallel(tasks, max_workers=max_workers)
 
     def gui(s: Step) -> bool:
         return all([
@@ -451,9 +531,26 @@ def main() -> int:
         action="store_true",
         help="require VEHICLE_SIL_CAN_LOG_LIB or build/can-log-c so C ABI Python unit tests run (exit 2 if missing)",
     )
+    parser.add_argument(
+        "--skip-repo-rules",
+        action="store_true",
+        help="skip running scripts/check-repo-rules.py inside the scripts step (when already run separately; "
+        "tests/scripts/test_check_repo_rules.py still runs)",
+    )
+    parser.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        default=None,
+        metavar="N",
+        help=f"maximum parallel subprocesses inside scripts and control steps (default: min({DEFAULT_MAX_JOBS}, CPU count))",
+    )
     args = parser.parse_args()
 
     verify_common.validate_tag("verify-python", args.tag)
+    if args.jobs is not None and args.jobs < 1:
+        die_usage(f"--jobs {args.jobs}: must be >= 1")
+    jobs = default_jobs() if args.jobs is None else args.jobs
     selected = verify_common.parse_steps("verify-python", args.only, ALL_STEPS) if args.only else None
     can_log_lib = resolve_can_log_lib()
     if args.require_can_log and can_log_lib is None:
@@ -485,7 +582,16 @@ def main() -> int:
     try:
         for v, lowest in runs:
             label = f"{v} lowest" if lowest else v
-            ok, text, lines, log = check_version(uv, v, args.tag, files, lowest, selected)
+            ok, text, lines, log = check_version(
+                uv,
+                v,
+                args.tag,
+                files,
+                lowest,
+                selected,
+                skip_repo_rules=args.skip_repo_rules,
+                jobs=jobs,
+            )
             print(f"python {label}: {text}")
             if not ok:
                 failed.append(label)

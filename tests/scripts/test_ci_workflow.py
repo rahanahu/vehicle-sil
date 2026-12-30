@@ -447,6 +447,8 @@ class WorkflowInvariants(unittest.TestCase):
         )
         self.assertIn("--skip-lowest --only schema,template", py_step["run"])
         self.assertIn("--require-can-log", py_step["run"])
+        self.assertIn("--skip-repo-rules", py_step["run"])
+        self.assertLess(JOBS["python"]["steps"].index(rules_step), JOBS["python"]["steps"].index(py_step))
         for job_name in ("linux", "windows"):
             steps = VERIFY_STEPS if job_name == "windows" else JOBS[job_name]["steps"]
             step = next(s for s in steps if s.get("name") == "Configure, build and test")
