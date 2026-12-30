@@ -50,6 +50,7 @@
 #include <silkit/services/pubsub/all.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -1503,10 +1504,70 @@ void pre_start_hold_multi_ecu_release_stop_and_races(const fs::path& ecu, const 
                     launch::format_run_text(report));
     }
 
-    // 5. Availability transitions allowed after step 0 (not required during holding) + immediate Pause
-    //    right after Resume + normal unpaused start.
-    {
-        const fs::path sub = dir / "availability_and_immediate_pause";
+    const auto verify_availability_at_20ms = [](const std::shared_ptr<control::Hub>& hub, const std::string& label,
+                                                std::int64_t stopped_at_ms) {
+        // Third 10 ms step is at t = 20 ms, where availability transitions from Unknown
+        // to Active (io.in0/io.out0) and Inactive (io.in1/io.out1). Under >= 1 s of virtual-time
+        // progress (>= 1020 ms), AgentTransport's periodic kAvailabilityResend refreshes
+        // LatestValues::availability_time; below 1020 ms it must equal 20 ms strictly.
+        const SimTime decide_time = SimTime{} + 20ms;
+        std::map<std::string, std::size_t> schema_index;
+        for (const auto& peer : hub->peers())
+        {
+            if (peer.participant == "A")
+            {
+                for (std::size_t i = 0; i < peer.schema.size(); ++i)
+                {
+                    schema_index.emplace(peer.schema[i].name, i);
+                }
+                break;
+            }
+        }
+        const std::array<std::pair<const char*, control::Availability>, 4> expected_vars{{
+            {"io.in0", control::Availability::Active},
+            {"io.out0", control::Availability::Active},
+            {"io.in1", control::Availability::Inactive},
+            {"io.out1", control::Availability::Inactive},
+        }};
+        for (const auto& [name, _] : expected_vars)
+        {
+            require(schema_index.count(name) != 0, label + ": missing schema variable " + name);
+        }
+
+        control::SubscriptionOptions av_opt;
+        av_opt.peers = {"A"};
+        av_opt.events = false;
+        av_opt.operations = false;
+        auto sub_av = hub->subscribe(av_opt);
+        auto lv = hub->latest_of({"A"});
+        const auto av_dl = std::chrono::steady_clock::now() + scaled_timeout(20s);
+        while ((lv.empty() || lv.front().availability.empty() || !lv.front().availability_time.has_value() ||
+                *lv.front().availability_time < decide_time) &&
+               std::chrono::steady_clock::now() < av_dl)
+        {
+            static_cast<void>(sub_av->poll(0, 100ms));
+            lv = hub->latest_of({"A"});
+        }
+        sub_av->close();
+        const bool expect_exact = stopped_at_ms < 1020;
+        require(!lv.empty() && !lv.front().availability.empty() && lv.front().availability_time.has_value() &&
+                    (expect_exact ? (*lv.front().availability_time == decide_time)
+                                  : (*lv.front().availability_time >= decide_time)),
+                label + ": expected post-step-0 availability transition at 20 ms" +
+                    (expect_exact ? "" : " (or >= 20 ms resend after >= 1020 ms)"));
+        for (const auto& [name, expected_state] : expected_vars)
+        {
+            const std::size_t idx = schema_index.at(name);
+            require(idx < lv.front().availability.size() && lv.front().availability[idx] == expected_state,
+                    label + ": expected " + name + " availability mismatch after third step");
+        }
+    };
+
+    const auto run_avail_subcase = [&](const std::string& sub_name, const std::string& label,
+                                       std::optional<double> initial_speed,
+                                       const std::function<void(const std::shared_ptr<control::Hub>&,
+                                                                vehicle_sil::runner::RunControls&)>& drive) {
+        const fs::path sub = dir / sub_name;
         fs::create_directories(sub);
         write_atomic_file(sub / "A.behaviour", "step-ms 10\npid\navailability\n");
         write_atomic_file(sub / "sim.yaml",
@@ -1526,6 +1587,10 @@ void pre_start_hold_multi_ecu_release_stop_and_races(const fs::path& ecu, const 
         launch::RunRequest asked = sim_of(sub);
         asked.intent.start_paused = true;
         asked.intent.samples.mode = launch::SamplesSelection::Mode::EveryStep;
+        if (initial_speed.has_value())
+        {
+            asked.intent.speed = initial_speed;
+        }
         std::string driver_error;
         long pid_a = 0;
 
@@ -1533,59 +1598,15 @@ void pre_start_hold_multi_ecu_release_stop_and_races(const fs::path& ecu, const 
             try
             {
                 const auto hub = endpoint.wait_hub();
-                require(sink.wait_holding(), "avail: never entered holding");
+                require(sink.wait_holding(), label + ": never entered holding");
                 pid_a = sink.wait_pid("A");
 
-                // Resume and immediately issue Pause: must notify paused state cleanly.
-                require(controls.time().apply(resume_command(), "control_server").accepted, "avail: Resume refused");
-                require(controls.time().apply(vehicle_sil::runner::Command::make("pause"), "control_server").accepted,
-                        "avail: immediate Pause refused");
-                const auto paused_at = controls.time().wait_paused(scaled_timeout(30s));
-                require(paused_at.has_value(), "avail: immediate Pause did not settle");
-
-                // Step to >= 30 ms so the availability ECU decides io.in0 Active / io.in1 Inactive.
-                auto ru = vehicle_sil::runner::Command::make("run_until");
-                ru.at_ms = 30;
-                require(controls.time().apply(ru, "control_server").accepted, "avail: run_until(30) refused");
-                const SimTime avail_target = SimTime{} + 30ms;
-                require(controls.time().wait_paused(scaled_timeout(30s)) == std::optional<SimTime>(avail_target),
-                        "avail: did not pause at 30 ms");
-
-                // Third 10 ms step is at t = 20 ms, where availability transitions from Unknown
-                // to Active (io.in0/io.out0) and Inactive (io.in1/io.out1).
-                const SimTime decide_time = SimTime{} + 20ms;
-                control::SubscriptionOptions av_opt;
-                av_opt.peers = {"A"};
-                av_opt.events = false;
-                av_opt.operations = false;
-                auto sub_av = hub->subscribe(av_opt);
-                auto lv = hub->latest_of({"A"});
-                const auto av_dl = std::chrono::steady_clock::now() + scaled_timeout(20s);
-                while ((lv.empty() || lv.front().availability.empty() || !lv.front().availability_time.has_value() ||
-                        *lv.front().availability_time < decide_time) &&
-                       std::chrono::steady_clock::now() < av_dl)
-                {
-                    static_cast<void>(sub_av->poll(0, 100ms));
-                    lv = hub->latest_of({"A"});
-                }
-                sub_av->close();
-                require(!lv.empty() && !lv.front().availability.empty() && lv.front().availability_time.has_value() &&
-                            *lv.front().availability_time == decide_time,
-                        "avail: expected post-step-0 availability transition at 20 ms");
-                bool saw_active = false;
-                bool saw_inactive = false;
-                for (const auto st : lv.front().availability)
-                {
-                    saw_active |= (st == control::Availability::Active);
-                    saw_inactive |= (st == control::Availability::Inactive);
-                }
-                require(saw_active && saw_inactive,
-                        "avail: expected both Active (io.in0/out0) and Inactive (io.in1/out1) after third step");
+                drive(hub, controls);
 
                 auto stop_cmd = vehicle_sil::runner::Command::make("stop");
                 require(controls.time().apply(stop_cmd, "control_server", [&] {
                     stops.request(vehicle_sil::runner::stop_source::kStopCommand);
-                }).accepted, "avail: stop refused");
+                }).accepted, label + ": stop refused");
             }
             catch (const std::exception& e)
             {
@@ -1604,10 +1625,52 @@ void pre_start_hold_multi_ecu_release_stop_and_races(const fs::path& ecu, const 
         const launch::RunReport report = launch::run_file(asked, obs, lent);
         endpoint.end();
         driver.join();
-        require(driver_error.empty(), "avail driver failed: " + driver_error);
+        require(driver_error.empty(), label + " driver failed: " + driver_error);
         wait_pid_gone(pid_a);
         require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0,
-                "avail run failed:\n" + launch::format_run_text(report));
+                label + " run failed:\n" + launch::format_run_text(report));
+        return sub;
+    };
+
+    // 5. Availability transitions allowed after step 0 (not required during holding) + immediate Pause
+    //    right after Resume + normal unpaused start.
+    {
+        const fs::path sub = run_avail_subcase(
+            "availability_and_immediate_pause", "avail", std::nullopt,
+            [&](const std::shared_ptr<control::Hub>& hub, vehicle_sil::runner::RunControls& controls) {
+                // Resume and immediately issue Pause: must notify paused state cleanly.
+                require(controls.time().apply(resume_command(), "control_server").accepted, "avail: Resume refused");
+                require(controls.time().apply(vehicle_sil::runner::Command::make("pause"), "control_server").accepted,
+                        "avail: immediate Pause refused");
+                const auto paused_at = controls.time().wait_paused(scaled_timeout(30s));
+                require(paused_at.has_value(), "avail: immediate Pause did not settle");
+                const auto st_paused = controls.state();
+                require(!st_paused.holding && st_paused.paused &&
+                            st_paused.paused_at_ns == std::optional<std::int64_t>(to_ns(*paused_at)),
+                        "avail: immediate Pause state mismatch");
+
+                // Immediate Pause after max-speed Resume can legitimately settle at any 10 ms step
+                // >= 0 ms depending on thread scheduling. Choose a reachable target strictly ahead
+                // of paused_at (and >= 30 ms so step 2 at 20 ms has completed before pausing) so
+                // run_until always advances and stops accurately without violating the past-target
+                // rule (T < P -> out-of-range).
+                const std::int64_t paused_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(paused_at->time_since_epoch()).count();
+                require(paused_ms >= 0 && (paused_ms % 10) == 0,
+                        "avail: unexpected immediate Pause time " + std::to_string(paused_ms) + " ms");
+                const std::int64_t target_ms = std::max<std::int64_t>(30, paused_ms + 10);
+                auto ru = vehicle_sil::runner::Command::make("run_until");
+                ru.at_ms = target_ms;
+                const auto ru_res = controls.time().apply(ru, "control_server");
+                require(ru_res.accepted && ru_res.at_ms == std::optional<std::int64_t>(target_ms),
+                        "avail: run_until(" + std::to_string(target_ms) + ") from " + std::to_string(paused_ms) +
+                            " ms refused (" + ru_res.reason + "): " + ru_res.message);
+                const SimTime avail_target = SimTime{} + std::chrono::milliseconds(target_ms);
+                require(controls.time().wait_paused(scaled_timeout(30s)) == std::optional<SimTime>(avail_target),
+                        "avail: did not pause at " + std::to_string(target_ms) + " ms");
+
+                verify_availability_at_20ms(hub, "avail", target_ms);
+            });
 
         // Normal unpaused start advances automatically to stop_at_ms without holding.
         HoldEndpoint normal_ep;
@@ -1616,6 +1679,8 @@ void pre_start_hold_multi_ecu_release_stop_and_races(const fs::path& ecu, const 
         normal_req.intent.stop_at_ms = 30;
         launch::RunLent normal_lent;
         normal_lent.control_endpoint = &normal_ep;
+        vehicle_sil::runner::RunObservers obs;
+        obs.write_line = [](std::string_view) {};
         const launch::RunReport normal_rep = launch::run_file(normal_req, obs, normal_lent);
         normal_ep.end();
         require(normal_rep.result() == launch::RunResult::Passed && normal_rep.exit_code() == 0 &&
@@ -1623,6 +1688,95 @@ void pre_start_hold_multi_ecu_release_stop_and_races(const fs::path& ecu, const 
                     normal_rep.run->end.simulation == vehicle_sil::runner::SimulationEnd::ReachedStopAt,
                 "normal unpaused start failed:\n" + launch::format_run_text(normal_rep));
     }
+
+    // 5b. Deterministic paused_at vs run_until(30) boundary coverage across all three relations
+    //     (< 30 ms, == 30 ms, > 30 ms), all well below kAvailabilityResend (1000 ms) so exact
+    //     20 ms availability_time is strictly asserted alongside Active/Inactive states:
+    //     - Subcase A (speed=1e-4 -> 100 s wall per 10 ms step): Resume + Pause from holding
+    //       settles deterministically at 0 ms (< 30 ms); after restoring max speed, run_until(30)
+    //       is accepted and stops accurately at 30 ms, then a second run_until(30) verifies the
+    //       T == P (30 ms == 30 ms) acceptance boundary.
+    //     - Subcase B (max speed, deterministic virtual-time boundary): run_until(40) from holding
+    //       settles deterministically at 40 ms (> 30 ms); run_until(30) must be refused with
+    //       out-of-range without disturbing 40 ms, while reachable run_until(50) is accepted and
+    //       stops accurately at 50 ms.
+    static_cast<void>(run_avail_subcase(
+        "avail_pause_boundary_le_30ms", "avail_pause_boundary_le_30ms", std::optional<double>(0.0001),
+        [&](const std::shared_ptr<control::Hub>& hub, vehicle_sil::runner::RunControls& controls) {
+            const std::string tag = "avail_pause_boundary_le_30ms";
+            require(controls.time().apply(resume_command(), "control_server").accepted, tag + ": Resume refused");
+            require(controls.time().apply(vehicle_sil::runner::Command::make("pause"), "control_server").accepted,
+                    tag + ": Pause refused");
+            const auto paused_at = controls.time().wait_paused(scaled_timeout(30s));
+            require(paused_at == std::optional<SimTime>(SimTime{}), tag + ": expected deterministic pause at 0 ms");
+            const auto st_paused = controls.state();
+            require(!st_paused.holding && st_paused.paused &&
+                        st_paused.paused_at_ns == std::optional<std::int64_t>(0),
+                    tag + ": paused state mismatch at 0 ms");
+
+            auto spd = vehicle_sil::runner::Command::make("speed");
+            spd.speed = std::nullopt; // restore max speed before advancing to 30 ms
+            require(controls.time().apply(spd, "control_server").accepted, tag + ": speed max refused");
+
+            // T > P (30 ms > 0 ms): must be accepted and stop accurately at 30 ms.
+            auto ru30 = vehicle_sil::runner::Command::make("run_until");
+            ru30.at_ms = 30;
+            const auto ru30_res = controls.time().apply(ru30, "control_server");
+            require(ru30_res.accepted && ru30_res.at_ms == std::optional<std::int64_t>(30),
+                    tag + ": run_until(30) from 0 ms refused (" + ru30_res.reason + "): " + ru30_res.message);
+            require(controls.time().wait_paused(scaled_timeout(30s)) ==
+                        std::optional<SimTime>(SimTime{} + 30ms),
+                    tag + ": did not pause at 30 ms");
+
+            // T == P (30 ms == 30 ms): must be accepted and stay paused at 30 ms.
+            const auto ru_eq_res = controls.time().apply(ru30, "control_server");
+            require(ru_eq_res.accepted && ru_eq_res.at_ms == std::optional<std::int64_t>(30),
+                    tag + ": run_until(30) at 30 ms refused (" + ru_eq_res.reason + "): " + ru_eq_res.message);
+            require(controls.time().wait_paused(0ms) == std::optional<SimTime>(SimTime{} + 30ms),
+                    tag + ": run_until(30) at 30 ms did not stay paused at 30 ms");
+
+            verify_availability_at_20ms(hub, tag, 30);
+        }));
+
+    static_cast<void>(run_avail_subcase(
+        "avail_pause_boundary_past_30ms", "avail_pause_boundary_past_30ms", std::nullopt,
+        [&](const std::shared_ptr<control::Hub>& hub, vehicle_sil::runner::RunControls& controls) {
+            const std::string tag = "avail_pause_boundary_past_30ms";
+            // Deterministic virtual-time pause at 40 ms (> 30 ms) without wall-clock polling.
+            auto ru40 = vehicle_sil::runner::Command::make("run_until");
+            ru40.at_ms = 40;
+            const auto ru40_res = controls.time().apply(ru40, "control_server");
+            require(ru40_res.accepted && ru40_res.at_ms == std::optional<std::int64_t>(40),
+                    tag + ": run_until(40) refused (" + ru40_res.reason + "): " + ru40_res.message);
+            const SimTime paused_40 = SimTime{} + 40ms;
+            const auto paused_at = controls.time().wait_paused(scaled_timeout(30s));
+            require(paused_at == std::optional<SimTime>(paused_40), tag + ": did not pause at 40 ms");
+            const auto st_paused = controls.state();
+            require(!st_paused.holding && st_paused.paused &&
+                        st_paused.paused_at_ns == std::optional<std::int64_t>(to_ns(paused_40)),
+                    tag + ": paused state mismatch at 40 ms");
+
+            // T < P (30 ms < 40 ms): must be refused with out-of-range without moving time.
+            auto ru30 = vehicle_sil::runner::Command::make("run_until");
+            ru30.at_ms = 30;
+            const auto ru30_res = controls.time().apply(ru30, "control_server");
+            require(!ru30_res.accepted && ru30_res.reason == vehicle_sil::runner::reason::kOutOfRange,
+                    tag + ": expected out-of-range refusal for run_until(30) from 40 ms");
+            require(controls.time().wait_paused(0ms) == std::optional<SimTime>(paused_40),
+                    tag + ": refused run_until(30) disturbed paused time");
+
+            // Subsequent reachable target strictly ahead of 40 ms must be accepted and stop accurately.
+            auto ru50 = vehicle_sil::runner::Command::make("run_until");
+            ru50.at_ms = 50;
+            const auto ru50_res = controls.time().apply(ru50, "control_server");
+            require(ru50_res.accepted && ru50_res.at_ms == std::optional<std::int64_t>(50),
+                    tag + ": reachable run_until(50) refused (" + ru50_res.reason + "): " + ru50_res.message);
+            require(controls.time().wait_paused(scaled_timeout(30s)) ==
+                        std::optional<SimTime>(SimTime{} + 50ms),
+                    tag + ": did not pause at 50 ms");
+
+            verify_availability_at_20ms(hub, tag, 50);
+        }));
 
     // 6. Post-release start_timeout_ms in autonomous batch-start mode (describe enabled on both ECUs):
     //    when B stalls in CommunicationInitialized after hold release, startup must fail at
