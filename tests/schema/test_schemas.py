@@ -1379,6 +1379,44 @@ SCENARIO_SAMPLES = [
      S + "  - at_ms: 20\n    if: { Engine.engine.speed: { ge: 1700 } }\n    stop: Engine\n", "invalid"),
     ("if alone without action rejected",
      S + "  - at_ms: 20\n    if: { Engine.engine.speed: { ge: 1700 } }\n", "invalid"),
+    ("if with any rejected",
+     S + "  - at_ms: 20\n    if:\n      any:\n        - Engine.engine.speed: { ge: 1700 }\n    set: { Engine.engine.throttle: 20 }\n", "invalid"),
+    ("single-layer any in expect and wait_until",
+     "vehicle_sil_scenario: 2\nparams: { low: 10, high: 20, tol: 0.5 }\nsteps:\n" + SET +
+     "  - expect:\n      any:\n        - Engine.engine.speed: { lt: \"${low}\" }\n        - Engine.engine.speed: { gt: \"${high}\" }\n"
+     "  - wait_until:\n      any:\n        - Engine.engine.speed: { near: 1800, tolerance: \"${tol}\" }\n        - Dashboard.dashboard.engine_lost: false\n    timeout_ms: 200\n",
+     "valid"),
+    ("any with samples as_sent",
+     "vehicle_sil_scenario: 2\nsamples: as_sent\nsteps:\n  - expect:\n      any:\n        - Engine.engine.speed: { lt: 10 }\n",
+     "check only"),
+    ("any mixed with sibling key",
+     S + "  - expect:\n      any:\n        - Engine.engine.speed: { lt: 10 }\n      Engine.engine.speed: { gt: 20 }\n",
+     "invalid"),
+    ("any empty list",
+     S + "  - expect: { any: [] }\n", "invalid"),
+    ("any non-sequence mapping",
+     S + "  - expect: { any: { Engine.engine.speed: 10 } }\n", "invalid"),
+    ("any nested any",
+     S + "  - expect:\n      any:\n        - any:\n            - Engine.engine.speed: { lt: 10 }\n",
+     "invalid"),
+    ("any multi-key item",
+     S + "  - expect:\n      any:\n        - { Engine.engine.speed: { lt: 10 }, Dashboard.dashboard.engine_speed: { gt: 20 } }\n",
+     "invalid"),
+    ("any multiple comparison operators in one item",
+     S + "  - expect:\n      any:\n        - Engine.engine.speed: { ge: 10, le: 20 }\n",
+     "invalid"),
+    ("any with availability",
+     S + "  - expect:\n      any:\n        - Engine.engine.speed: { availability: active }\n",
+     "invalid"),
+    ("any with variable reference",
+     S + "  - expect:\n      any:\n        - Dashboard.dashboard.engine_speed: { variable: Engine.engine.speed }\n",
+     "invalid"),
+    ("any on expect beside ramp",
+     S + "  - ramp: { Engine.engine.throttle: { from: 0, to: 10, over_ms: 20 } }\n    expect:\n      any:\n        - Engine.engine.speed: { ge: 0 }\n",
+     "invalid"),
+    ("any on expect beside wave",
+     S + "  - wave: { Engine.engine.throttle: { pulse: { value: 5, width_ms: 20 } } }\n    expect:\n      any:\n        - Engine.engine.speed: { ge: 0 }\n",
+     "invalid"),
 ]
 
 T = "vehicle_sil_scenario_template: 2\n"
@@ -1482,6 +1520,10 @@ TEMPLATE_SAMPLES = [
     ("nested parallel inside template branch",
      T + "steps:\n  - parallel: { branches: [{ steps: [{ parallel: { branches: [{ steps: [{ set: { Engine.engine.throttle: 5 } }] }] } }] }] }\n",
      "invalid"),
+    ("single-layer any inside template",
+     T + "parameters:\n  lo: { type: number, default: 10 }\nsteps:\n"
+     "  - expect:\n      any:\n        - Engine.engine.speed: { lt: \"${lo}\" }\n        - Engine.engine.speed: { gt: 2000 }\n",
+     "valid"),
 ]
 
 

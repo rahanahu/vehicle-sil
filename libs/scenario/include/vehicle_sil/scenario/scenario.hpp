@@ -99,6 +99,15 @@ enum class Compare
 /// "active", "inactive", "unknown".
 [[nodiscard]] const char* availability_name(control::Availability availability);
 
+/// How a step's conditions are combined.
+enum class ConditionCombinator
+{
+    All, ///< Implicit AND: every condition must hold (default)
+    Any, ///< Single-layer OR (`any:`): at least one branch must hold while all branches are healthy
+};
+/// "all", "any".
+[[nodiscard]] const char* condition_combinator_name(ConditionCombinator combinator);
+
 struct ScenarioComparison
 {
     Compare op = Compare::Eq;
@@ -330,12 +339,15 @@ struct ScenarioStep
     std::vector<ScenarioWrite> writes{};       ///< Set
     std::vector<ScenarioMotion> motions{};     ///< Ramp, Wave
     std::vector<ScenarioOverlay> overlays{};   ///< Dither: per variable the dither from the step's time on
-    /// Expect, WaitUntil: all of them. Ramp, Wave: the expect beside it (empty without one), which
-    /// must be true from the step's time to its end, both included.
+    /// Expect, WaitUntil: combined by `condition_combinator`. Ramp, Wave: the expect beside it
+    /// (empty without one; always ConditionCombinator::All), which must be true from the step's
+    /// time to its end, both included.
     std::vector<ScenarioCondition> conditions{};
     /// Set: optional `if:` guard conditions evaluated once at step start against samples strictly
     /// before the controller step P of the send window `(P, P + tick]` containing T.
     std::vector<ScenarioCondition> if_conditions{};
+    /// How `conditions` are combined (`All` for implicit AND, `Any` for single-layer `any:`).
+    ConditionCombinator condition_combinator = ConditionCombinator::All;
     /// ExpectCan: validated CAN/J1939 target selector and signal expectations.
     std::optional<ScenarioCanExpect> can_expect{};
     /// Expect with within_ms, WaitUntil (its timeout_ms): true at some sample of this long.

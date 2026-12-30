@@ -1041,3 +1041,159 @@ test('discrete bool/enum lanes avoid colliding .expect-label and .state-label wi
     }
   });
 });
+
+test('single-layer any: renders pass/fail step details, band labels, legend, and expectedAt OR semantics', async () => {
+  const { readTimeline } = await import('../src/reader.ts');
+
+  const makeAnyTl = (status, actual) =>
+    makeDynamicTimeline({
+      scenario: {
+        file: 'scenarios/any.yaml',
+        name: 'any test',
+        status,
+        over_at_ms: 30,
+        end_ms: null,
+        ...(status === 'failed' ? { failed_at_ms: 20 } : {}),
+      },
+      recorded_to_ms: 20,
+      variables: [
+        {
+          name: 'Engine.speed',
+          participant: 'Engine',
+          type: 'real',
+          causality: 'output',
+          watched: true,
+        },
+        {
+          name: 'Dashboard.speed',
+          participant: 'Dashboard',
+          type: 'real',
+          causality: 'output',
+          watched: true,
+        },
+      ],
+      steps: [
+        makeStep({
+          index: 1,
+          line: 4,
+          kind: 'expect',
+          text: 'expect any(Engine.speed lt 10 or Engine.speed gt 20)',
+          status,
+          start_ms: 20,
+          at_ms: 20,
+          end_ms: 20,
+          code: status === 'failed' ? 'scenario-failed' : null,
+          watch: {
+            mode: 'at',
+            combinator: 'any',
+            from_ms: 20,
+            to_ms: null,
+            conditions: [
+              { variable: 'Engine.speed', compare: [{ op: 'lt', value: 10, tolerance: null }] },
+              { variable: 'Engine.speed', compare: [{ op: 'gt', value: 20, tolerance: null }] },
+            ],
+          },
+          failure:
+            status === 'failed'
+              ? {
+                  at_ms: 20,
+                  code: 'scenario-failed',
+                  conditions: [
+                    {
+                      condition: 0,
+                      variable: 'Engine.speed',
+                      expected: [{ op: 'lt', value: 10, tolerance: null }],
+                      actual,
+                      sample_ms: 20,
+                    },
+                    {
+                      condition: 1,
+                      variable: 'Engine.speed',
+                      expected: [{ op: 'gt', value: 20, tolerance: null }],
+                      actual,
+                      sample_ms: 20,
+                    },
+                  ],
+                  writes: [],
+                  write: null,
+                }
+              : null,
+        }),
+      ],
+      series: [
+        makeSeries(
+          'Engine.speed',
+          'sampled',
+          [
+            [0, actual],
+            [20, actual],
+          ],
+          { last_ms: 20 },
+        ),
+        makeSeries(
+          'Dashboard.speed',
+          'sampled',
+          [
+            [0, 0],
+            [20, 0],
+          ],
+          { last_ms: 20 },
+        ),
+      ],
+    });
+
+  // 1. Reader accepts valid combinator "any" and rejects invalid combinator "xor".
+  const passTl = makeAnyTl('passed', 5);
+  assert.equal(readTimeline(passTl).error, undefined);
+  const badTl = JSON.parse(JSON.stringify(passTl));
+  badTl.steps[0].watch.combinator = 'xor';
+  assert.ok(readTimeline(badTl).error, 'invalid combinator rejected');
+
+  // 2. Same-variable pass: value 5 satisfies < 10 -> expectedAt is OK (not NG despite failing > 20!).
+  const pm = model(passTl);
+  const pEng = pm.byName.get('Engine.speed');
+  assert.equal(pEng.bands.length, 2);
+  assert.equal(pEng.bands[0].combinator, 'any');
+  assert.equal(pEng.bands[1].combinator, 'any');
+  const okReadout = expectedAt(pEng, 20, { value: 5 });
+  assert.equal(okReadout.status, 'ok');
+  assert.match(okReadout.text, /any\(lt 10 or gt 20\).*OK/);
+
+  // 3. Same-variable fail: value 15 fails both -> expectedAt is bad (NG).
+  const failTl = makeAnyTl('failed', 15);
+  const fm = model(failTl);
+  const fEng = fm.byName.get('Engine.speed');
+  const ngReadout = expectedAt(fEng, 20, { value: 15 });
+  assert.equal(ngReadout.status, 'bad');
+  assert.match(ngReadout.text, /any\(lt 10 or gt 20\).*NG/);
+
+  // 4. DOM rendering for BOTH pass and fail shows step.matchAny*, expect (any) band labels, and legend.
+  await withMockDom(async ({ Element }) => {
+    for (const tl of [passTl, failTl]) {
+      const el = await mount(Element, tl);
+      const shadow = el._shadow;
+      const details = shadow.getElementById('step-details');
+      assert.match(details.textContent, /Any one condition must hold at 20 ms/);
+      const legends = shadow.querySelectorAll('.expect');
+      assert.ok(
+        legends.some((n) => n.textContent.includes('expect (any)')),
+        'lane legend distinguishes expect (any)',
+      );
+      if (tl === passTl) {
+        const expectTags = shadow.querySelectorAll('.expect-tag');
+        assert.ok(
+          expectTags.some((tag) => tag.textContent.includes('expect (any)')),
+          'numeric band renders legible expect (any) label',
+        );
+      } else {
+        const ngBadges = shadow.querySelectorAll('[data-testid=ng-diff-badge]');
+        assert.ok(ngBadges.length >= 1, 'failed any: point band renders NG diff badge');
+      }
+      const titles = findNodes(shadow, (n) => n.tagName === 'title').map((n) => n.textContent);
+      assert.ok(
+        titles.some((txt) => txt.includes('(at, any):')),
+        'band tooltip includes any combinator',
+      );
+    }
+  });
+});

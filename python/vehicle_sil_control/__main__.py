@@ -1230,6 +1230,7 @@ def _print_timeline_diff(data: dict[str, Any], reasons: Any = None) -> None:
                         ("at_ms", sd.get("before_at_ms"), sd.get("after_at_ms")),
                         ("code", sd.get("before_code"), sd.get("after_code")),
                         ("kind", sd.get("before_kind"), sd.get("kind")),
+                        ("watch_combinator", sd.get("before_watch_combinator"), sd.get("after_watch_combinator")),
                         ("failure_write", sd.get("before_failure_write"), sd.get("after_failure_write")),
                     ]
                     if has_split_text:
@@ -1248,6 +1249,11 @@ def _print_timeline_diff(data: dict[str, Any], reasons: Any = None) -> None:
                     extras.append(f"code: {sd.get('before_code') or 'none'} -> {sd.get('after_code') or 'none'}")
                 if "kind" in s_fields:
                     extras.append(f"kind: {sd.get('before_kind') or 'none'} -> {sd.get('kind') or 'none'}")
+                if "watch_combinator" in s_fields:
+                    extras.append(
+                        f"watch.combinator: {sd.get('before_watch_combinator') or 'none'} -> "
+                        f"{sd.get('after_watch_combinator') or 'none'}"
+                    )
                 text_changed = "text" in s_fields or (has_split_text and before_text != after_text)
                 if not text_changed and after_text:
                     extras.append(after_text)

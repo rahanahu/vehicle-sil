@@ -30,6 +30,11 @@ std::size_t failed_line_for(const ScenarioStep& def, const TimelineFailure& fail
     const auto& conds = def.conditions.empty() ? def.if_conditions : def.conditions;
     if (!failure.conditions.empty() && detail::has_distinct_lines(conds))
     {
+        if (def.condition_combinator == ConditionCombinator::Any &&
+            failure.conditions.size() == def.conditions.size() && def.conditions.size() > 1)
+        {
+            return 0;
+        }
         const std::size_t condIdx = failure.conditions.front().condition;
         if (condIdx < conds.size() && conds[condIdx].line > 0 && conds[condIdx].line != def.line)
         {

@@ -533,3 +533,115 @@ test('earliestDivergenceMs considers step at_ms when only step text changed', ()
   assert.equal(diff.identical, false);
   assert.equal(earliestDivergenceMs(diff), 2500);
 });
+
+test('diffTimelines detects watch.combinator changes and diffs same-variable multi-branch any: failures', () => {
+  const makeTl = ({ status, combinator, actual }) => ({
+    vehicle_sil_timeline: 4,
+    vehicle_sil: '0.16.0',
+    file: 'simulation.yaml',
+    variant: null,
+    params: [],
+    time_step_ms: 10,
+    recorded_to_ms: 20,
+    scenario: {
+      file: 'any.yaml',
+      name: 'any',
+      status,
+      over_at_ms: 30,
+      end_ms: null,
+      ...(status === 'failed' ? { failed_at_ms: 20 } : {}),
+    },
+    variables: [{ name: 'Engine.speed', participant: 'Engine', type: 'real', watched: true }],
+    steps: [
+      {
+        index: 1,
+        kind: 'expect',
+        text: 'expect any(Engine.speed lt 10 or Engine.speed gt 20)',
+        status,
+        start_ms: 20,
+        at_ms: 20,
+        end_ms: 20,
+        code: status === 'failed' ? 'scenario-failed' : null,
+        watch: {
+          mode: 'at',
+          ...(combinator !== undefined ? { combinator } : {}),
+          from_ms: 20,
+          to_ms: null,
+          conditions: [
+            { variable: 'Engine.speed', compare: [{ op: 'lt', value: 10, tolerance: null }] },
+            { variable: 'Engine.speed', compare: [{ op: 'gt', value: 20, tolerance: null }] },
+          ],
+        },
+        failure:
+          status === 'failed'
+            ? {
+                at_ms: 20,
+                code: 'scenario-failed',
+                conditions: [
+                  {
+                    condition: 0,
+                    variable: 'Engine.speed',
+                    expected: [{ op: 'lt', value: 10, tolerance: null }],
+                    actual,
+                    sample_ms: 20,
+                  },
+                  {
+                    condition: 1,
+                    variable: 'Engine.speed',
+                    expected: [{ op: 'gt', value: 20, tolerance: null }],
+                    actual,
+                    sample_ms: 20,
+                  },
+                ],
+                writes: [],
+                write: null,
+              }
+            : null,
+      },
+    ],
+    series: [
+      {
+        variable: 'Engine.speed',
+        source: 'sampled',
+        encoding: 'changes',
+        columns: ['at_ms', 'value'],
+        samples: 2,
+        first_ms: 0,
+        last_ms: 20,
+        not_applied_from: null,
+        points: [
+          [0, actual],
+          [20, actual],
+        ],
+      },
+    ],
+    lines: [],
+    findings: [],
+    limits: { points_per_series: 100000, points_total: 1000000, dropped: [] },
+  });
+
+  const passAny = makeTl({ status: 'passed', combinator: 'any', actual: 5 });
+  const passAllOmitted = makeTl({ status: 'passed', combinator: undefined, actual: 5 });
+  const passAllExplicit = makeTl({ status: 'passed', combinator: 'all', actual: 5 });
+
+  assert.equal(diffTimelines(passAny, JSON.parse(JSON.stringify(passAny))).identical, true);
+  assert.equal(diffTimelines(passAllOmitted, passAllExplicit).identical, true);
+
+  const combDiff = diffTimelines(passAllOmitted, passAny);
+  assert.equal(combDiff.identical, false);
+  assert.equal(combDiff.stepDiffs.length, 1);
+  assert.equal(combDiff.stepDiffs[0].beforeWatchCombinator, 'all');
+  assert.equal(combDiff.stepDiffs[0].afterWatchCombinator, 'any');
+
+  const failA = makeTl({ status: 'failed', combinator: 'any', actual: 15 });
+  const failB = makeTl({ status: 'failed', combinator: 'any', actual: 16 });
+  assert.equal(diffTimelines(failA, JSON.parse(JSON.stringify(failA))).identical, true);
+  const failDiff = diffTimelines(failA, failB);
+  assert.equal(failDiff.identical, false);
+  assert.deepEqual(
+    failDiff.stepDiffs[0].conditionDiffs.map((c) => c.condition),
+    [0, 1],
+  );
+  assert.equal(failDiff.stepDiffs[0].conditionDiffs[0].afterActual, 16);
+  assert.equal(failDiff.stepDiffs[0].conditionDiffs[1].afterActual, 16);
+});

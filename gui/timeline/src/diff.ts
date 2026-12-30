@@ -214,6 +214,8 @@ export interface TimelineStepDiff {
   readonly afterFailureWrite: number | null;
   readonly beforeFailureWriteVariable: string | null;
   readonly afterFailureWriteVariable: string | null;
+  readonly beforeWatchCombinator?: string | null;
+  readonly afterWatchCombinator?: string | null;
   readonly conditionDiffs: TimelineStepConditionDiff[];
   readonly writeDiffs: TimelineStepWriteDiff[];
   readonly canEvidenceDiff: TimelineStepCanEvidenceDiff | null;
@@ -1387,6 +1389,11 @@ function diffStepCanEvidence(
   return buildCanEvidenceDiffEntry('changed', ceA, ceB, sigDiffs);
 }
 
+function watchCombinatorOf(step: RawStep | undefined): string {
+  if (!step || !isObject(step.watch)) return 'all';
+  return typeof step.watch.combinator === 'string' ? step.watch.combinator : 'all';
+}
+
 function selectVariables(
   doc: RawTimeline,
   varFilter: Set<string> | null,
@@ -1650,6 +1657,8 @@ export function diffTimelines(
       const kindB = typeof sb.kind === 'string' ? sb.kind : null;
       const textA = typeof sa.text === 'string' ? sa.text : null;
       const textB = typeof sb.text === 'string' ? sb.text : null;
+      const combA = watchCombinatorOf(sa);
+      const combB = watchCombinatorOf(sb);
       const fwA = stepFailureWriteInfo(sa);
       const fwB = stepFailureWriteInfo(sb);
       const conditionDiffs = diffStepConditions(sa, sb, atol, rtol);
@@ -1661,6 +1670,7 @@ export function diffTimelines(
         !atSame ||
         kindA !== kindB ||
         textA !== textB ||
+        combA !== combB ||
         fwA.write !== fwB.write ||
         conditionDiffs.length > 0 ||
         writeDiffs.length > 0 ||
@@ -1684,6 +1694,7 @@ export function diffTimelines(
           afterFailureWrite: fwB.write,
           beforeFailureWriteVariable: fwA.variable,
           afterFailureWriteVariable: fwB.variable,
+          ...(combA !== combB ? { beforeWatchCombinator: combA, afterWatchCombinator: combB } : {}),
           conditionDiffs,
           writeDiffs,
           canEvidenceDiff,

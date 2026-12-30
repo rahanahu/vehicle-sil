@@ -1210,8 +1210,8 @@
           "$ref": "#/definitions/after_ms"
         },
         "wait_until": {
-          "$ref": "#/definitions/conditions",
-          "description": "Waits until every condition is true: each variable (<participant>.<variable>) with what it must be. Needs timeout_ms. When the step ends is not known before the run, so the steps after it take after_ms, not at_ms.",
+          "$ref": "#/definitions/step_conditions",
+          "description": "Waits until every condition is true (or, with any:, at least one branch is true while every branch has healthy, fresh observations under samples: every_step). Needs timeout_ms. When the step ends is not known before the run, so the steps after it take after_ms, not at_ms.",
           "examples": [
             {
               "Engine.engine.speed": {
@@ -1250,8 +1250,8 @@
           "$ref": "#/definitions/after_ms"
         },
         "expect": {
-          "$ref": "#/definitions/conditions",
-          "description": "Checks that every condition is true: each variable (<participant>.<variable>) with what it must be. At the step's time; with within_ms, at some time within it; with hold_for_ms, all that time.",
+          "$ref": "#/definitions/step_conditions",
+          "description": "Checks that every condition is true (or, with any:, at least one branch is true while every branch has healthy, fresh observations under samples: every_step). At the step's time; with within_ms, at some time within it; with hold_for_ms, all that time.",
           "examples": [
             {
               "Engine.engine.speed": {
@@ -2083,6 +2083,147 @@
       "additionalProperties": {
         "$ref": "#/definitions/condition"
       }
+    },
+    "step_conditions": {
+      "description": "Conditions to check: a mapping of variables (all must hold), or { any: [...] } where at least one single-variable branch must hold while every branch has healthy, fresh observations (requires samples: every_step).",
+      "oneOf": [
+        {
+          "$ref": "#/definitions/conditions"
+        },
+        {
+          "$ref": "#/definitions/any_conditions"
+        }
+      ]
+    },
+    "any_conditions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "any"
+      ],
+      "description": "Single-layer OR: at least one branch must hold at an evaluation point where every branch has a healthy, fresh, finite observation. Requires samples: every_step; cannot be combined with sibling keys, beside expect, availability, or { variable: ... }.",
+      "properties": {
+        "any": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Non-empty list of single-variable, single-comparison branches.",
+          "items": {
+            "$ref": "#/definitions/any_branch"
+          }
+        }
+      }
+    },
+    "any_branch": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 1,
+      "propertyNames": {
+        "$ref": "#/definitions/variable_name"
+      },
+      "additionalProperties": {
+        "$ref": "#/definitions/any_condition"
+      },
+      "description": "One branch of any: mapping a single <participant>.<variable> to a constant value or one comparison operator."
+    },
+    "any_condition": {
+      "description": "Single comparison for a branch of any: a constant value (equal to it) or one comparison operator ({ lt: 10 }, { ne: 0 }, { near: 10, tolerance: 0.5 }). Multiple operators, availability, and { variable: ... } are not allowed.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/value"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "oneOf": [
+            {
+              "required": [
+                "eq"
+              ],
+              "maxProperties": 1
+            },
+            {
+              "required": [
+                "ne"
+              ],
+              "maxProperties": 1
+            },
+            {
+              "required": [
+                "ge"
+              ],
+              "maxProperties": 1
+            },
+            {
+              "required": [
+                "le"
+              ],
+              "maxProperties": 1
+            },
+            {
+              "required": [
+                "gt"
+              ],
+              "maxProperties": 1
+            },
+            {
+              "required": [
+                "lt"
+              ],
+              "maxProperties": 1
+            },
+            {
+              "required": [
+                "near",
+                "tolerance"
+              ],
+              "minProperties": 2,
+              "maxProperties": 2
+            }
+          ],
+          "properties": {
+            "eq": {
+              "$ref": "#/definitions/value",
+              "description": "Equal to."
+            },
+            "ne": {
+              "$ref": "#/definitions/value",
+              "description": "Not equal to."
+            },
+            "ge": {
+              "$ref": "#/definitions/number",
+              "description": "Greater than or equal to (numbers only)."
+            },
+            "le": {
+              "$ref": "#/definitions/number",
+              "description": "Less than or equal to (numbers only)."
+            },
+            "gt": {
+              "$ref": "#/definitions/number",
+              "description": "Greater than (numbers only)."
+            },
+            "lt": {
+              "$ref": "#/definitions/number",
+              "description": "Less than (numbers only)."
+            },
+            "near": {
+              "$ref": "#/definitions/number",
+              "description": "At most tolerance away from this value (numbers only). Needs tolerance."
+            },
+            "tolerance": {
+              "description": "How far from near the value may be. Goes with near.",
+              "anyOf": [
+                {
+                  "type": "number",
+                  "minimum": 0
+                },
+                {
+                  "$ref": "#/definitions/parameter"
+                }
+              ]
+            }
+          }
+        }
+      ]
     },
     "variable_reference": {
       "type": "object",

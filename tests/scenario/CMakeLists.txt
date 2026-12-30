@@ -12,6 +12,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_scenario_tests
     test_can_log.cpp
     test_derived_manifest.cpp
     test_scenario_after_steps.cpp
+    test_scenario_any.cpp
     test_scenario_availability.cpp
     test_scenario_can.cpp
     test_scenario_cases_inspect.cpp

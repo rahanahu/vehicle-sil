@@ -223,6 +223,10 @@ void write_watch(JsonWriter& w, const scenario::Scenario& scenario, const scenar
     }
     w.begin_object("watch");
     w.string("mode", scenario::watch_mode_name(mode));
+    if (step.condition_combinator == scenario::ConditionCombinator::Any)
+    {
+        w.string("combinator", scenario::condition_combinator_name(step.condition_combinator));
+    }
     // The times of a step that has its time; a step the scenario did not get to has none.
     const bool timed = watch && run.start;
     write_ms(w, "from_ms", timed ? std::optional<SimTime>(watch->from) : std::nullopt);
@@ -337,12 +341,19 @@ void write_failure(JsonWriter& w, const scenario::Scenario& scenario, const scen
         {
             const scenario::StepFailedCondition& c = run.failure->conditions[idx];
             std::size_t cond_idx = idx;
-            for (std::size_t k = 0; k < conds.size(); ++k)
+            if (c.condition)
             {
-                if (scenario.variables[conds[k].variable].text == c.variable)
+                cond_idx = *c.condition;
+            }
+            else
+            {
+                for (std::size_t k = 0; k < conds.size(); ++k)
                 {
-                    cond_idx = k;
-                    break;
+                    if (scenario.variables[conds[k].variable].text == c.variable)
+                    {
+                        cond_idx = k;
+                        break;
+                    }
                 }
             }
             w.begin_object();

@@ -1502,5 +1502,167 @@ class TimelineV4GapAndGenerationDiffTest(unittest.TestCase):
             self.assertIn("+ [50 ms] TempPeer (gen 1, reset 1) info: joined", proc.stdout)
 
 
+class TimelineAnyCombinatorTest(unittest.TestCase):
+    """Tests for watch.combinator ('any' / 'all') normalization, diffing, and python -S CLI."""
+
+    @staticmethod
+    def _make_any_timeline(*, status: str, combinator: str | None = "any", actual: float = 15.0) -> dict[str, Any]:
+        watch: dict[str, Any] = {
+            "mode": "at",
+            "from_ms": 20.0,
+            "to_ms": None,
+            "conditions": [
+                {"variable": "Engine.engine.speed", "compare": [{"op": "lt", "value": 10, "tolerance": None}]},
+                {"variable": "Engine.engine.speed", "compare": [{"op": "gt", "value": 20, "tolerance": None}]},
+            ],
+        }
+        if combinator is not None:
+            watch["combinator"] = combinator
+        failure = None
+        code = None
+        if status == "failed":
+            code = "scenario-failed"
+            failure = {
+                "at_ms": 20.0,
+                "code": "scenario-failed",
+                "conditions": [
+                    {
+                        "condition": 0,
+                        "variable": "Engine.engine.speed",
+                        "expected": [{"op": "lt", "value": 10, "tolerance": None}],
+                        "actual": actual,
+                        "sample_ms": 20.0,
+                    },
+                    {
+                        "condition": 1,
+                        "variable": "Engine.engine.speed",
+                        "expected": [{"op": "gt", "value": 20, "tolerance": None}],
+                        "actual": actual,
+                        "sample_ms": 20.0,
+                    },
+                ],
+                "writes": [],
+                "write": None,
+            }
+        return {
+            "vehicle_sil_timeline": 4,
+            "vehicle_sil": "0.16.0",
+            "file": "simulation.yaml",
+            "variant": None,
+            "params": [],
+            "time_step_ms": 10,
+            "scenario": {
+                "file": "any.yaml",
+                "name": "any test",
+                "status": status,
+                "over_at_ms": 30.0,
+                "end_ms": None,
+                **({"failed_at_ms": 20.0} if status == "failed" else {}),
+            },
+            "recorded_to_ms": 20.0,
+            "variables": [
+                {"name": "Engine.engine.speed", "participant": "Engine", "type": "real", "watched": True},
+            ],
+            "steps": [
+                {
+                    "index": 1,
+                    "line": 4,
+                    "kind": "expect",
+                    "text": "expect any(Engine.engine.speed lt 10 or Engine.engine.speed gt 20)",
+                    "status": status,
+                    "start_ms": 20.0,
+                    "at_ms": 20.0,
+                    "end_ms": 20.0,
+                    "code": code,
+                    "message": None,
+                    "lines": [],
+                    "watch": watch,
+                    "failure": failure,
+                }
+            ],
+            "series": [
+                {
+                    "variable": "Engine.engine.speed",
+                    "source": "sampled",
+                    "encoding": "changes",
+                    "columns": ["at_ms", "value"],
+                    "samples": 2,
+                    "first_ms": 0.0,
+                    "last_ms": 20.0,
+                    "not_applied_from": None,
+                    "points": [[0.0, actual], [20.0, actual]],
+                }
+            ],
+            "lines": [],
+            "findings": [],
+            "limits": {"points_per_series": 100000, "points_total": 1000000, "dropped": []},
+        }
+
+    def test_any_pass_and_fail_roundtrip_validation_and_diff(self) -> None:
+        pass_any = self._make_any_timeline(status="passed", combinator="any", actual=5.0)
+        fail_any = self._make_any_timeline(status="failed", combinator="any", actual=15.0)
+
+        # Round-trip preserves combinator: "any" and omits it when absent.
+        tl_pass = Timeline.from_dict(pass_any)
+        self.assertEqual(tl_pass.to_dict()["steps"][0]["watch"]["combinator"], "any")
+        tl_fail = Timeline.from_dict(fail_any)
+        self.assertEqual(tl_fail.to_dict()["steps"][0]["watch"]["combinator"], "any")
+        self.assertEqual([c["condition"] for c in tl_fail.to_dict()["steps"][0]["failure"]["conditions"]], [0, 1])
+
+        pass_all_omitted = self._make_any_timeline(status="passed", combinator=None, actual=5.0)
+        self.assertNotIn("combinator", Timeline.from_dict(pass_all_omitted).to_dict()["steps"][0]["watch"])
+
+        # Invalid watch.combinator raises TimelineError.
+        bad = copy.deepcopy(pass_any)
+        bad["steps"][0]["watch"]["combinator"] = "xor"
+        with self.assertRaises(TimelineError):
+            Timeline.from_dict(bad)
+
+        # Identical pass and identical fail compare identical.
+        self.assertTrue(diff_timelines(pass_any, copy.deepcopy(pass_any))["identical"])
+        self.assertTrue(diff_timelines(fail_any, copy.deepcopy(fail_any))["identical"])
+
+        # Omitted combinator == explicit "all"; "all" vs "any" reports watch_combinator diff.
+        pass_all_explicit = self._make_any_timeline(status="passed", combinator="all", actual=5.0)
+        self.assertTrue(diff_timelines(pass_all_omitted, pass_all_explicit)["identical"])
+        d_comb = diff_timelines(pass_all_omitted, pass_any)
+        self.assertFalse(d_comb["identical"])
+        self.assertEqual(len(d_comb["step_diffs"]), 1)
+        self.assertEqual(d_comb["step_diffs"][0]["before_watch_combinator"], "all")
+        self.assertEqual(d_comb["step_diffs"][0]["after_watch_combinator"], "any")
+        self.assertIn("watch.combinator: all -> any", _capture_print_diff(d_comb))
+
+        # Multi-branch same-variable failure diff compares each branch by condition index (0, 1).
+        fail_any_2 = self._make_any_timeline(status="failed", combinator="any", actual=16.0)
+        d_fail = diff_timelines(fail_any, fail_any_2)
+        self.assertFalse(d_fail["identical"])
+        self.assertEqual([cd["condition"] for cd in d_fail["step_diffs"][0]["condition_diffs"]], [0, 1])
+        self.assertEqual(d_fail["step_diffs"][0]["condition_diffs"][0]["after_actual"], 16.0)
+        self.assertEqual(d_fail["step_diffs"][0]["condition_diffs"][1]["after_actual"], 16.0)
+
+        # python -S CLI works for both pass and fail timelines.
+        env = {**os.environ, "PYTHONPATH": str(_PYTHON_DIR)}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = pathlib.Path(tmpdir)
+            p_pass = tmp_path / "pass.timeline.json"
+            p_fail = tmp_path / "fail.timeline.json"
+            p_all = tmp_path / "all.timeline.json"
+            p_pass.write_text(json.dumps(pass_any), encoding="utf-8")
+            p_fail.write_text(json.dumps(fail_any), encoding="utf-8")
+            p_all.write_text(json.dumps(pass_all_omitted), encoding="utf-8")
+            for path in (p_pass, p_fail):
+                proc = subprocess.run(
+                    [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "summary", str(path), "--json"],
+                    env=env, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+            proc_diff = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "diff", str(p_all), str(p_pass)],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc_diff.returncode, 0, proc_diff.stderr)
+            self.assertIn("watch.combinator: all -> any", proc_diff.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

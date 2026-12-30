@@ -978,7 +978,12 @@ export function variableLane(
         : null,
       writtenStates.has('held') ? h('span', { class: 'key held' }, c.t('legend.held')) : null,
       v.written && v.written.base ? h('span', { class: 'key base' }, c.t('legend.base')) : null,
-      v.bands.length ? h('span', { class: 'key expect' }, c.t('legend.expect')) : null,
+      v.bands.some((b) => b.combinator !== 'any')
+        ? h('span', { class: 'key expect' }, c.t('legend.expect'))
+        : null,
+      v.bands.some((b) => b.combinator === 'any')
+        ? h('span', { class: 'key expect' }, c.t('legend.expectAny'))
+        : null,
       compareV && (compareV.written || compareV.sampled)
         ? h('span', { class: 'key ghost' }, c.t('legend.baseline'))
         : null,
@@ -1563,7 +1568,7 @@ function bandTitle(c: TimelineContext, b: WatchBand, info: RawVariable): string 
     : b.status === 'passed'
       ? c.t('band.held')
       : c.t('band.stepStatus', { status: c.statusWord(b.status) });
-  return c.t('band.title', {
+  return c.t(b.combinator === 'any' ? 'band.titleAny' : 'band.title', {
     step: b.step,
     mode: b.mode,
     compare: conditionText(b.compare, b.availability, info, c.t, b.transition),
@@ -1732,7 +1737,9 @@ function drawBandsNumber(
       );
     const compareStr = conditionText(b.compare, b.availability, v.info, c.t, b.transition);
     if (!coveredByNgBadge && compareStr && visX1 > 0 && visX0 < scale.width) {
-      const fullLabel = c.t('band.expect', { compare: compareStr });
+      const fullLabel = c.t(b.combinator === 'any' ? 'band.expectAny' : 'band.expect', {
+        compare: compareStr,
+      });
       const maxLabelPx = Math.max(48, Math.min(220, scale.width - 16));
       const label = truncateLabel(fullLabel, maxLabelPx);
       const pillH = 14;
@@ -1826,7 +1833,7 @@ function drawBandsState(
       );
       const visX0 = Math.max(0, x0);
       const visX1 = Math.min(scale.width, x1);
-      const textVal = c.t('band.expect', {
+      const textVal = c.t(b.combinator === 'any' ? 'band.expectAny' : 'band.expect', {
         compare: conditionText(b.compare, b.availability, info, c.t, b.transition),
       });
       const textW = estimateTextWidth(textVal);

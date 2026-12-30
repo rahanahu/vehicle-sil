@@ -565,6 +565,12 @@ function normalizeTimelineDocument(
 
     if (isObject(copy['watch'])) {
       const watchCopy: Record<string, unknown> = { ...copy['watch'] };
+      if (hasOwn(watchCopy, 'combinator') && watchCopy['combinator'] !== undefined) {
+        const comb = watchCopy['combinator'];
+        if (typeof comb !== 'string' || (comb !== 'all' && comb !== 'any')) {
+          return { errorField: fieldPath(stepPath, 'watch', 'combinator') };
+        }
+      }
       if (Array.isArray(watchCopy['conditions'])) {
         const rawWConds = watchCopy['conditions'] as unknown[];
         const normWConds: unknown[] = [];

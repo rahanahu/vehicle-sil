@@ -163,6 +163,198 @@ void ScenarioEngine::evaluate(Watch& watch, SimTime t)
         return false;
     };
 
+    const auto check_wait_every_step_coverage = [&]() -> bool {
+        if (!every_step)
+        {
+            return true;
+        }
+        for (const WatchParticipantState& wp : watch.participants)
+        {
+            if (!sampling_[wp.participant].disconnected_at && !is_participant_fresh_at(wp.participant, t))
+            {
+                return false;
+            }
+        }
+        for (const WatchParticipantState& wp : watch.participants)
+        {
+            if (!wp.prior_missing_message.empty())
+            {
+                const std::size_t index = watch.step;
+                watch.step = run_.steps.size();
+                incomplete_observation(index, t,
+                                       wp.prior_incomplete_code.empty() ? std::string("scenario-missing-sample")
+                                                                        : wp.prior_incomplete_code,
+                                       wp.prior_missing_message);
+                return false;
+            }
+            if (sampling_[wp.participant].disconnected_at.has_value())
+            {
+                continue;
+            }
+            const std::string& peerName = scenario_.participants[wp.participant].name;
+            const auto first_ns = observed_first_step_ns(wp.participant);
+            if (!first_ns)
+            {
+                return false;
+            }
+            const SimTime range_from = wp.segment_from.value_or(watch.from);
+            if (wp.seq_gap_in_window)
+            {
+                const std::size_t index = watch.step;
+                watch.step = run_.steps.size();
+                incomplete_observation(
+                    index, t, "scenario-missing-sample",
+                    format_seq_gap_message(peerName, range_from, t, wp.seq_gap_from, wp.seq_gap_to, wp.seq_gap_at));
+                return false;
+            }
+            const std::int64_t period_ns = scenario_.participants[wp.participant].step.count();
+            if (period_ns > 0)
+            {
+                if (!wp.segment_from)
+                {
+                    const auto expected_at_from =
+                        detail::step_at_or_before_ns(to_ns(watch.from), *first_ns, period_ns);
+                    if (expected_at_from && !wp.has_sample_at_from)
+                    {
+                        const std::size_t index = watch.step;
+                        watch.step = run_.steps.size();
+                        incomplete_observation(
+                            index, t, "scenario-missing-sample",
+                            format_missing_from_message(peerName, *expected_at_from, watch.from,
+                                                        sampling_[wp.participant].last_sample_time));
+                        return false;
+                    }
+                    const std::uint64_t expected_so_far = detail::expected_steps_in_half_open_range(
+                        to_ns(watch.from), to_ns(t), *first_ns, period_ns);
+                    if (wp.grid_samples_in_window < expected_so_far)
+                    {
+                        const std::size_t index = watch.step;
+                        watch.step = run_.steps.size();
+                        incomplete_observation(
+                            index, t, "scenario-missing-sample",
+                            format_missing_count_message(peerName, watch.from, t, wp.grid_samples_in_window,
+                                                         expected_so_far));
+                        return false;
+                    }
+                }
+                else
+                {
+                    const std::uint64_t expected_so_far = detail::expected_steps_in_closed_range(
+                        to_ns(*wp.segment_from), to_ns(t), *first_ns, period_ns);
+                    if (wp.grid_samples_in_window < expected_so_far)
+                    {
+                        const std::size_t index = watch.step;
+                        watch.step = run_.steps.size();
+                        incomplete_observation(
+                            index, t, "scenario-missing-sample",
+                            format_missing_count_message(peerName, *wp.segment_from, t, wp.grid_samples_in_window,
+                                                         expected_so_far));
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    };
+
+    if (step.condition_combinator == ConditionCombinator::Any)
+    {
+        const std::optional<SimTime> auth_at = every_step ? std::optional<SimTime>(t) : std::nullopt;
+        if (watch.until && !watch.hold)
+        {
+            bool any_true = false;
+            for (const ScenarioCondition& cond : step.conditions)
+            {
+                const AnyBranchState st = eval_any_branch(cond, auth_at);
+                if (st == AnyBranchState::Unhealthy)
+                {
+                    return;
+                }
+                if (st == AnyBranchState::True)
+                {
+                    any_true = true;
+                }
+            }
+            if (!any_true || !check_wait_every_step_coverage())
+            {
+                return;
+            }
+            const std::size_t index = watch.step;
+            watch.step = run_.steps.size();
+            const SimTime first_tick_after_t = (t < now_) ? now_ : (now_ + tick_);
+            base_ = first_tick_after_t + tick_;
+            pass(index, t, *base_);
+            return;
+        }
+
+        const std::size_t index = watch.step;
+        std::vector<std::size_t> auth_unhealthy;
+        for (std::size_t i = 0; i < step.conditions.size(); ++i)
+        {
+            if (is_any_branch_authoritatively_unhealthy(step.conditions[i], t))
+            {
+                auth_unhealthy.push_back(i);
+            }
+        }
+        const auto fail_any = [&](const std::vector<std::size_t>& failed_branches, bool unhealthy_only) {
+            TimelineFailure failure = any_failure_values(step, failed_branches);
+            const std::string detailMsg = any_failure_text(step, failed_branches, unhealthy_only);
+            const bool independent = !is_disconnect_only_failure(step, failure, std::nullopt, auth_at);
+            std::string message =
+                !watch.until
+                    ? ("not true at " + ms_text(t) + " ms: " + detailMsg)
+                    : ("not true for " + std::to_string(*step.hold_for_ms) + " ms (from " + ms_text(watch.from) +
+                       " ms to " + ms_text(*watch.until) + " ms): at " + ms_text(t) + " ms " + detailMsg);
+            watch.step = run_.steps.size();
+            fail(index, t, "scenario-failed", std::move(message), std::move(failure), true, independent);
+        };
+        if (!auth_unhealthy.empty())
+        {
+            fail_any(auth_unhealthy, true);
+            return;
+        }
+        if (incomplete_at_time(index, t))
+        {
+            return;
+        }
+        bool any_true = false;
+        std::vector<std::size_t> unhealthy;
+        for (std::size_t i = 0; i < step.conditions.size(); ++i)
+        {
+            const AnyBranchState st = eval_any_branch(step.conditions[i], auth_at);
+            if (st == AnyBranchState::Unhealthy)
+            {
+                unhealthy.push_back(i);
+            }
+            else if (st == AnyBranchState::True)
+            {
+                any_true = true;
+            }
+        }
+        if (!unhealthy.empty())
+        {
+            fail_any(unhealthy, true);
+            return;
+        }
+        if (!any_true)
+        {
+            std::vector<std::size_t> all_branches;
+            all_branches.reserve(step.conditions.size());
+            for (std::size_t i = 0; i < step.conditions.size(); ++i)
+            {
+                all_branches.push_back(i);
+            }
+            fail_any(all_branches, false);
+            return;
+        }
+        if (!watch.until)
+        {
+            watch.step = run_.steps.size();
+            pass(index, t, t);
+        }
+        return;
+    }
+
     if (watch.until && !watch.hold)
     {
         const std::string impossible = unmet_not_reported(step);
@@ -178,95 +370,9 @@ void ScenarioEngine::evaluate(Watch& watch, SimTime t)
         const std::string unmetNow = unmet(step, std::nullopt, std::nullopt, t);
         if (unmetNow.empty())
         {
-            if (every_step)
+            if (!check_wait_every_step_coverage())
             {
-                for (const WatchParticipantState& wp : watch.participants)
-                {
-                    if (!sampling_[wp.participant].disconnected_at && !is_participant_fresh_at(wp.participant, t))
-                    {
-                        return;
-                    }
-                }
-                for (const WatchParticipantState& wp : watch.participants)
-                {
-                    if (!wp.prior_missing_message.empty())
-                    {
-                        const std::size_t index = watch.step;
-                        watch.step = run_.steps.size();
-                        incomplete_observation(index, t,
-                                               wp.prior_incomplete_code.empty() ? std::string("scenario-missing-sample")
-                                                                                : wp.prior_incomplete_code,
-                                               wp.prior_missing_message);
-                        return;
-                    }
-                    if (sampling_[wp.participant].disconnected_at.has_value())
-                    {
-                        continue;
-                    }
-                    const std::string& peerName = scenario_.participants[wp.participant].name;
-                    const auto first_ns = observed_first_step_ns(wp.participant);
-                    if (!first_ns)
-                    {
-                        return;
-                    }
-                    const SimTime range_from = wp.segment_from.value_or(watch.from);
-                    if (wp.seq_gap_in_window)
-                    {
-                        const std::size_t index = watch.step;
-                        watch.step = run_.steps.size();
-                        incomplete_observation(
-                            index, t, "scenario-missing-sample",
-                            format_seq_gap_message(peerName, range_from, t, wp.seq_gap_from, wp.seq_gap_to,
-                                                   wp.seq_gap_at));
-                        return;
-                    }
-                    const std::int64_t period_ns = scenario_.participants[wp.participant].step.count();
-                    if (period_ns > 0)
-                    {
-                        if (!wp.segment_from)
-                        {
-                            const auto expected_at_from =
-                                detail::step_at_or_before_ns(to_ns(watch.from), *first_ns, period_ns);
-                            if (expected_at_from && !wp.has_sample_at_from)
-                            {
-                                const std::size_t index = watch.step;
-                                watch.step = run_.steps.size();
-                                incomplete_observation(
-                                    index, t, "scenario-missing-sample",
-                                    format_missing_from_message(peerName, *expected_at_from, watch.from,
-                                                                sampling_[wp.participant].last_sample_time));
-                                return;
-                            }
-                            const std::uint64_t expected_so_far = detail::expected_steps_in_half_open_range(
-                                to_ns(watch.from), to_ns(t), *first_ns, period_ns);
-                            if (wp.grid_samples_in_window < expected_so_far)
-                            {
-                                const std::size_t index = watch.step;
-                                watch.step = run_.steps.size();
-                                incomplete_observation(
-                                    index, t, "scenario-missing-sample",
-                                    format_missing_count_message(peerName, watch.from, t, wp.grid_samples_in_window,
-                                                                 expected_so_far));
-                                return;
-                            }
-                        }
-                        else
-                        {
-                            const std::uint64_t expected_so_far = detail::expected_steps_in_closed_range(
-                                to_ns(*wp.segment_from), to_ns(t), *first_ns, period_ns);
-                            if (wp.grid_samples_in_window < expected_so_far)
-                            {
-                                const std::size_t index = watch.step;
-                                watch.step = run_.steps.size();
-                                incomplete_observation(
-                                    index, t, "scenario-missing-sample",
-                                    format_missing_count_message(peerName, *wp.segment_from, t,
-                                                                 wp.grid_samples_in_window, expected_so_far));
-                                return;
-                            }
-                        }
-                    }
-                }
+                return;
             }
             // Wait steps end at P + tick, where P is the first controller step strictly after the
             // deciding sample timestamp t (invariant to whether settling occurred at p == t).
@@ -655,6 +761,61 @@ void ScenarioEngine::close(Watch& watch, SimTime t, bool final_boundary)
     {
         if (!check_non_beside_completeness())
         {
+            return;
+        }
+        if (step.condition_combinator == ConditionCombinator::Any)
+        {
+            bool any_true = false;
+            std::vector<std::size_t> unhealthy;
+            for (std::size_t i = 0; i < step.conditions.size(); ++i)
+            {
+                const AnyBranchState st = eval_any_branch(step.conditions[i], std::nullopt);
+                if (st == AnyBranchState::Unhealthy)
+                {
+                    unhealthy.push_back(i);
+                }
+                else if (st == AnyBranchState::True)
+                {
+                    any_true = true;
+                }
+            }
+            if (every_step && unhealthy.empty() && any_true)
+            {
+                incomplete_observation(
+                    index, t, "scenario-missing-sample",
+                    "cannot verify every_step coverage at " + ms_text(t) +
+                        " ms: condition matched without a fresh on-grid sample for every watched participant");
+                return;
+            }
+            std::vector<std::size_t> failed_branches = unhealthy;
+            const bool unhealthy_only = !unhealthy.empty();
+            if (!unhealthy_only)
+            {
+                failed_branches.reserve(step.conditions.size());
+                for (std::size_t i = 0; i < step.conditions.size(); ++i)
+                {
+                    failed_branches.push_back(i);
+                }
+            }
+            TimelineFailure failure = any_failure_values(step, failed_branches);
+            const std::string unmetEnd = any_failure_text(step, failed_branches, unhealthy_only);
+            const std::optional<SimTime> auth_at =
+                (every_step && has_strict_before) ? std::optional<SimTime>(SimTime{SimDuration{hi_ns}}) : std::nullopt;
+            const bool independent = !is_disconnect_only_failure(step, failure, std::nullopt, auth_at);
+            if (step.kind == StepKind::WaitUntil)
+            {
+                fail(index, t, "scenario-timeout",
+                     "timed out at " + ms_text(t) + " ms (" + std::to_string(*step.within_ms) + " ms after " +
+                         ms_text(watch.from) + " ms): " + unmetEnd,
+                     std::move(failure), true, independent);
+            }
+            else
+            {
+                fail(index, t, "scenario-failed",
+                     "not true at any time within " + std::to_string(*step.within_ms) + " ms (from " +
+                         ms_text(watch.from) + " ms to " + ms_text(t) + " ms): at the end " + unmetEnd,
+                     std::move(failure), true, independent);
+            }
             return;
         }
         std::optional<TransitionEval> close_transition{};

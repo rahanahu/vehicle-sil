@@ -78,6 +78,7 @@ export const KNOWN = {
   stepKind: ['set', 'ramp', 'wave', 'dither', 'expect', 'wait_until', 'start', 'stop'],
   stepStatus: ['passed', 'failed', 'unfinished', 'not_run', 'skipped'],
   mode: ['at', 'always', 'once', 'during'],
+  combinator: ['all', 'any'],
   op: ['eq', 'ne', 'ge', 'le', 'gt', 'lt', 'near'],
   lineKind: ['set', 'ramp', 'wave', 'dither'],
   type: ['real', 'integer', 'bool', 'enum'],
@@ -184,6 +185,7 @@ export interface RawWatchCondition {
 
 export interface RawWatch {
   mode: string;
+  combinator?: 'all' | 'any' | string;
   from_ms: number;
   to_ms?: number | null;
   conditions: RawWatchCondition[];
@@ -556,6 +558,7 @@ export interface WatchBand {
   step: number;
   condition: number;
   mode: string;
+  combinator: 'all' | 'any';
   from: number;
   to: number;
   until: number;

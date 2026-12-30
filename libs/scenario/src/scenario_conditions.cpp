@@ -395,8 +395,7 @@ void Reader::walk_condition_param_nodes(const YamlNode& map_node,
                                         const std::function<void(const YamlMapEntry&)>& on_variable_ref_entry,
                                         const std::function<void(const YamlNode&)>& on_value_node)
 {
-    for (const YamlMapEntry& condEntry : map_node.mapping_entries)
-    {
+    const auto walk_entry = [&](const YamlMapEntry& condEntry) {
         if (on_key_entry)
         {
             on_key_entry(condEntry);
@@ -424,6 +423,41 @@ void Reader::walk_condition_param_nodes(const YamlNode& map_node,
                 on_value_node(*valNode);
             }
         }
+    };
+    for (const YamlMapEntry& condEntry : map_node.mapping_entries)
+    {
+        if (condEntry.key == "any")
+        {
+            if (on_key_entry)
+            {
+                on_key_entry(condEntry);
+            }
+            const YamlNode& anyVal = *condEntry.value;
+            if (anyVal.is_sequence())
+            {
+                for (const auto& itemPtr : anyVal.sequence_items)
+                {
+                    const YamlNode& item = *itemPtr;
+                    if (item.is_mapping())
+                    {
+                        for (const YamlMapEntry& branchEntry : item.mapping_entries)
+                        {
+                            walk_entry(branchEntry);
+                        }
+                    }
+                    else if (on_value_node)
+                    {
+                        on_value_node(item);
+                    }
+                }
+            }
+            else if (on_value_node)
+            {
+                on_value_node(anyVal);
+            }
+            continue;
+        }
+        walk_entry(condEntry);
     }
 }
 
@@ -605,6 +639,227 @@ std::optional<Transition> Reader::read_condition_transition(const YamlNode& node
     return std::nullopt;
 }
 
+void Reader::read_any_conditions(const YamlMapEntry& any_entry, const YamlNode& parent_node, ScenarioStep& step,
+                                 StepReadState& state, const std::string& action)
+{
+    step.condition_combinator = ConditionCombinator::Any;
+    if (state.beside)
+    {
+        error_at("scenario-any", any_entry,
+                 action + ": any: is not supported in expect beside " + std::string(step_kind_name(step.kind)) +
+                     ": use a standalone expect or wait_until step");
+        return;
+    }
+    if (scenario_.samples == ScenarioSamples::AsSent)
+    {
+        error_at("scenario-any", any_entry,
+                 action + ": any: requires samples: every_step (cannot be used with samples: as_sent)");
+        return;
+    }
+    for (const YamlMapEntry& sibling : parent_node.mapping_entries)
+    {
+        if (sibling.key != "any")
+        {
+            error_at("scenario-any", sibling,
+                     action + ": any: cannot be combined with sibling key '" + sibling.key +
+                         "' in the same mapping: put every branch inside any: [...]");
+        }
+    }
+    const YamlNode& anyNode = *any_entry.value;
+    if (!anyNode.is_sequence() || anyNode.sequence_items.empty())
+    {
+        error_at("value", anyNode,
+                 action + ": any: must be a non-empty list of single-variable conditions ([{ " + example_variable() +
+                     ": { lt: 10 } }, ...]), not " + shown_value(anyNode));
+        return;
+    }
+    for (const auto& itemPtr : anyNode.sequence_items)
+    {
+        const YamlNode& item = *itemPtr;
+        if (!item.is_mapping() || item.mapping_entries.empty())
+        {
+            error_at("value", item,
+                     action + ": each item in any: must be a single-variable mapping ({ " + example_variable() +
+                         ": <condition> }), not " + shown_value(item));
+            continue;
+        }
+        std::set<std::string> itemKeys;
+        for (const YamlMapEntry& e : item.mapping_entries)
+        {
+            itemKeys.insert(e.key);
+        }
+        if (itemKeys.size() > 1)
+        {
+            error_at("scenario-any", item,
+                     action + ": each item in any: must contain exactly one variable, not " +
+                         std::to_string(itemKeys.size()) + " keys: put each branch in its own list item");
+            continue;
+        }
+        const YamlMapEntry& branchEntry = item.mapping_entries.front();
+        const std::string& name = branchEntry.key;
+        if (name == "any" || name == "all" || name == "not")
+        {
+            error_at("scenario-any", branchEntry,
+                     action + ": nested '" + name +
+                         ":' is not allowed inside any: (only single-layer any: is supported)");
+            continue;
+        }
+        if (branchEntry.value->is_mapping())
+        {
+            bool hasNestedCombinator = false;
+            for (const YamlMapEntry& partEntry : branchEntry.value->mapping_entries)
+            {
+                if (partEntry.key == "any" || partEntry.key == "all" || partEntry.key == "not")
+                {
+                    error_at("scenario-any", partEntry,
+                             name + ": nested '" + partEntry.key +
+                                 ":' is not allowed inside any: (only single-layer any: is supported)");
+                    hasNestedCombinator = true;
+                }
+            }
+            if (hasNestedCombinator)
+            {
+                continue;
+            }
+        }
+        const std::size_t absentBeforeLhs = state.absent.size();
+        const auto v = variable(branchEntry, state);
+        if (!v)
+        {
+            const std::size_t absentAfterLhs = state.absent.size();
+            for (std::size_t i = absentBeforeLhs; i < absentAfterLhs; ++i)
+            {
+                state.condition_bare_absent.insert(state.absent[i]);
+            }
+            if (absentAfterLhs == absentBeforeLhs)
+            {
+                continue;
+            }
+        }
+        const bool untyped = !v || is_standalone();
+        const std::string lhsText = v ? scenario_.variables[*v].text : name;
+        const UnboundConditionEntry parsed =
+            parse_unbound_condition_entry(*branchEntry.value, name, /*emit_errors=*/true,
+                                          untyped ? nullptr : &scenario_.variables[*v]);
+
+        ScenarioCondition condition;
+        if (v)
+        {
+            condition.variable = *v;
+            condition.line = branchEntry.key_location.line;
+        }
+        bool good = parsed.valid;
+
+        if (parsed.availability_node != nullptr)
+        {
+            error_at("scenario-any", *parsed.availability_node,
+                     name + ": availability is not supported inside any:");
+            good = false;
+        }
+        if (parsed.transition_node != nullptr)
+        {
+            error_at("scenario-any", *parsed.transition_node,
+                     name + ": transition is not supported inside any:");
+            good = false;
+        }
+        bool hasVarRef = !parsed.variable_ref_entries.empty();
+        for (const UnboundComparison& cmp : parsed.comparisons)
+        {
+            if (cmp.rhs_kind == UnboundRhsKind::VariableRef)
+            {
+                hasVarRef = true;
+            }
+        }
+        if (hasVarRef)
+        {
+            const YamlNode* refErrNode =
+                !parsed.variable_ref_entries.empty() && parsed.variable_ref_entries.front()->value
+                    ? parsed.variable_ref_entries.front()->value.get()
+                    : branchEntry.value.get();
+            error_at("scenario-any", *refErrNode,
+                     name + ": variable comparison ({ variable: ... }) is not supported inside any:");
+            good = false;
+        }
+        if (parsed.comparisons.size() > 1)
+        {
+            error_at("scenario-any", *branchEntry.value,
+                     name + ": each item in any: may have only one comparison operator (got " +
+                         std::to_string(parsed.comparisons.size()) + ")");
+            good = false;
+        }
+
+        double tolerance = 0.0;
+        if (parsed.tolerance_node != nullptr && !read_condition_tolerance(*parsed.tolerance_node, tolerance))
+        {
+            good = false;
+        }
+
+        if (!hasVarRef && parsed.comparisons.size() == 1)
+        {
+            const UnboundComparison& cmp = parsed.comparisons.front();
+            const bool ordered = is_ordered_compare(cmp.op);
+            if (!untyped && !check_ordered_numeric_variable(cmp.op, scenario_.variables[*v], nullptr, cmp.line))
+            {
+                good = false;
+            }
+            else if (untyped && ordered)
+            {
+                const std::string what = cmp.key;
+                record_direct_param_usage(*cmp.rhs_node, ParamType::Number);
+                if (has_contract_error_at(*cmp.rhs_node))
+                {
+                    good = false;
+                }
+                else
+                {
+                    double num = 0.0;
+                    if (!plain_number(*cmp.rhs_node, num))
+                    {
+                        error_at("scenario-value", *cmp.rhs_node,
+                                 what + " of " + lhsText + " must be a number, not " + shown_value(*cmp.rhs_node) +
+                                     (quoted(*cmp.rhs_node) ? ": write the number without quotes"
+                                                            : overflow_hint(*cmp.rhs_node)));
+                        good = false;
+                    }
+                    else if (v)
+                    {
+                        condition.all.push_back(ScenarioComparison{cmp.op, control::Value{num},
+                                                                   cmp.op == Compare::Near ? tolerance : 0.0});
+                    }
+                }
+            }
+            else if (!v)
+            {
+                const std::string what = cmp.key.empty() ? std::string("the value") : cmp.key;
+                if (!untyped_value_of(*cmp.rhs_node, lhsText, what))
+                {
+                    good = false;
+                }
+            }
+            else
+            {
+                const std::string what = cmp.key.empty() ? std::string("the value") : cmp.key;
+                const auto value = value_of(*cmp.rhs_node, *v, what, false);
+                if (!value)
+                {
+                    good = false;
+                }
+                else
+                {
+                    condition.all.push_back(
+                        ScenarioComparison{cmp.op, *value, cmp.op == Compare::Near ? tolerance : 0.0});
+                }
+            }
+        }
+
+        if (v && good)
+        {
+            condition.text = condition_text(scenario_.variables[*v], condition, {});
+            step.conditions.push_back(std::move(condition));
+        }
+    }
+}
+
 void Reader::read_conditions(const YamlNode& node, ScenarioStep& step, StepReadState& state, const std::string& action,
                              std::vector<ScenarioCondition>* target)
 {
@@ -615,6 +870,20 @@ void Reader::read_conditions(const YamlNode& node, ScenarioStep& step, StepReadS
                  action + " must be a mapping of variables to what they must be ({ " + example_variable() +
                      ": { ge: 1 } }), not " + shown_value(node));
         return;
+    }
+    for (const YamlMapEntry& condEntry : node.mapping_entries)
+    {
+        if (condEntry.key == "any")
+        {
+            if (target != nullptr || action == "if")
+            {
+                error_at("scenario-any", condEntry,
+                         action + ": any: is only supported in standalone expect and wait_until steps");
+                return;
+            }
+            read_any_conditions(condEntry, node, step, state, action);
+            return;
+        }
     }
     std::set<std::string> seen;
     for (const YamlMapEntry& condEntry : node.mapping_entries)

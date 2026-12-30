@@ -43,6 +43,7 @@ TIMELINE_FORMAT = 4
 SUPPORTED_TIMELINE_FORMATS = (2, 3, 4)
 _VALID_FAULT_DIRECTIONS = frozenset({"tx", "rx", "both"})
 _VALID_FAULT_NETWORK_KINDS = frozenset({"can", "lin", "ethernet"})
+_VALID_WATCH_COMBINATORS = frozenset({"all", "any"})
 _VALID_AVAILABILITY_STATES = frozenset({"active", "inactive", "unknown"})
 _VALID_AVAILABILITY_REASONS = frozenset({
     "mismatch",
@@ -1337,6 +1338,12 @@ class Timeline:
                 if tfield in step_copy and step_copy[tfield] is not None:
                     step_copy[tfield] = _to_finite_float(step_copy[tfield], f"steps[{idx}].{tfield}")
             watch_obj = step_copy.get("watch")
+            if isinstance(watch_obj, Mapping) and "combinator" in watch_obj:
+                watch_comb = watch_obj["combinator"]
+                if not isinstance(watch_comb, str) or watch_comb not in _VALID_WATCH_COMBINATORS:
+                    raise TimelineError(
+                        f"timeline 'steps[{idx}].watch.combinator' must be 'all' or 'any', got {watch_comb!r}"
+                    )
             watch_conds = (
                 watch_obj.get("conditions")
                 if isinstance(watch_obj, Mapping) and isinstance(watch_obj.get("conditions"), list)

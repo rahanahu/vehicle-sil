@@ -296,7 +296,25 @@ steps:
       Dashboard.dashboard.engine_lost: { ne: { variable: Engine.ecu.connected } }
 ```
 
-- 変数間比較の型ルール: `integer` と `real` は互いに全 7 演算子で比較できます（64 ビット整数同士および整数と倍精度実数の比較で `2^53` 超の精度落ちを起こしません）。`bool` 同士は `eq`・`ne`、`enum` 同士は `(name, value)` の集合が順序を除いて厳密一致するときに `eq`・`ne` で比較できます（基底の整数値が一致している場合は `simulation.yaml` の `variables.<名前>.map` で項目名や共通の部分集合を揃えられます）。同じ変数同士の自己比較はエラー（`scenario-value`）で、`variable:` の中では `${name}` のパラメーター展開は使えません（`scenario-param`。`tolerance` には `"${name}"` を使えます）。四則演算やインラインの `scale`・`offset`、`or`・`not`、過去時刻の参照はありません。
+- 変数間比較の型ルール: `integer` と `real` は互いに全 7 演算子で比較できます（64 ビット整数同士および整数と倍精度実数の比較で `2^53` 超の精度落ちを起こしません）。`bool` 同士は `eq`・`ne`、`enum` 同士は `(name, value)` の集合が順序を除いて厳密一致するときに `eq`・`ne` で比較できます（基底の整数値が一致している場合は `simulation.yaml` の `variables.<名前>.map` で項目名や共通の部分集合を揃えられます）。同じ変数同士の自己比較はエラー（`scenario-value`）で、`variable:` の中では `${name}` のパラメーター展開は使えません（`scenario-param`。`tolerance` には `"${name}"` を使えます）。四則演算やインラインの `scale`・`offset`、一般の `not`、入れ子の `any`・`all`、過去時刻の参照はありません。
+- **単層 OR（`any:`）**: 単独の `expect` と `wait_until` では、1 変数・1 比較の要素を並べた非空配列 `any:` を書くことで、**すべての枝に健全で新鮮な有限値の観測がある評価点**においていずれか 1 つ以上の枝が成り立てば合格にできます。
+
+```yaml
+  - at_ms: 100
+    expect:
+      any:
+        - Engine.engine.speed: { lt: 10 }
+        - Engine.engine.speed: { gt: 20 }
+  - wait_until:
+      any:
+        - Engine.engine.speed: { ge: 1700 }
+        - Dashboard.dashboard.engine_speed: { ge: 1700 }
+    timeout_ms: 500
+```
+
+  - **構文規則と静的拒否（`check`）**: `any:` は `expect:` / `wait_until:` マップの唯一のキーでなければならず（他キーとの混在は拒否）、値は非空配列とし、各要素は単一の `<participant>.<変数>` に定数スカラーまたは 1 つの比較演算子（`{ near: ..., tolerance: ... }` や `${param}` を含む）だけを対応付けます。入れ子の `any:`・`all:`・`not:`、1 要素内の複数キー、1 要素内の複数比較演算子（`{ ge: 10, le: 20 }`）、`availability:`、`{ variable: ... }`、`ramp`・`wave` 横付けの `expect:`、および `samples: as_sent` はすべて照合時に拒否されます。一般の `not:` は追加しません（否定には `ne` を使います）。`any:` 内のいずれかの変数が `absent: true` または選択した variant で除外された participant に属する場合、片枝だけを削除せず手順全体をスキップします。
+  - **健全観測の規則（`samples: every_step`）**: ある枝が真であっても、別枝の不健全（切断・停止中の ECU、`every_step` 下の欠測や古いサンプル、初回ステップ未観測、起動・再起動直後の値未到着、`NaN`/`Inf`）を隠蔽しません。点 `expect` と `hold_for_ms` では 1 枝でも不健全なら不合格（欠測時は `incomplete`）となり、`hold_for_ms` 中は全枝が健全なまま成立する枝が切り替わるハンドオフを許可します。全枝が健全で全枝が偽の場合はすべての枝を失敗詳細へ記録します。`wait_until` と `within_ms` 付き `expect` では、いずれかの枝が不健全な間は待機を続け、全枝が健全かつ `every_step` 網羅性を満たし少なくとも 1 枝が真になった最初の評価点で合格します。
+  - **タイムライン互換性**: `run --timeline` は `any:` 手順の `steps[].watch` にのみ `"combinator": "any"` を出力します（従来の暗黙 AND 手順では省略し、既存の出力を変えません）。未知のキーを無視する旧タイムラインリーダーでは `"combinator": "any"` が正しく解釈されない場合があります。
 - **I/O 利用状態（`availability`）**: 条件マップに `availability: active | inactive | unknown`（またはこの 3 文字列のいずれかに展開される `"${param}"`。`on`・`off`・`yes`・`no`・`true`・`false` などの YAML 1.1 真偽語は `scenario-value` で拒否）を書くと、左辺変数について ECU が `VariableOptions::availability` / `set_availability()` で報告する I/O 利用状態を判定できます。
 
 ```yaml
