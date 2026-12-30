@@ -1196,4 +1196,214 @@ test('single-layer any: renders pass/fail step details, band labels, legend, and
       );
     }
   });
+
+  // 5. Cross-variable hold_for_ms failure: at holding times (at < fail_at_ms), non-matching branch
+  //    stays neutral (never false NG); at fail_at_ms both failed branches report bad (NG).
+  const crossHoldFail = makeDynamicTimeline({
+    scenario: {
+      file: 'scenarios/cross_hold_fail.yaml',
+      name: 'cross hold fail',
+      status: 'failed',
+      over_at_ms: 300,
+      end_ms: null,
+      failed_at_ms: 290,
+    },
+    recorded_to_ms: 290,
+    variables: [
+      {
+        name: 'Engine.speed',
+        participant: 'Engine',
+        type: 'real',
+        causality: 'output',
+        watched: true,
+      },
+      {
+        name: 'Dashboard.speed',
+        participant: 'Dashboard',
+        type: 'real',
+        causality: 'output',
+        watched: true,
+      },
+    ],
+    steps: [
+      makeStep({
+        index: 1,
+        line: 5,
+        kind: 'expect',
+        text: 'expect any(Engine.speed lt 1500 or Dashboard.speed gt 5000) (for 300 ms)',
+        status: 'failed',
+        start_ms: 50,
+        at_ms: 290,
+        end_ms: 350,
+        code: 'scenario-failed',
+        watch: {
+          mode: 'always',
+          combinator: 'any',
+          from_ms: 50,
+          to_ms: 350,
+          conditions: [
+            { variable: 'Engine.speed', compare: [{ op: 'lt', value: 1500, tolerance: null }] },
+            { variable: 'Dashboard.speed', compare: [{ op: 'gt', value: 5000, tolerance: null }] },
+          ],
+        },
+        failure: {
+          at_ms: 290,
+          code: 'scenario-failed',
+          conditions: [
+            {
+              condition: 0,
+              variable: 'Engine.speed',
+              expected: [{ op: 'lt', value: 1500, tolerance: null }],
+              actual: 1500,
+              sample_ms: 290,
+            },
+            {
+              condition: 1,
+              variable: 'Dashboard.speed',
+              expected: [{ op: 'gt', value: 5000, tolerance: null }],
+              actual: 1050,
+              sample_ms: 290,
+            },
+          ],
+          writes: [],
+          write: null,
+        },
+      }),
+    ],
+    series: [
+      makeSeries(
+        'Engine.speed',
+        'sampled',
+        [
+          [50, 300],
+          [170, 900],
+          [290, 1500],
+        ],
+        { last_ms: 290 },
+      ),
+      makeSeries(
+        'Dashboard.speed',
+        'sampled',
+        [
+          [50, 50],
+          [170, 550],
+          [290, 1050],
+        ],
+        { last_ms: 290 },
+      ),
+    ],
+  });
+  const chm = model(crossHoldFail);
+  const chEng = chm.byName.get('Engine.speed');
+  const chDash = chm.byName.get('Dashboard.speed');
+  assert.deepEqual(expectedAt(chEng, 50, { value: 300 }), {
+    text: 'expected any(lt 1500) (OK)',
+    status: 'ok',
+  });
+  assert.deepEqual(expectedAt(chDash, 50, { value: 50 }), {
+    text: 'expected any(gt 5000)',
+    status: 'neutral',
+  });
+  assert.deepEqual(expectedAt(chDash, 170, { value: 550 }), {
+    text: 'expected any(gt 5000)',
+    status: 'neutral',
+  });
+  assert.deepEqual(expectedAt(chEng, 290, { value: 1500 }), {
+    text: 'expected any(lt 1500) (NG)',
+    status: 'bad',
+  });
+  assert.deepEqual(expectedAt(chDash, 290, { value: 1050 }), {
+    text: 'expected any(gt 5000) (NG)',
+    status: 'bad',
+  });
+
+  // 6. Unhealthy-other-branch failure (only Dashboard.speed failed due to disconnect; Engine.speed
+  //    is healthy and not in failure.conditions): Engine.speed must NOT be marked bad (NG).
+  const otherUnhealthy = makeDynamicTimeline({
+    scenario: {
+      file: 'scenarios/other_unhealthy.yaml',
+      name: 'other unhealthy',
+      status: 'failed',
+      over_at_ms: 30,
+      end_ms: null,
+      failed_at_ms: 20,
+    },
+    recorded_to_ms: 20,
+    variables: [
+      {
+        name: 'Engine.speed',
+        participant: 'Engine',
+        type: 'real',
+        causality: 'output',
+        watched: true,
+      },
+      {
+        name: 'Dashboard.speed',
+        participant: 'Dashboard',
+        type: 'real',
+        causality: 'output',
+        watched: true,
+      },
+    ],
+    steps: [
+      makeStep({
+        index: 1,
+        line: 5,
+        kind: 'expect',
+        text: 'expect any(Engine.speed lt 10 or Engine.speed gt 20 or Dashboard.speed gt 100)',
+        status: 'failed',
+        start_ms: 20,
+        at_ms: 20,
+        end_ms: 20,
+        code: 'scenario-failed',
+        watch: {
+          mode: 'at',
+          combinator: 'any',
+          from_ms: 20,
+          to_ms: null,
+          conditions: [
+            { variable: 'Engine.speed', compare: [{ op: 'lt', value: 10, tolerance: null }] },
+            { variable: 'Engine.speed', compare: [{ op: 'gt', value: 20, tolerance: null }] },
+            { variable: 'Dashboard.speed', compare: [{ op: 'gt', value: 100, tolerance: null }] },
+          ],
+        },
+        failure: {
+          at_ms: 20,
+          code: 'scenario-failed',
+          conditions: [
+            {
+              condition: 2,
+              variable: 'Dashboard.speed',
+              expected: [{ op: 'gt', value: 100, tolerance: null }],
+              actual: null,
+              sample_ms: null,
+            },
+          ],
+          writes: [],
+          write: null,
+        },
+      }),
+    ],
+    series: [
+      makeSeries(
+        'Engine.speed',
+        'sampled',
+        [
+          [0, 15],
+          [20, 15],
+        ],
+        { last_ms: 20 },
+      ),
+      makeSeries('Dashboard.speed', 'sampled', [[0, 50]], { last_ms: 10 }),
+    ],
+  });
+  const oum = model(otherUnhealthy);
+  assert.deepEqual(expectedAt(oum.byName.get('Engine.speed'), 20, { value: 15 }), {
+    text: 'expected any(lt 10 or gt 20)',
+    status: 'neutral',
+  });
+  assert.deepEqual(expectedAt(oum.byName.get('Dashboard.speed'), 20, null), {
+    text: 'expected any(gt 100) (NG)',
+    status: 'bad',
+  });
 });

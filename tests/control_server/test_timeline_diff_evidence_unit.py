@@ -1632,6 +1632,17 @@ class TimelineAnyCombinatorTest(unittest.TestCase):
         self.assertEqual(d_comb["step_diffs"][0]["after_watch_combinator"], "any")
         self.assertIn("watch.combinator: all -> any", _capture_print_diff(d_comb))
 
+        # Watchless step (watch: null) vs any: reports before_watch_combinator: None -> "any".
+        set_step = copy.deepcopy(pass_all_omitted)
+        set_step["steps"][0]["kind"] = "set"
+        set_step["steps"][0]["text"] = "set Engine.engine.speed = 5"
+        set_step["steps"][0]["watch"] = None
+        d_set_any = diff_timelines(set_step, pass_any)
+        self.assertFalse(d_set_any["identical"])
+        self.assertIsNone(d_set_any["step_diffs"][0]["before_watch_combinator"])
+        self.assertEqual(d_set_any["step_diffs"][0]["after_watch_combinator"], "any")
+        self.assertIn("watch.combinator: none -> any", _capture_print_diff(d_set_any))
+
         # Multi-branch same-variable failure diff compares each branch by condition index (0, 1).
         fail_any_2 = self._make_any_timeline(status="failed", combinator="any", actual=16.0)
         d_fail = diff_timelines(fail_any, fail_any_2)

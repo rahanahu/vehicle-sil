@@ -564,8 +564,6 @@ export function expectedAt(
       const branchTexts: string[] = [];
       let anyOk = false;
       let anyFailedEnd = false;
-      let anyFailed = false;
-      let anyMissing = false;
       for (const gb of group) {
         const gsl = activeBandSlice(gb, at);
         const gExp =
@@ -574,10 +572,7 @@ export function expectedAt(
             : compareText(gb.compare, v.info, tr);
         if (gExp) branchTexts.push(gExp);
         if (gb.failed && Math.abs(at - gb.to) <= TIME_EPS) anyFailedEnd = true;
-        if (gb.failed || gb.status === 'failed') anyFailed = true;
-        if (!gsl || !hasActual) {
-          anyMissing = true;
-        } else if (sliceMatchesValue(gsl, actual?.value)) {
+        if (gsl && hasActual && sliceMatchesValue(gsl, actual?.value)) {
           anyOk = true;
         }
       }
@@ -585,7 +580,7 @@ export function expectedAt(
       const expected = branchTexts.join(tr('compare.or'));
       if (anyOk && !anyFailedEnd) {
         parts.push(tr('readout.expectAnyOk', { expected }));
-      } else if (anyFailedEnd || (anyFailed && !anyMissing)) {
+      } else if (anyFailedEnd) {
         elevate('bad');
         parts.push(tr('readout.expectAnyNg', { expected }));
       } else {

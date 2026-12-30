@@ -457,14 +457,21 @@ def _last_observed_in_range(
     return series.values[idx], (0.0 if t_obs == 0.0 else t_obs)
 
 
-def _watch_combinator(step: Mapping[str, Any] | None) -> str:
+def _watch_combinator(step: Mapping[str, Any] | None) -> str | None:
     if not isinstance(step, Mapping):
-        return "all"
+        return None
     watch = step.get("watch")
     if not isinstance(watch, Mapping):
-        return "all"
+        return None
     comb = watch.get("combinator")
     return comb if isinstance(comb, str) else "all"
+
+
+def _watch_combinator_differs(comb_a: str | None, comb_b: str | None) -> bool:
+    if comb_a == comb_b:
+        return False
+    # Legacy timelines without a watch object compare equivalent to default implicit "all".
+    return {comb_a, comb_b} != {None, "all"}
 
 
 def _step_failure_write_info(step: Mapping[str, Any] | None) -> tuple[int | None, str | None]:
@@ -1086,7 +1093,7 @@ def _diff_timeline_pair_with_reasons(
                 s_fields.add("text")
             comb_a = _watch_combinator(sa)
             comb_b = _watch_combinator(sb)
-            if comb_a != comb_b:
+            if _watch_combinator_differs(comb_a, comb_b):
                 s_fields.add("watch_combinator")
             fw_a, fw_var_a = _step_failure_write_info(sa)
             fw_b, fw_var_b = _step_failure_write_info(sb)

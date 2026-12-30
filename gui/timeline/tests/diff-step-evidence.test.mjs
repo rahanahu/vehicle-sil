@@ -633,6 +633,16 @@ test('diffTimelines detects watch.combinator changes and diffs same-variable mul
   assert.equal(combDiff.stepDiffs[0].beforeWatchCombinator, 'all');
   assert.equal(combDiff.stepDiffs[0].afterWatchCombinator, 'any');
 
+  // Watchless step (watch: null) vs any: step reports beforeWatchCombinator: null -> 'any'.
+  const setStep = JSON.parse(JSON.stringify(passAllOmitted));
+  setStep.steps[0].kind = 'set';
+  setStep.steps[0].text = 'set Engine.speed = 5';
+  setStep.steps[0].watch = null;
+  const setVsAny = diffTimelines(setStep, passAny);
+  assert.equal(setVsAny.identical, false);
+  assert.equal(setVsAny.stepDiffs[0].beforeWatchCombinator, null);
+  assert.equal(setVsAny.stepDiffs[0].afterWatchCombinator, 'any');
+
   const failA = makeTl({ status: 'failed', combinator: 'any', actual: 15 });
   const failB = makeTl({ status: 'failed', combinator: 'any', actual: 16 });
   assert.equal(diffTimelines(failA, JSON.parse(JSON.stringify(failA))).identical, true);
