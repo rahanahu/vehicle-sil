@@ -11,7 +11,7 @@ import type { CheckParticipant } from './protocol-public';
 import type { RunTarget } from './run-target';
 import { sameRunTarget } from './session';
 import { runOutcome, type ParticipantView, type SessionView } from './session-state';
-import { Writable, type Readable } from './values';
+import { Writable, validateSubscribeOptions, type Readable } from './values';
 import type { VariablePeer, WriteTargetRef } from './variable-data-types';
 
 /** High-level display state of one peer in `PeerControlView`. */
@@ -125,6 +125,7 @@ export interface PeerControlView {
 interface InternalPinMeta {
   readonly runPin: RunInputPin | null;
   readonly epoch: number;
+  readonly globalEpoch: number;
 }
 
 const IDLE_OP: PeerOpState = Object.freeze({ phase: 'idle', busy: false, problem: null });
@@ -224,6 +225,21 @@ function stopTargetOf(entry: VariablePeer | undefined): WriteTargetRef | null {
   return null;
 }
 
+function freezePeerOpState(op: PeerOpState): PeerOpState {
+  if (op.phase === 'idle' && !op.busy && op.problem === null) return IDLE_OP;
+  return Object.freeze({
+    phase: op.phase,
+    busy: op.busy,
+    problem: op.problem
+      ? Object.freeze({
+          code: op.problem.code,
+          message: op.problem.message,
+          outcome: op.problem.outcome,
+        })
+      : null,
+  });
+}
+
 function sameReason(a: Reason | null, b: Reason | null): boolean {
   if (a === b) return true;
   if (a === null || b === null) return false;
@@ -280,6 +296,14 @@ function actionSignature(row: PeerControlRow): string {
   return 'none';
 }
 
+function varPeerConnSig(peer: {
+  readonly connected?: boolean;
+  readonly incarnation?: string | null;
+  readonly connection_id?: number | null;
+}): string {
+  return peer.connected ? `1:${peer.incarnation ?? ''}:${peer.connection_id ?? 0}` : '0';
+}
+
 /**
  * Creates a read-only reactive view of per-peer Start/Stop operability on `front`, reusing an
  * optional `PeerOpTracker` for in-flight exclusion and diagnostics.
@@ -303,11 +327,18 @@ export function createPeerControlView(
   let closed = false;
   let epochSeq = 0;
   let launchSeq = 0;
+  let globalInvalidationEpoch = 0;
   const startEpochs = new Map<string, number>();
   const stopEpochs = new Map<string, number>();
   const launchEpochs = new Map<string, number>();
   const peerSignatures = new Map<string, string>();
+  const lastVarConnByPeer = new Map<string, string>();
   const pinMeta = new WeakMap<PeerActionPin, InternalPinMeta>();
+  const activeSubscribers = new Set<() => void>();
+
+  for (const p of low?.variables.state.get().peers ?? front.peers?.get() ?? []) {
+    lastVarConnByPeer.set(p.name, varPeerConnSig(p));
+  }
 
   const bumpStartEpoch = (peer: string): void => {
     startEpochs.set(peer, ++epochSeq);
@@ -335,7 +366,21 @@ export function createPeerControlView(
 
     let blocked: Reason | null = null;
     if (status.link !== 'online') {
-      blocked = status.problem ?? { code: status.link, message: 'not connected to the GUI server' };
+      blocked =
+        status.link === 'connecting'
+          ? {
+              code: 'connecting',
+              message: status.problem?.message ?? 'connecting to the GUI server',
+            }
+          : status.link === 'offline'
+            ? {
+                code: 'offline',
+                message: status.problem?.message ?? 'not connected to the GUI server',
+              }
+            : (status.problem ?? {
+                code: status.link,
+                message: 'not connected to the GUI server',
+              });
     } else if (!activeRun || !target) {
       blocked = { code: 'not-running', message: 'no active run' };
     } else if (lowVars && lowVars.status !== 'ready') {
@@ -355,6 +400,22 @@ export function createPeerControlView(
       }
     }
 
+    // Freeze per-peer mutable state into snapshot-local maps so oldSnap.peer(...) is immutable.
+    const snapLaunchEpochs = new Map(launchEpochs);
+    const snapOps = new Map<string, PeerOpState>();
+    const captureOp = (name: string | null | undefined): void => {
+      if (!name || !tracker || snapOps.has(name)) return;
+      snapOps.set(name, freezePeerOpState(tracker.get(name)));
+    };
+    if (tracker) {
+      if (filterPeer) captureOp(filterPeer);
+      for (const p of peerMap.values()) captureOp(p.name);
+      for (const p of participantByName.values()) captureOp(p.name);
+      for (const cp of checkByName.values()) captureOp(cp.name);
+      for (const name of peerSignatures.keys()) captureOp(name);
+      for (const name of snapLaunchEpochs.keys()) captureOp(name);
+    }
+
     const linkOnline = status.link === 'online';
     const buildRow = (name: string): PeerControlRow => {
       const entry = peerMap.get(name);
@@ -372,7 +433,7 @@ export function createPeerControlView(
         participantByName,
         hasCheck,
       );
-      const op = tracker?.get(name) ?? IDLE_OP;
+      const op = snapOps.get(name) ?? IDLE_OP;
       const stopTarget = connected ? stopTargetOf(entry) : null;
 
       let state: PeerControlStatusKind;
@@ -416,7 +477,7 @@ export function createPeerControlView(
         stopTarget,
         reason,
         op,
-        launchEpoch: launchEpochs.get(name) ?? 0,
+        launchEpoch: snapLaunchEpochs.get(name) ?? 0,
       });
     };
 
@@ -427,7 +488,7 @@ export function createPeerControlView(
     } else {
       const add = (name: string | null | undefined) => {
         if (!name || seen.has(name)) return;
-        const op = tracker?.get(name) ?? IDLE_OP;
+        const op = snapOps.get(name) ?? IDLE_OP;
         const controllable = isPeerControllable(
           name,
           peerMap,
@@ -493,32 +554,76 @@ export function createPeerControlView(
     cell.set(next);
   };
 
-  const unsubs: (() => void)[] = [
-    front.status.subscribe(refresh),
-    front.controls.subscribe(refresh),
-    front.scenario.subscribe(refresh),
-  ];
-  if (low?.variables.state) {
-    unsubs.push(low.variables.state.subscribe(refresh));
-  } else if (front.peers) {
-    unsubs.push(front.peers.subscribe(refresh));
-  }
-  if (low?.session.session) unsubs.push(low.session.session.subscribe(refresh));
-  if (tracker) unsubs.push(tracker.subscribe(refresh));
-  if (typeof low?.session.onMessages === 'function') {
+  const inspectVariablesPayload = (vars: unknown): void => {
+    const rec = rawRecordOf(vars);
+    if (!rec) return;
+    if (typeof rec['state'] === 'string' && rec['state'] !== 'ready') {
+      globalInvalidationEpoch += 1;
+    }
+    const peers = rec['peers'];
+    if (!Array.isArray(peers)) return;
+    for (const item of peers) {
+      const peerRec = rawRecordOf(item);
+      if (!peerRec || typeof peerRec['name'] !== 'string') continue;
+      const sig = varPeerConnSig({
+        connected: peerRec['connected'] === true,
+        incarnation: typeof peerRec['incarnation'] === 'string' ? peerRec['incarnation'] : null,
+        connection_id:
+          typeof peerRec['connection_id'] === 'number' ? peerRec['connection_id'] : null,
+      });
+      const prev = lastVarConnByPeer.get(peerRec['name']);
+      if (prev !== undefined && prev !== sig) {
+        bumpBothEpochs(peerRec['name']);
+      }
+      lastVarConnByPeer.set(peerRec['name'], sig);
+    }
+  };
+
+  const hasBatchFeed =
+    typeof low?.session.onMessages === 'function' && typeof low?.connection.onBatch === 'function';
+
+  const unsubs: (() => void)[] = [];
+  if (hasBatchFeed && low) {
+    // Coalesce each WebSocket batch into a single notification after SessionFeed, VariablesFeed,
+    // and message-level transient inspection have all settled.
     unsubs.push(
       low.session.onMessages((batch) => {
         if (closed) return;
         const activeRunId = low.session.session.get()?.id ?? null;
         let transient: Map<string, 'started' | 'joined'> | null = null;
         for (const msg of batch) {
-          if (
-            msg.type !== 'event' ||
-            (activeRunId !== null && msg.run_id !== activeRunId) ||
-            msg.event.event !== 'participant'
-          ) {
+          if (msg.type === 'variables') {
+            if (activeRunId === null || msg.run_id === activeRunId) {
+              inspectVariablesPayload(msg.variables);
+            }
             continue;
           }
+          if (msg.type === 'hello' || msg.type === 'session') {
+            const sessRec = rawRecordOf(msg.session);
+            if (sessRec) {
+              inspectVariablesPayload(sessRec['variables']);
+              const sc = rawRecordOf(sessRec['scenario']);
+              if (
+                sc &&
+                sc['handed_over'] !== true &&
+                (sc['status'] === null || sc['status'] === 'running')
+              ) {
+                globalInvalidationEpoch += 1;
+              }
+            }
+            continue;
+          }
+          if (msg.type !== 'event' || (activeRunId !== null && msg.run_id !== activeRunId)) {
+            continue;
+          }
+          if (msg.event.event === 'state') {
+            const writeAllowed = rawRecordOf(rawRecordOf(msg.event.allowed)?.['write']);
+            if (msg.event.scenario === true || writeAllowed?.['reason'] === 'scenario-running') {
+              globalInvalidationEpoch += 1;
+            }
+            continue;
+          }
+          if (msg.event.event !== 'participant') continue;
           const state =
             msg.event.state === 'started'
               ? 'started'
@@ -531,36 +636,71 @@ export function createPeerControlView(
             transient.set(msg.event.name, state);
           }
         }
-        if (!transient) return;
-        const peers = low.variables.state.get().peers;
-        let bumpedLaunch = false;
-        for (const [peerName, state] of transient) {
-          if (state === 'started') {
-            bumpBothEpochs(peerName);
-            launchEpochs.set(peerName, ++launchSeq);
-            bumpedLaunch = true;
-          } else {
-            // Standalone `joined` invalidates held Start presses without over-invalidating Stop.
-            const connected = peers.some((p) => p.name === peerName && p.connected);
-            bumpStartEpoch(peerName);
-            if (!connected) {
+        if (transient) {
+          const peers = low.variables.state.get().peers;
+          for (const [peerName, state] of transient) {
+            if (state === 'started') {
+              bumpBothEpochs(peerName);
               launchEpochs.set(peerName, ++launchSeq);
-              bumpedLaunch = true;
+            } else {
+              // Standalone `joined` invalidates held Start presses without over-invalidating Stop.
+              const connected = peers.some((p) => p.name === peerName && p.connected);
+              bumpStartEpoch(peerName);
+              if (!connected) {
+                launchEpochs.set(peerName, ++launchSeq);
+              }
             }
           }
         }
-        if (bumpedLaunch) {
-          refresh();
-        }
+        refresh();
       }),
     );
+    unsubs.push(low.connection.onBatch(refresh));
+    unsubs.push(low.connection.state.subscribe(refresh));
+    if (low.session.rejected) unsubs.push(low.session.rejected.subscribe(refresh));
+    if (low.session.incompatible) unsubs.push(low.session.incompatible.subscribe(refresh));
+    if (tracker) unsubs.push(tracker.subscribe(refresh));
+  } else {
+    unsubs.push(
+      front.status.subscribe(refresh),
+      front.controls.subscribe(refresh),
+      front.scenario.subscribe(refresh),
+    );
+    if (low?.variables.state) {
+      unsubs.push(low.variables.state.subscribe(refresh));
+    } else if (front.peers) {
+      unsubs.push(front.peers.subscribe(refresh));
+    }
+    if (low?.session.session) unsubs.push(low.session.session.subscribe(refresh));
+    if (tracker) unsubs.push(tracker.subscribe(refresh));
   }
 
   return {
     state: {
       get: () => cell.get(),
-      subscribe: (listener, subOptions) =>
-        closed ? () => undefined : cell.subscribe(listener, subOptions),
+      subscribe: (listener, subOptions) => {
+        if (closed) {
+          validateSubscribeOptions(subOptions, 'state.subscribe');
+          return () => undefined;
+        }
+        const off = cell.subscribe(listener, subOptions);
+        if (subOptions?.signal?.aborted) return off;
+        const onAbort = () => activeSubscribers.delete(tracked);
+        const tracked = () => {
+          activeSubscribers.delete(tracked);
+          if (subOptions?.signal) {
+            try {
+              subOptions.signal.removeEventListener('abort', onAbort);
+            } catch {
+              // Ignore cleanup errors on custom AbortSignalLike implementations.
+            }
+          }
+          off();
+        };
+        activeSubscribers.add(tracked);
+        subOptions?.signal?.addEventListener('abort', onAbort, { once: true });
+        return tracked;
+      },
     },
     captureAction(peer: string): PeerActionPin | null {
       if (closed || isFrontClosed(front)) return null;
@@ -588,7 +728,11 @@ export function createPeerControlView(
             connection_id: row.stopTarget.connection_id,
           }),
         });
-        pinMeta.set(pin, { runPin, epoch: stopEpochs.get(peer) ?? 0 });
+        pinMeta.set(pin, {
+          runPin,
+          epoch: stopEpochs.get(peer) ?? 0,
+          globalEpoch: globalInvalidationEpoch,
+        });
         return pin;
       }
       const pin: PeerActionPin = Object.freeze({
@@ -597,13 +741,18 @@ export function createPeerControlView(
         target: targetCopy,
         stopTarget: null,
       });
-      pinMeta.set(pin, { runPin, epoch: startEpochs.get(peer) ?? 0 });
+      pinMeta.set(pin, {
+        runPin,
+        epoch: startEpochs.get(peer) ?? 0,
+        globalEpoch: globalInvalidationEpoch,
+      });
       return pin;
     },
     isActionCurrent(pin: PeerActionPin | null | undefined): boolean {
       if (!pin || closed || isFrontClosed(front)) return false;
       const meta = pinMeta.get(pin);
       if (!meta) return false;
+      if (meta.globalEpoch !== globalInvalidationEpoch) return false;
       if (runLifetime && meta.runPin && !runLifetime.isCurrent(meta.runPin)) return false;
       const target = currentRunTarget();
       if (!target || !sameRunTarget(target, pin.target)) return false;
@@ -620,10 +769,13 @@ export function createPeerControlView(
     close(): void {
       if (closed) return;
       closed = true;
+      for (const unsub of [...activeSubscribers]) unsub();
+      activeSubscribers.clear();
       peerSignatures.clear();
       startEpochs.clear();
       stopEpochs.clear();
       launchEpochs.clear();
+      lastVarConnByPeer.clear();
       for (const off of unsubs.splice(0, unsubs.length)) off();
     },
   };

@@ -562,6 +562,53 @@ describe('createPeerControlView', () => {
         { type: 'event', run_id: rig.runId, seq: ++rig.eventSeq, event: scenarioLs },
       );
       expect(notifications).toBe(1);
+
+      // Restore normal state before testing single participant(started) and composite batches.
+      rig.stateRev += 1;
+      const clearLs = stateEvent(rig.stateRev, { scenario: false });
+      const clearSess = summary(
+        {
+          launcher_state: clearLs,
+          allowed: serverAllowed(rig.stateRev, alreadyRunning),
+          check: { ok: true, participants: defaultCheckParticipants() },
+          participants: [
+            { name: 'Engine', state: 'joined', manual: false },
+            { name: 'Dashboard', state: 'ended', manual: false },
+          ],
+        },
+        rig.runId,
+      );
+      await deliver(
+        rig,
+        {
+          type: 'session',
+          session: clearSess,
+          allowed: serverAllowed(rig.stateRev, alreadyRunning),
+        },
+        { type: 'event', run_id: rig.runId, seq: ++rig.eventSeq, event: clearLs },
+      );
+
+      // Single participant(Dashboard, started) -> strictly 1 notification with updated launchEpoch.
+      const seenStarted: { state: string; launchEpoch: number }[] = [];
+      const offStarted = view.state.subscribe((s) => {
+        const row = s.peer('Dashboard');
+        seenStarted.push({ state: row.state, launchEpoch: row.launchEpoch });
+      });
+      await deliver(rig, partEvent(rig, rig.runId, 'Dashboard', 'started'));
+      expect(seenStarted).toEqual([{ state: 'launching', launchEpoch: 1 }]);
+
+      // Composite batch [participant(started), variables(connected=true)] -> strictly 1 notification.
+      seenStarted.length = 0;
+      await deliver(
+        rig,
+        partEvent(rig, rig.runId, 'Dashboard', 'started'),
+        varsMsg(rig.runId, [
+          { name: 'Engine', connected: true, incarnation: 'eng-2', connection_id: 2 },
+          { name: 'Dashboard', connected: true, incarnation: 'dash-1', connection_id: 3 },
+        ]),
+      );
+      expect(seenStarted).toEqual([{ state: 'connected', launchEpoch: 2 }]);
+      offStarted();
       off();
     } finally {
       view.close();
@@ -639,8 +686,12 @@ describe('createPeerControlView', () => {
       expect(healthyCalls).toBe(1);
       expect(errors.map(String)).toEqual(['Error: update-boom']);
 
-      // After view.close(), subscribe (even immediate: true) is a no-op and existing listeners never fire.
+      // After view.close(), invalid SubscribeOptions still throw ActionError, valid subscribe is
+      // a no-op (even immediate: true), and existing subscribers are released and never fire.
       view.close();
+      expect(() =>
+        view.state.subscribe(() => undefined, { bogus: true } as unknown as { immediate: boolean }),
+      ).toThrow(ActionError);
       let afterCloseCalls = 0;
       view.state.subscribe(
         () => {
@@ -832,6 +883,49 @@ describe('createPeerControlView', () => {
       );
       expect(view.state.get().peer('Dashboard').action).toBe('start');
       expect(view.isActionCurrent(preservedStart)).toBe(false);
+
+      // 6b. Same-batch state(scenario: true -> false) round-trip also invalidates held Start press.
+      const beforeSameBatchScenario = view.captureAction('Dashboard');
+      expect(view.isActionCurrent(beforeSameBatchScenario)).toBe(true);
+      const revTrue = ++rig.stateRev;
+      const revFalse = ++rig.stateRev;
+      await deliver(
+        rig,
+        {
+          type: 'event',
+          run_id: rig.runId,
+          seq: ++rig.eventSeq,
+          event: stateEvent(
+            revTrue,
+            { scenario: true },
+            { write: refusal('scenario-running', 'scenario is running') },
+          ),
+        },
+        {
+          type: 'event',
+          run_id: rig.runId,
+          seq: ++rig.eventSeq,
+          event: stateEvent(revFalse, { scenario: false }),
+        },
+      );
+      expect(view.state.get().peer('Dashboard').action).toBe('start');
+      expect(view.isActionCurrent(beforeSameBatchScenario)).toBe(false);
+
+      // 6c. Previously captured snapshot remains immutable even when queried for unlisted peers later.
+      const oldSnap = view.state.get();
+      expect(oldSnap.peer('ManualEcu').launchEpoch).toBe(0);
+      let unlistedNotifies = 0;
+      const offUnlisted = view.state.subscribe(() => {
+        unlistedNotifies += 1;
+      });
+      await deliver(rig, partEvent(rig, rig.runId, 'ManualEcu', 'started'));
+      offUnlisted();
+      expect(unlistedNotifies).toBe(0);
+      expect(oldSnap.peer('ManualEcu').launchEpoch).toBe(0);
+      await deliver(rig, partEvent(rig, rig.runId, 'Dashboard', 'started'));
+      expect(oldSnap.peer('ManualEcu').launchEpoch).toBe(0);
+      expect(view.state.get().peer('ManualEcu').launchEpoch).toBeGreaterThan(0);
+      await deliver(rig, partEvent(rig, rig.runId, 'Dashboard', 'ended'));
 
       // 7. Closing view invalidates active pins.
       const freshPin = view.captureAction('Dashboard');
