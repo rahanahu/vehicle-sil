@@ -1,7 +1,12 @@
 // One variable as the front door shows it: `client.variable('Engine.engine.throttle')`. The value state, whether it can
 // be written, write serialization, compound exclusion, and write status come from the single GuiClient-owned
 // `VariableBinder` (zero shadow write state, single upstream VariableWatch, zero-allocation unsubscribed get()).
-import { type GuiClient, clientErrorSink, clientVariableBinder } from './client';
+import {
+  type GuiClient,
+  clientBatchCoordinator,
+  clientErrorSink,
+  clientVariableBinder,
+} from './client';
 import {
   ActionError,
   type BindRangeOptions,
@@ -1130,6 +1135,7 @@ export function makeVariable(
 ): FrontVariable {
   const onError = clientErrorSink(low) ?? rethrowLater;
   const binder = clientVariableBinder(low);
+  const batch = clientBatchCoordinator(low);
   const sameVariableView = (a: VariableView | null, b: VariableView | null): boolean => {
     if (!sameData(a, b)) return false;
     if (a === null || b === null) return true;
@@ -1203,6 +1209,15 @@ export function makeVariable(
     return view.get() ?? next;
   };
 
+  const onUpstream = (): void => {
+    if (count === 0) return;
+    if (batch?.isDeferring()) {
+      batch.scheduleVariable(refresh);
+      return;
+    }
+    refresh();
+  };
+
   /** Zero-allocation, side-effect-free unsubscribed read; reference-stable (`Object.is`) when unchanged. */
   const peek = (): VariableView => {
     const next = buildView(undefined);
@@ -1226,7 +1241,7 @@ export function makeVariable(
       [ref],
       desiredPeriod !== undefined ? { periodMs: desiredPeriod } : undefined,
     );
-    const nextStop = nextWatch.values.subscribe(refresh);
+    const nextStop = nextWatch.values.subscribe(onUpstream);
     stopWatch?.();
     activeWatch?.close();
     activeWatch = nextWatch;
@@ -1234,7 +1249,12 @@ export function makeVariable(
     activeWatchPeriod = desiredPeriod;
   };
 
-  const get = (): VariableView => refresh() ?? peek();
+  const get = (): VariableView => {
+    if (count > 0 && batch?.isDeferring()) {
+      return buildView(activeWatch?.value(ref));
+    }
+    return refresh() ?? peek();
+  };
 
   const subscribe: FrontVariable['subscribe'] = (listener, subOptions) => {
     const { periodMs, signal, immediate } = validateFrontSubscribeOptions(subOptions);
@@ -1248,11 +1268,14 @@ export function makeVariable(
         count = 1;
         syncWatchPeriod();
         stops = [
-          low.variables.state.subscribe(refresh),
-          low.session.ready.subscribe(refresh),
-          low.session.session.subscribe(refresh),
-          launcher.subscribe(refresh),
-          ...(binder ? [binder.onChange(ref, refresh), binder.onCompoundChange(refresh)] : []),
+          ...(batch ? [batch.trackSubscriber()] : []),
+          low.variables.state.subscribe(onUpstream),
+          low.session.ready.subscribe(onUpstream),
+          low.session.session.subscribe(onUpstream),
+          launcher.subscribe(onUpstream),
+          ...(binder
+            ? [binder.onChange(ref, onUpstream), binder.onCompoundChange(onUpstream)]
+            : []),
         ];
         refresh();
       } catch (error) {

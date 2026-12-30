@@ -1,4 +1,9 @@
-import { clientErrorSink, clientVariableBinder } from './client';
+import {
+  clientBatchCoordinator,
+  clientErrorSink,
+  clientVariableBinder,
+  registerObservableBatch,
+} from './client';
 import { sameData } from './front-compose';
 import { getLowClient } from './front-low';
 import { ActionError, type Front, type VariableView } from './front-types';
@@ -244,27 +249,52 @@ export function createVariableEditor(
     target = current;
     if (!closed) state.set(read());
   };
-  const unsubscribe = binding.state.subscribe(refresh);
-  const unsubscribeSession = client.session.session.subscribe(refresh);
-  const unsubscribeReady = client.session.ready.subscribe(refresh);
-  const unsubscribeControls = front.controls.subscribe(refresh);
-  const unsubscribeStatus = front.status.subscribe(refresh);
+  const batch = clientBatchCoordinator(client);
+  let dirty = false;
+  const onUpstream = (): void => {
+    if (closed) return;
+    if (batch?.isDeferring()) {
+      dirty = true;
+      batch.markFlush();
+      return;
+    }
+    dirty = false;
+    refresh();
+  };
+  const flushEditor = (): void => {
+    if (closed || !dirty) return;
+    dirty = false;
+    refresh();
+  };
+  const stopTrack = batch?.trackSubscriber();
+  const stopFlush = batch?.onFlush(flushEditor);
+  const unsubscribe = binding.state.subscribe(onUpstream);
+  const unsubscribeSession = client.session.session.subscribe(onUpstream);
+  const unsubscribeReady = client.session.ready.subscribe(onUpstream);
+  const unsubscribeControls = front.controls.subscribe(onUpstream);
+  const unsubscribeStatus = front.status.subscribe(onUpstream);
 
   const getState = (): VariableEditorState => {
+    if (batch?.isDeferring()) {
+      return read();
+    }
     refresh();
     return state.get();
   };
 
+  const editorState: Readable<VariableEditorState> = {
+    get: getState,
+    subscribe: (listener, subOptions) =>
+      subscribeReadable(
+        { get: getState, subscribeRaw: (fn) => state.subscribe(fn) },
+        listener,
+        subOptions,
+      ),
+  };
+  if (batch) registerObservableBatch(editorState, batch);
+
   return {
-    state: {
-      get: getState,
-      subscribe: (listener, subOptions) =>
-        subscribeReadable(
-          { get: getState, subscribeRaw: (fn) => state.subscribe(fn) },
-          listener,
-          subOptions,
-        ),
-    },
+    state: editorState,
     write(value) {
       if (closed) return false;
       const current = client.session.currentTarget();
@@ -331,6 +361,8 @@ export function createVariableEditor(
       unsubscribeReady();
       unsubscribeControls();
       unsubscribeStatus();
+      stopFlush?.();
+      stopTrack?.();
       reset();
       if (isVisible) {
         isVisible = false;

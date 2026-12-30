@@ -7,6 +7,7 @@ import {
   UntilOptions,
   type WatchCallOptions,
 } from './front-types';
+import { type BatchCoordinator, observableBatchOf } from './client';
 import { isAbortSignalLike } from './variables';
 import { Readable } from './values';
 
@@ -140,16 +141,41 @@ export function watch(
     const listToStop = stops.splice(0, stops.length);
     for (const stop of listToStop) stop();
   };
-  const run = () => {
+  const batches = new Set<BatchCoordinator>();
+  if (list.length > 1) {
+    for (const s of list) {
+      const b = observableBatchOf(s);
+      if (b) batches.add(b);
+    }
+  }
+  const invoke = () => {
     if (stopped) return;
     call(...list.map((s) => s.get()));
   };
+  const onSourceChange = () => {
+    if (stopped) return;
+    if (batches.size > 0) {
+      let deferred = false;
+      for (const b of batches) {
+        if (b.isDeferring() || b.isPublishing()) {
+          b.scheduleCompound(invoke);
+          deferred = true;
+        }
+      }
+      if (deferred) return;
+    }
+    invoke();
+  };
   try {
+    for (const b of batches) {
+      stops.push(b.trackSubscriber());
+    }
+    const handler = batches.size > 0 ? onSourceChange : invoke;
     for (const s of list) {
-      stops.push(s.subscribe(run));
+      stops.push(s.subscribe(handler));
     }
     signal?.addEventListener('abort', onAbort, { once: true });
-    run();
+    invoke();
   } catch (error) {
     stopAll();
     throw error;
