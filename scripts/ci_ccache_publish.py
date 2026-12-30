@@ -97,7 +97,8 @@ def preflight():
     automatic = os.environ["GITHUB_EVENT_NAME"] == "workflow_run"
     require(automatic or os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch", "unexpected event")
     action = "publish-from-run" if automatic else event["inputs"]["action"]
-    if action == "validate" or (automatic and not config["publish_enabled"]):
+    preparing = config["ccache_source"] == "cache"
+    if action in ("validate", "verify-restore") or (automatic and (preparing or not config["publish_enabled"])):
         return {}
     require(config["publish_enabled"], "publication disabled")
     plan = dict(head=head, epoch=config["publish_epoch"], action=action)
@@ -105,11 +106,14 @@ def preflight():
         target = event["inputs"]["target_digest"].removeprefix("@")
         require(head == os.environ["GITHUB_SHA"] and matches(DIGEST, target), "invalid rollback request")
         return dict(plan, target=target)
-    require(action == "publish-from-run", "unexpected action")
+    initial = action in ("inspect-from-run", "bootstrap")
+    require((initial and preparing and head == os.environ["GITHUB_SHA"])
+            or (not preparing and action == "publish-from-run"), "wrong phase or stale main tip")
     workflow = api("workflows/ci.yml")
     workflow_id = integer(workflow["id"])
     require(workflow["path"] == WORKFLOW, "unexpected workflow path")
-    run_id = str(event["workflow_run"]["id"] if automatic else event["inputs"]["run_id"])
+    run_id = str(event["workflow_run"]["id"] if automatic else event["inputs"].get(
+        "source_run_id" if initial else "run_id", ""))
     require(matches("[1-9][0-9]*", run_id), "invalid source run ID")
     run = api(f"runs/{run_id}")
     require(integer(run["id"]) == int(run_id) and eligible_run(run, workflow_id)
@@ -121,6 +125,9 @@ def preflight():
     git("merge-base", "--is-ancestor", run["head_sha"], "origin/main")
     require_checks(run)
     ids = artifacts(run)
+    if initial:
+        require(run["head_sha"] == head, "initial candidates must come from current main")
+        require_complete(ids)
     if not ids:
         return {}
     number = integer(run["run_number"])
@@ -128,9 +135,15 @@ def preflight():
     runs = pages(f"workflows/{workflow_id}/runs?branch=main&event=push&status=success&created={since}", "workflow_runs")
     require(any(r["id"] == run["id"] for r in runs), "source missing from successful runs")
     if any(integer(r["run_number"]) > number and eligible_run(r, workflow_id) for r in runs):
+        require(not initial, "newer successful main CI supersedes this run")
         print("Newer successful main CI supersedes this run")
         return {}
     return dict(plan, run_id=run["id"], number=number, sha=run["head_sha"], artifacts=ids)
+
+
+def require_complete(ids):
+    require(set(ids) == set(oci.PRESET_SPECS) and len(set(ids.values())) == len(ids),
+            "expected nine distinct candidates from one main run")
 
 
 def download(directory, preset, artifact_id, plan):
@@ -156,7 +169,10 @@ def download(directory, preset, artifact_id, plan):
             and entry["source_run_number"] == plan["number"] and entry["publish_epoch"] == plan["epoch"]
             and entry["compat"]["format_epoch"] == oci.FORMAT_EPOCH and archive.stat().st_size == entry["size_bytes"],
             "candidate does not match verified source")
-    oci.verify_archive(archive, entry["archive_sha256"], cap)
+    details = oci.verify_archive(archive, entry["archive_sha256"], cap, objects_only=True)
+    if plan.get("action") == "inspect-from-run":
+        summary(f"| {preset} | {artifact_id} | {details['objects']} | {entry['size_bytes']} | "
+                f"{details['expanded_bytes']} | `{entry['archive_sha256']}` |")
     return entry
 
 
@@ -189,8 +205,22 @@ def require_adopted_windows(batch):
                 "MSYS2 environment no longer adopted")
 
 
+def verified_batch(plan, root):
+    batch = {p: download(root / p, p, artifact_id, plan) for p, artifact_id in plan["artifacts"].items()}
+    require(len({e["cpp_hash"] for e in batch.values()}) == 1, "inconsistent C++ inputs")
+    require_adopted_windows(batch)
+    return batch
+
+
 def publish(registry, config, plan, root, guard):
     base = registry.resolve()
+    if plan["action"] == "bootstrap":
+        require_complete(plan["artifacts"])
+        require(not base and config["ccache_source"] == "cache", "bootstrap requires absent current")
+    else:
+        require(base and (plan["action"] == "rollback" or
+                          (plan["action"] == "publish-from-run" and config["ccache_source"] == "ghcr")),
+                "existing channel required")
     current = registry.channel(base) if base else None
     sequence = current["sequence"] if current else 0
     tag = f"stage-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
@@ -205,8 +235,7 @@ def publish(registry, config, plan, root, guard):
     else:
         require(not current or (current["source_run_number"] < plan["number"]
                 and current["publish_epoch"] == plan["epoch"]), "stale source run or epoch")
-        batch = {p: download(root / p, p, artifact_id, plan) for p, artifact_id in plan["artifacts"].items()}
-        require_adopted_windows(batch)
+        batch = verified_batch(plan, root)
         for preset, entry in batch.items():
             guard()
             entry["digest"] = stage(registry, root / preset / oci.ARCHIVE, f"{tag}-{preset}")
@@ -244,6 +273,14 @@ def main():
     args = parser.parse_args()
     if args.command == "preflight":
         plan = preflight()
+        if plan.get("action") == "inspect-from-run":
+            summary(f"### Main CI {plan['run_id']} at `{plan['sha']}`, epoch {plan['epoch']}\n")
+            summary("| Preset | Artifact ID | Objects | Compressed bytes | Expanded bytes | SHA-256 |")
+            summary("|---|---:|---:|---:|---:|---|")
+            with tempfile.TemporaryDirectory() as tmp:
+                batch = verified_batch(plan, Path(tmp))
+            summary(f"\nVerified 9/9 presets, C++ inputs `{next(iter(batch.values()))['cpp_hash']}`.")
+            plan = {}
         oci.write_outputs(dict(should_publish=bool(plan), plan=plan))
         return
     plan = json.loads(os.environ["PUBLISH_PLAN"])

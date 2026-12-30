@@ -3,7 +3,6 @@
 """Offline tests of compiler snapshots, CI provenance and the single tag switch."""
 
 from contextlib import chdir, redirect_stdout
-from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
@@ -32,7 +31,6 @@ WINDOWS = "windows-mingw-release"
 D1 = "sha256:" + "1" * 64
 D2 = "sha256:" + "2" * 64
 SHA = "a" * 40
-NOW = datetime(2026, 9, 10, tzinfo=timezone.utc)
 NAME = "0/a/" + "b" * 30 + "R"
 
 
@@ -55,14 +53,13 @@ class Decisions(unittest.TestCase):
     def test_config(self):
         self.assertEqual(CONFIG, dict(schema=1, ccache_source="cache", publish_enabled=False,
                          publish_epoch=1, registry="ghcr.io/rahanahu/vehicle-sil-ccache-ci",
-                         channel_tag="current", retention_count=3, refresh_age_days=5))
-        self.assertEqual(CONFIG["refresh_age_days"], policy.DEFAULT_REFRESH_AGE_DAYS)
+                         channel_tag="current", retention_count=3))
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config"
             for key, invalid in (("schema", True), ("schema", 2), ("ccache_source", "oci"),
                                  ("registry", CONFIG["registry"] + ":evil"), ("channel_tag", "other"),
                                  ("publish_enabled", 1), ("publish_epoch", 0), ("publish_epoch", 1.0),
-                                 ("refresh_age_days", False), ("retention_count", 1), ("extra", True)):
+                                 ("refresh_age_days", 5), ("retention_count", 1), ("extra", True)):
                 with self.subTest(key=key, value=invalid), self.assertRaises(ValueError):
                     path.write_text(json.dumps({**CONFIG, key: invalid}))
                     oci.read_config(path)
@@ -70,24 +67,28 @@ class Decisions(unittest.TestCase):
             with self.assertRaises(ValueError):
                 oci.read_config(path)
 
-    def test_thresholds_and_missing_vs_failed_lookup(self):
+    def test_only_three_update_triggers(self):
         cap = policy.PRESET_SPECS[LINUX][0]
-        base = dict(identity=identity(), ref=oci.MAIN, ctest_filter="", entry=entry(), cacheable=1000,
-                    misses=0, measured_zstd_bytes=cap, now=NOW)
+        old = dict(entry(), published_at="2000-01-01T00:00:00Z")
+        base = dict(identity=identity(), ref=oci.MAIN, ctest_filter="", entry=old, cacheable=1000,
+                    current_cpp_hash=old["cpp_hash"], status="ok", misses=0, measured_zstd_bytes=cap)
 
         def decide(**delta):
-            return oci.decide_upload(CONFIG, **{**base, **delta})
+            return oci.decide_upload(**{**base, **delta})
 
-        for n, threshold in ((100, 20), (401, 21), (1000, 50), (2000, 60)):
-            self.assertFalse(decide(cacheable=n, misses=threshold - 1))
-            self.assertTrue(decide(cacheable=n, misses=threshold))
+        for changed in (False, True):
+            for misses in (0, 1, 4, 100, 1000):
+                for status in ("ok", "corrupt", "unknown", "unavailable"):
+                    cpp = "4" * 16 if changed else old["cpp_hash"]
+                    with self.subTest(changed=changed, misses=misses, status=status):
+                        self.assertEqual(decide(current_cpp_hash=cpp, misses=misses, status=status),
+                                         status == "ok" and changed and misses >= 1)
+                        self.assertEqual(decide(entry=None, status=status, misses=misses), status == "ok")
+                        self.assertEqual(decide(identity=dict(identity(), compiler_hash="2" * 12),
+                                                status=status, misses=misses), status == "ok")
         self.assertTrue(decide(entry=None, status="missing"))
-        self.assertTrue(decide(entry=None))
-        self.assertFalse(decide(entry=None, status="unknown"))
-        self.assertTrue(decide(entry=None, status="unknown", misses=50))
-        self.assertTrue(decide(identity=dict(identity(), compiler_hash="2" * 12)))
-        self.assertTrue(decide(now=NOW + timedelta(days=5)))
-        self.assertFalse(decide(now=NOW + timedelta(days=5, seconds=-1)))
+        self.assertFalse(decide(status="missing"))
+        self.assertFalse(decide(current_cpp_hash="", misses=1))
         for change in (dict(ref="refs/pull/1/merge"), dict(ctest_filter=" "), dict(cacheable=0),
                        dict(misses=-1), dict(misses=1001), dict(cacheable=True), dict(status="corrupt"),
                        dict(measured_zstd_bytes=cap + 1), dict(measured_zstd_bytes=-1)):
@@ -98,7 +99,8 @@ class Decisions(unittest.TestCase):
             plan = policy.plan_budget(repo=oci.REPO, ref=oci.MAIN, event="push", sha=SHA, token="test",
                                       remote_main_sha=SHA, http_get=lambda *_: (status, {}))
             self.assertEqual(plan.allow_map, {})
-            self.assertTrue(oci.decide_upload(CONFIG, identity=identity(), ref=oci.MAIN, ctest_filter="",
+            self.assertTrue(oci.decide_upload(identity=identity(), ref=oci.MAIN, ctest_filter="",
+                            current_cpp_hash="4" * 16, status="ok", entry=entry(),
                             cacheable=300, misses=200, measured_zstd_bytes=500))
 
     def test_compatibility(self):
@@ -162,32 +164,76 @@ class Decisions(unittest.TestCase):
     def test_restore_failure_and_read_only_seed(self):
         with tempfile.TemporaryDirectory() as tmp, chdir(tmp), redirect_stdout(io.StringIO()):
             dest = Path.cwd() / ".ccache"
-            registry = mock.Mock()
-            for status, item, error, seed, corrupt in (
-                ("missing", None, None, True, False), ("ok", entry(), None, True, False),
-                ("unknown", None, None, False, False), ("corrupt", None, None, False, True),
-                ("ok", entry(WINDOWS), ValueError("bad hash"), False, True),
-                ("ok", entry(WINDOWS), subprocess.TimeoutExpired("oras", 2), False, False),
+            archive_path = Path("bad.zst")
+            archive_path.touch()
+            for status, item, seed, corrupt in (
+                ("missing", None, True, False), ("ok", entry(), True, False),
+                ("unknown", None, False, False), ("corrupt", None, False, True),
+                ("ok", entry(WINDOWS), False, True),
+                ("unavailable", entry(WINDOWS), False, False),
             ):
                 dest.mkdir(exist_ok=True)
                 (dest / "partial").touch()
-                registry.snapshot.side_effect = error
-                with mock.patch.object(oci.time, "sleep"):
-                    result = oci.restore(registry, identity(WINDOWS), status, item, dest)
+                result = oci.restore(archive_path, identity(WINDOWS), status, item, dest)
                 self.assertEqual(result, dict(seed_allowed=seed, ccache_restore_corrupt=corrupt))
                 self.assertEqual(list(dest.iterdir()), [])
-            self.assertFalse(oci.restore(registry, identity(WINDOWS, "cache"), "missing", None, dest)["seed_allowed"])
+            self.assertFalse(oci.restore(archive_path, identity(WINDOWS, "cache"), "missing", None, dest)["seed_allowed"])
 
     def test_fetch_failures_are_not_bootstrap(self):
         registry = oci.Registry(CONFIG)
-        absent = subprocess.CalledProcessError(1, ["oras"], stderr=b"Error: not found\n")
-        down = subprocess.CalledProcessError(1, ["oras"], stderr=b"HTTP 503")
-        with mock.patch.object(registry, "run", side_effect=[absent, down]), self.assertRaises(type(down)):
+        def failure(message, *, tags=False, status="404 Not Found", path=None):
+            method, endpoint = ("GET", "tags/list") if tags else ("HEAD", "manifests/current")
+            url = "https://ghcr.io/v2/rahanahu/vehicle-sil-ccache-ci/" + (path or endpoint)
+            trace = (f'--> Request #2\n> Request URL: "{url}"\n> Request method: "{method}"\n'
+                     f'<-- Response #2\n< Response Status: "{status}"\nError response from registry: {message}\n')
+            return subprocess.CalledProcessError(1, ["oras"], stderr=trace.encode())
+
+        absent = failure(f"failed to resolve digest: {registry.repo}:current: not found")
+        for message in ("HTTP 401", "HTTP 403", "denied: denied", "HTTP 429", "HTTP 500",
+                        "failed to fetch token: not found", "manifest unknown: denied", "HTTP 503: NAME_UNKNOWN",
+                        'GET "https://ghcr.io/token": response status code 404: Not Found'):
+            for calls in ([failure(message)], [absent, failure(message)]):
+                with self.subTest(message=message), mock.patch.object(registry, "run", side_effect=calls), \
+                        self.assertRaises(subprocess.CalledProcessError):
+                    registry.resolve()
+        for overrides in (dict(status="401 Unauthorized"), dict(status="403 Forbidden"),
+                          dict(status="429 Too Many Requests"), dict(status="500 Internal Server Error"),
+                          dict(path="token")):
+            error = failure("name unknown: repository name not known to registry", tags=True, **overrides)
+            with self.subTest(**overrides), mock.patch.object(registry, "run", side_effect=[absent, error]), \
+                    self.assertRaises(subprocess.CalledProcessError):
+                registry.resolve()
+        for head in (absent, failure("manifest unknown: manifest unknown")):
+            for tags in (b"old\n", failure("name unknown: repository name not known to registry", tags=True),
+                         failure('GET "https://ghcr.io/v2/rahanahu/vehicle-sil-ccache-ci/tags/list": '
+                                 'response status code 404: Not Found', tags=True)):
+                with mock.patch.object(registry, "run", side_effect=[head, tags]):
+                    self.assertEqual(registry.resolve(), "")
+        with mock.patch.object(registry, "run", side_effect=[absent, b"current\n"]), self.assertRaises(ValueError):
             registry.resolve()
-        with mock.patch.object(registry, "run", side_effect=down), mock.patch.object(oci.time, "sleep"):
-            self.assertEqual(oci.resolve_channel(registry), dict(channel_json={}, channel_status="unknown"))
-        with mock.patch.object(registry, "run", side_effect=[absent, b"old\n"]):
-            self.assertEqual(registry.resolve(), "")
+        for error in (failure("HTTP 503"), subprocess.TimeoutExpired("oras", 2)):
+            with mock.patch.object(registry, "run", side_effect=error), mock.patch.object(oci.time, "sleep"):
+                self.assertEqual(oci.resolve_channel(registry), dict(channel_json={}, channel_status="unavailable"))
+
+    def test_fetch_only_scheduled_archives(self):
+        env = dict(DOCS_ONLY="false", PRESETS="[]", TSAN="false", FULL="false", WINDOWS="true",
+                   WINDOWS_CONTROL="false", CTEST_FILTER="scripts")
+        self.assertEqual(oci.scheduled_presets(env), set())
+        env.update(PRESETS=json.dumps([LINUX]), TSAN="true")
+        expected = {LINUX, WINDOWS, "linux-clang-tsan"}
+        self.assertEqual(oci.scheduled_presets(env), expected)
+        self.assertEqual(oci.scheduled_presets(dict(env, DOCS_ONLY="true")), set())
+        self.assertEqual(oci.scheduled_presets(dict(env, FULL="true", WINDOWS_CONTROL="true")),
+                         expected | {"linux-oldest-cmake", "windows-mingw-control"})
+        with self.assertRaises(ValueError):
+            oci.scheduled_presets(dict(env, PRESETS='["../other"]'))
+        registry = mock.Mock()
+        registry.channel.return_value = {"presets": {p: entry(p) for p in policy.PRESET_SPECS}}
+        registry.snapshot.side_effect = [None, ValueError("bad digest")] + [None] * 7
+        result = oci.fetch_snapshots(registry, expected, Path("fixture"))
+        self.assertEqual({call.args[0] for call in registry.snapshot.call_args_list}, expected)
+        self.assertEqual(result["rejected"], [sorted(expected)[1]])
+        self.assertEqual(len(result["ready"]), 2)
 
     def test_anonymous_layout_keeps_local_transport(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(subprocess, "run") as run:
@@ -205,11 +251,11 @@ class Archives(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.cache = self.root / "original"
+        self.cache = self.root / ".ccache"
         self.path = self.root / oci.ARCHIVE
         self.dest = self.root / "restored"
         (self.cache / NAME).parent.mkdir(parents=True)
-        (self.cache / NAME).write_bytes(b"a" * 300)
+        (self.cache / NAME).write_bytes(b"\xcc\xac" + b"a" * 298)
         self.cap = 1000000
 
     def test_clean_round_trip(self):
@@ -276,6 +322,44 @@ class Archives(unittest.TestCase):
         with mock.patch.object(archive, "MAX_MEMBERS", 0), self.assertRaises(ValueError):
             archive.verify_archive(self.path, archive.sha256(self.path), self.cap)
 
+    def test_relay_sanitizes_and_rechecks_before_restore(self):
+        with chdir(self.root):
+            (self.cache / "0/stats").write_bytes(b"stats")
+            (self.cache / "ccache.conf").write_bytes(b"private")
+            (self.cache / "0/token").write_bytes(b"private")
+            info = archive.pack_archive(self.cache, self.path, self.cap, objects_only=True)
+            details = archive.verify_archive(self.path, info["archive_sha256"], self.cap, objects_only=True)
+            self.assertEqual(details["objects"], 1)
+            self.assertGreater(details["expanded_bytes"], 300)
+            result = oci.restore(self.path, identity(), "ok", dict(entry(), **info), self.cache)
+            self.assertFalse(result["ccache_restore_corrupt"])
+            self.assertEqual([p for p in self.cache.rglob("*") if p.is_file()], [self.cache / NAME])
+            (self.cache / NAME).write_bytes(b"arbitrary data with a cache filename")
+            with self.assertRaisesRegex(ValueError, "only ccache objects"):
+                archive.pack_archive(self.cache, self.root / "invalid.zst", self.cap, objects_only=True)
+            self.path.write_bytes(b"X" * info["size_bytes"])
+            result = oci.restore(self.path, identity(), "ok", dict(entry(), **info), self.cache)
+            self.assertTrue(result["ccache_restore_corrupt"])
+            self.assertEqual(list(self.cache.iterdir()), [])
+
+    @unittest.skipUnless(all(shutil.which(t) for t in ("gcc", "g++", "ccache")), "requires GCC and ccache")
+    def test_verify_restore_requires_first_compile_hits(self):
+        with self.assertRaisesRegex(ValueError, "restored direct hits"):
+            oci.probe(self.cache, LINUX, 1234, verify=True)
+        oci.probe(self.cache, LINUX, 2468, verify=False)
+        relay = self.root / LINUX
+        relay.mkdir()
+        data = archive.pack_archive(self.cache, relay / oci.ARCHIVE, self.cap, objects_only=True)
+        with mock.patch.dict(os.environ, RUNNER_OS="Linux", RUNNER_ARCH="X64"):
+            compiler = subprocess.check_output(["g++", "--version"]).splitlines()[0] + bytes([10])
+            os.environ.update(CCACHE_PRESET=LINUX, COMPILER_HASH=hashlib.sha256(compiler).hexdigest()[:12])
+            item = dict(entry(), compat=oci.runner_identity(), source_run_id=2468, **data)
+            (self.root / oci.CHANNEL).write_text(json.dumps({LINUX: item}))
+            self.assertEqual(oci.verify_restored(self.root, {LINUX}), {"verified": [LINUX]})
+            (relay / oci.ARCHIVE).unlink()
+            with self.assertRaises(FileNotFoundError):
+                oci.verify_restored(self.root, {LINUX})
+
     def test_validate_local(self):
         result = oci.validate_local()
         self.assertTrue(result["verified"])
@@ -304,6 +388,11 @@ class Archives(unittest.TestCase):
                           {"PUBLISH_EPOCH": "2"}):
             self.assertFalse(run("decide-upload", **overrides)["should_upload"])
         self.assertTrue(run("decide-upload")["should_upload"])
+        self.assertTrue(run("decide-upload", CHANNEL_STATUS="unavailable")["should_upload"])
+        config.write_text(json.dumps(dict(CONFIG, ccache_source="ghcr", publish_enabled=True)))
+        for status in ("unknown", "unavailable", "corrupt"):
+            self.assertFalse(run("decide-upload", CHANNEL_STATUS=status, MISSES="100")["should_upload"])
+        config.write_text(json.dumps(dict(CONFIG, publish_enabled=True)))
         self.assertTrue(run("pack-archive", "--candidate")["packed"])
         candidate = self.root / "ccache-candidate"
         meta = oci.validate_entry(LINUX, oci.load(candidate / "metadata.json"), staged=False)
@@ -346,28 +435,32 @@ class Archives(unittest.TestCase):
             directory.mkdir()
             info = archive.pack_archive(self.cache, directory / oci.ARCHIVE, self.cap)
             meta = dict(entry(preset, plan["number"]), **info)
-            if preset == WINDOWS:
-                package_hash = ci_msys2.config_outputs(ci_msys2.read_config())["release_pkg_hash"]
-                meta["compat"] = dict(identity(WINDOWS, "cache"), msys2_env_id_or_pkg_hash=package_hash)
+            if policy.PRESET_SPECS[preset][1]:
+                profile = preset.removeprefix("windows-mingw-")
+                package_hash = ci_msys2.config_outputs(ci_msys2.read_config())[profile + "_pkg_hash"]
+                meta["compat"] = dict(identity(preset, "cache"), msys2_env_id_or_pkg_hash=package_hash)
             del meta["digest"], meta["published_at"]
             return meta
 
         def publish(number, preset=None, target=None, guard=lambda: None):
             root = self.root / str(number)
             root.mkdir()
-            plan = dict(number=number, epoch=1, artifacts={preset: 123})
+            plan = dict(number=number, epoch=1, artifacts={preset: 123}, action="publish-from-run")
+            if number == 1:
+                plan.update(action="bootstrap", artifacts={p: i for i, p in enumerate(policy.PRESET_SPECS, 1)})
             if target:
-                plan["target"] = target
+                plan.update(action="rollback", target=target)
             settings = dict(ci_msys2.read_config(), ci_source="cache")
             with mock.patch.object(ci_msys2, "read_config", return_value=settings), \
                     mock.patch.dict(os.environ, GITHUB_RUN_ID=str(number), GITHUB_RUN_ATTEMPT="1",
                                  GITHUB_STEP_SUMMARY=""), mock.patch.object(writer, "download", side_effect=download):
-                writer.publish(registry, CONFIG, plan, root, guard)
+                writer.publish(registry, dict(CONFIG, ccache_source="cache" if number == 1 else "ghcr"),
+                               plan, root, guard)
             return registry.resolve()
 
         first = publish(1, LINUX)
         second = publish(2, WINDOWS)
-        self.assertEqual(set(registry.channel(second)["presets"]), {LINUX, WINDOWS})
+        self.assertEqual(set(registry.channel(second)["presets"]), set(policy.PRESET_SPECS))
         with self.assertRaisesRegex(ValueError, "changed"):
             publish(3, LINUX, guard=mock.Mock(side_effect=[None, None, ValueError("changed")]))
         self.assertEqual(registry.resolve(), second)
@@ -441,7 +534,7 @@ class PublisherBoundaries(unittest.TestCase):
         first = oci.build_channel_manifest(CONFIG, None, "", {WINDOWS: entry(WINDOWS)})
         staged = "sha256:" + "3" * 64
         tag = "stage-101-1-channel"
-        plan = dict(number=11, epoch=1, artifacts={LINUX: 35})
+        plan = dict(number=11, epoch=1, artifacts={LINUX: 35}, action="publish-from-run")
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
                 os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
                 mock.patch.object(writer, "summary"), mock.patch.object(writer, "download") as download:
@@ -464,7 +557,7 @@ class PublisherBoundaries(unittest.TestCase):
 
             registry.run = run
 
-            def attempt(base="", live="", fail_at=0):
+            def attempt(base=D1, live=D1, fail_at=0):
                 calls.clear()
                 registry.resolve = mock.Mock(side_effect=[base, live])
                 download.return_value = entry(number=11)
@@ -474,7 +567,8 @@ class PublisherBoundaries(unittest.TestCase):
                     if calls.count("guard") == fail_at:
                         raise ValueError("stale main")
 
-                writer.publish(registry, CONFIG, plan, root, guard)
+                settings = dict(CONFIG, ccache_source="cache" if plan["action"] == "bootstrap" else "ghcr")
+                writer.publish(registry, settings, plan, root, guard)
 
             tags = tag + "\n"
             expected = ["guard", "snapshot", "guard", "channel", "guard"]
@@ -487,13 +581,34 @@ class PublisherBoundaries(unittest.TestCase):
             self.assertEqual(calls, expected)
             attempt(D1, D1)
             self.assertEqual(calls, [*expected, "switch"])
-            for tags in ("", "other\n", tag + "\ncurrent\n"):
-                with self.subTest(tags=tags), self.assertRaisesRegex(ValueError, "bootstrap"):
-                    attempt()
-                self.assertEqual(calls, [*expected, "tags"])
-            tags = tag + "\n"
-            attempt()
-            self.assertEqual(calls, [*expected, "tags", "switch"])
+            with self.assertRaisesRegex(ValueError, "existing channel"):
+                attempt("", "")
+            self.assertEqual(calls, [])
+            plan["action"] = "bootstrap"
+            with self.assertRaisesRegex(ValueError, "nine distinct"):
+                attempt("", "")
+            self.assertEqual(calls, [])
+            plan["artifacts"] = {p: i for i, p in enumerate(policy.PRESET_SPECS, 1)}
+            download.reset_mock()
+            with mock.patch.object(writer, "require_adopted_windows"), self.assertRaisesRegex(ValueError, "absent current"):
+                attempt()
+            download.assert_not_called()
+            self.assertEqual(calls, [])
+            with mock.patch.object(registry, "resolve", side_effect=subprocess.TimeoutExpired("oras", 1)), \
+                    self.assertRaises(subprocess.TimeoutExpired):
+                writer.publish(registry, CONFIG, plan, root, mock.Mock())
+            self.assertEqual(calls, [])
+            download.side_effect = lambda directory, p, *args: entry(p, 11)
+            expected = ["guard", "snapshot"] * 9 + ["guard", "channel", "guard", "tags"]
+            with mock.patch.object(writer, "require_adopted_windows"):
+                for tags in ("", "other\n", tag + "\ncurrent\n"):
+                    with self.subTest(tags=tags), self.assertRaisesRegex(ValueError, "bootstrap"):
+                        attempt("", "")
+                    self.assertEqual(calls, expected)
+                tags = tag + "\n"
+                attempt("", "")
+                self.assertEqual(calls, [*expected, "switch"])
+                self.assertEqual(oci.load(root / oci.CHANNEL)["sequence"], 1)
 
 
 class Provenance(unittest.TestCase):
@@ -508,7 +623,7 @@ class Provenance(unittest.TestCase):
                              workflow_run=dict(id=100, head_sha=SHA, head_branch="main", head_repository_id=123))
         self.runs = [self.run_data]
         self.event = {"workflow_run": self.run_data.copy()}
-        self.settings = dict(CONFIG, publish_enabled=True)
+        self.settings = dict(CONFIG, publish_enabled=True, ccache_source="ghcr")
         self.enterContext(mock.patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_run", GITHUB_EVENT_PATH="event",
                                           GITHUB_SHA=SHA))
         self.enterContext(mock.patch.object(writer, "load", return_value=self.event))
@@ -555,6 +670,41 @@ class Provenance(unittest.TestCase):
             with mock.patch.dict(self.artifact["workflow_run"], {k: value}), self.assertRaises(ValueError):
                 writer.preflight()
         self.runs.append(dict(self.run_data, id=101, run_number=18))
+        self.assertEqual(writer.preflight(), {})
+
+    def test_inspection_and_bootstrap_require_all_nine_without_automatic_writes(self):
+        self.settings["ccache_source"] = "cache"
+        self.assertEqual(writer.preflight(), {})
+        self.api.assert_not_called()
+        os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
+        self.event["inputs"] = dict(action="publish-from-run", run_id="100")
+        with self.assertRaisesRegex(ValueError, "wrong phase"):
+            writer.preflight()
+        ids = {p: i for i, p in enumerate(oci.PRESET_SPECS, 1)}
+        for action in ("bootstrap", "inspect-from-run"):
+            self.event["inputs"] = dict(action=action)
+            with self.assertRaisesRegex(ValueError, "source run ID"):
+                writer.preflight()
+            self.event["inputs"]["source_run_id"] = "100"
+            for bad in ({}, {k: v for k, v in ids.items() if k != LINUX}, dict(ids, **{LINUX: ids[WINDOWS]})):
+                with mock.patch.object(writer, "artifacts", return_value=bad), self.assertRaisesRegex(
+                        ValueError, "nine distinct"):
+                    writer.preflight()
+            with mock.patch.object(writer, "artifacts", return_value=ids):
+                self.assertEqual(writer.preflight()["artifacts"], ids)
+                with mock.patch.dict(os.environ, GITHUB_SHA="b" * 40), self.assertRaises(ValueError):
+                    writer.preflight()
+        batch = {p: entry(p) for p in ids}
+        with (mock.patch.object(writer, "artifacts", return_value=ids),
+              mock.patch.object(sys, "argv", ["publisher", "preflight"]),
+              mock.patch.object(writer, "verified_batch", return_value=batch) as inspect,
+              mock.patch.object(oci, "write_outputs") as output, mock.patch.object(writer, "summary"),
+              mock.patch.object(oci, "Registry") as registry):
+            writer.main()
+            inspect.assert_called_once()
+            registry.assert_not_called()
+            output.assert_called_once_with(dict(should_publish=False, plan={}))
+        self.event["inputs"] = dict(action="verify-restore")
         self.assertEqual(writer.preflight(), {})
 
     def test_manual_paths(self):

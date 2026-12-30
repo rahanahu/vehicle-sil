@@ -3,7 +3,7 @@
 """Manage per-preset compiler snapshots. Registry reads are optional in CI."""
 
 import argparse
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -16,7 +16,9 @@ import tarfile
 import tempfile
 import time
 
-from ci_cache_policy import PRESET_SPECS, compute_threshold, read_ccache_stats, run_ccache_prune
+import ci_msys2
+
+from ci_cache_policy import PRESET_SPECS, read_ccache_stats, run_ccache_prune
 from ci_ccache_archive import pack_archive, sha256, verify_archive
 from ci_msys2 import DIGEST, HEX, encode, integer, load, matches, require, unique
 
@@ -33,14 +35,13 @@ ERRORS = (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, 
 def read_config(path=CONFIG):
     c = load(path)
     require(set(c) == {"schema", "ccache_source", "publish_enabled", "publish_epoch", "registry",
-                       "channel_tag", "retention_count", "refresh_age_days"}, "unexpected config keys")
+                       "channel_tag", "retention_count"}, "unexpected config keys")
     require(integer(c["schema"]) == 1 and type(c["publish_enabled"]) is bool
             and c["ccache_source"] in ("cache", "ghcr"), "invalid ccache settings")
     require(c["registry"] == f"ghcr.io/{REPO}-ccache-ci" and c["channel_tag"] == "current",
             "unexpected registry or channel")
     integer(c["publish_epoch"])
     integer(c["retention_count"], 2)
-    integer(c["refresh_age_days"])
     return c
 
 
@@ -87,21 +88,18 @@ def timestamp(value):
     return datetime.fromisoformat(value)
 
 
-def decide_upload(config, *, ref, ctest_filter, identity, cacheable, misses, measured_zstd_bytes,
-                  entry=None, status="ok", now=None):
-    cap = PRESET_SPECS[identity["preset"]][0]
-    if (ref != MAIN or ctest_filter != "" or status not in ("ok", "missing", "unknown")
-            or type(cacheable) is not int or type(misses) is not int or cacheable <= 0
-            or not 0 <= misses <= cacheable or type(measured_zstd_bytes) is not int
-            or not 0 < measured_zstd_bytes <= cap):
+def valid_build(*, ref, ctest_filter, identity, cacheable, misses, measured_zstd_bytes):
+    return (ref == MAIN and ctest_filter == "" and type(cacheable) is int and cacheable > 0
+            and type(misses) is int and 0 <= misses <= cacheable and type(measured_zstd_bytes) is int
+            and 0 < measured_zstd_bytes <= PRESET_SPECS[identity["preset"]][0])
+
+
+def decide_upload(*, current_cpp_hash, entry, status, **build):
+    if (status not in ("ok", "missing") or (status == "missing" and entry is not None)
+            or not matches(r"[0-9a-f]{16}", current_cpp_hash) or not valid_build(**build)):
         return False
-    if misses >= compute_threshold(cacheable):
-        return True
-    if status == "unknown":
-        return False
-    return (entry is None or not check_compat(entry, identity)
-            or (now or datetime.now(timezone.utc)) - timestamp(entry["published_at"])
-            >= timedelta(days=config["refresh_age_days"]))
+    return (entry is None or not check_compat(entry, build["identity"])
+            or (current_cpp_hash != entry["cpp_hash"] and build["misses"] >= 1))
 
 
 def validate_entry(preset, entry, *, staged=True):
@@ -199,6 +197,9 @@ class Registry:
         self.tag = config["channel_tag"]
         self.flags = ["--oci-layout"] if layout else []
         self.anonymous = anonymous
+        if not layout and not anonymous and (auth := os.environ.get("ORAS_CONFIG")):
+            require(self.repo == f"ghcr.io/{REPO}-ccache-ci", "unexpected authenticated registry")
+            self.flags = ["--registry-config", auth]
 
     def tagged(self, tag, cwd=None):
         # Keep colons in temporary directory names out of ORAS's tag syntax.
@@ -206,10 +207,16 @@ class Registry:
         return f"{repo}:{tag}"
 
     def run(self, *args, cwd=None, timeout=12):
+        if not self.layout and not self.anonymous:
+            require(self.flags and Path(self.flags[-1]).is_file(), "missing private registry credentials")
         if self.layout and cwd is None:
             cwd = self.layout.parent
         with tempfile.TemporaryDirectory() as tmp:
             flags = self.flags
+            if not self.layout and not self.anonymous and args[0] in ("resolve", "repo"):
+                # ORAS hides HTTP status behind some registry errors. Keep the
+                # trace in memory only and never log or return it to the workflow.
+                flags = [*flags, "--debug"]
             if self.anonymous:
                 auth = Path(tmp) / "config.json"
                 auth.write_bytes(b'{"auths":{}}')
@@ -217,20 +224,50 @@ class Registry:
             return subprocess.run(["oras", *args, *flags], cwd=cwd, capture_output=True,
                                   check=True, timeout=timeout).stdout
 
+    def missing(self, error, *, tags=False):
+        # ORAS 1.3 normalizes registry codes to lower-case words and can omit
+        # the HTTP status. Only accept complete, known diagnostics for this call.
+        trace = (error.stderr or b"").decode(errors="replace").strip()
+        if self.layout:
+            return not tags and trace == "Error: failed to resolve digest: not found"
+        if self.anonymous:
+            return False
+        prefix = "Error response from registry: "
+        repo = self.repo.removeprefix("ghcr.io/")
+        method, path = ("GET", "tags/list") if tags else ("HEAD", f"manifests/{self.tag}")
+        # A challenge can precede the final authenticated request. Require the
+        # last response to be a 404 for the precise manifest or tags endpoint.
+        responses = re.findall(r'<-- Response #(\d+)\s+< Response Status: "([^"]+)"', trace)
+        if not responses or responses[-1][1] != "404 Not Found":
+            return False
+        url = f"https://ghcr.io/v2/{repo}/{path}"
+        request = f'--> Request #{responses[-1][0]}\n> Request URL: "{url}"\n> Request method: "{method}"'
+        if request not in trace:
+            return False
+        message = trace.splitlines()[-1]
+        missing = {
+            "name unknown: repository name not known to registry",
+            f'{method} "https://ghcr.io/v2/{repo}/{path}": response status code 404: Not Found',
+        }
+        if not tags:
+            missing.update(("manifest unknown: manifest unknown", "manifest unknown: manifest not found",
+                            f"failed to resolve digest: {self.tagged(self.tag)}: not found"))
+        return message.startswith(prefix) and message[len(prefix):] in missing
+
     def resolve(self):
         try:
             digest = self.run("resolve", self.tagged(self.tag)).decode().strip()
         except subprocess.CalledProcessError as exc:
-            if not re.search(rb": not found$|MANIFEST_UNKNOWN|NAME_UNKNOWN", exc.stderr):
+            if not self.missing(exc):
                 raise
-            # Confirm tag absence independently. A new package may lack the tags endpoint.
             try:
                 tags = self.run("repo", "tags", self.repo).decode().splitlines()
             except subprocess.CalledProcessError as tags_error:
-                if not re.search(rb": not found$|NAME_UNKNOWN", tags_error.stderr):
+                if not self.missing(tags_error, tags=True):
                     raise
                 tags = []
-            require(self.tag not in tags, "inconsistent current tag")
+            require(self.tag not in tags and all(matches(r"[\w][\w.-]{0,127}", t) for t in tags),
+                    "inconsistent current tag")
             return ""
         require(matches(DIGEST, digest), "invalid channel digest")
         return digest
@@ -256,12 +293,15 @@ class Registry:
             self.fetch(digest, path, 65536)
             return validator(load(path))
 
-    def snapshot(self, preset, entry, destination=None):
+    def snapshot(self, preset, entry, *, relay=None):
         validate_entry(preset, entry)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / ARCHIVE
             self.fetch(entry["digest"], path, entry["size_bytes"], entry["archive_sha256"])
-            verify_archive(path, entry["archive_sha256"], PRESET_SPECS[preset][0], destination)
+            verify_archive(path, entry["archive_sha256"], PRESET_SPECS[preset][0], objects_only=True)
+            if relay:
+                relay.mkdir()
+                shutil.move(path, relay / ARCHIVE)
 
 
 def transport_error(error):
@@ -291,12 +331,52 @@ def resolve_channel(registry):
         channel = retry(lambda: registry.channel(digest))
         return dict(channel_json=channel["presets"], channel_status="ok")
     except ERRORS as error:
-        status = "unknown" if transport_error(error) else "corrupt"
+        status = "unavailable" if transport_error(error) else "corrupt"
         print(f"::warning::Cannot read ccache channel ({status}), building cold")
         return dict(channel_json={}, channel_status=status)
 
 
-def restore(registry, identity, status, entry, destination):
+def scheduled_presets(env):
+    # Matrix and standalone jobs use the same changes outputs as the build gates.
+    if env["DOCS_ONLY"] == "true" or env["CTEST_FILTER"] == r"^schema\.":
+        return set()
+    matrix = json.loads(env["PRESETS"])
+    require(isinstance(matrix, list) and all(p in PRESET_SPECS and p.startswith("linux-")
+                                            for p in matrix), "unexpected Linux matrix")
+    result = set(matrix)
+    if env["TSAN"] == "true":
+        result.add("linux-clang-tsan")
+    if env["FULL"] == "true":
+        result.add("linux-oldest-cmake")
+    if env["WINDOWS"] == "true" and (matrix or not env["CTEST_FILTER"]):
+        result.add("windows-mingw-release")
+    if env["WINDOWS_CONTROL"] == "true":
+        result.add("windows-mingw-control")
+    return result
+
+
+def fetch_snapshots(registry, presets, root, *, verify=False):
+    result = resolve_channel(registry)
+    entries = result["channel_json"]
+    ready, rejected = [], []
+    if verify:
+        require(set(entries) == set(PRESET_SPECS), "incomplete private channel")
+    for preset in sorted(presets & entries.keys()):
+        try:
+            retry(lambda: registry.snapshot(preset, entries[preset], relay=root / preset))
+            ready.append(preset)
+        except ERRORS as exc:
+            if verify:
+                raise
+            if not transport_error(exc):
+                rejected.append(preset)
+            print(f"::warning::Cannot relay {preset}, building cold")
+    if verify:
+        (root / CHANNEL).write_text(encode(entries), encoding="utf-8")
+    return dict(**result, ready=ready, rejected=rejected)
+
+
+def restore(archive, identity, status, entry, destination):
     # Only ever clear the disposable workspace cache. Extraction publishes a fresh directory atomically.
     require(destination == Path.cwd() / ".ccache", "unexpected restore destination")
     if destination.is_symlink():
@@ -308,20 +388,72 @@ def restore(registry, identity, status, entry, destination):
         if status in ("ok", "missing") and (entry is None or not check_compat(entry, identity)):
             result["seed_allowed"] = identity.get("msys2_source") == "ghcr"
             print("::warning::No compatible compiler snapshot")
-        elif status == "unknown":
+        elif status in ("unknown", "unavailable"):
             print("::warning::Channel unavailable, building cold")
         else:
             require(status == "ok", "invalid channel")
-            retry(lambda: registry.snapshot(identity["preset"], entry, destination))
+            require(archive.is_file() and not archive.is_symlink()
+                    and archive.stat().st_size == entry["size_bytes"], "missing or incomplete relay")
+            verify_archive(archive, entry["archive_sha256"], PRESET_SPECS[identity["preset"]][0],
+                           destination, objects_only=True)
             return result
-    except ERRORS as error:
-        # A failed zstd verification is an integrity error, not a network miss.
-        transport = transport_error(error)
-        result["ccache_restore_corrupt"] = not transport
-        print("::warning::Snapshot unavailable, building cold" if transport else
-              "::warning::REJECTED compiler snapshot, building cold and suppressing publication")
+    except ERRORS:
+        result["ccache_restore_corrupt"] = True
+        print("::warning::REJECTED compiler snapshot, building cold and suppressing publication")
     destination.mkdir()
     return result
+
+
+def probe(cache, preset, run_id, *, verify):
+    """Include two run-specific units so a cold restore cannot pass by warming itself."""
+    cc = "clang" if preset.startswith("linux-clang-") else "gcc"
+    cxx = "clang++" if cc == "clang" else "g++"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        settings = root / "empty.conf"
+        settings.touch()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CCACHE_")}
+        env.update(CCACHE_DIR=str(cache.resolve()), CCACHE_CONFIGPATH=str(settings),
+                   CCACHE_COMPILERCHECK="content", CCACHE_NOHASHDIR="1", CCACHE_MAXSIZE="0")
+        (root / "one.c").write_text(f"long long one(void) {{return {integer(run_id)}LL;}}\n")
+        (root / "two.cpp").write_text(f'const char *two() {{return "{preset}-{run_id}";}}\n')
+
+        def compile_pair():
+            subprocess.run(["ccache", "-z"], env=env, cwd=root, check=True, capture_output=True)
+            for compiler, src in ((cc, "one.c"), (cxx, "two.cpp")):
+                subprocess.run(["ccache", compiler, "-c", src], cwd=root, env=env, check=True)
+            stats = read_ccache_stats(env=env)
+            require(stats and stats.cacheable == 2, "expected two cacheable probe calls")
+            return stats
+
+        stats = compile_pair()
+        if verify:
+            require(stats.direct_hits == 2 and stats.misses == 0, "expected two restored direct hits")
+            (root / "one.c").write_text(f"long long one(void) {{return -{run_id}LL;}}\n")
+            stats = compile_pair()
+            require(stats.direct_hits == stats.misses == 1, "expected exactly one edited miss")
+            print(f"{preset}: restored 2/2 direct hits, edit 1 hit + 1 miss")
+
+
+def verify_restored(root, presets):
+    entries = load(root / CHANNEL)
+    for preset in sorted(presets):
+        entry = validate_entry(preset, entries[preset])
+        compiler = "clang++" if preset.startswith("linux-clang-") else "g++"
+        banner = subprocess.check_output([compiler, "--version"]).splitlines()[0] + b"\n"
+        os.environ.update(CCACHE_PRESET=preset, COMPILER_HASH=hashlib.sha256(banner).hexdigest()[:12])
+        if PRESET_SPECS[preset][1]:
+            settings = ci_msys2.read_config()
+            profile = preset.removeprefix("windows-mingw-")
+            require(settings["ci_source"] == "cache", "expected the bootstrap Windows toolchain")
+            os.environ.update(MSYS2_SOURCE="cache", MSYS2_ID=ci_msys2.config_outputs(settings)[profile + "_pkg_hash"])
+        require(check_compat(entry, runner_identity()), f"incompatible verification toolchain for {preset}")
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "restored"
+            verify_archive(root / preset / ARCHIVE, entry["archive_sha256"], PRESET_SPECS[preset][0],
+                           dest, objects_only=True)
+            probe(dest, preset, entry["source_run_id"], verify=True)
+    return dict(verified=sorted(presets))
 
 
 def validate_local():
@@ -381,8 +513,17 @@ def execute(args):
         return {("ccache_" + k if k != "ccache_source" else k): v for k, v in config.items()}
     if cmd == "validate-local":
         return validate_local()
-    if cmd == "resolve-channel":
-        return resolve_channel(Registry(config, anonymous=True))
+    if cmd in ("fetch", "fetch-verification", "verify-restore"):
+        root = Path(os.environ["RUNNER_TEMP"]) / "ccache-relay"
+        if cmd == "fetch":
+            require(config["ccache_source"] == "ghcr" or config["publish_enabled"], "snapshots disabled")
+            presets = scheduled_presets(os.environ) if config["ccache_source"] == "ghcr" else set()
+        else:
+            presets = {p for p, (_, win) in PRESET_SPECS.items() if win == (os.environ["RUNNER_OS"] == "Windows")}
+            if cmd == "verify-restore":
+                return verify_restored(root, presets)
+        root.mkdir()
+        return fetch_snapshots(Registry(config), presets, root, verify=cmd == "fetch-verification")
     if cmd == "verify-archive":
         verify_archive(args.archive, args.expected_sha256, PRESET_SPECS[args.preset][0], args.destination)
         return dict(verified=True)
@@ -397,23 +538,39 @@ def execute(args):
         identity = runner_identity()
         preset = identity["preset"]
         entry = presets.get(preset)
+        if status == "ok" and not presets:
+            status = "unavailable"
         if cmd == "restore":
             require(config["ccache_source"] == "ghcr" and env["GITHUB_ACTIONS"] == "true"
                     and Path(env["GITHUB_WORKSPACE"]).resolve() == Path.cwd(), "expected CI workspace")
-            return restore(Registry(config, anonymous=True), identity, status, entry, Path.cwd() / ".ccache")
+            if preset in json.loads(env.get("REJECTED") or "[]"):
+                status = "corrupt"
+            elif status == "ok" and entry and check_compat(entry, identity) and env.get("RELAY_OK") != "true":
+                status = "unavailable"
+            archive = Path(env["RUNNER_TEMP"]) / "ccache-input" / ARCHIVE
+            result = restore(archive, identity, status, entry, Path.cwd() / ".ccache")
+            return dict(result, restore_status=status)
+        build = dict(ref=env["GITHUB_REF"], ctest_filter=env["CTEST_FILTER"], identity=identity,
+                     cacheable=int(env["CACHEABLE"]), misses=int(env["MISSES"]),
+                     measured_zstd_bytes=int(env["ZSTD_BYTES"]))
+        # Preparation collects inspection artifacts only. Only the separate
+        # manual bootstrap may prove absence and authorize initial publication.
+        collect = config["ccache_source"] == "cache"
         allowed = (config["publish_enabled"] and env["GITHUB_REPOSITORY"] == REPO
                    and env.get("PUBLISH_EPOCH") == str(config["publish_epoch"])
                    and env["GITHUB_EVENT_NAME"] == "push" and env["GITHUB_RUN_ATTEMPT"] == "1"
-                   and env["RESTORE_CORRUPT"] != "true" and decide_upload(
-                       config, ref=env["GITHUB_REF"], ctest_filter=env["CTEST_FILTER"], identity=identity,
-                       cacheable=int(env["CACHEABLE"]), misses=int(env["MISSES"]),
-                       measured_zstd_bytes=int(env["ZSTD_BYTES"]), status=status, entry=entry))
+                   and env["RESTORE_CORRUPT"] != "true" and status not in ("unknown", "corrupt")
+                   and (valid_build(**build) if collect else decide_upload(
+                       current_cpp_hash=env["CPP_HASH"], status=status, entry=entry, **build)))
         if cmd == "decide-upload":
             return dict(should_upload=allowed)
         require(allowed, "ineligible candidate")
         root = Path("ccache-candidate")
         root.mkdir()
-        info = pack_archive(Path(env["CCACHE_DIR"]), root / ARCHIVE, PRESET_SPECS[preset][0])
+        cache = Path(env["CCACHE_DIR"])
+        require(cache.resolve() == Path.cwd() / ".ccache", "unexpected candidate cache")
+        probe(cache, preset, int(env["GITHUB_RUN_ID"]), verify=False)
+        info = pack_archive(cache, root / ARCHIVE, PRESET_SPECS[preset][0], objects_only=True)
         meta = validate_entry(preset, dict(**info, compat=identity, cpp_hash=env["CPP_HASH"],
                               source_sha=env["GITHUB_SHA"], source_run_id=int(env["GITHUB_RUN_ID"]),
                               source_run_number=int(env["GITHUB_RUN_NUMBER"]), run_attempt=1,
@@ -440,7 +597,8 @@ def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--config", type=Path, default=CONFIG)
     commands = cli.add_subparsers(dest="command", required=True)
-    for name in ("read-config", "resolve-channel", "restore", "decide-upload", "validate-local"):
+    for name in ("read-config", "fetch", "fetch-verification", "verify-restore", "restore",
+                 "decide-upload", "validate-local"):
         commands.add_parser(name)
     pack = commands.add_parser("pack-archive")
     mode = pack.add_mutually_exclusive_group(required=True)

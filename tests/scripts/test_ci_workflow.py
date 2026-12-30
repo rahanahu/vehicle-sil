@@ -41,7 +41,9 @@ JOBS = WORKFLOW["jobs"]
 GATE = "all-checks"
 # Jobs that `all checks` does not wait for: the thread sanitizer, which does not hold a pull request (its result there
 # is a success because of continue-on-error), and which fails the run on main (release.yml reads the run).
-NOT_WAITED = {"linux-tsan"}
+# Optional fetch is already a dependency of all five compiler jobs.
+NOT_WAITED = {"linux-tsan", "ccache-fetch"}
+BUILD_IF = "!cancelled() && needs.changes.result == 'success' && "
 
 
 def find_bash() -> str | None:
@@ -110,7 +112,7 @@ class AllChecks(unittest.TestCase):
                 self.assertEqual(proc.returncode, expected_rc, f"outcome={outcome}: {proc.stdout}\n{proc.stderr}")
 
     def test_unwaited_job_holds_only_main_and_warns_on_pr(self):
-        for name in NOT_WAITED:
+        for name in NOT_WAITED - {"ccache-fetch"}:
             self.assertEqual(
                 str(JOBS[name]["continue-on-error"]).strip(),
                 "${{ github.event_name == 'pull_request' }}",
@@ -125,7 +127,7 @@ class AllChecks(unittest.TestCase):
             config = ON[trigger] or {}
             self.assertNotIn("paths", config, trigger)
             self.assertNotIn("paths-ignore", config, trigger)
-        self.assertEqual(str(JOBS["linux"].get("if", "")).strip(), "needs.changes.outputs.presets != '[]'")
+        self.assertEqual(str(JOBS["linux"].get("if", "")).strip(), BUILD_IF + "needs.changes.outputs.presets != '[]'")
 
     def test_every_real_launcher_server_test_matches_control_filter(self):
         step = next(s for s in JOBS["linux"]["steps"] if s.get("name") == "The GUI server against this launcher")
@@ -321,8 +323,8 @@ class WorkflowInvariants(unittest.TestCase):
         self.assertEqual(JOBS["changes"]["outputs"]["windows_control"], "${{ steps.look.outputs.windows_control }}")
         wctrl = JOBS["windows-mingw-control"]
         self.assertEqual(wctrl["name"], "windows (windows-mingw-control)")
-        self.assertEqual(wctrl["needs"], "changes")
-        self.assertEqual(wctrl["if"], "needs.changes.outputs.windows_control == 'true'")
+        self.assertEqual(wctrl["needs"], ["changes", "ccache-fetch"])
+        self.assertEqual(wctrl["if"], BUILD_IF + "needs.changes.outputs.windows_control == 'true'")
         self.assertEqual(wctrl["runs-on"], "windows-2025")
         wctrl_pkgs = set(MSYS2_CONFIG["profiles"]["control"]["packages"])
         for pkg in (
@@ -561,7 +563,19 @@ class WorkflowInvariants(unittest.TestCase):
         self.assertEqual(writer["if"], "needs.preflight.outputs.should_publish == 'true'")
         self.assertEqual(writer["permissions"], {**preflight["permissions"], "packages": "write"})
         lint = []
-        for job in (preflight, writer):
+        verify = wf["jobs"]["verify-restore"]
+        self.assertEqual(verify["permissions"], {"contents": "read", "packages": "read"})
+        self.assertEqual(verify["strategy"]["matrix"]["os"], ["ubuntu-24.04", "windows-2025"])
+        self.assertIn("inputs.action == 'verify-restore'", verify["if"])
+        commands = [step["run"] for step in verify["steps"] if "run" in step]
+        self.assertEqual(sum("ci_ccache_oci.py verify-restore" in c for c in commands), 2)
+        self.assertNotIn("continue-on-error", json.dumps(verify))
+        inputs = events["workflow_dispatch"]["inputs"]
+        self.assertIn("source_run_id", inputs)
+        self.assertEqual(set(inputs["action"]["options"]),
+                         {"validate", "inspect-from-run", "bootstrap", "verify-restore", "publish-from-run", "rollback"})
+        self.assertEqual(text.count("packages: write"), 1)
+        for job in (preflight, writer, verify):
             checkout = job["steps"][0]["with"]
             self.assertEqual(checkout["ref"], "refs/heads/main")
             self.assertFalse(checkout["persist-credentials"])
@@ -572,11 +586,8 @@ class WorkflowInvariants(unittest.TestCase):
         changes = JOBS["changes"]["steps"]
         self.assertEqual(JOBS["changes"]["outputs"]["ccache_publish_epoch"],
                          "${{ steps.ccache-config.outputs.ccache_publish_epoch }}")
-        resolver = next(s for s in changes if s.get("id") == "ccache-channel")
-        self.assertIn("ccache_source == 'ghcr'", resolver["if"])
-        self.assertIn("ccache_publish_enabled == 'true'", resolver["if"])
-        self.assertEqual(changes[changes.index(resolver) - 1]["if"], resolver["if"])
-        self.assertTrue(resolver["continue-on-error"])
+        self.assertFalse(any(s.get("id") == "ccache-channel" for s in changes))
+        lint.extend(JOBS["ccache-fetch"]["steps"])
         self.assertIn("--ccache-config .github/ccache-ci.json", next(
             s["run"] for s in changes if s.get("id") == "cache-budget"))
         lint.extend(s for s in changes if s.get("id", "").startswith("ccache-"))
@@ -585,7 +596,14 @@ class WorkflowInvariants(unittest.TestCase):
             ids = {s.get("id"): s for s in steps}
             reader = ids["ccache-reader"]
             self.assertEqual(reader["if"], "needs.changes.outputs.ccache_source == 'ghcr'")
-            self.assertEqual(steps[steps.index(reader) - 1]["if"], reader["if"])
+            download = ids["ccache-download"]
+            self.assertTrue(download["uses"].startswith("actions/download-artifact@"))
+            self.assertIn("needs.ccache-fetch.outputs.ready", download["if"])
+            self.assertEqual(download["with"]["name"], "ccache-fetch-${{ env.CCACHE_PRESET }}")
+            self.assertTrue(download["continue-on-error"])
+            self.assertIn("steps.ccache-download.outcome == 'success'", reader["env"]["RELAY_OK"])
+            self.assertIn("needs.ccache-fetch.outputs.rejected", reader["env"]["REJECTED"])
+            self.assertIn("|| 'unavailable'", reader["env"]["CHANNEL_STATUS"])
             self.assertIn("ci_ccache_oci.py restore", reader["run"])
             self.assertIn("ccache_restore_corrupt=true", reader["run"])
             self.assertIn("rm -rf -- .ccache", reader["run"])
@@ -628,13 +646,69 @@ class WorkflowInvariants(unittest.TestCase):
     @unittest.skipUnless(BASH, "requires Bash")
     def test_failed_snapshot_command_leaves_empty_cache_and_blocks_upload(self):
         reader = next(s for s in JOBS["linux"]["steps"] if s.get("id") == "ccache-reader")
-        stub = 'python() { mkdir -p .ccache/0/a; echo partial > .ccache/0/a/broken; return 1; }\n'
+        stub = 'python3() { mkdir -p .ccache/0/a; echo partial > .ccache/0/a/broken; return 1; }\n'
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "outputs"
             subprocess.run([BASH, "-euc", stub + reader["run"]], cwd=tmp, check=True, capture_output=True,
                            env=dict(os.environ, GITHUB_OUTPUT=output.as_posix()))
             self.assertEqual(list((Path(tmp) / ".ccache").iterdir()), [])
             self.assertIn("ccache_restore_corrupt=true", output.read_text().splitlines())
+
+    def test_optional_fetch_never_skips_a_required_build(self):
+        self.assertNotIn("ccache-fetch", JOBS[GATE]["needs"])
+        for name, condition in {
+            "linux": "presets != '[]'",
+            "linux-tsan": "tsan == 'true'",
+            "linux-oldest-cmake": "docs_only != 'true' && needs.changes.outputs.full == 'true'",
+            "windows": "windows == 'true'",
+            "windows-mingw-control": "windows_control == 'true'",
+        }.items():
+            job = JOBS[name]
+            self.assertEqual(job["needs"], ["changes", "ccache-fetch"])
+            self.assertEqual(job["if"], BUILD_IF + "needs.changes.outputs." + condition)
+            self.assertNotIn("github.token", json.dumps(job))
+            self.assertNotIn("oras login", json.dumps(job))
+        self.assertNotIn("python -S ", CI_TEXT)
+
+    def test_private_fetch_permissions_and_scope(self):
+        fetch = JOBS["ccache-fetch"]
+        self.assertEqual(fetch["needs"], "changes")
+        self.assertTrue(fetch["continue-on-error"])
+        self.assertEqual(fetch["runs-on"], "ubuntu-24.04")
+        self.assertEqual(fetch["steps"][0]["with"], {"ref": "main", "persist-credentials": False})
+        self.assertEqual(" ".join(fetch["if"].split()), (
+            "github.repository == 'rahanahu/vehicle-sil' && "
+            "((github.event_name == 'push' && github.ref == 'refs/heads/main' && "
+            "(needs.changes.outputs.ccache_publish_enabled == 'true' || needs.changes.outputs.ccache_source == 'ghcr')) || "
+            "(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && "
+            "needs.changes.outputs.ccache_source == 'ghcr')) && "
+            "needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.ctest_filter != '^schema\\.' && "
+            "(needs.changes.outputs.presets != '[]' || needs.changes.outputs.tsan == 'true' || "
+            "needs.changes.outputs.full == 'true' || needs.changes.outputs.windows_control == 'true' || "
+            "(needs.changes.outputs.windows == 'true' && needs.changes.outputs.ctest_filter == ''))"))
+        names = set()
+        for step in fetch["steps"]:
+            if "uses" in step:
+                self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
+            if step.get("uses", "").startswith("actions/upload-artifact@"):
+                preset = step["with"]["name"].removeprefix("ccache-fetch-")
+                names.add(preset)
+                self.assertEqual(step["with"]["path"], "${{ runner.temp }}/ccache-relay/" + preset + "/ccache.tar.zst")
+                self.assertEqual(step["with"]["retention-days"], 1)
+                self.assertEqual(step["with"]["compression-level"], 0)
+                self.assertIn("steps.fetch.outputs.ready", step["if"])
+                self.assertIn("'" + preset + "'", step["if"])
+        self.assertEqual(names, {"linux-gcc-debug", "linux-gcc-control", "linux-gcc-static", "linux-gcc-release",
+                                 "linux-clang-asan", "linux-clang-tsan", "linux-oldest-cmake",
+                                 "windows-mingw-release", "windows-mingw-control"})
+        jobs = yaml.safe_load((ROOT / ".github/workflows/ccache-publish.yml").read_text())["jobs"]
+        for job in (fetch, jobs["publish"], jobs["verify-restore"]):
+            auth = next(s for s in job["steps"] if "oras login" in s.get("run", ""))
+            self.assertEqual(auth["env"]["ORAS_CONFIG"], "${{ runner.temp }}/ccache-oras.json")
+            for token in ("--password-stdin", '--registry-config "$ORAS_CONFIG"', 'chmod 600', 'trap '):
+                self.assertIn(token, auth["run"])
+            self.assertTrue(any(s.get("if") == "always()" and 'rm -f -- "$ORAS_CONFIG"' in s.get("run", "")
+                                for s in job["steps"]))
 
     def test_ci_cache_policy_gates_and_least_privilege_permissions(self):
         # Top-level ci.yml permissions stay read-only (`contents: read` only); no actions:write or packages:write anywhere.
@@ -644,6 +718,8 @@ class WorkflowInvariants(unittest.TestCase):
             perms = job.get("permissions")
             if job_name == "changes":
                 self.assertEqual(perms, {"contents": "read", "actions": "read"})
+            elif job_name == "ccache-fetch":
+                self.assertEqual(perms, {"contents": "read", "packages": "read"})
             else:
                 self.assertIsNone(perms, f"job {job_name} must inherit contents:read only (no actions/packages perms)")
         self.assertNotRegex(CI_TEXT, r"\bactions:\s*write\b")
