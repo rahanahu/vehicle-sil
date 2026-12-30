@@ -137,7 +137,8 @@ class _Read:
 
 
 class _Peer:
-    __slots__ = ("name", "incarnation", "connected", "connection_id", "has_agent", "connection_epoch",
+    __slots__ = ("name", "incarnation", "connected", "connection_id", "last_positive_connection_id",
+                 "require_sample_origin", "has_agent", "connection_epoch",
                  "simulation_state", "virtual_time", "step_ns", "sample_period_ns", "variables", "index", "types",
                  "slots", "raw_var_count", "schema_limit_hit", "schema_invalid",
                  "sample", "decoded", "version", "read", "declared", "states")
@@ -147,6 +148,8 @@ class _Peer:
         self.incarnation = ""
         self.connected = False
         self.connection_id = 0
+        self.last_positive_connection_id = 0
+        self.require_sample_origin = False
         self.has_agent = False
         self.connection_epoch = 0
         self.simulation_state = ""
