@@ -617,12 +617,13 @@ class VerifyPythonFilteringTest(unittest.TestCase):
     def setUp(self) -> None:
         self.mod = _load_script("verify_python_test", "verify-python.py")
 
-    def _run_main(self, argv: list[str]) -> tuple[int, str, str, list[tuple[str, bool, list[str] | None]]]:
-        calls: list[tuple[str, bool, list[str] | None]] = []
+    def _run_main(self, argv: list[str]) -> tuple[int, str, str, list[tuple[str, bool, list[str] | None, bool, int]]]:
+        calls: list[tuple[str, bool, list[str] | None, bool, int]] = []
 
         def fake_check_version(_uv: str, version: str, _tag: str, _files: list[str],
-                               lowest: bool = False, selected: list[str] | None = None):
-            calls.append((version, lowest, selected))
+                               lowest: bool = False, selected: list[str] | None = None,
+                               skip_repo_rules: bool = False, jobs: int | None = None):
+            calls.append((version, lowest, selected, skip_repo_rules, jobs if jobs is not None else 0))
             return True, "ok (sync 0 s)", [], None
 
         out, err = io.StringIO(), io.StringIO()
@@ -645,7 +646,9 @@ class VerifyPythonFilteringTest(unittest.TestCase):
     def test_only_scripts_skips_lowest_automatically(self) -> None:
         code, out, err, calls = self._run_main(["--only", "scripts"])
         self.assertEqual(code, 0, err + out)
-        self.assertEqual(calls, [("3.11", False, ["scripts"]), ("3.14", False, ["scripts"])])
+        self.assertEqual([(v, lo, sel) for v, lo, sel, _skip, _j in calls],
+                         [("3.11", False, ["scripts"]), ("3.14", False, ["scripts"])])
+        self.assertTrue(all(not skip for _v, _lo, _sel, skip, _j in calls))
         self.assertIn("python 3.11 lowest: skipped", out)
         self.assertIn("2 of 2 runs passed", out)
 
@@ -653,7 +656,7 @@ class VerifyPythonFilteringTest(unittest.TestCase):
         code, out, err, calls = self._run_main(["--only", "control,scripts"])
         self.assertEqual(code, 0, err + out)
         self.assertEqual(
-            calls,
+            [(v, lo, sel) for v, lo, sel, _skip, _j in calls],
             [
                 ("3.11", False, ["scripts", "control"]),
                 ("3.14", False, ["scripts", "control"]),
@@ -661,6 +664,22 @@ class VerifyPythonFilteringTest(unittest.TestCase):
             ],
         )
         self.assertIn("3 of 3 runs passed", out)
+
+    def test_skip_repo_rules_and_jobs_cli_options(self) -> None:
+        code, _out, err, calls = self._run_main(["--only", "scripts", "--skip-repo-rules", "--jobs", "2"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            calls,
+            [
+                ("3.11", False, ["scripts"], True, 2),
+                ("3.14", False, ["scripts"], True, 2),
+            ],
+        )
+        for bad in ("0", "-1"):
+            code, _out, err, calls = self._run_main(["--jobs", bad])
+            self.assertEqual(code, 2, (bad, err))
+            self.assertEqual(calls, [])
+            self.assertIn("--jobs", err)
 
     def test_only_unknown_or_empty_exits_two(self) -> None:
         for bad in ("bogus", "", "scripts,,control"):
@@ -764,6 +783,81 @@ class VerifyPythonFilteringTest(unittest.TestCase):
                 self.assertEqual(child_env.get("PYTHONUTF8"), "1")
                 self.assertEqual(child_env.get("VEHICLE_SIL_PYTHON"), "/custom/python")
                 self.assertEqual(child_env.get("PYTHONPATH"), str(ROOT / "python"))
+
+    def test_skip_repo_rules_omits_only_repo_rules_command(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            log_dir = tmp / "logs"
+            log_dir.mkdir()
+            env_dir = tmp / "envs"
+
+            def run_scripts(skip: bool) -> list[list[str]]:
+                cmds: list[list[str]] = []
+
+                def fake_run(_s, cmd: list[str], cwd: Path = ROOT, env: dict[str, str] | None = None) -> bool:
+                    cmds.append(list(cmd))
+                    return True
+
+                with (
+                    mock.patch.object(self.mod, "LOG_DIR", log_dir),
+                    mock.patch.object(self.mod, "ENV_DIR", env_dir),
+                    mock.patch.object(self.mod.Step, "run", fake_run),
+                ):
+                    ok, text, _lines, _log = self.mod.check_version(
+                        "/fake/uv",
+                        "3.11",
+                        "t",
+                        ["scripts/verify.py"],
+                        lowest=False,
+                        selected=["scripts"],
+                        skip_repo_rules=skip,
+                    )
+                self.assertTrue(ok, text)
+                return cmds
+
+            default_cmds = run_scripts(skip=False)
+            skipped_cmds = run_scripts(skip=True)
+            self.assertTrue(any(c[-1] == "scripts/check-repo-rules.py" for c in default_cmds))
+            self.assertFalse(any(c[-1] == "scripts/check-repo-rules.py" for c in skipped_cmds))
+            # Unit tests for check-repo-rules.py must still run even when --skip-repo-rules is set.
+            self.assertTrue(any(c[-1] == "tests/scripts/test_check_repo_rules.py" for c in skipped_cmds))
+            self.assertEqual(len(default_cmds) - len(skipped_cmds), 1)
+
+    def test_step_run_parallel_deterministic_order_and_failure_tail(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            log_pass = tmp / "pass.log"
+            step = self.mod.Step(log_pass, dict(os.environ))
+            try:
+                tasks = [
+                    ([sys.executable, "-c", "import time; time.sleep(0.05); print('task-0')"], ROOT, None),
+                    ([sys.executable, "-c", "print('task-1')"], ROOT, None),
+                    ([sys.executable, "-c", "print('task-2')"], ROOT, None),
+                ]
+                self.assertTrue(step.run_parallel(tasks, max_workers=3))
+            finally:
+                step.close()
+            pass_text = log_pass.read_text(encoding="utf-8")
+            self.assertLess(pass_text.index("task-0"), pass_text.index("task-1"))
+            self.assertLess(pass_text.index("task-1"), pass_text.index("task-2"))
+
+            # Fault-injection: first task fails while later tasks pass; failure must be reported and placed at log tail.
+            log_fail = tmp / "fail.log"
+            step_fail = self.mod.Step(log_fail, dict(os.environ))
+            try:
+                fail_tasks = [
+                    ([sys.executable, "-c", "import sys; print('INJECTED_BOOM'); sys.exit(7)"], ROOT, None),
+                    ([sys.executable, "-c", "import time; time.sleep(0.05); print('later-pass')"], ROOT, None),
+                ]
+                self.assertFalse(step_fail.run_parallel(fail_tasks, max_workers=2))
+            finally:
+                step_fail.close()
+            tail = "\n".join(self.mod.first_lines(log_fail))
+            self.assertIn("INJECTED_BOOM", tail)
+            self.assertIn("(exit code 7)", tail)
+            fail_text = log_fail.read_text(encoding="utf-8")
+            self.assertIn("later-pass", fail_text)
+            self.assertLess(fail_text.index("later-pass"), fail_text.index("INJECTED_BOOM"))
 
 
 if __name__ == "__main__":
