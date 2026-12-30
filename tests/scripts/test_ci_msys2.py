@@ -196,7 +196,7 @@ class OfflineLockfileTests(unittest.TestCase):
         config = self.cli("read-config")
         self.assertIs(config["schedule_enabled"], False)
         self.assertIs(config["publish_enabled"], True)
-        self.assertEqual(config["ci_source"], "cache")
+        self.assertEqual(config["ci_source"], "lockfile")
         self.assertEqual(config["lock_branch"], "ci-data/msys2-lock")
         self.assertEqual(config["retention_count"], 3)
         self.assertEqual(config["recipe_version"], 2)

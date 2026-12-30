@@ -105,8 +105,11 @@ class Decisions(unittest.TestCase):
     def test_zero_action_grants_do_not_deny_candidates(self):
         for status in (403, 500):
             plan = policy.plan_budget(repo=oci.REPO, ref=oci.MAIN, event="push", sha=SHA, token="test",
-                                      remote_main_sha=SHA, http_get=lambda *_: (status, {}))
+                                      remote_main_sha=SHA, msys2_env_id="a" * 16,
+                                      msys2_lock_hashes={"release": "1" * 64, "control": "2" * 64},
+                                      http_get=lambda *_: (status, {}))
             self.assertEqual(plan.allow_map, {})
+            self.assertEqual(plan.reason, "api-error")
             self.assertTrue(oci.decide_upload(identity=identity(), ref=oci.MAIN, ctest_filter="",
                             current_cpp_hash="4" * 16, status="ok", entry=entry(),
                             cacheable=300, misses=200, measured_zstd_bytes=500))
