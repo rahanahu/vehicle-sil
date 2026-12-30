@@ -4,6 +4,7 @@
 
 import argparse
 import base64
+import concurrent.futures
 from datetime import datetime
 import hashlib
 import http.client
@@ -897,22 +898,51 @@ def scheduled_presets(env):
     return result
 
 
+def parse_preset_filter(raw):
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.startswith("["):
+        items = json.loads(text)
+        require(isinstance(items, list) and all(type(p) is str for p in items), "invalid preset filter")
+    else:
+        items = [part.strip() for part in text.split(",")]
+        require(all(items), "invalid preset filter")
+    require(all(p in PRESET_SPECS for p in items), "unexpected preset in filter")
+    return set(items)
+
+
 def fetch_snapshots(registry, presets, root, *, verify=False):
     result = resolve_channel(registry)
     entries = result["channel_json"]
     ready, rejected = [], []
     if verify:
         require(set(entries) == set(PRESET_SPECS), "incomplete private channel")
-    for preset in sorted(presets & entries.keys()):
+    targets = sorted(presets & entries.keys())
+
+    def fetch_one(preset):
         try:
             retry(lambda: registry.snapshot(preset, entries[preset], relay=root / preset, verify_zstd=not verify))
-            ready.append(preset)
+            return preset, None
         except ERRORS as exc:
-            if verify:
-                raise
-            if not transport_error(exc):
-                rejected.append(preset)
-            print(f"::warning::Cannot relay {preset}, building cold")
+            return preset, exc
+
+    if len(targets) <= 1:
+        outcomes = [fetch_one(preset) for preset in targets]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(5, len(targets))) as pool:
+            outcomes = list(pool.map(fetch_one, targets))
+    for preset, exc in outcomes:
+        if exc is None:
+            ready.append(preset)
+            continue
+        if verify:
+            raise exc
+        if not transport_error(exc):
+            rejected.append(preset)
+        print(f"::warning::Cannot relay {preset}, building cold")
     if verify:
         (root / CHANNEL).write_text(encode(entries), encoding="utf-8")
     return dict(**result, ready=ready, rejected=rejected)
@@ -1101,6 +1131,9 @@ def execute(args):
         if cmd == "fetch":
             require(config["ccache_source"] == "ghcr" or config["publish_enabled"], "snapshots disabled")
             presets = scheduled_presets(os.environ) if config["ccache_source"] == "ghcr" else set()
+            subset = parse_preset_filter(args.presets if args.presets is not None else os.environ.get("FETCH_PRESETS"))
+            if subset is not None:
+                presets &= subset
         else:
             os_presets = {p for p, (_, win) in PRESET_SPECS.items() if win == (os.environ["RUNNER_OS"] == "Windows")}
             if cmd == "verify-restore":
@@ -1187,9 +1220,11 @@ def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--config", type=Path, default=CONFIG)
     commands = cli.add_subparsers(dest="command", required=True)
-    for name in ("read-config", "fetch", "fetch-verification", "restore",
+    for name in ("read-config", "fetch-verification", "restore",
                  "decide-upload", "validate-local"):
         commands.add_parser(name)
+    fetch = commands.add_parser("fetch")
+    fetch.add_argument("--presets", default=None)
     vr = commands.add_parser("verify-restore")
     vr.add_argument("--preset", action="append", choices=sorted(PRESET_SPECS))
     vr.add_argument("--msys2-lockfile", type=Path)
