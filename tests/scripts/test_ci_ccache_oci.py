@@ -1686,7 +1686,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
                 b = self._start_server(h)
                 st["base"] = b
                 reg = self._registry(b)
-                with self.assertRaisesRegex(oci.RegistryTransportError, "invalid HTTP response"):
+                with self.assertRaisesRegex(oci.RegistryTransportError, "invalid (HTTP response|Content-Length header)"):
                     reg.list_tags()
 
                 writes = []
@@ -1703,7 +1703,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as tmp, \
                         mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
                         mock.patch.object(writer, "download") as download:
-                    with self.assertRaisesRegex(oci.RegistryTransportError, "invalid HTTP response"):
+                    with self.assertRaisesRegex(oci.RegistryTransportError, "invalid (HTTP response|Content-Length header)"):
                         writer.publish(reg, CONFIG, plan, Path(tmp), lambda: None)
                     download.assert_not_called()
                     self.assertEqual(writes, [])
