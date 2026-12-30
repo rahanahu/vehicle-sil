@@ -5,7 +5,7 @@
 A screen of your own for the GUI server (`vehicle-sil-gui`) to serve, made of standard `<vsil-*>` Web Components: you place elements such as `<vsil-slider variable="Engine.engine.throttle">` in an HTML file and they work, with no script and no build step. Copy it and change the variable names to your ECU's. The guide [Build your own screen for the browser GUI](../../docs/howto/gui-screen.md) walks you through that.
 
 > [!TIP]
-> **Standard Web Components vs custom HTML/CSS**: stay with this starter (`examples/gui_starter`) when `<vsil-*>` elements fit your layout. If you want your own HTML/CSS sliders, numeric fields, gauges, waveforms, and buttons without `<vsil-*>`, start from the runnable custom HTML/CSS example in [examples/gui_custom](../gui_custom/README.md) (`bindRange(input, { manual })` + shared `ManualInputs` `step`/`resume`, explicit `enqueue`, momentary, and `createWaveforms`).
+> **Standard Web Components vs custom HTML/CSS**: stay with this starter (`examples/gui_starter`, shipped in `tools/current/gui_starter/`) when `<vsil-*>` elements fit your layout. If you want your own HTML/CSS sliders, numeric fields, gauges, waveforms, and buttons without `<vsil-*>`, start from the runnable custom HTML/CSS example in [examples/gui_custom](../gui_custom/README.md) (`view.current_value`, `bindRange(input, { manual })` + shared `ManualInputs` `step`/`resume`, explicit `enqueue`, momentary, non-interpolating `createWaveforms`, and mid-run reload recovery). `examples/gui_custom` is in the repository (at the matching release tag) and is not bundled inside `tools/current/`.
 
 | File | Contents |
 |---|---|
@@ -42,9 +42,9 @@ The browser opens the URL that the server printed (including `#token=...`) and s
 |---|---|---|
 | Open | Load the printed `#token=...` URL | `<vsil-status>` says `ready`. Variables report they are unavailable (no run). **Throttle to 100 % (while running)** is disabled (`Start a run to send a direct write.`). |
 | Launch | Click **Start** (or check **Start paused** first, then click **Start**) | `<vsil-status>` shows `running` with virtual time (or `paused` at `0 ms` when started paused). The slider and live values come alive. |
-| Input & observe (running) | Move **Throttle**, then click **Throttle to 100 % (while running)** | Releasing the slider writes immediately and changes **Engine speed** (`<vsil-value>` and the custom `<meter>`). Clicking **Throttle to 100 % (while running)** directly writes `100`, moves the slider to `100`, and raises the meter. |
-| Input & observe (paused) | Click **Pause**, move **Throttle** to `40`, then click **Step** and **Resume** | While paused, **Throttle to 100 % (while running)** disables with inline guidance to use the **Throttle** slider for **Step** / **Resume** (clicking it sends nothing and keeps `40` staged). **Step** applies `40` and advances by the step size; **Resume** continues and re-enables direct write. |
-| Stop | Click **Stop** | `<vsil-status>` says `The run was stopped by a stop request without errors`. Inputs disable, values dim as the last values of the ended run, and any custom button error clears. |
+| Input & observe (running) | Move **Throttle**, then click **Throttle to 100 % (while running)** | Releasing the slider writes immediately and changes **Engine speed** (`<vsil-value>` and the custom `role="meter"` gauge in `main.js`). Clicking **Throttle to 100 % (while running)** directly writes `100`, moves the slider to `100`, and raises the gauge. |
+| Input & observe (paused) | Click **Pause**, move **Throttle** to `40`, then click **Step** and **Resume** | While paused, **Throttle to 100 % (while running)** disables with inline guidance to use the **Throttle** slider for **Step** / **Resume** (clicking it sends nothing and keeps `40` staged). The custom gauge keeps showing the valid `view.current_value` at the paused time (`view.note` explains it is paused). **Step** applies `40` and advances by the step size; **Resume** continues and re-enables direct write. |
+| Stop | Click **Stop** | `<vsil-status>` says `The run was stopped by a stop request without errors`. Inputs disable, `<vsil-value>` dims as the last value of the ended run, the custom live gauge clears (`—` with no unit, fill/needle hidden, `aria-valuenow` removed because `view.current_value === null`), and any custom button error clears. |
 | Rerun | Click **Start** again (or pick a scenario under **Scenario** and click **Start**) | A fresh run starts with live values. With a scenario, the run finishes on its own, shows `passed` / `failed` per step, and reveals `<vsil-timeline>`. |
 
 Variables appear when the launcher has a Control Server. In the example ECUs, `Engine.engine.throttle` drives `Engine.engine.speed`.
@@ -103,7 +103,7 @@ Use `const session = document.querySelector('vsil-session')` in `main.js`. The p
 
 | In `main.js` | What it shows |
 |---|---|
-| `watch(client.variable('Engine.engine.speed'), fn)` | A value drawn your own way (a meter). `fn` runs now and on every change. |
+| `watch(client.variable('Engine.engine.speed'), fn)` | A custom accessible gauge (`role="meter"`) driven directly by `view.current_value`: preserves `0` / `false` (and valid paused values with `view.note`), and clears text, unit, fill, needle, and `aria-valuenow` when `view.current_value === null`. Keep `view.value` for last-observed history only and `view.display_value` for input sync. |
 | `watch([client.status, throttle], renderFloor)` + `throttle.write(100, { target: run.target })` | An in-run direct operation of your own: stays disabled with inline slider guidance while paused or idle, pins writes to the active run (`run.target`), clears stale errors on stop/replacement, and catches `ActionError` (`outcome`: `refused` or `unknown`). |
 
 Add `<vsil-config-select>` under the same session to choose a file. Custom buttons can use `session.draft.check()` and `session.draft.start()` with the same settings.

@@ -160,26 +160,112 @@ function formatWriteSummary(input) {
   return parts.join(' ');
 }
 
-function drawWaveformPoints(canvas, points, simMs, windowMs) {
+/**
+ * Splits virtual-time waveform history points into contiguous non-interpolating segments within
+ * `[simMs - windowMs, simMs]`.
+ *
+ * Breaks a segment on any `null` / non-finite value, non-monotonic `sampleMs`, or recorded gap
+ * boundary `b` in `breakAfterMs` (`prev.sampleMs <= b && b < pt.sampleMs`). Preserves `0` as a
+ * valid numeric sample and never bridges across ECU stops, WebSocket disconnects, or same-name
+ * ECU restarts (even when the reading returns to the exact same number).
+ */
+export function buildWaveformSegments(points, breakAfterMs, simMs, windowMs) {
+  if (
+    simMs === null ||
+    typeof simMs !== 'number' ||
+    !Number.isFinite(simMs) ||
+    typeof windowMs !== 'number' ||
+    !Number.isFinite(windowMs) ||
+    windowMs <= 0 ||
+    !points ||
+    points.length === 0
+  ) {
+    return [];
+  }
+
+  const breaks = breakAfterMs
+    ? Array.from(breakAfterMs).filter((b) => typeof b === 'number' && Number.isFinite(b))
+    : [];
+  const hasBreakBetween = (prevMs, nextMs) => {
+    for (let i = 0; i < breaks.length; i += 1) {
+      const b = breaks[i];
+      if (prevMs <= b && b < nextMs) return true;
+    }
+    return false;
+  };
+
+  const segments = [];
+  let current = [];
+  const flush = () => {
+    if (current.length > 0) {
+      segments.push(current);
+      current = [];
+    }
+  };
+
+  for (const pt of points) {
+    if (
+      !pt ||
+      typeof pt.sampleMs !== 'number' ||
+      !Number.isFinite(pt.sampleMs) ||
+      typeof pt.value !== 'number' ||
+      !Number.isFinite(pt.value)
+    ) {
+      flush();
+      continue;
+    }
+    const age = simMs - pt.sampleMs;
+    if (age < 0 || age > windowMs) {
+      flush();
+      continue;
+    }
+    if (current.length > 0) {
+      const prev = current[current.length - 1];
+      if (pt.sampleMs <= prev.sampleMs || hasBreakBetween(prev.sampleMs, pt.sampleMs)) {
+        flush();
+      }
+    }
+    current.push({ sampleMs: pt.sampleMs, value: pt.value });
+  }
+  flush();
+  return segments;
+}
+
+function drawWaveformSegments(canvas, segments, simMs, windowMs) {
   if (!canvas || typeof canvas.getContext !== 'function') return;
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
   const w = canvas.width;
   const h = canvas.height;
   ctx.clearRect(0, 0, w, h);
-  if (simMs === null || !points || points.length === 0) return;
+  if (simMs === null || !segments || segments.length === 0) return;
 
-  // Plot discrete points against virtual time (point.sampleMs) so gaps/restarts are never interpolated.
-  ctx.fillStyle = '#2563eb';
+  // Draw contiguous virtual-time segments as polylines and isolated single points as dots so
+  // gaps across disconnects, ECU stops, or same-name restarts are never bridged.
   const maxRpm = 3200;
-  for (const pt of points) {
-    if (typeof pt.value !== 'number' || !Number.isFinite(pt.value)) continue;
-    const age = simMs - pt.sampleMs;
-    if (age < 0 || age > windowMs) continue;
-    const x = Math.round(((windowMs - age) / windowMs) * (w - 8)) + 2;
-    const clamped = Math.max(0, Math.min(maxRpm, pt.value));
-    const y = Math.round((1 - clamped / maxRpm) * (h - 8)) + 2;
-    ctx.fillRect(x, y, 4, 4);
+  const toX = (sampleMs) => Math.round(((windowMs - (simMs - sampleMs)) / windowMs) * (w - 8)) + 4;
+  const toY = (value) => {
+    const clamped = Math.max(0, Math.min(maxRpm, value));
+    return Math.round((1 - clamped / maxRpm) * (h - 8)) + 4;
+  };
+
+  ctx.strokeStyle = '#2563eb';
+  ctx.fillStyle = '#2563eb';
+  ctx.lineWidth = 2;
+
+  for (const seg of segments) {
+    if (seg.length === 1) {
+      const x = toX(seg[0].sampleMs);
+      const y = toY(seg[0].value);
+      ctx.fillRect(x - 2, y - 2, 4, 4);
+      continue;
+    }
+    ctx.beginPath();
+    ctx.moveTo(toX(seg[0].sampleMs), toY(seg[0].value));
+    for (let i = 1; i < seg.length; i += 1) {
+      ctx.lineTo(toX(seg[i].sampleMs), toY(seg[i].value));
+    }
+    ctx.stroke();
   }
 }
 
@@ -240,6 +326,7 @@ export function mountCustomScreen(front, doc, deps) {
   };
 
   const throttlePeer = peerOf(throttleRef);
+  const speedPeer = peerOf(speedRef);
   const manual = front.createManualInputs();
   const throttleVar = front.variable(throttleRef);
   const speedVar = front.variable(speedRef);
@@ -253,6 +340,10 @@ export function mountCustomScreen(front, doc, deps) {
   let explicitRunKey = '';
   let explicitRunActive = false;
   let explicitAttempt = 0;
+  let waveRunKey = '';
+  let lastWaveSampleMs = null;
+  let lastSpeedPeerKey = '';
+  const waveBreakAfterMs = new Set();
   let lastMomentaryOutcome = null;
   let actionMessageFromStatus = false;
 
@@ -448,12 +539,50 @@ export function mountCustomScreen(front, doc, deps) {
       }
     }
 
+    if (runKey !== waveRunKey) {
+      waveRunKey = runKey;
+      waveBreakAfterMs.clear();
+      lastWaveSampleMs = null;
+      lastSpeedPeerKey = '';
+    }
+
+    const speedPeerInfo = front.peers.get().find((p) => p.name === speedPeer) ?? null;
+    const speedPeerKey = speedPeerInfo
+      ? `${speedPeerInfo.connected ? '1' : '0'}:${speedPeerInfo.connection_id ?? ''}:${speedPeerInfo.incarnation ?? ''}`
+      : '';
+    const speedPeerChanged = lastSpeedPeerKey !== '' && speedPeerKey !== lastSpeedPeerKey;
+    if (
+      (!online || speedView.current_value === null || speedPeerChanged) &&
+      lastWaveSampleMs !== null
+    ) {
+      waveBreakAfterMs.add(lastWaveSampleMs);
+    }
+    if (speedPeerKey !== '') {
+      lastSpeedPeerKey = speedPeerKey;
+    }
+
     const series = waves.series.get();
     const points = series[0]?.points ?? [];
-    drawWaveformPoints(els.rpmWave, active ? points : [], active ? clock.sim_ms : null, waveWindowMs);
+    if (online && speedView.current_value !== null && points.length > 0) {
+      const latestMs = points[points.length - 1]?.sampleMs;
+      if (typeof latestMs === 'number' && Number.isFinite(latestMs)) {
+        lastWaveSampleMs = latestMs;
+      }
+    }
+    if (points.length > 0 && waveBreakAfterMs.size > 0) {
+      const oldestMs = points[0].sampleMs;
+      for (const b of waveBreakAfterMs) {
+        if (b < oldestMs) waveBreakAfterMs.delete(b);
+      }
+    }
+
+    const waveSegments = active
+      ? buildWaveformSegments(points, waveBreakAfterMs, clock.sim_ms, waveWindowMs)
+      : [];
+    drawWaveformSegments(els.rpmWave, waveSegments, active ? clock.sim_ms : null, waveWindowMs);
     if (els.waveMeta) {
       els.waveMeta.textContent =
-        `${points.length} pts (virtual-time sampleMs, live ring buffer; use run.start({ record: [...] }) + front.timeline() for recorded history)`;
+        `${points.length} pts · ${waveSegments.length} segs (virtual-time sampleMs, non-interpolating live ring buffer; use run.start({ record: [...] }) + front.timeline() for recorded history)`;
     }
   };
 

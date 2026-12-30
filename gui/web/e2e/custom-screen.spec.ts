@@ -272,4 +272,68 @@ test.describe('examples/gui_custom served via --web', () => {
     await expect(page.locator('#run-state')).toHaveText('ended', { timeout: RUN_TIMEOUT });
     expect(errors).toEqual([]);
   });
+
+  test('recovers active-run control after mid-run page reload without accidental start or writes', async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(msg.text());
+    });
+    const runPosts: string[] = [];
+    const writePosts: string[] = [];
+    page.on('request', (req) => {
+      if (req.method() === 'POST' && req.url().endsWith('/api/run')) runPosts.push(req.url());
+      if (req.method() === 'POST' && req.url().endsWith('/api/write')) writePosts.push(req.url());
+    });
+
+    await page.goto(server.url);
+    await expect(page.locator('#link-state')).toHaveText('online', { timeout: RUN_TIMEOUT });
+
+    // Start a run, confirm live readings + waveform segments, then reload mid-run.
+    await page.locator('#btn-start').click();
+    await expect(page.locator('#run-state')).toHaveText('running', { timeout: RUN_TIMEOUT });
+    await page.locator('#preset-75').click();
+    await expect(page.locator('#throttle-measured')).toHaveText(/^75\b/, { timeout: RUN_TIMEOUT });
+    await expect(page.locator('#wave-meta')).toContainText(/^[1-9]\d* pts · [1-9]\d* segs/, {
+      timeout: RUN_TIMEOUT,
+    });
+
+    const runsBeforeReload = runPosts.length;
+    const writesBeforeReload = writePosts.length;
+
+    await page.reload();
+
+    // After reload: token from sessionStorage reconnects, controls recover with 0 new starts/writes.
+    await expect(page.locator('#link-state')).toHaveText('online', { timeout: RUN_TIMEOUT });
+    await expect(page.locator('#run-state')).toHaveText('running', { timeout: RUN_TIMEOUT });
+    await expect(page.locator('#throttle-measured')).toHaveText(/^75\b/, { timeout: RUN_TIMEOUT });
+    await expect(page.locator('#rpm-value')).toHaveText(/^\d+ rpm$/, { timeout: RUN_TIMEOUT });
+    await expect(page.locator('#btn-start')).toBeDisabled();
+    await expect(page.locator('#btn-pause')).toBeEnabled();
+    await expect(page.locator('#btn-stop')).toBeEnabled();
+    expect(runPosts).toHaveLength(runsBeforeReload);
+    expect(writePosts).toHaveLength(writesBeforeReload);
+
+    // Pause, stage a throttle edit, Step, Resume, and Stop all work cleanly after reload.
+    await page.locator('#btn-pause').click();
+    await expect(page.locator('#run-state')).toHaveText('paused', { timeout: RUN_TIMEOUT });
+    await page.locator('#preset-15').click();
+    await expect(page.locator('#draft-status')).toContainText('unsent 15 %');
+    expect(writePosts).toHaveLength(writesBeforeReload);
+
+    await page.locator('#btn-step-100').click();
+    await expect(page.locator('#throttle-measured')).toHaveText(/^15\b/, { timeout: RUN_TIMEOUT });
+    expect(writePosts).toHaveLength(writesBeforeReload + 1);
+
+    await page.locator('#btn-resume').click();
+    await expect(page.locator('#run-state')).toHaveText('running', { timeout: RUN_TIMEOUT });
+
+    await page.locator('#btn-stop').click();
+    await expect(page.locator('#run-state')).toHaveText('ended', { timeout: RUN_TIMEOUT });
+    expect(runPosts).toHaveLength(runsBeforeReload);
+    expect(errors).toEqual([]);
+  });
 });

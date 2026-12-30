@@ -5,22 +5,62 @@ import '/vsil/vehicle-sil-gui-elements.mjs';
 
 const client = document.querySelector('vsil-session').front;
 
-// A value shown your own way. watch() calls the function now and on every change; the view has the value, its text and
-// unit, whether it is stale, its condition, and a sentence (`note`) when it is not a live value. While paused, `note`
-// is 'the value at the paused time' even though `stale` is false, so check `condition.kind` instead of `note !== null`.
-const meter = document.getElementById('rpm');
+// A value shown your own way. watch() calls the function now and on every change.
+// Drive live/current displays directly from `view.current_value`: it preserves `0` and `false` as valid
+// current readings (including during confirmed normal Pause, where `view.note` explains the paused time)
+// and returns `null` whenever no fresh reading from the current run and ECU connection exists (idle,
+// disconnected, 0 ms initial hold, resuming, ended, inactive, or awaiting a post-reconnect/restart sample).
+// Keep `view.value` strictly for last-observed history (if shown) and `view.display_value` for input sync.
+const RPM_MIN = 0;
+const RPM_MAX = 6000;
+const gauge = document.getElementById('rpm');
+const fill = document.getElementById('rpm-fill');
+const needle = document.getElementById('rpm-needle');
 const text = document.getElementById('rpm-text');
 const note = document.getElementById('rpm-note');
 watch(client.variable('Engine.engine.speed'), (view) => {
-  const current =
-    !view.stale &&
-    (view.condition.kind === 'live' || view.condition.kind === 'paused') &&
-    view.peer_connected !== false &&
-    view.availability !== 'inactive';
-  meter.value = typeof view.value === 'number' ? view.value : 0;
-  text.textContent = view.text === '' ? '-' : `${view.text}${view.unit ? ` ${view.unit}` : ''}`;
+  const current = view.current_value;
+  const hasCurrent = current !== null;
+  gauge.dataset.current = String(hasCurrent);
+  gauge.dataset.stale = String(!hasCurrent);
   note.textContent = view.note ?? '';
-  meter.dataset.stale = String(!current); // style.css dims waiting, stale, disconnected, inactive, and ended values
+  note.hidden = note.textContent === '';
+
+  if (typeof current === 'number' && Number.isFinite(current)) {
+    const min = typeof view.min === 'number' ? view.min : RPM_MIN;
+    const max = typeof view.max === 'number' && view.max > min ? view.max : RPM_MAX;
+    const pct = Math.max(0, Math.min(100, ((current - min) / (max - min)) * 100));
+    const formatted = Number.isInteger(current) ? String(current) : current.toFixed(1);
+    const label = view.unit ? `${formatted} ${view.unit}` : formatted;
+
+    gauge.setAttribute('aria-valuemin', String(min));
+    gauge.setAttribute('aria-valuemax', String(max));
+    gauge.setAttribute('aria-valuenow', String(current));
+    gauge.setAttribute('aria-valuetext', label);
+    fill.style.width = `${pct}%`;
+    fill.hidden = false;
+    needle.style.left = `${pct}%`;
+    needle.hidden = false;
+    text.textContent = label;
+  } else if (typeof current === 'boolean') {
+    const label = String(current);
+    gauge.removeAttribute('aria-valuenow');
+    gauge.setAttribute('aria-valuetext', label);
+    fill.style.width = current ? '100%' : '0%';
+    fill.hidden = false;
+    needle.style.left = current ? '100%' : '0%';
+    needle.hidden = false;
+    text.textContent = label;
+  } else {
+    // Missing/unconfirmed reading: clear numeric value, unit, gauge fill, needle, and ARIA value
+    // so `0` is never confused with missing.
+    gauge.removeAttribute('aria-valuenow');
+    gauge.setAttribute('aria-valuetext', 'No current reading');
+    fill.style.width = '0%';
+    fill.hidden = true;
+    needle.hidden = true;
+    text.textContent = '—';
+  }
 });
 
 // An in-run direct operation of your own. It writes 100 immediately while the run is running (it does not stage edits

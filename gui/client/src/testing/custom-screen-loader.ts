@@ -50,6 +50,12 @@ export interface CustomScreenModule {
     canWrite: boolean;
   };
   copyPublicCanFrame(frame: CanFrame): CanFrame;
+  buildWaveformSegments(
+    points: readonly { sampleMs: number; value: unknown }[],
+    breakAfterMs: Iterable<number> | null | undefined,
+    simMs: number | null,
+    windowMs: number,
+  ): { sampleMs: number; value: number }[][];
   mountCustomScreen(
     front: Front,
     doc: unknown,

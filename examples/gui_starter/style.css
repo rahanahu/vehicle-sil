@@ -23,9 +23,62 @@ button {
 [aria-disabled='true'] {
   opacity: 0.5;
 }
-/* A value that may be out of date */
-[data-stale='true'] {
+/* A value that has no confirmed current reading (dimmed while idle, stale, disconnected, inactive, or ended) */
+[data-stale='true'],
+[data-current='false'] {
   opacity: 0.5;
+}
+
+/* Accessible custom gauge driven by view.current_value (zero-build) */
+.rpm-gauge-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0.75rem 0;
+}
+.rpm-gauge {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 12rem;
+  height: 1.1rem;
+}
+.rpm-gauge-track {
+  position: relative;
+  width: 100%;
+  height: 0.65rem;
+  border-radius: 999px;
+  border: 1px solid light-dark(#8a94a6, #5a6578);
+  background: light-dark(#e8edf4, #202734);
+  overflow: visible;
+}
+.rpm-gauge-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: light-dark(#1d4ed8, #60a5fa);
+}
+.rpm-gauge-needle {
+  position: absolute;
+  top: -0.25rem;
+  bottom: -0.25rem;
+  width: 0.2rem;
+  margin-left: -0.1rem;
+  border-radius: 2px;
+  background: light-dark(#0f172a, #f8fafc);
+}
+.rpm-gauge-fill[hidden],
+.rpm-gauge-needle[hidden] {
+  display: none;
+}
+@media (forced-colors: active) {
+  .rpm-gauge-fill {
+    background: Highlight;
+  }
+  .rpm-gauge-needle {
+    background: CanvasText;
+  }
 }
 /* A problem: the sentence of <vsil-status> and of your own button */
 [role='alert'] {
