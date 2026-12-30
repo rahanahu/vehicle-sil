@@ -2267,11 +2267,16 @@ class PlanBudgetTests(unittest.TestCase):
 
             legacy = plan()
             self.assertTrue(legacy.allow_map)
-            self.assertEqual(plan(ccache_config=ROOT / ".github/ccache-ci.json"), legacy)
             self.assertEqual(plan(ccache_config=compiler).reason, "invalid-ccache-config")
-            for enabled in (False, True):
-                compiler.write_text(json.dumps(dict(defaults, ccache_source="ghcr", publish_enabled=enabled)))
-                actual = plan(ccache_config=compiler)
+            compiler.write_text(json.dumps(dict(defaults, ccache_source="cache")))
+            self.assertEqual(plan(ccache_config=compiler), legacy)
+            for cfg in (ROOT / ".github/ccache-ci.json", False, True):
+                if isinstance(cfg, bool):
+                    compiler.write_text(json.dumps(dict(defaults, ccache_source="ghcr", publish_enabled=cfg)))
+                    target = compiler
+                else:
+                    target = cfg
+                actual = plan(ccache_config=target)
                 self.assertEqual(actual.allow_map, {})
                 self.assertEqual(actual.msys2_allow_map, legacy.msys2_allow_map)
                 self.assertEqual(len(actual.msys2_allow_map), 2)
