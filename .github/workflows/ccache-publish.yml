@@ -1,0 +1,94 @@
+name: Publish compiler snapshots
+
+on:
+  workflow_run:
+    workflows: ["ci"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      action:
+        type: choice
+        description: Validate locally, publish a successful main push or promote a retained channel
+        options: [validate, publish-from-run, rollback]
+        default: validate
+        required: true
+      run_id:
+        description: Original ci run ID for publish-from-run
+        type: string
+      target_digest:
+        description: Retained channel digest for rollback
+        type: string
+
+concurrency:
+  group: ccache-publish-main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    if: >-
+      github.repository == 'rahanahu/vehicle-sil' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.run_attempt == 1))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      should_publish: ${{ steps.check.outputs.should_publish }}
+      plan: ${{ steps.check.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: &main
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check live policy and source CI proofs
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -S scripts/ci_ccache_publish.py preflight
+      - name: Validate an isolated compiler cache
+        if: github.event_name == 'workflow_dispatch' && inputs.action == 'validate'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y ccache zstd
+          python3 -S scripts/ci_ccache_oci.py validate-local
+
+  publish:
+    needs: [preflight]
+    if: needs.preflight.outputs.should_publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: *main
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        with:
+          version: 1.3.0
+      - name: Recheck source, verify artifacts, stage and switch once
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_PLAN: ${{ needs.preflight.outputs.plan }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$GH_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          python3 -S scripts/ci_ccache_publish.py publish
+      - name: Report recovery procedure
+        if: failure()
+        run: |
+          {
+            echo 'Check `oras resolve ghcr.io/rahanahu/vehicle-sil-ccache-ci:current` before retrying.'
+            echo 'Staging can leave unreferenced versions. A tag timeout can mean the switch succeeded.'
+            echo 'To recover, dispatch rollback from main with the previous retained channel digest.'
+          } >> "$GITHUB_STEP_SUMMARY"

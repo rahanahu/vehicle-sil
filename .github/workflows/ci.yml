@@ -98,6 +98,13 @@ jobs:
       control_digest: ${{ steps.msys2-channel.outputs.control_digest }}
       control_archive_sha256: ${{ steps.msys2-channel.outputs.control_archive_sha256 }}
       control_packages_hash: ${{ steps.msys2-channel.outputs.control_packages_hash }}
+      ccache_source: ${{ steps.ccache-config.outputs.ccache_source }}
+      ccache_publish_enabled: ${{ steps.ccache-config.outputs.ccache_publish_enabled }}
+      ccache_publish_epoch: ${{ steps.ccache-config.outputs.ccache_publish_epoch }}
+      ccache_registry: ${{ steps.ccache-config.outputs.ccache_registry }}
+      ccache_channel_tag: ${{ steps.ccache-config.outputs.ccache_channel_tag }}
+      ccache_channel_json: ${{ steps.ccache-channel.outputs.channel_json }}
+      ccache_channel_status: ${{ steps.ccache-channel.outputs.channel_status }}
       ccache_allow_json: ${{ steps.cache-budget.outputs.allow_json }}
       ccache_ages_json: ${{ steps.cache-budget.outputs.cache_ages_json }}
       msys2_allow_json: ${{ steps.cache-budget.outputs.msys2_allow_json }}
@@ -146,7 +153,7 @@ jobs:
           # Allowlist of scripts/ and script unit tests never executed or imported by gui/gui-server jobs.
           # Scripts shared with GUI jobs (verify-gui.py, verify-web.py, web_i18n.py, busy_machine.py, run-gui.py,
           # verify_common.py, job_summary.py) are intentionally omitted so changes to them still run gui/gui-server.
-          non_gui_scripts='^scripts/(benchmark-vtime|check-commits|check-docs|check-repo-rules|ci_cache_policy|ci_msys2|doctor|hotspots|mutate|package|trace-report|verify|verify-python|watch-prs)\.py$|^scripts/_package/[^/]+\.py$|^scripts/_benchmark_vtime/[^/]+\.py$|^\.agents/scripts/[^/]+\.py$|^tests/scripts/test_[^/]+\.py$'
+          non_gui_scripts='^scripts/(benchmark-vtime|check-commits|check-docs|check-repo-rules|ci_cache_policy|ci_ccache_archive|ci_ccache_oci|ci_ccache_publish|ci_msys2|doctor|hotspots|mutate|package|trace-report|verify|verify-python|watch-prs)\.py$|^scripts/_package/[^/]+\.py$|^scripts/_benchmark_vtime/[^/]+\.py$|^\.agents/scripts/[^/]+\.py$|^tests/scripts/test_[^/]+\.py$'
           if [ "$EVENT" = pull_request ]; then
             files=$(git diff --name-only --no-renames HEAD^1 HEAD)
             echo "$files"
@@ -296,6 +303,23 @@ jobs:
           dir=$(mktemp -d)
           oras pull -o "$dir" "$REGISTRY@$digest"
           python3 -S scripts/ci_msys2.py inspect-channel --current-manifest "$dir/channel.json"
+      - name: Read compiler snapshot settings
+        id: ccache-config
+        run: python3 -S scripts/ci_ccache_oci.py read-config
+      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        if: &use-ccache-channel >-
+          steps.ccache-config.outputs.ccache_source == 'ghcr' ||
+          steps.ccache-config.outputs.ccache_publish_enabled == 'true'
+        timeout-minutes: 1
+        continue-on-error: true
+        with:
+          version: 1.3.0
+      - name: Resolve one anonymous compiler channel for all presets
+        id: ccache-channel
+        if: *use-ccache-channel
+        timeout-minutes: 2
+        continue-on-error: true
+        run: python3 -S scripts/ci_ccache_oci.py resolve-channel
       - name: Plan compiler cache budget
         id: cache-budget
         env:
@@ -318,6 +342,7 @@ jobs:
           --run-number "${POLICY_RUN_NUMBER:-0}"
           --msys2-pkg-hashes "$MSYS2_PKG_HASHES"
           --msys2-env-id "$MSYS2_ENV_ID"
+          --ccache-config .github/ccache-ci.json
           --github-output "$GITHUB_OUTPUT"
           --step-summary "$GITHUB_STEP_SUMMARY"
 
@@ -337,6 +362,7 @@ jobs:
         # control server's tests, and the GUI server's real-launcher tests against this launcher and its control server)
         preset: ${{ fromJSON(needs.changes.outputs.presets) }}
     env:
+      CCACHE_PRESET: ${{ matrix.preset }}
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_COMPRESSLEVEL: "6"
       # gRPC, protobuf, abseil and BoringSSL are most of what linux-gcc-control compiles (FetchContent gRPC uses -g0
@@ -507,10 +533,41 @@ jobs:
           echo "hash=$hash" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: ccache-restore
+        if: needs.changes.outputs.ccache_source == 'cache'
         with:
           path: .ccache
           key: ccache-${{ matrix.preset }}-${{ steps.compiler-ver.outputs.hash }}-${{ needs.changes.outputs.cpp_hash }}
           restore-keys: ccache-${{ matrix.preset }}-
+      - &linux-identity
+        name: Record compiler identity for snapshots
+        if: &snapshot-enabled >-
+          needs.changes.outputs.ccache_source == 'ghcr' || needs.changes.outputs.ccache_publish_enabled == 'true'
+        env:
+          HASH: ${{ steps.compiler-ver.outputs.hash }}
+        run: echo "COMPILER_HASH=$HASH" >> "$GITHUB_ENV"
+      - &ccache-oras
+        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        if: needs.changes.outputs.ccache_source == 'ghcr'
+        continue-on-error: true
+        with:
+          version: 1.3.0
+      - &ccache-reader
+        name: Restore verified compiler snapshot or build cold
+        id: ccache-reader
+        if: needs.changes.outputs.ccache_source == 'ghcr'
+        env:
+          MSYS2_PATH_TYPE: inherit
+          MSYS2_SOURCE: ${{ needs.changes.outputs.msys2_source }}
+          ADOPTED_ID: ${{ needs.changes.outputs.msys2_env_id }}
+          CHANNEL_JSON: ${{ needs.changes.outputs.ccache_channel_json }}
+          CHANNEL_STATUS: ${{ needs.changes.outputs.ccache_channel_status }}
+        run: |
+          if ! python -S scripts/ci_ccache_oci.py restore; then
+            echo "::warning::Restore failed, discarding partial cache"
+            rm -rf -- .ccache
+            mkdir .ccache
+            echo "ccache_restore_corrupt=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Zero compiler cache statistics
         run: |
           ccache -z
@@ -665,11 +722,51 @@ jobs:
       # Only a passing run on main saves the compiler cache, and only when the budget planner, miss/age gate,
       # and per-preset size cap allow it. A pull request reads the newest cache of main.
       - name: Save compiler cache
-        if: ${{ success() && github.ref == 'refs/heads/main' && steps.ccache-restore.outputs.cache-hit != 'true' && steps.ccache-policy.outputs.should_save == 'true' }}
+        if: ${{ success() && github.ref == 'refs/heads/main' && steps.ccache-restore.outputs.cache-hit != 'true' && needs.changes.outputs.ccache_source == 'cache' && steps.ccache-policy.outputs.should_save == 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
           key: ccache-${{ matrix.preset }}-${{ steps.compiler-ver.outputs.hash }}-${{ needs.changes.outputs.cpp_hash }}
+      - &ccache-decision
+        name: Decide compiler snapshot upload independently of Actions cache capacity
+        id: ccache-decision
+        if: >-
+          success() && github.event_name == 'push' && github.repository == 'rahanahu/vehicle-sil' &&
+          github.ref == 'refs/heads/main' && github.run_attempt == '1' && needs.changes.outputs.ctest_filter == '' &&
+          needs.changes.outputs.ccache_publish_enabled == 'true' && steps.ccache-reader.outputs.ccache_restore_corrupt != 'true' &&
+          env.SEED_FAILED != 'true'
+        continue-on-error: true
+        env: &ccache-candidate-env
+          PUBLISH_EPOCH: ${{ needs.changes.outputs.ccache_publish_epoch }}
+          MSYS2_SOURCE: ${{ needs.changes.outputs.msys2_source }}
+          ADOPTED_ID: ${{ needs.changes.outputs.msys2_env_id }}
+          CHANNEL_JSON: ${{ needs.changes.outputs.ccache_channel_json }}
+          CHANNEL_STATUS: ${{ needs.changes.outputs.ccache_channel_status }}
+          RESTORE_CORRUPT: ${{ steps.ccache-reader.outputs.ccache_restore_corrupt }}
+          CTEST_FILTER: ${{ needs.changes.outputs.ctest_filter }}
+          CACHEABLE: ${{ steps.ccache-policy.outputs.cacheable }}
+          MISSES: ${{ steps.ccache-policy.outputs.misses }}
+          ZSTD_BYTES: ${{ steps.ccache-policy.outputs.post_prune_zstd_bytes }}
+          CPP_HASH: ${{ needs.changes.outputs.cpp_hash }}
+        run: python -S scripts/ci_ccache_oci.py decide-upload
+      - &ccache-pack
+        name: Pack and verify pruned compiler snapshot
+        id: ccache-pack
+        if: steps.ccache-decision.outputs.should_upload == 'true'
+        continue-on-error: true
+        env: *ccache-candidate-env
+        run: python -S scripts/ci_ccache_oci.py pack-archive --candidate
+      - &ccache-upload
+        name: Upload compiler snapshot for separate publication
+        if: steps.ccache-pack.outputs.packed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
+        with:
+          name: ccache-candidate-${{ env.CCACHE_PRESET }}
+          path: ccache-candidate/
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -690,6 +787,7 @@ jobs:
     timeout-minutes: 120
     continue-on-error: ${{ github.event_name == 'pull_request' }}
     env:
+      CCACHE_PRESET: linux-clang-tsan
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_COMPRESSLEVEL: "6"
       CCACHE_MAXSIZE: 1000M
@@ -752,10 +850,14 @@ jobs:
           echo "hash=$hash" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: ccache-restore
+        if: needs.changes.outputs.ccache_source == 'cache'
         with:
           path: .ccache
           key: ccache-linux-clang-tsan-${{ steps.compiler-ver.outputs.hash }}-${{ needs.changes.outputs.cpp_hash }}
           restore-keys: ccache-linux-clang-tsan-
+      - *linux-identity
+      - *ccache-oras
+      - *ccache-reader
       - name: Zero compiler cache statistics
         run: |
           ccache -z
@@ -800,11 +902,14 @@ jobs:
           --github-output "$GITHUB_OUTPUT"
           --step-summary "$GITHUB_STEP_SUMMARY"
       - name: Save compiler cache
-        if: ${{ success() && github.ref == 'refs/heads/main' && steps.ccache-restore.outputs.cache-hit != 'true' && steps.ccache-policy.outputs.should_save == 'true' }}
+        if: ${{ success() && github.ref == 'refs/heads/main' && steps.ccache-restore.outputs.cache-hit != 'true' && needs.changes.outputs.ccache_source == 'cache' && steps.ccache-policy.outputs.should_save == 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
           key: ccache-linux-clang-tsan-${{ steps.compiler-ver.outputs.hash }}-${{ needs.changes.outputs.cpp_hash }}
+      - *ccache-decision
+      - *ccache-pack
+      - *ccache-upload
       - name: Warn on PR TSan failure
         if: failure() && github.event_name == 'pull_request'
         run: |
@@ -829,6 +934,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
+      CCACHE_PRESET: linux-oldest-cmake
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_COMPRESSLEVEL: "6"
       CCACHE_MAXSIZE: 400M
@@ -904,10 +1010,14 @@ jobs:
           echo "hash=$hash" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: ccache-restore
+        if: needs.changes.outputs.ccache_source == 'cache'
         with:
           path: .ccache
           key: ccache-linux-oldest-cmake-${{ steps.compiler-ver.outputs.hash }}-${{ needs.changes.outputs.cpp_hash }}
           restore-keys: ccache-linux-oldest-cmake-
+      - *linux-identity
+      - *ccache-oras
+      - *ccache-reader
       - name: Zero compiler cache statistics
         run: |
           ccache -z
@@ -946,11 +1056,14 @@ jobs:
           --github-output "$GITHUB_OUTPUT"
           --step-summary "$GITHUB_STEP_SUMMARY"
       - name: Save compiler cache
-        if: ${{ success() && github.ref == 'refs/heads/main' && steps.ccache-restore.outputs.cache-hit != 'true' && steps.ccache-policy.outputs.should_save == 'true' }}
+        if: ${{ success() && github.ref == 'refs/heads/main' && steps.ccache-restore.outputs.cache-hit != 'true' && needs.changes.outputs.ccache_source == 'cache' && steps.ccache-policy.outputs.should_save == 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
           key: ccache-linux-oldest-cmake-${{ steps.compiler-ver.outputs.hash }}-${{ needs.changes.outputs.cpp_hash }}
+      - *ccache-decision
+      - *ccache-pack
+      - *ccache-upload
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -968,6 +1081,7 @@ jobs:
       run:
         shell: msys2 {0}
     env:
+      CCACHE_PRESET: windows-mingw-release
       CCACHE_COMPRESSLEVEL: "6"
       CCACHE_MAXSIZE: 800M
       CMAKE_C_COMPILER_LAUNCHER: ccache
@@ -1037,13 +1151,49 @@ jobs:
               key="$prefix$CPP_HASH" ;;
             *) exit 1 ;;
           esac
-          printf 'key=%s\nprefix=%s\n' "$key" "$prefix" >> "$GITHUB_OUTPUT"
+          printf 'key=%s\nprefix=%s\ncompiler=%s\n' "$key" "$prefix" "$compiler" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: ccache-restore
+        if: needs.changes.outputs.ccache_source == 'cache'
         with:
           path: .ccache
           key: ${{ steps.ccache-key.outputs.key }}
           restore-keys: ${{ steps.ccache-key.outputs.prefix }}
+      - &windows-identity
+        name: Record adopted Windows compiler identity for snapshots
+        if: *snapshot-enabled
+        env:
+          HASH: ${{ steps.ccache-key.outputs.compiler }}
+          ENV_ID: ${{ steps.msys2.outputs.env-id }}
+        run: |
+          echo "COMPILER_HASH=$HASH" >> "$GITHUB_ENV"
+          echo "MSYS2_ID=$ENV_ID" >> "$GITHUB_ENV"
+      - *ccache-oras
+      - *ccache-reader
+      - &weekly-seed
+        name: Read the adopted weekly seed before the first compatible snapshot
+        id: weekly-seed
+        if: >-
+          needs.changes.outputs.ccache_source == 'ghcr' && needs.changes.outputs.msys2_source == 'ghcr' &&
+          needs.changes.outputs.msys2_env_id != '' && steps.msys2.outputs.env-id == needs.changes.outputs.msys2_env_id &&
+          steps.ccache-reader.outputs.seed_allowed == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: .ccache
+          key: ${{ steps.ccache-key.outputs.key }}
+          restore-keys: ${{ steps.ccache-key.outputs.prefix }}
+      - &weekly-seed-clean
+        name: Discard incomplete weekly seed
+        if: >-
+          steps.weekly-seed.outcome == 'failure' ||
+          (steps.weekly-seed.outcome == 'success' && steps.weekly-seed.outputs.cache-matched-key == '')
+        env:
+          OUTCOME: ${{ steps.weekly-seed.outcome }}
+        run: |
+          rm -rf -- .ccache
+          mkdir .ccache
+          if [[ "$OUTCOME" == failure ]]; then echo "SEED_FAILED=true" >> "$GITHUB_ENV"; fi
       - name: Zero compiler cache statistics
         run: |
           ccache -z
@@ -1086,11 +1236,14 @@ jobs:
       # Only a passing run on main saves the compiler cache, and only when the budget planner, miss/age gate,
       # and per-preset size cap allow it. A pull request reads the newest cache of main.
       - name: Save compiler cache
-        if: ${{ success() && github.ref == 'refs/heads/main' && steps.ccache-restore.outputs.cache-hit != 'true' && steps.ccache-policy.outputs.should_save == 'true' }}
+        if: ${{ success() && github.ref == 'refs/heads/main' && steps.ccache-restore.outputs.cache-hit != 'true' && needs.changes.outputs.ccache_source == 'cache' && steps.ccache-policy.outputs.should_save == 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
           key: ${{ steps.ccache-key.outputs.key }}
+      - *ccache-decision
+      - *ccache-pack
+      - *ccache-upload
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1111,6 +1264,7 @@ jobs:
       run:
         shell: msys2 {0}
     env:
+      CCACHE_PRESET: windows-mingw-control
       CCACHE_COMPRESSLEVEL: "6"
       CCACHE_MAXSIZE: 600M
       CMAKE_C_COMPILER_LAUNCHER: ccache
@@ -1159,10 +1313,16 @@ jobs:
       - *windows-cache-key
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: ccache-restore
+        if: needs.changes.outputs.ccache_source == 'cache'
         with:
           path: .ccache
           key: ${{ steps.ccache-key.outputs.key }}
           restore-keys: ${{ steps.ccache-key.outputs.prefix }}
+      - *windows-identity
+      - *ccache-oras
+      - *ccache-reader
+      - *weekly-seed
+      - *weekly-seed-clean
       - name: Zero compiler cache statistics
         run: |
           ccache -z
@@ -1201,11 +1361,14 @@ jobs:
             --github-output "$out_path" \
             --step-summary "$summary_path"
       - name: Save compiler cache
-        if: ${{ success() && github.ref == 'refs/heads/main' && steps.ccache-restore.outputs.cache-hit != 'true' && steps.ccache-policy.outputs.should_save == 'true' }}
+        if: ${{ success() && github.ref == 'refs/heads/main' && steps.ccache-restore.outputs.cache-hit != 'true' && needs.changes.outputs.ccache_source == 'cache' && steps.ccache-policy.outputs.should_save == 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
           key: ${{ steps.ccache-key.outputs.key }}
+      - *ccache-decision
+      - *ccache-pack
+      - *ccache-upload
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
