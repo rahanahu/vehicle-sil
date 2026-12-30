@@ -412,7 +412,7 @@ describe('write receipt, wait interruption, partial tracking, and ManualInputs t
       manual.close();
     });
 
-    it('restores pinned targets without rebinding after waitQueue refusal on ECU incarnation swap or disconnect and server HTTP 409', async () => {
+    it('restores pinned targets without rebinding on pre-dispatch waitQueue refusal, and does not restore or repeat after a dispatched server HTTP 409', async () => {
       const rig = await startPaused();
       const manual = rig.front.createManualInputs();
 
@@ -460,7 +460,8 @@ describe('write receipt, wait interruption, partial tracking, and ManualInputs t
           Brake: { incarnation: 'inc-Brake-1', connection_id: 2 },
         },
       });
-      // Server 409 zero-op refusal (operation: null) also restores draft with original pin and sends 0 api/time.
+      // Once POST /api/write was dispatched and the server returns HTTP 409, the consumed draft is NOT restored
+      // and a fresh step advances with 0 repeated writes.
       retryReq.flush(
         { error: { code: 'peer-incarnation-mismatch', message: 'Brake restarted' } },
         { status: 409, statusText: 'Conflict' },
@@ -470,8 +471,16 @@ describe('write receipt, wait interruption, partial tracking, and ManualInputs t
         outcome: 'refused',
         operation: null,
       });
-      expect(manual.pending(pressure)).toBe(50);
-      expect(manual.pendingTarget(pressure)).toBe('mismatch');
+      expect(manual.pending(throttle)).toBeNull();
+      expect(manual.pending(pressure)).toBeNull();
+      expect(manual.pendingTarget(pressure)).toBe('none');
+      rig.http.verify();
+
+      const freshStep = manual.step(100);
+      rig.http.expectNone('api/write');
+      rig.http.expectOne('api/time').flush(decision('step', 3, 600));
+      await rig.deliver(event(pausedAt(4, 3, 600)));
+      await expect(freshStep).resolves.toMatchObject({ from_ms: 500, to_ms: 600 });
       rig.http.verify();
       manual.close();
     });

@@ -353,8 +353,9 @@ export function ownedManualInputs(front: Front): ManualInputs {
     // Reject pre-send invalid time or batch conditions before consuming any local edits.
     const preSendInvalid = checkBatch();
     if (preSendInvalid) throw preSendInvalid;
-    // Consume once for dispatch; restore the untouched draft only on a zero-op refusal at the same pause.
+    // Consume once for dispatch; restore the untouched draft only on a pre-dispatch (0-POST) refusal at the same pause.
     let queued: FrontQueuedOperation | undefined;
+    let writeDispatched = false;
     let restoreDraft: Draft | null = null;
     discarded = false;
     queuedFailure = null;
@@ -385,6 +386,9 @@ export function ownedManualInputs(front: Front): ManualInputs {
           target,
           undefined,
           true,
+          () => {
+            writeDispatched = true;
+          },
         );
       }
       const invalid = checkScope();
@@ -395,6 +399,7 @@ export function ownedManualInputs(front: Front): ManualInputs {
       if (!queued) {
         if (
           batch !== null &&
+          !writeDispatched &&
           err.outcome === 'refused' &&
           err.operation === null &&
           atSamePause(batch)

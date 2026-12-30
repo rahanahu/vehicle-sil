@@ -72,7 +72,12 @@ import {
   validateWriteTargetsMap,
   validateWriteWaitOptions,
 } from './variables';
-import { REQUIRE_ALL_QUEUED, TIMER_MAX_MS, guardedWriteOptions } from './variables-types';
+import {
+  REQUIRE_ALL_QUEUED,
+  TIMER_MAX_MS,
+  guardedWriteOptions,
+  withWriteDispatchHook,
+} from './variables-types';
 import { failedWriteError } from './variables-wire';
 import { failedOutcome } from './write-outcome';
 
@@ -929,6 +934,7 @@ export function enqueueFrontVariables(
   pinnedTarget: RunTarget | null = copyWriteTarget(options),
   deadline?: number,
   requireAllQueued = false,
+  onDispatch?: () => void,
 ): Promise<InternalFrontQueuedOperation> {
   if (options?.signal?.aborted) {
     return Promise.reject(
@@ -961,9 +967,13 @@ export function enqueueFrontVariables(
   const refs = Object.entries(grouped).flatMap(([peer, peerWrites]) =>
     Object.keys(peerWrites).map((name) => ({ peer, name })),
   );
-  const lowOptions = requireAllQueued
+  const lowBaseOptions = requireAllQueued
     ? { ...toLowWriteOptions(options), [REQUIRE_ALL_QUEUED]: true as const }
     : toLowWriteOptions(options);
+  const lowOptions =
+    onDispatch !== undefined
+      ? withWriteDispatchHook({ ...(lowBaseOptions ?? {}) }, onDispatch)
+      : lowBaseOptions;
   const enqueuePromise = binder
     ? binder.enqueueExplicit(grouped, {
         pinnedTarget,
@@ -984,6 +994,7 @@ export function enqueueFrontVariables(
             ...(pinnedTarget ? { instance: pinnedTarget.instance } : {}),
           },
           refuse,
+          onDispatch,
         ),
       ) as Promise<InternalQueuedOperation>);
 

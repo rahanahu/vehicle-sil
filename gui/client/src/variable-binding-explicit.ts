@@ -14,6 +14,7 @@ import {
   WriteOptions,
   WriteTargetRef,
   guardedWriteOptions,
+  readWriteDispatchHook,
 } from './variables-types';
 import { capturePeerTargets, copyWriteTargets, validateWriteTargetsMap } from './variables-wire';
 import { isEntrySettledInOperation, isSettledPeerState, settleItemPhase } from './write-outcome';
@@ -631,6 +632,7 @@ export class ExplicitAdmissionCoordinator {
         ...(admission.pinnedTarget ? { instance: admission.pinnedTarget.instance } : {}),
       },
       admission.checkGate,
+      readWriteDispatchHook(admission.writeOptions),
     );
     const httpTimeoutMs =
       admission.deadline !== undefined ? Math.max(1, admission.deadline - Date.now()) : undefined;

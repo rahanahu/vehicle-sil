@@ -111,10 +111,24 @@ export interface PartialQueuedTracker {
 }
 
 const writeSendGate = Symbol.for('vehicle-sil.write-send-gate');
+const writeDispatchHook = Symbol.for('vehicle-sil.write-dispatch-hook');
 
-/** @internal Attaches a pre-dispatch validity guard to `WriteOptions` without widening the public options type. */
-export function guardedWriteOptions(options: WriteOptions, check: () => unknown): WriteOptions {
+/** @internal Attaches a pre-dispatch validity guard (and optional dispatch-commit callback) to `WriteOptions`. */
+export function guardedWriteOptions(
+  options: WriteOptions,
+  check: () => unknown,
+  onDispatch?: () => void,
+): WriteOptions {
   Object.defineProperty(options, writeSendGate, { value: check });
+  if (onDispatch !== undefined) {
+    Object.defineProperty(options, writeDispatchHook, { value: onDispatch });
+  }
+  return options;
+}
+
+/** @internal Attaches a one-shot dispatch-commit callback to `WriteOptions` without widening the public type. */
+export function withWriteDispatchHook(options: WriteOptions, onDispatch: () => void): WriteOptions {
+  Object.defineProperty(options, writeDispatchHook, { value: onDispatch });
   return options;
 }
 
@@ -122,6 +136,13 @@ export function guardedWriteOptions(options: WriteOptions, check: () => unknown)
 export function readWriteSendGate(options?: WriteOptions): (() => unknown) | undefined {
   return (options as (WriteOptions & { [writeSendGate]?: () => unknown }) | undefined)?.[
     writeSendGate
+  ];
+}
+
+/** @internal Reads any dispatch-commit callback attached to `WriteOptions`. */
+export function readWriteDispatchHook(options?: WriteOptions): (() => void) | undefined {
+  return (options as (WriteOptions & { [writeDispatchHook]?: () => void }) | undefined)?.[
+    writeDispatchHook
   ];
 }
 

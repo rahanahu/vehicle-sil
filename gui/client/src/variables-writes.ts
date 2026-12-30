@@ -36,6 +36,7 @@ import {
   WriteTargetRef,
   WriteWaitOptions,
   isObject,
+  readWriteDispatchHook,
   readWriteSendGate,
   runIdOf,
 } from './variables-types';
@@ -897,6 +898,7 @@ export class WriteTracker {
       };
       this.inFlight.add(flight);
       const sendGate = readWriteSendGate(options);
+      const onDispatch = readWriteDispatchHook(options);
       const request: HttpRequest = attachRequestHooks(
         { method: 'POST', path: 'api/write', body },
         {
@@ -904,6 +906,7 @@ export class WriteTracker {
             this.inFlight.has(flight) ? (sendGate?.() ?? null) : new HttpError(0, 'aborted', null),
           onDispatch: () => {
             flight.dispatched = true;
+            onDispatch?.();
           },
         },
       );
