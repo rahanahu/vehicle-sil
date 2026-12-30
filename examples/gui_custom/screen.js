@@ -343,6 +343,7 @@ export function mountCustomScreen(front, doc, deps) {
   let waveRunKey = '';
   let lastWaveSampleMs = null;
   let lastSpeedPeerKey = '';
+  let waveGapPending = false;
   const waveBreakAfterMs = new Set();
   let lastMomentaryOutcome = null;
   let actionMessageFromStatus = false;
@@ -544,30 +545,51 @@ export function mountCustomScreen(front, doc, deps) {
       waveBreakAfterMs.clear();
       lastWaveSampleMs = null;
       lastSpeedPeerKey = '';
+      waveGapPending = false;
     }
+
+    const series = waves.series.get();
+    const points = series[0]?.points ?? [];
+    const rawLatestMs = points.length > 0 ? points[points.length - 1]?.sampleMs : null;
+    const latestMs =
+      typeof rawLatestMs === 'number' && Number.isFinite(rawLatestMs) ? rawLatestMs : null;
 
     const speedPeerInfo = front.peers.get().find((p) => p.name === speedPeer) ?? null;
     const speedPeerKey = speedPeerInfo
       ? `${speedPeerInfo.connected ? '1' : '0'}:${speedPeerInfo.connection_id ?? ''}:${speedPeerInfo.incarnation ?? ''}`
       : '';
     const speedPeerChanged = lastSpeedPeerKey !== '' && speedPeerKey !== lastSpeedPeerKey;
-    if (
-      (!online || speedView.current_value === null || speedPeerChanged) &&
-      lastWaveSampleMs !== null
-    ) {
-      waveBreakAfterMs.add(lastWaveSampleMs);
+
+    if (!online || speedView.current_value === null) {
+      if (latestMs !== null) {
+        lastWaveSampleMs = latestMs;
+      }
+      if (lastWaveSampleMs !== null) {
+        waveGapPending = true;
+      }
+    } else {
+      if (waveGapPending || speedPeerChanged) {
+        let breakMs = lastWaveSampleMs;
+        if (typeof speedView.sample_ms === 'number' && Number.isFinite(speedView.sample_ms)) {
+          for (let i = points.length - 1; i >= 0; i -= 1) {
+            const ms = points[i]?.sampleMs;
+            if (typeof ms === 'number' && Number.isFinite(ms) && ms < speedView.sample_ms) {
+              if (breakMs === null || ms > breakMs) breakMs = ms;
+              break;
+            }
+          }
+        }
+        if (breakMs !== null) {
+          waveBreakAfterMs.add(breakMs);
+        }
+        waveGapPending = false;
+      }
+      if (latestMs !== null) {
+        lastWaveSampleMs = latestMs;
+      }
     }
     if (speedPeerKey !== '') {
       lastSpeedPeerKey = speedPeerKey;
-    }
-
-    const series = waves.series.get();
-    const points = series[0]?.points ?? [];
-    if (online && speedView.current_value !== null && points.length > 0) {
-      const latestMs = points[points.length - 1]?.sampleMs;
-      if (typeof latestMs === 'number' && Number.isFinite(latestMs)) {
-        lastWaveSampleMs = latestMs;
-      }
     }
     if (points.length > 0 && waveBreakAfterMs.size > 0) {
       const oldestMs = points[0].sampleMs;
