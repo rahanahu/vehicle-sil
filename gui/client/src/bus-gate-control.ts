@@ -22,7 +22,6 @@ import {
   isUnknownPhase,
   peerConnTargetSig,
   peerTargetOf,
-  rawRecordOf,
   readBoolValue,
   readQueuedOnSettled,
   readWriteBridge,
@@ -55,7 +54,9 @@ import {
   type RunState,
 } from './front-types';
 import type { RunTarget } from './run-target';
+import { sessionHelloResyncSeq } from './session';
 import { Writable, validateSubscribeOptions } from './values';
+import { variablesNotReadySeq, variablesPeerEpoch } from './variables';
 import { IDLE_WRITE_STATUS, type WriteOutcomePhase, type WriteStatus } from './variable-state';
 import {
   WATCH_PERIODS_MS,
@@ -147,6 +148,7 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
   const pendingSettledUnsubs = new Set<() => void>();
   const peerEpochs = new Map<string, number>();
   const peerTargetSigs = new Map<string, string>();
+  const lastUpstreamPeerEpochs = new Map<string, number>();
   const peerPins = new Map<string, BusGateTargetPin>();
   const pinMeta = new WeakMap<BusGateTargetPin, PinMeta>();
   const activeSubscribers = new Set<() => void>();
@@ -192,6 +194,8 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
   let lastSessionStopped = isSessionStopped(sessionReadable?.get() ?? null);
   let lastLink: Link = front.status.get().link;
   let lastVarsStatus: VariablesStatus = readVariablesState().status;
+  let lastUpstreamHelloSeq = sessionApi ? sessionHelloResyncSeq(sessionApi) : 0;
+  let lastUpstreamNotReadySeq = varsApi ? variablesNotReadySeq(varsApi) : 0;
 
   const resetRowEntry = (entry: RowWriteEntry): void => {
     if (entry.shownToken === hostShownToken && hostShownToken > 0) {
@@ -224,56 +228,31 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
     for (const peer of varsState.peers) {
       const nextSig = peerConnTargetSig(peer);
       const prevSig = peerTargetSigs.get(peer.name);
+      const upstreamEpoch = varsApi ? variablesPeerEpoch(varsApi, peer.name) : 0;
+      const prevUpstream = lastUpstreamPeerEpochs.get(peer.name);
+      lastUpstreamPeerEpochs.set(peer.name, upstreamEpoch);
       if (prevSig === undefined) {
         peerTargetSigs.set(peer.name, nextSig);
-      } else if (prevSig !== nextSig) {
+        if (prevUpstream !== undefined && prevUpstream !== upstreamEpoch) {
+          bumpPeerEpoch(peer.name, nextSig);
+        }
+      } else if (
+        prevSig !== nextSig ||
+        (prevUpstream !== undefined && prevUpstream !== upstreamEpoch)
+      ) {
         bumpPeerEpoch(peer.name, nextSig);
       }
     }
     for (const [name, prevSig] of [...peerTargetSigs]) {
-      if (!byName.has(name) && prevSig !== '') {
-        bumpPeerEpoch(name, '');
+      const upstreamEpoch = varsApi ? variablesPeerEpoch(varsApi, name) : 0;
+      const prevUpstream = lastUpstreamPeerEpochs.get(name);
+      lastUpstreamPeerEpochs.set(name, upstreamEpoch);
+      if (!byName.has(name)) {
+        if (prevSig !== '' || (prevUpstream !== undefined && prevUpstream !== upstreamEpoch)) {
+          bumpPeerEpoch(name, '');
+        }
       }
     }
-  };
-
-  const inspectVariablesMessage = (vars: unknown): boolean => {
-    const rec = rawRecordOf(vars);
-    if (!rec) return false;
-    let mutated = false;
-    if (typeof rec['state'] === 'string' && rec['state'] !== 'ready') {
-      resetPendingAndDisplayed();
-      mutated = true;
-    }
-    const peers = rec['peers'];
-    if (!Array.isArray(peers)) return mutated;
-    const seen = new Set<string>();
-    for (const item of peers) {
-      const peerRec = rawRecordOf(item);
-      if (!peerRec || typeof peerRec['name'] !== 'string') continue;
-      const name = peerRec['name'];
-      seen.add(name);
-      const nextSig = peerConnTargetSig({
-        connected: peerRec['connected'] === true,
-        incarnation: typeof peerRec['incarnation'] === 'string' ? peerRec['incarnation'] : null,
-        connection_id:
-          typeof peerRec['connection_id'] === 'number' ? peerRec['connection_id'] : null,
-      });
-      const prevSig = peerTargetSigs.get(name);
-      if (prevSig === undefined) {
-        peerTargetSigs.set(name, nextSig);
-      } else if (prevSig !== nextSig) {
-        bumpPeerEpoch(name, nextSig);
-        mutated = true;
-      }
-    }
-    for (const [name, prevSig] of [...peerTargetSigs]) {
-      if (!seen.has(name) && prevSig !== '') {
-        bumpPeerEpoch(name, '');
-        mutated = true;
-      }
-    }
-    return mutated;
   };
 
   const closeWatch = (): void => {
@@ -419,15 +398,28 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
     const linkLeftOnline = lastLink === 'online' && status.link !== 'online';
     const varsInactive =
       varsState.status !== lastVarsStatus && !ACTIVE_VAR_STATUSES.has(varsState.status);
+    const upstreamHelloSeq = sessionApi ? sessionHelloResyncSeq(sessionApi) : 0;
+    const upstreamNotReadySeq = varsApi ? variablesNotReadySeq(varsApi) : 0;
+    const helloResynced = upstreamHelloSeq !== lastUpstreamHelloSeq;
+    const varsBecameNotReady = upstreamNotReadySeq !== lastUpstreamNotReadySeq;
 
-    if (instanceChanged || sessionChanged || runBoundary || sessionBoundary || varsInactive) {
+    if (
+      instanceChanged ||
+      sessionChanged ||
+      runBoundary ||
+      sessionBoundary ||
+      varsInactive ||
+      varsBecameNotReady
+    ) {
       resetPendingAndDisplayed();
     } else if (disconnected) {
       markDisconnectedUnknown();
-    } else if (linkLeftOnline) {
-      if (latestValues !== null) staleWatchValues = latestValues;
-      watchNeedsSeed = true;
-      latestValues = null;
+    } else if (linkLeftOnline || helloResynced) {
+      if (linkLeftOnline) {
+        if (latestValues !== null) staleWatchValues = latestValues;
+        watchNeedsSeed = true;
+        latestValues = null;
+      }
       invalidatePins();
     }
     lastInstance = instance;
@@ -436,6 +428,8 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
     lastSessionStopped = sessionStopped;
     lastLink = status.link;
     lastVarsStatus = varsState.status;
+    lastUpstreamHelloSeq = upstreamHelloSeq;
+    lastUpstreamNotReadySeq = upstreamNotReadySeq;
 
     syncPeerTargets(varsState);
 
@@ -590,28 +584,6 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
   };
 
   const unsubs: (() => void)[] = [];
-  if (typeof sessionApi?.onMessages === 'function') {
-    unsubs.push(
-      sessionApi.onMessages((batch) => {
-        if (closed) return;
-        const activeRunId = sessionApi.session.get()?.id ?? null;
-        let mutated = false;
-        for (const msg of batch) {
-          if (msg.type === 'hello') {
-            invalidatePins();
-            mutated = true;
-            continue;
-          }
-          if (msg.type === 'variables' && (activeRunId === null || msg.run_id === activeRunId)) {
-            if (inspectVariablesMessage(msg.variables)) {
-              mutated = true;
-            }
-          }
-        }
-        if (mutated) refresh();
-      }),
-    );
-  }
   if (low?.connection?.epoch) {
     unsubs.push(
       low.connection.epoch.subscribe(() => {

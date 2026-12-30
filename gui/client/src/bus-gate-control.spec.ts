@@ -692,4 +692,180 @@ describe('createBusGates (@vehicle-sil/gui-client/ui)', () => {
     gates.close();
     front.close();
   });
+
+  it('emits one settled live snapshot on initial connect and never orphans writes initiated from reactive subscribers during multi-message batches', async () => {
+    vi.useFakeTimers();
+    for (const batchMs of [BATCH_MS, 0]) {
+      const sockets = new FakeWebSockets();
+      const http = new FakeHttp();
+      let streamSeq = 0;
+      const nextSeq = () => ++streamSeq;
+
+      const front = createFrontWithTransport({
+        baseUrl: 'http://127.0.0.1:8765/',
+        http: http.transport,
+        socket: sockets.factory,
+        batchMs,
+      });
+      http.expectOne('api/app').flush(buildProtocolExample('app'));
+      const flushBatch = async () => {
+        await vi.advanceTimersByTimeAsync(batchMs);
+        await Promise.resolve();
+        await Promise.resolve();
+      };
+      const makeVars = (peers: ReturnType<typeof peerSchema>[], state = 'ready') => ({
+        state,
+        reason: null,
+        initial: { state: state === 'ready' ? 'ready' : 'pending' },
+        peers,
+        peers_omitted: 0,
+        variables_omitted: 0,
+        operations: [],
+        operations_from_seq: 0,
+      });
+
+      const gates = createBusGates(front);
+      let liveEmits = 0;
+      let oneShotPin: ReturnType<typeof gates.captureTarget> = null;
+      const stopOneShot = gates.state.subscribe((snap) => {
+        if (snap.live && snap.rows[0]?.canWrite) {
+          liveEmits += 1;
+          if (!oneShotPin) {
+            oneShotPin = snap.rows[0].target;
+          }
+        }
+      });
+
+      const sock = sockets.sockets[0]!;
+      sock.open();
+      sock.send({
+        ...helloMsg({
+          instance: 'inst-1',
+          allowed: serverAllowed(1, alreadyRunning),
+          session: summary(
+            { launcher_state: stateEvent(1), variables: makeVars([peerSchema('Engine')]) },
+            'r1',
+          ),
+        }),
+        stream_seq: nextSeq(),
+      });
+      sock.send({ type: 'synced', run_id: 'r1', last_seq: null, stream_seq: nextSeq() });
+      await flushBatch();
+      stopOneShot();
+
+      // D1 / E1: Initial [hello, synced] emits exactly 1 live snapshot with an immediately valid pin.
+      expect(liveEmits).toBe(1);
+      expect(oneShotPin).not.toBeNull();
+      expect(gates.isTargetCurrent(oneShotPin)).toBe(true);
+      expect(oneShotPin).toBe(gates.state.get().rows[0]!.target);
+
+      // D2: Reactive subscriber calling selectMode inside same-batch fast ECU restart keeps write tracked & locked.
+      let triggeredRestartWrite = false;
+      const stopRestartSub = gates.state.subscribe((snap) => {
+        const row = snap.rows[0];
+        if (!triggeredRestartWrite && row?.target?.peerTarget?.incarnation === 'inc-Engine-2') {
+          triggeredRestartWrite = true;
+          expect(gates.selectMode('Engine', 'CAN1', 'rx-cut', { pin: row.target })).toBe(true);
+        }
+      });
+      sock.send({
+        type: 'variables',
+        run_id: 'r1',
+        stream_seq: nextSeq(),
+        variables: makeVars([
+          peerSchema('Engine', { connected: false, incarnation: 'inc-Engine-1', connection_id: 1 }),
+        ]),
+      });
+      sock.send({
+        type: 'variables',
+        run_id: 'r1',
+        stream_seq: nextSeq(),
+        variables: makeVars([
+          peerSchema('Engine', { connected: true, incarnation: 'inc-Engine-2', connection_id: 2 }),
+        ]),
+      });
+      await flushBatch();
+      stopRestartSub();
+
+      expect(triggeredRestartWrite).toBe(true);
+      expect(gates.state.get().rows[0]!.writePhase).toBe('sending');
+      expect(gates.state.get().rows[0]!.busy).toBe(true);
+      expect(gates.selectMode('Engine', 'CAN1', 'tx-cut')).toBe(false);
+      const req1 = http.expectOne('api/write');
+      req1.flush({ run_id: 'r1', operation: 77 });
+      await flushBatch();
+      expect(gates.state.get().rows[0]!.writePhase).toBe('queued');
+
+      // D3: Reactive subscriber calling selectMode inside same-batch [connecting, ready] keeps write tracked.
+      let triggeredReadyWrite = false;
+      const stopReadySub = gates.state.subscribe((snap) => {
+        const row = snap.rows[0];
+        if (!triggeredReadyWrite && snap.live && row?.canWrite && row.writePhase === 'idle') {
+          triggeredReadyWrite = true;
+          expect(gates.selectMode('Engine', 'CAN1', 'disconnected', { pin: row.target })).toBe(
+            true,
+          );
+        }
+      });
+      sock.send({
+        type: 'variables',
+        run_id: 'r1',
+        stream_seq: nextSeq(),
+        variables: makeVars([], 'connecting'),
+      });
+      sock.send({
+        type: 'variables',
+        run_id: 'r1',
+        stream_seq: nextSeq(),
+        variables: makeVars(
+          [peerSchema('Engine', { incarnation: 'inc-Engine-2', connection_id: 2 })],
+          'ready',
+        ),
+      });
+      await flushBatch();
+      stopReadySub();
+
+      expect(triggeredReadyWrite).toBe(true);
+      expect(gates.state.get().rows[0]!.writePhase).toBe('sending');
+      const req2 = http.expectOne('api/write');
+      req2.flush({ run_id: 'r1', operation: 88 });
+      await flushBatch();
+      expect(gates.state.get().rows[0]!.writePhase).toBe('queued');
+
+      // P5g: Same-batch [hello(variables.state: connecting), variables(ready), synced] resets prior queued write.
+      sock.send({
+        ...helloMsg({
+          instance: 'inst-1',
+          allowed: serverAllowed(2, alreadyRunning),
+          session: summary(
+            {
+              launcher_state: stateEvent(2),
+              variables: makeVars(
+                [peerSchema('Engine', { incarnation: 'inc-Engine-2', connection_id: 2 })],
+                'connecting',
+              ),
+            },
+            'r1',
+          ),
+        }),
+        stream_seq: nextSeq(),
+      });
+      sock.send({
+        type: 'variables',
+        run_id: 'r1',
+        stream_seq: nextSeq(),
+        variables: makeVars(
+          [peerSchema('Engine', { incarnation: 'inc-Engine-2', connection_id: 2 })],
+          'ready',
+        ),
+      });
+      sock.send({ type: 'synced', run_id: 'r1', last_seq: null, stream_seq: nextSeq() });
+      await flushBatch();
+      expect(gates.state.get().rows[0]!.writePhase).toBe('idle');
+      expect(gates.isTargetCurrent(gates.state.get().rows[0]!.target)).toBe(true);
+
+      gates.close();
+      front.close();
+    }
+  });
 });

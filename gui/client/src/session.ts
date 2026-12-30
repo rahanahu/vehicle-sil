@@ -196,6 +196,7 @@ const sessionSyncedTargets = new WeakMap<
     readonly read: () => RunTarget | null;
     readonly hasSynced?: () => boolean;
     readonly readInstance?: () => string | null;
+    readonly readHelloSeq?: () => number;
   }
 >();
 
@@ -205,8 +206,14 @@ export function registerSessionSyncedTarget(
   read: () => RunTarget | null,
   hasSynced?: () => boolean,
   readInstance?: () => string | null,
+  readHelloSeq?: () => number,
 ): void {
-  sessionSyncedTargets.set(facade, { read, hasSynced, readInstance });
+  sessionSyncedTargets.set(facade, { read, hasSynced, readInstance, readHelloSeq });
+}
+
+/** Internal helper: monotonic counter incremented before subscriber flush on every `hello` or resync batch. */
+export function sessionHelloResyncSeq(facade: ClientSession): number {
+  return sessionSyncedTargets.get(facade)?.readHelloSeq?.() ?? 0;
 }
 
 /**
@@ -244,6 +251,7 @@ export class SessionFeed implements ClientSession {
   private syncingTarget: RunTarget | null | undefined = undefined;
   private syncingInstance: string | null | undefined = undefined;
   private runSwitchCounter = 0;
+  private helloResyncCounter = 0;
   private readonly current: Writable<SessionView | null>;
   private readonly readyValue: Writable<boolean>;
   private readonly allowedValue: Writable<ServerAllowed | null>;
@@ -428,6 +436,10 @@ export class SessionFeed implements ClientSession {
   /** Monotonic counter incremented whenever a WS `hello` or `session` introduces a target `(instance, run_id)` change. */
   runSwitchSeq(): number {
     return this.runSwitchCounter;
+  }
+
+  helloResyncSeq(): number {
+    return this.helloResyncCounter;
   }
 
   report(message: string, count = 1): void {
@@ -795,6 +807,7 @@ export class SessionFeed implements ClientSession {
     this.lastStreamSeq = streamSeq;
     this.resyncing = resyncing;
     if (batchRunSwitches > 0) this.runSwitchCounter += batchRunSwitches;
+    if (syncReset || selectedBatch.some((m) => m.type === 'hello')) this.helloResyncCounter += 1;
     commitOrigin(instance);
     this.stopTarget = session && instance ? { run_id: session.id, instance } : null;
     const sessionId = session?.id ?? null;
