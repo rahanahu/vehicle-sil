@@ -31,6 +31,7 @@ add_library(vehicle_sil_runner STATIC
   src/run_samples.cpp
   src/run_scenario.cpp
   src/run_scenario_can.cpp
+  src/run_scenario_peer.cpp
   src/run_start.cpp
   src/run_traffic.cpp
   src/run_watch.cpp

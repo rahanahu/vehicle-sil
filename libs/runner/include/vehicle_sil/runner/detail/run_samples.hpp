@@ -70,13 +70,24 @@ public:
         SimTime at{};                ///< controller virtual time when the disconnect was observed
     };
 
-    /// Samples, availability snapshots, and peer disconnect events drained atomically under one
-    /// mutex_ acquisition so a disconnect can never be observed ahead of an earlier snapshot.
+    /// One first-step (`sequence == 1`) lifecycle observation from Hub, keyed by participant index
+    /// and authoritative generation so unsubscribed and restarted slots never lose first-step metadata.
+    struct FirstStepEvent
+    {
+        std::size_t participant = 0; ///< index in `names_`
+        std::uint64_t generation = 0;
+        SimTime at{};
+    };
+
+    /// Samples, availability snapshots, disconnects, and lifecycle first-step events drained
+    /// atomically under one mutex_ acquisition so a disconnect can never be observed ahead of an
+    /// earlier snapshot.
     struct ScenarioEvents
     {
         std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> samples{};
         std::vector<std::pair<std::size_t, std::shared_ptr<const control::AvailabilitySnapshot>>> availability{};
         std::vector<DisconnectEvent> disconnects{};
+        std::vector<FirstStepEvent> first_steps{};
     };
 
     /// Ordered generation-aware recording stream item for RunRecorder (keyed by authoritative
@@ -114,9 +125,12 @@ public:
     /// Sets the tap on `hub`. `step`: the controller's step (> 0). `tap_events`: also attach
     /// Hub::set_events_tap() for opt-in virtual-time ECU event recording. `tap_generations`: also
     /// attach Hub::set_lifecycle_tap() and buffer generation-aware timeline recording state (for
-    /// manual runs with RunRecorder::active()). Main thread, in the setup (before the hub's
-    /// transport brings anything). The hub and what `now` reads must live until untap().
-    void tap(control::Hub& hub, SimDuration step, Now now, bool tap_events = false, bool tap_generations = false);
+    /// manual runs with RunRecorder::active()). `scenario_lifecycle`: attach Hub::set_lifecycle_tap()
+    /// to capture generation connections and first-step metadata for static scenario peer actions.
+    /// Main thread, in the setup (before the hub's transport brings anything). The hub and what
+    /// `now` reads must live until untap().
+    void tap(control::Hub& hub, SimDuration step, Now now, bool tap_events = false, bool tap_generations = false,
+             bool scenario_lifecycle = false);
     /// Takes the tap(s) off (once it returns, no tap is running or called again). Main
     /// thread; before the hub's transport and the controller go. Does nothing without a tap.
     void untap();
@@ -126,7 +140,10 @@ public:
     /// From here on the scenario gets samples (and, when `capture_availability` is true,
     /// availability snapshots): those the tap takes after this call, of the control agents
     /// `incarnations` names (per participant of the configuration; "": none of it).
-    void scenario_begins(std::vector<std::string> incarnations, bool capture_availability = false);
+    /// When `approved_generations` is non-empty, tracks the initially approved Hub generation per
+    /// participant for lifecycle first-step capture (independent of variable subscriptions).
+    void scenario_begins(std::vector<std::string> incarnations, bool capture_availability = false,
+                         std::vector<std::uint64_t> approved_generations = {});
     /// Starts sample collection for a dynamic scenario anchored at guard step `p`:
     /// - Sets `scenario_` to `incarnations` and resets `scenario_queue_` (and `availability_queue_`).
     /// - For each active participant whose cached `incarnation` matches `incarnations[i]`:
@@ -142,6 +159,19 @@ public:
     /// The scenario gets no sample any more; what it has not taken is dropped. Does not affect
     /// timeline recording (`recorder_items_`, `events_recording_`).
     void scenario_ends();
+    /// Arms private early-observation buffering for the single in-flight static scenario start of
+    /// `participant`. Must be called before submitting the start request.
+    void arm_start(const std::string& participant);
+    /// Discards any privately buffered observations for an unapproved, failed, or cancelled start
+    /// of `participant`.
+    void disarm_start(const std::string& participant);
+    /// Validates that the armed lifecycle capture matches `peer`'s `(generation, incarnation)` and
+    /// atomically commits its buffered first-step metadata (and samples/availability/disconnects
+    /// when `subscribe_samples` is true) into the scenario queues. Discards armed data and returns
+    /// false on any mismatch.
+    [[nodiscard]] bool commit_start(const control::PeerInfo& peer, bool subscribe_samples = true);
+    /// Clears scenario sample and generation subscriptions for `participant` on confirmed clean stop.
+    void commit_stop(const std::string& participant);
     /// Starts generation-aware manual timeline recording: atomically seeds currently known
     /// generations, any pre-begin samples on the live generation, and current disconnect state
     /// under `mutex_` so no pre-begin `seq == 1` sample or generation transition is lost.
@@ -167,9 +197,12 @@ public:
     [[nodiscard]] std::vector<std::pair<std::size_t, std::shared_ptr<const control::AvailabilitySnapshot>>> take_availability();
     /// Peer disconnect events observed for the active scenario since the last call, in arrival order.
     [[nodiscard]] std::vector<DisconnectEvent> take_disconnects();
-    /// Atomically drains scenario samples, availability snapshots, and peer disconnect events under
-    /// a single lock acquisition.
+    /// Atomically drains scenario samples, availability snapshots, peer disconnect events, and
+    /// approved first-step metadata under a single lock acquisition.
     [[nodiscard]] ScenarioEvents take_scenario_events();
+    /// Drains only pending first-step metadata for already approved generations (used on shutdown
+    /// before cut_short() without touching armed starts or scenario sample/action queues).
+    [[nodiscard]] std::vector<FirstStepEvent> take_first_steps();
     /// Drains the generation-aware recorder stream since the last call.
     [[nodiscard]] std::vector<RecorderItem> take_recorded_items();
     /// Atomically drains the remaining generation-aware recorder items and stops queueing new ones.
@@ -255,10 +288,25 @@ private:
     // Guarded by mutex_:
     std::vector<Kept> kept_;
     std::vector<std::string> scenario_; ///< per participant: the agent whose samples the scenario gets; empty: no scenario runs
+    std::vector<std::uint64_t> scenario_generations_; ///< per participant: approved Hub generation (0: none)
+    bool scenario_begun_ = false;
+    bool scenario_lifecycle_ = false;
+    /// At most one static scenario start action in flight. Holds its observed generation and
+    /// pre-confirmation samples, availability, disconnects, and first-step metadata privately
+    /// until commit_start() admits that exact `(generation, incarnation)`.
+    struct ArmedStart
+    {
+        std::string participant{};
+        std::string incarnation{};
+        std::uint64_t generation = 0;
+        ScenarioEvents events{};
+    };
+    std::optional<ArmedStart> armed_{};
     bool scenario_availability_ = false;
     std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> scenario_queue_;
     std::vector<std::pair<std::size_t, std::shared_ptr<const control::AvailabilitySnapshot>>> availability_queue_;
     std::vector<DisconnectEvent> disconnect_queue_;
+    std::vector<FirstStepEvent> first_step_queue_;
     GenerationRecordingPhase generation_phase_ = GenerationRecordingPhase::Inactive;
     std::vector<RecorderItem> recorder_items_;
     bool events_recording_ = false;

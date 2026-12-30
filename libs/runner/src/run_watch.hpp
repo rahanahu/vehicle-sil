@@ -130,6 +130,8 @@ private:
     RunOutcome& outcome_; ///< the main thread's
     std::function<std::chrono::steady_clock::time_point()> now_;
     control::Hub* hub_ = nullptr;
+    /// True iff the currently active peer op in `participants_` reserved RunControls' external intake.
+    bool active_peer_op_external_ = false;
     StandStill stand_still_;
     /// Serializes `{ take_live() + EventStream emit }` across RunWatch and TimeCommands/RunControls
     /// pre-state drain callbacks (order: [optional TimeCommands::State::mutex] ->
