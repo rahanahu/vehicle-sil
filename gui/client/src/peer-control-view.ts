@@ -562,20 +562,32 @@ export function createPeerControlView(
     }
     const peers = rec['peers'];
     if (!Array.isArray(peers)) return;
+    const seen = new Set<string>();
     for (const item of peers) {
       const peerRec = rawRecordOf(item);
       if (!peerRec || typeof peerRec['name'] !== 'string') continue;
+      const name = peerRec['name'];
+      seen.add(name);
       const sig = varPeerConnSig({
         connected: peerRec['connected'] === true,
         incarnation: typeof peerRec['incarnation'] === 'string' ? peerRec['incarnation'] : null,
         connection_id:
           typeof peerRec['connection_id'] === 'number' ? peerRec['connection_id'] : null,
       });
-      const prev = lastVarConnByPeer.get(peerRec['name']);
+      const prev = lastVarConnByPeer.get(name);
       if (prev !== undefined && prev !== sig) {
-        bumpBothEpochs(peerRec['name']);
+        bumpBothEpochs(name);
       }
-      lastVarConnByPeer.set(peerRec['name'], sig);
+      lastVarConnByPeer.set(name, sig);
+    }
+    // A connected peer omitted from `variables.peers` is no longer live; bump its epoch so a
+    // same-batch omit -> reappear with identical incarnation/connection_id invalidates held pins.
+    for (const [name, prev] of [...lastVarConnByPeer]) {
+      if (seen.has(name)) continue;
+      if (prev !== '0') {
+        bumpBothEpochs(name);
+      }
+      lastVarConnByPeer.set(name, '0');
     }
   };
 
@@ -585,7 +597,30 @@ export function createPeerControlView(
   const unsubs: (() => void)[] = [];
   if (hasBatchFeed && low) {
     // Coalesce each WebSocket batch into a single notification after SessionFeed, VariablesFeed,
-    // and message-level transient inspection have all settled.
+    // and message-level transient inspection have settled, while still refreshing immediately on
+    // non-WS state transitions (HTTP stop/forceStop confirmation, run starting, connection/app
+    // updates, and PeerOpTracker changes).
+    let settledSession = low.session.session.get();
+    let settledAllowed = low.session.allowed.get();
+    const markBatchSettled = (): void => {
+      settledSession = low.session.session.get();
+      settledAllowed = low.session.allowed.get();
+    };
+    const settleAndRefresh = (): void => {
+      markBatchSettled();
+      refresh();
+    };
+    const refreshIfNotMidBatch = (): void => {
+      if (closed) return;
+      if (
+        low.session.session.get() !== settledSession ||
+        low.session.allowed.get() !== settledAllowed
+      ) {
+        return;
+      }
+      refresh();
+    };
+
     unsubs.push(
       low.session.onMessages((batch) => {
         if (closed) return;
@@ -652,13 +687,18 @@ export function createPeerControlView(
             }
           }
         }
-        refresh();
+        settleAndRefresh();
       }),
     );
-    unsubs.push(low.connection.onBatch(refresh));
-    unsubs.push(low.connection.state.subscribe(refresh));
-    if (low.session.rejected) unsubs.push(low.session.rejected.subscribe(refresh));
-    if (low.session.incompatible) unsubs.push(low.session.incompatible.subscribe(refresh));
+    unsubs.push(low.connection.onBatch(settleAndRefresh));
+    unsubs.push(low.connection.state.subscribe(settleAndRefresh));
+    unsubs.push(front.status.subscribe(refreshIfNotMidBatch));
+    unsubs.push(front.controls.subscribe(refreshIfNotMidBatch));
+    if (low.run?.starting) unsubs.push(low.run.starting.subscribe(refreshIfNotMidBatch));
+    if (low.session.rejected) unsubs.push(low.session.rejected.subscribe(refreshIfNotMidBatch));
+    if (low.session.incompatible) {
+      unsubs.push(low.session.incompatible.subscribe(refreshIfNotMidBatch));
+    }
     if (tracker) unsubs.push(tracker.subscribe(refresh));
   } else {
     unsubs.push(

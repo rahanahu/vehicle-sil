@@ -3,6 +3,7 @@
 // execution-time target pinning (`captureAction` / `isActionCurrent`), and PeerOpTracker integration.
 import { BATCH_MS } from './connection';
 import { createFrontWithTransport } from './front';
+import { getLowClient } from './front-low';
 import { ActionError, type Front } from './index';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets, type FakeSocket } from './testing/fake-web-socket';
@@ -11,6 +12,7 @@ import {
   helloMsg,
   refusal,
   serverAllowed,
+  startOk,
   stateEvent,
   summary,
 } from './testing/front-harness';
@@ -762,6 +764,20 @@ describe('createPeerControlView', () => {
       );
       expect(view.isActionCurrent(sameIdPin)).toBe(false);
 
+      // 2b. Same-batch peer omission from variables.peers -> reappearance with identical
+      //     incarnation/connection_id also invalidates held Stop pin.
+      const omitPin = view.captureAction('Engine');
+      expect(omitPin?.action).toBe('stop');
+      await deliver(
+        rig,
+        varsMsg(rig.runId, [{ name: 'Dashboard', connected: false }]),
+        varsMsg(rig.runId, [
+          { name: 'Engine', connected: true, incarnation: 'eng-2', connection_id: 2 },
+          { name: 'Dashboard', connected: false },
+        ]),
+      );
+      expect(view.isActionCurrent(omitPin)).toBe(false);
+
       // 3. Same-batch transient started->ended and joined->ended advance launchEpoch and
       //    invalidate held Start presses (0 HTTP sent), whether checked via isActionCurrent()
       //    or row.launchEpoch directly, without requiring any external gesture helper.
@@ -1071,6 +1087,113 @@ describe('createPeerControlView', () => {
       noTrackerView.close();
       view.close();
       tracker.close();
+      rig.front.close();
+    }
+  });
+
+  it('updates view.state immediately on non-WS stop confirmations (front.run.stop, front.run.forceStop, low.run.stop) and low.run.starting transitions', async () => {
+    for (const mode of ['front-stop', 'front-force-stop', 'low-stop'] as const) {
+      const rig = await createRig();
+      const tracker = createPeerOpTracker(rig.front);
+      const view = createPeerControlView(rig.front, { tracker });
+      try {
+        let pendingFirstStop: Promise<unknown> | null = null;
+        if (mode === 'front-force-stop') {
+          // Keep an initial stop() in flight (not yet confirmed) so forceStop() is enabled while
+          // the run is still active (`front.status.run === 'running'`).
+          pendingFirstStop = rig.front.run.stop().catch(() => undefined);
+          expect(rig.front.status.get().run).toBe('running');
+          expect(rig.front.controls.get().force_stop.ok).toBe(true);
+        }
+
+        const pin = view.captureAction('Engine');
+        expect(pin?.action).toBe('stop');
+        expect(view.state.get().blocked).toBeNull();
+        expect(view.state.get().peer('Engine').canAct).toBe(true);
+
+        let notifyCount = 0;
+        const off = view.state.subscribe(() => {
+          notifyCount += 1;
+        });
+
+        let stopPromise: Promise<unknown>;
+        if (mode === 'front-stop') {
+          stopPromise = rig.front.run.stop();
+          rig.http
+            .expectOne('api/stop-session')
+            .flush({ ok: true, instance: 'inst-1', run_id: rig.runId });
+        } else if (mode === 'front-force-stop') {
+          stopPromise = rig.front.run.forceStop();
+          const stopReqs = rig.http.requests.filter((r) => r.request.path === 'api/stop-session');
+          expect(stopReqs).toHaveLength(2);
+          const forceReq = stopReqs[1]!;
+          rig.http.requests.splice(rig.http.requests.indexOf(forceReq), 1);
+          forceReq.flush({ ok: true, instance: 'inst-1', run_id: rig.runId });
+        } else {
+          stopPromise = getLowClient(rig.front).run.stop();
+          rig.http
+            .expectOne('api/stop-session')
+            .flush({ ok: true, instance: 'inst-1', run_id: rig.runId });
+        }
+
+        await stopPromise;
+
+        // No WS event arrived yet: view.state must already reflect stopping / not-running.
+        expect(rig.front.status.get().run).toBe('stopping');
+        expect(notifyCount).toBe(1);
+        expect(view.state.get().blocked?.code).toBe('not-running');
+        expect(view.state.get().peer('Engine').action).toBeNull();
+        expect(view.state.get().peer('Engine').canAct).toBe(false);
+        expect(view.captureAction('Engine')).toBeNull();
+        expect(view.isActionCurrent(pin)).toBe(false);
+        off();
+        if (pendingFirstStop) {
+          rig.http
+            .expectOne('api/stop-session')
+            .flush({ ok: true, instance: 'inst-1', run_id: rig.runId });
+          await pendingFirstStop;
+        }
+      } finally {
+        view.close();
+        tracker.close();
+        rig.front.close();
+      }
+    }
+
+    // Verify low.run.starting transitions from idle -> starting stay consistent with view.state.
+    const rig = await createRig();
+    const view = createPeerControlView(rig.front);
+    try {
+      rig.stateRev += 1;
+      const endedSess = summary(
+        {
+          state: 'ended',
+          launcher: {
+            pid: 1,
+            running: false,
+            mode: 'cold',
+            process_alive: false,
+            exit_code: 0,
+            signal: null,
+            silent_s: null,
+          },
+          participants: [{ name: 'Engine', state: 'ended', manual: false }],
+        },
+        rig.runId,
+      );
+      await deliver(rig, {
+        type: 'session',
+        session: endedSess,
+        allowed: serverAllowed(rig.stateRev, startOk),
+      });
+      expect(view.state.get().blocked?.code).toBe('not-running');
+      const startPromise = getLowClient(rig.front).run.start({ file: 'sim.yaml', disable: [] });
+      expect(getLowClient(rig.front).run.starting.get()).toBe(true);
+      expect(view.state.get().blocked?.code).toBe('not-running');
+      rig.http.expectOne('api/run').flush({ ok: true, instance: 'inst-1', run_id: 'run-2' });
+      await startPromise;
+    } finally {
+      view.close();
       rig.front.close();
     }
   });

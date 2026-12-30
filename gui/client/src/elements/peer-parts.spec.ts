@@ -2102,4 +2102,85 @@ describe('<vsil-peer-controls>', () => {
       vi.useRealTimers();
     }
   });
+
+  it('disables <vsil-peer-controls> immediately when front.run.stop() HTTP 200 confirms stopping before any WS event arrives', async () => {
+    vi.useFakeTimers();
+    const http = new FakeHttp();
+    const sockets = new FakeWebSockets();
+    const front = createFrontWithTransport({
+      baseUrl: 'http://test.invalid/',
+      token: 'tok',
+      http: http.transport,
+      socket: sockets.factory,
+      batchMs: BATCH_MS,
+    });
+    const el = document.createElement('vsil-peer-controls');
+    scope(front).append(el);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      http
+        .expectOne('api/app')
+        .flush((buildProtocolExample('app') as { response: unknown }).response);
+      const ws = sockets.last();
+      ws.open();
+      let streamSeq = 0;
+      const sendBatch = async (...msgs: Record<string, unknown>[]) => {
+        for (const msg of msgs) {
+          ws.send(msg['stream_seq'] === undefined ? { ...msg, stream_seq: ++streamSeq } : msg);
+        }
+        await vi.advanceTimersByTimeAsync(BATCH_MS);
+      };
+      await sendBatch(
+        helloMsg({
+          instance: 'inst-1',
+          allowed: serverAllowed(1, alreadyRunning),
+          session: summary(
+            {
+              launcher_state: stateEvent(1),
+              participants: [{ name: 'Engine', state: 'joined', pid: 10 }],
+              variables: {
+                state: 'ready',
+                reason: null,
+                initial: { state: 'ready' },
+                peers_omitted: 0,
+                variables_omitted: 0,
+                operations: [],
+                operations_from_seq: 0,
+                peers: [
+                  {
+                    name: 'Engine',
+                    connected: true,
+                    step0_eligible: true,
+                    incarnation: 'eng-1',
+                    connection_id: 1,
+                    variables: [],
+                  },
+                ],
+              },
+            },
+            1,
+          ),
+        }),
+        { type: 'synced', run_id: '1', last_seq: 11 },
+      );
+
+      const btn = el.querySelector<HTMLButtonElement>(
+        'li.vsil-peer-row[data-peer="Engine"] button.vsil-peer-toggle',
+      )!;
+      expect(btn.dataset['action']).toBe('stop');
+      expect(btn.disabled).toBe(false);
+
+      const stopPromise = front.run.stop();
+      http.expectOne('api/stop-session').flush({ ok: true, instance: 'inst-1', run_id: '1' });
+      await stopPromise;
+
+      expect(front.status.get().run).toBe('stopping');
+      expect(el.dataset['reason']).toBe('not-running');
+      expect(btn.dataset['action']).toBe('none');
+      expect(btn.disabled).toBe(true);
+    } finally {
+      front.close();
+      vi.useRealTimers();
+    }
+  });
 });
