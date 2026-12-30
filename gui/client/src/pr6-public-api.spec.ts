@@ -789,6 +789,7 @@ describe('PR6 public API surface, ownership, and entrypoints', () => {
         ],
       },
       value: 1,
+      current_value: 1,
       display_value: 1,
       pending_value: null,
       text: 'ON',

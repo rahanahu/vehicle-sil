@@ -501,6 +501,7 @@ function makeReplacedVariableView(
   return {
     info: lastView?.info ?? null,
     value: lastView?.value ?? null,
+    current_value: null,
     display_value: lastView?.value ?? null,
     pending_value: null,
     text: lastView?.text ?? '',

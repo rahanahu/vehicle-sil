@@ -1055,6 +1055,7 @@ if (sample?.value !== 10) throw new Error('timeline valueAt unexpected: ' + JSON
           status: 200,
           text: async () => JSON.stringify({
             vehicle_sil_gui: protocol.PROTOCOL_VERSION,
+            features: [protocol.SAMPLE_PROVENANCE_FEATURE],
             version: '0.13.0',
             instance: 'inst-1',
             root: '.',
@@ -1109,6 +1110,7 @@ if (sample?.value !== 10) throw new Error('timeline valueAt unexpected: ' + JSON
             data: JSON.stringify({
               type: 'hello',
               vehicle_sil_gui: protocol.PROTOCOL_VERSION,
+              features: [protocol.SAMPLE_PROVENANCE_FEATURE],
               version: '0.13.0',
               instance: 'inst-1',
               stream_seq: 1,

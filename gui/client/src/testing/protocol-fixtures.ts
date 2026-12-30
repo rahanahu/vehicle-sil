@@ -830,6 +830,7 @@ const makeHello = (opts?: {
   allowed: makeAllowed(opts?.allowedMode ?? 'idle'),
   replay: opts?.replay ?? null,
   runtime: opts?.runtime ?? makeRuntime('cold'),
+  features: ['sample-provenance-v1'],
 });
 
 const httpEx = (
@@ -1241,6 +1242,7 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
       version: '<version>',
       instance: INSTANCE,
       root: '/path/to/root',
+      features: ['sample-provenance-v1'],
       initial_file: null,
       launcher: {
         path: '/path/to/vehicle_sil_launch',

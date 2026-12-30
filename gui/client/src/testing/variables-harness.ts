@@ -126,6 +126,7 @@ export const makeVarHello = (session: Record<string, unknown> | null, more: obje
   allowed: serverAllowed(1, alreadyRunning),
   session,
   replay: null,
+  features: ['sample-provenance-v1'],
   ...more,
 });
 
