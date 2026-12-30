@@ -19,7 +19,7 @@ import {
   failedWriteError,
   isValidWriteTargetRef,
 } from './variables-wire';
-import { settleItemPhase } from './write-outcome';
+import { isEntrySettledInOperation, settleItemPhase } from './write-outcome';
 import {
   InternalQueuedOperation,
   ON_SETTLED,
@@ -522,7 +522,11 @@ export class VariableBinder {
     if (!entry || entry.unsettledOwners.size === 0) return;
     if (ownerId !== undefined && ownerId !== null) {
       const unsettled = entry.unsettledOwners.get(ownerId);
-      if (!unsettled || this.isSupersededPeerGeneration(ref.peer, unsettled.peerIncarnation)) {
+      if (
+        !unsettled ||
+        entry.shownOwnerId !== ownerId ||
+        this.isSupersededPeerGeneration(ref.peer, unsettled.peerIncarnation)
+      ) {
         return;
       }
       entry.problem = reason;
@@ -538,7 +542,7 @@ export class VariableBinder {
         newest = unsettled;
       }
     }
-    if (!newest) return;
+    if (!newest || (entry.shownOwnerId !== null && entry.shownOwnerId !== newestId)) return;
     entry.problem = reason;
     entry.problemIncarnation = newest.peerIncarnation || null;
     this.changed(entry);
@@ -1572,7 +1576,11 @@ export class VariableBinder {
     const onSettledOutcome = (outcome: OperationView | WriteError) => {
       const sameRun = this.entries.get(entry.key) === entry;
       if (outcome instanceof WriteError) {
-        if (outcome.kind === 'failed' && outcome.operation !== null) {
+        if (
+          outcome.operation !== null &&
+          (outcome.kind === 'failed' ||
+            (outcome.kind !== 'refused' && isEntrySettledInOperation(outcome.operation, peer)))
+        ) {
           const itemPhase = settleItemPhase(outcome.operation, peer, name, singleWirePeerKeys);
           const peerResult = Object.hasOwn(outcome.operation.peers, peer)
             ? outcome.operation.peers[peer]
@@ -1623,10 +1631,12 @@ export class VariableBinder {
             );
             return;
           }
-          const code = outcome.code ?? outcome.kind;
+          const settledErr =
+            outcome.kind === 'failed' ? outcome : failedWriteError(outcome.operation);
+          const code = settledErr.code ?? settledErr.kind;
           const actionErr = new ActionError(
             code,
-            outcome.message,
+            settledErr.message,
             itemPhase === 'unknown' ? 'unknown' : 'refused',
             [],
             undefined,
@@ -1645,7 +1655,7 @@ export class VariableBinder {
                 at_ms: null,
                 late: isLate,
                 code,
-                message: outcome.message,
+                message: settledErr.message,
                 operation: outcome.operation,
                 error: actionErr,
               })
@@ -1653,9 +1663,9 @@ export class VariableBinder {
           finishSettled(
             attachWriteStatusMeta(
               {
-                kind: outcome.kind,
-                message: outcome.message,
-                code: outcome.code,
+                kind: settledErr.kind,
+                message: settledErr.message,
+                code: settledErr.code,
                 seq: outcome.operation.seq,
                 value,
                 phase: itemPhase,
@@ -1670,7 +1680,7 @@ export class VariableBinder {
             ),
             itemPhase,
             false,
-            { code, message: outcome.message },
+            { code, message: settledErr.message },
             ownerId,
             outcome.operation.done && itemPhase !== 'unknown',
             pinnedIncarnation,

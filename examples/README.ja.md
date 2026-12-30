@@ -34,7 +34,8 @@
 | `parallel` シナリオ（静的・動的・失敗後の排他解除）と `Control` API（`sample`、`step_until`）を組み合わせる | [launch_control](launch_control) | `parallel_and_control.py` |
 | `.canlog` / `.timeline.json` から指定バス・時刻範囲を独自 TSV 形式へ書き出す（`CanFrameWriter`、`python -S` 対応） | [can_export](can_export) | `export_tsv.py` |
 | ブラウザの GUI のサーバーを、画面を使わずに呼び出す | [gui_client](gui_client) | `run.mjs`、`time-and-stop.mjs`、`front.mjs`、`run-with-library.mjs`、`variables.mjs`（素の JavaScript） |
-| ブラウザの GUI に、自分の画面を作る | [gui_starter](gui_starter) | 部品を並べた HTML と短いスクリプト（ビルドなし） |
+| 標準の `<vsil-*>` Web Components で自分の画面を作る | [gui_starter](gui_starter) | `<vsil-*>` 部品を並べた HTML と短いスクリプト（ビルドなし） |
+| `<vsil-*>` を使わず独自 HTML/CSS で画面を作る（`bindRange`・`ManualInputs`・`enqueue`・モーメンタリ・`createWaveforms`） | [gui_custom](gui_custom) | 素の HTML/CSS と `main.js` / `screen.js`（ビルドなし） |
 | 層を自分で組み立てる（バス、ホスト、ドライバー、ネットワーク） | [low_level](low_level) | `vehicle_sil_low_level` |
 
 ## 実行のしかた
@@ -168,6 +169,10 @@ CMake には入っていません（`scripts/verify-gui.py` が、流し直す�
 GUI サーバーに配信させる自分の画面（`vehicle-sil-gui --web <dir>`）を、フレームワークの有無を問わず作るときに読みます。部品（`<vsil-run-controls>`、`<vsil-slider>`、`<vsil-value>` など）を並べた画面で、変数の名前を自分の ECU のものに変えて使い、部品にないことは短い自分のスクリプトで足します。部品とライブラリは GUI サーバーから読み込むので、コピーするものはありません。TypeScript と好きなフレームワークで作るときの、ライブラリのパッケージ（`.tgz`）の使い方も [README](gui_starter/README.ja.md) にあります。
 
 CMake には入っていません（`scripts/verify-gui.py` が、流し直すランチャーを相手に `--web` で配信してブラウザで確認します）。使い方は [docs/ja/gui-custom-screen.md](../docs/ja/gui-custom-screen.md#自分の画面を作る) の「自分の画面を作る」にあります。
+
+### gui_custom
+
+`<vsil-*>` Web Components を使わず独自 HTML/CSS の画面を `vehicle-sil-gui --web examples/gui_custom <config>` で作るときに読みます。通常入力（`bindRange(input, { manual })` と同じ `ManualInputs` の `step` / `resume`）、明示送信（`enqueue` / `applied`）、モーメンタリ（`createMomentary` / `bindMomentary`）、直近波形（`createWaveforms`）、公開 CAN フレーム項目の明示変換を 1 つの小さな画面にまとめています。詳しくは [examples/gui_custom/README.ja.md](gui_custom/README.ja.md) を参照してください。
 
 ### low_level
 

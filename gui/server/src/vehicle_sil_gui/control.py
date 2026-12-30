@@ -136,7 +136,8 @@ REQUIRED_FIELDS: dict[str, tuple[str, ...]] = {
     "Update": ("dropped", "peer", "removed_peer", "operation", "availability", "time", "initial_done", "values",
                "initial"),
     "StartCatalog": ("rows",),
-    "PeerValues": ("peer", "incarnation", "snapshot", "settled", "connected", "virtual_time", "availability"),
+    "PeerValues": ("peer", "incarnation", "snapshot", "settled", "connected", "virtual_time", "availability",
+                   "connection_id"),
     "GetValuesReply": ("has_values", "incarnation", "snapshot", "connection_id"),
     "GetSnapshotRequest": ("peers", "settle_timeout_ms"),
     "GetSnapshotReply": ("time", "values", "consistent", "settled"),
@@ -552,6 +553,7 @@ def check_stubs(pb: Any, rpc: Any, *, where: str) -> None:
         repeated=True,
     )
     _check_field(messages.get("PeerInfo"), "PeerInfo", "connection_id", number=11, field_type=_PB_TYPE_UINT64)
+    _check_field(messages.get("PeerValues"), "PeerValues", "connection_id", number=8, field_type=_PB_TYPE_UINT64)
     _check_field(messages.get("GetValuesReply"), "GetValuesReply", "connection_id", number=4, field_type=_PB_TYPE_UINT64)
     _check_field(messages.get("WriteTarget"), "WriteTarget", "peer", number=1, field_type=_PB_TYPE_STRING)
     _check_field(messages.get("WriteTarget"), "WriteTarget", "incarnation", number=2, field_type=_PB_TYPE_STRING)
@@ -619,14 +621,15 @@ def check_stubs(pb: Any, rpc: Any, *, where: str) -> None:
 class _Snapshot:
     """A sample as it came (a protobuf Snapshot), turned into values only when a screen needs them."""
 
-    __slots__ = ("incarnation", "time_ns", "sequence", "count", "_values")
+    __slots__ = ("incarnation", "time_ns", "sequence", "count", "_values", "origin")
 
-    def __init__(self, incarnation: str, snapshot):
+    def __init__(self, incarnation: str, snapshot, origin: int = 0):
         self.incarnation = incarnation
         self.time_ns = snapshot.time_ns
         self.sequence = snapshot.sequence
         self._values = snapshot.values
         self.count = len(self._values)
+        self.origin = origin if type(origin) is int and origin >= 0 else 0
 
     def decode(self, types: list[str]) -> list:
         return decode_proto_snapshot_values(self._values, types)
@@ -839,8 +842,16 @@ class GrpcSource:
                 timeout_s,
                 exhausted="too-large",
             )
-        samples = {v.peer: _Snapshot(v.incarnation, v.snapshot) if v.HasField("snapshot") else None
-                   for v in reply.values}
+        samples = {
+            v.peer: _Snapshot(
+                v.incarnation,
+                v.snapshot,
+                int(v.connection_id) if v.connected and v.connection_id > 0 else 0,
+            )
+            if v.HasField("snapshot")
+            else None
+            for v in reply.values
+        }
         settled = bool(reply.settled)
         peer_settled: dict[str, bool] = {}
         peer_availability: dict[str, dict[str, str]] = {}
@@ -1765,7 +1776,18 @@ class GrpcSource:
                 if operations:
                     sink.on_operations([self._operation(o) for _, o in sorted(operations.items())])
                 if values:
-                    sink.on_samples({name: _Snapshot(v.incarnation, v.snapshot) for name, v in values.items()})
+                    # Watch requests `values=False`; per `control.proto`, unsolicited `Update.values`
+                    # carries `connection_id == 0`, producing `origin=0` so `Variables._take_sample`
+                    # drops it for any live peer with `peer.connection_id > 0` (`GetSnapshot` is the
+                    # sole provenanced sample source).
+                    sink.on_samples({
+                        name: _Snapshot(
+                            v.incarnation,
+                            v.snapshot,
+                            int(v.connection_id) if v.connected and v.connection_id > 0 else 0,
+                        )
+                        for name, v in values.items()
+                    })
                 if time_ is not None:
                     sink.on_time(_time(time_))
                 if synced:
@@ -2050,7 +2072,7 @@ class GrpcSource:
                 if update.dropped > dropped_seen:
                     dropped_seen = update.dropped
                     self._dropped = True
-                if kind == "values":  # not asked for; a server that sends them anyway is taken at its word
+                if kind == "values":  # WatchRequest sets values=False; unsolicited Update.values carry connection_id=0 and are rejected by Variables for live peers (connection_id > 0)
                     self._values[update.values.peer] = update.values
                 elif kind == "peer":
                     name = update.peer.participant

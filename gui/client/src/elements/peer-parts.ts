@@ -2,22 +2,14 @@
 // press-time target pinning, single-slot in-flight spam suppression, restart input mode selection
 // (`reset` / `keep` / `explicit`), and scenario-running restriction (keeping global Stop independent).
 import { tryGetLowClient } from '../front-low';
+import { ActionError, watch, type Front, type PeerStartOptions, type RunTarget } from '../index';
+import { runOutcome } from '../low';
 import {
-  ActionError,
-  watch,
-  type CheckParticipant,
-  type Front,
-  type PeerStartOptions,
-  type Reason,
-  type RunTarget,
-  type VariablePeer,
-} from '../index';
-import { runOutcome, type ParticipantView, type SessionView } from '../low';
-import {
+  createPeerControlView,
   createPeerOpTracker,
   parseExplicitInitialInputs,
+  type PeerControlStatusKind,
   type PeerOpPhase,
-  type PeerOpTracker,
 } from '../ui';
 import type { PeerControlOutcome, VsilPeerEventMap } from './contracts';
 import { Part, h, isQuietReason, parseQuietAttr, setData } from './part';
@@ -38,136 +30,33 @@ function isRunActive(run: string): boolean {
   return run === 'starting' || run === 'waiting' || run === 'running' || run === 'paused';
 }
 
-function rawRecordOf(value: unknown): Record<string, unknown> | null {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
-function isIneligibleCheckParticipant(cp: CheckParticipant): boolean {
-  if (cp.name === 'SimulationController') return true;
-  if (cp.manual) return true;
-  if (cp.role === 'bridge' || cp.role === 'test') return true;
-  if (cp.status === 'failed' || cp.status === 'skipped') return true;
-  const raw = rawRecordOf(cp.raw);
-  if (raw?.['describe'] === false) return true;
-  if (Array.isArray(raw?.['command']) && raw['command'].length === 0) return true;
-  return false;
-}
-
-function isPositiveStandbyCheckParticipant(cp: CheckParticipant): boolean {
-  if (!cp.name || cp.name === 'SimulationController') return false;
-  if (cp.enabled !== false || cp.status !== 'disabled') return false;
-  if (cp.manual || cp.role !== 'ecu') return false;
-  const raw = rawRecordOf(cp.raw);
-  if (raw?.['describe'] !== true) return false;
-  const cmd = raw['command'];
-  return (
-    Array.isArray(cmd) &&
-    cmd.length > 0 &&
-    cmd.every((word) => typeof word === 'string' && word.length > 0)
-  );
-}
-
-const UNCONTROLLABLE_LINK_STATES: ReadonlySet<string> = new Set([
-  'not_offered',
-  'none',
-  'version_mismatch',
-]);
-
-function sessionMaps(session: SessionView | null | undefined): {
-  readonly hasCheck: boolean;
-  readonly checkByName: ReadonlyMap<string, CheckParticipant>;
-  readonly participantByName: ReadonlyMap<string, ParticipantView>;
-} {
-  const hasCheck = session?.check != null;
-  const checkByName = new Map<string, CheckParticipant>();
-  for (const cp of session?.check?.participants ?? []) {
-    if (cp.name) checkByName.set(cp.name, cp);
-  }
-  const participantByName = new Map<string, ParticipantView>();
-  for (const p of session?.participants ?? []) {
-    participantByName.set(p.name, p);
-  }
-  return { hasCheck, checkByName, participantByName };
-}
-
-function isPeerControllable(
-  name: string,
-  peers: ReadonlyMap<string, VariablePeer>,
-  checkByName: ReadonlyMap<string, CheckParticipant>,
-  participantByName: ReadonlyMap<string, ParticipantView>,
-  hasCheck: boolean,
-): boolean {
-  if (name === 'SimulationController') return false;
-  const part = participantByName.get(name);
-  if (part?.manual || part?.state === 'manual') return false;
-  const cp = checkByName.get(name);
-  if (cp && isIneligibleCheckParticipant(cp)) return false;
-  if (part?.state === 'disabled' || (cp && (cp.enabled === false || cp.status === 'disabled'))) {
-    if (!cp || !isPositiveStandbyCheckParticipant(cp)) return false;
-  }
-  if (peers.get(name)?.connected === true) return true;
-  if (hasCheck && !cp) return false;
-  if (part?.controlLink && UNCONTROLLABLE_LINK_STATES.has(part.controlLink.state)) {
-    return false;
-  }
-  return true;
-}
-
-function hasValidStopTarget(entry: VariablePeer | undefined): boolean {
-  return (
-    entry?.connected === true &&
-    typeof entry.incarnation === 'string' &&
-    entry.incarnation.length > 0 &&
-    typeof entry.connection_id === 'number' &&
-    Number.isSafeInteger(entry.connection_id) &&
-    entry.connection_id >= 1
-  );
-}
-
-function collectPeerNames(
-  filterPeer: string | null,
-  opTracker: PeerOpTracker,
-  peers: ReadonlyMap<string, VariablePeer>,
-  session: SessionView | null | undefined,
-  checkByName: ReadonlyMap<string, CheckParticipant>,
-  participantByName: ReadonlyMap<string, ParticipantView>,
-  hasCheck: boolean,
-): string[] {
-  if (filterPeer) return [filterPeer];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  const add = (name: string | null | undefined) => {
-    if (!name || seen.has(name)) return;
-    const opState = opTracker.get(name);
-    const controllable = isPeerControllable(name, peers, checkByName, participantByName, hasCheck);
-    if (!controllable && !opState.busy && opState.problem === null) return;
-    seen.add(name);
-    out.push(name);
-  };
-  for (const p of peers.values()) {
-    add(p.name);
-  }
-  if (session) {
-    for (const p of session.participants) {
-      add(p.name);
-    }
-    for (const cp of session.check?.participants ?? []) {
-      add(cp.name);
-    }
-  }
-  return out;
-}
-
-function phaseStatusText(connected: boolean, phase: PeerOpPhase): string {
-  switch (phase) {
-    case 'starting':
+function rowStatusText(state: PeerControlStatusKind, phase: PeerOpPhase): string {
+  if (phase === 'starting') return uiText('peer-starting');
+  if (phase === 'stopping') return uiText('peer-stopping');
+  switch (state) {
+    case 'offline':
+      return uiText('peer-offline');
+    case 'connected':
+      return uiText('peer-connected');
+    case 'launching':
       return uiText('peer-starting');
-    case 'stopping':
-      return uiText('peer-stopping');
-    case 'idle':
-      return connected ? uiText('peer-connected') : uiText('peer-stopped');
+    case 'stopped':
+    case 'uncontrollable':
+      return uiText('peer-stopped');
+  }
+}
+
+function rowDatasetState(state: PeerControlStatusKind): string {
+  switch (state) {
+    case 'connected':
+      return 'connected';
+    case 'launching':
+      return 'starting';
+    case 'offline':
+      return 'offline';
+    case 'stopped':
+    case 'uncontrollable':
+      return 'stopped';
   }
 }
 
@@ -281,7 +170,9 @@ export class VsilPeerControlsElement extends Part {
     const low = tryGetLowClient(client);
     const pinTracker = createStatusPinTracker(client);
     const opTracker = createPeerOpTracker(client);
+    const view = createPeerControlView(client, { tracker: opTracker, filterPeer });
     this.own(pinTracker.stop);
+    this.own(() => view.close());
     this.own(() => opTracker.close());
 
     const list = h('ul', { class: 'vsil-peer-list' });
@@ -304,7 +195,8 @@ export class VsilPeerControlsElement extends Part {
     const peerModes = new Map<string, RestartInputMode>();
     const peerExplicitTexts = new Map<string, string>();
     const peerLocalErrors = new Map<string, string>();
-    const transientLaunching = new Map<string, 'started' | 'joined'>();
+    const lastLaunchEpochs = new Map<string, number>();
+    const transientInvalidated = new Set<string>();
 
     const currentRunTarget = (): RunTarget | null =>
       low?.session.currentTarget() ?? client.status.get().target;
@@ -340,7 +232,7 @@ export class VsilPeerControlsElement extends Part {
       }
     };
 
-    const checkRunBoundary = (): void => {
+    const checkRunBoundary = (): boolean => {
       const target = currentRunTarget();
       const runId = currentRunId();
       const switchSeq = currentSwitchSeq();
@@ -378,6 +270,7 @@ export class VsilPeerControlsElement extends Part {
       if (runChanged) {
         resetPeerInputs();
       }
+      return runChanged;
     };
 
     const emitOutcome = (detail: PeerControlOutcome): void => {
@@ -387,68 +280,9 @@ export class VsilPeerControlsElement extends Part {
       );
     };
 
-    const peerMap = (): ReadonlyMap<string, VariablePeer> => {
-      const peers = low?.variables.state.get().peers ?? client.peers?.get() ?? [];
-      return new Map(peers.map((p) => [p.name, p]));
-    };
-
-    const globalBlockReason = (): Reason | null => {
-      const status = client.status.get();
-      if (status.link !== 'online') {
-        return status.problem ?? { code: status.link, message: 'not connected to the GUI server' };
-      }
-      if (!isCurrentRunActive() || !currentRunTarget()) {
-        return { code: 'not-running', message: 'no active run' };
-      }
-      const lowVars = low?.variables.state.get();
-      if (lowVars && lowVars.status !== 'ready') {
-        return {
-          code: 'not-ready',
-          message: lowVars.reason ?? 'variables are not ready yet',
-        };
-      }
-      const controls = client.controls.get();
-      const scenario = client.scenario.get();
-      const scenarioActive =
-        scenario !== null &&
-        !scenario.handed_over &&
-        (scenario.status === null || scenario.status === 'running');
-      if (scenarioActive || controls.write.reason?.code === 'scenario-running') {
-        return (
-          controls.write.reason ?? {
-            code: 'scenario-running',
-            message: 'individual peer controls are disabled while a scenario is running',
-          }
-        );
-      }
-      return null;
-    };
-
-    const isLaunchingBeforeLive = (peerName: string): boolean => {
-      if (peerMap().get(peerName)?.connected === true) return false;
-      const part = low?.session.session
-        .get()
-        ?.participants.find((entry) => entry.name === peerName);
-      return part !== undefined && (part.state === 'started' || part.state === 'joined');
-    };
-
     const currentOpFor = (peerName: string): 'start' | 'stop' | null => {
-      if (globalBlockReason() !== null) return null;
-      if (opTracker.isBusy(peerName)) return null;
-      const peers = peerMap();
-      const session = low?.session.session.get();
-      const { hasCheck, checkByName, participantByName } = sessionMaps(session);
-      if (!isPeerControllable(peerName, peers, checkByName, participantByName, hasCheck)) {
-        return null;
-      }
-      const entry = peers.get(peerName);
-      const launchingEvent = transientLaunching.get(peerName);
-      if (entry?.connected) {
-        if (launchingEvent === 'started') return null;
-        return hasValidStopTarget(entry) ? 'stop' : null;
-      }
-      if (launchingEvent !== undefined || isLaunchingBeforeLive(peerName)) return null;
-      return 'start';
+      if (transientInvalidated.has(peerName)) return null;
+      return view.state.get().peer(peerName).action;
     };
 
     const invokePin = (row: PeerRowDom, pin: PeerTogglePin): void => {
@@ -610,22 +444,11 @@ export class VsilPeerControlsElement extends Part {
     const render = (): void => {
       if (!alive()) return;
       checkRunBoundary();
-      const peers = peerMap();
-      const session = low?.session.session.get();
-      const { hasCheck, checkByName, participantByName } = sessionMaps(session);
-      const names = collectPeerNames(
-        filterPeer,
-        opTracker,
-        peers,
-        session,
-        checkByName,
-        participantByName,
-        hasCheck,
-      );
-      const blocked = globalBlockReason();
+      const snap = view.state.get();
+      const blocked = snap.blocked;
 
       // Prune rows no longer in the list.
-      const keep = new Set(names);
+      const keep = new Set(snap.peers.map((r) => r.name));
       for (const [name, row] of [...rows]) {
         if (!keep.has(name)) {
           row.unbindPin();
@@ -635,49 +458,27 @@ export class VsilPeerControlsElement extends Part {
       }
 
       // Add/order rows cleanly.
-      for (const name of names) {
+      for (const rowView of snap.peers) {
+        const { name, controllable, connected, launching, state, action, canAct, op } = rowView;
+        const prevLaunchEpoch = lastLaunchEpochs.get(name);
+        if (prevLaunchEpoch !== undefined && prevLaunchEpoch !== rowView.launchEpoch) {
+          transientInvalidated.add(name);
+        }
+        lastLaunchEpochs.set(name, rowView.launchEpoch);
         let row = rows.get(name);
         if (!row) {
           row = createRow(name);
           rows.set(name, row);
           list.append(row.li);
         }
-        const entry = peers.get(name);
-        const connected = entry?.connected === true;
-        const launchingBeforeLive = isLaunchingBeforeLive(name);
-        const controllable = isPeerControllable(
-          name,
-          peers,
-          checkByName,
-          participantByName,
-          hasCheck,
-        );
-        const opState = opTracker.get(name);
-        const op = currentOpFor(name);
-        const canAct = op !== null;
 
-        row.li.dataset['state'] = connected
-          ? 'connected'
-          : launchingBeforeLive
-            ? 'starting'
-            : 'stopped';
-        row.li.dataset['op'] = opState.phase;
-        row.stateEl.textContent =
-          launchingBeforeLive && opState.phase === 'idle'
-            ? uiText('peer-starting')
-            : phaseStatusText(connected, opState.phase);
+        row.li.dataset['state'] = rowDatasetState(state);
+        row.li.dataset['op'] = op.phase;
+        row.stateEl.textContent = rowStatusText(state, op.phase);
         row.button.textContent = connected
           ? this.text('label-stop', uiText('stop'))
           : this.text('label-start', uiText('start'));
-        row.button.dataset['action'] = !controllable
-          ? 'none'
-          : connected
-            ? hasValidStopTarget(entry)
-              ? 'stop'
-              : 'none'
-            : launchingBeforeLive
-              ? 'none'
-              : 'start';
+        row.button.dataset['action'] = action ?? 'none';
         row.button.disabled = !canAct;
         row.button.setAttribute('aria-disabled', String(!canAct));
 
@@ -688,7 +489,7 @@ export class VsilPeerControlsElement extends Part {
           row.modeSelect.options[2]!.textContent = uiText('peer-mode-explicit');
         }
         const disableInputs =
-          !controllable || connected || launchingBeforeLive || blocked !== null || opState.busy;
+          !controllable || connected || launching || blocked !== null || op.busy;
         row.modeSelect.disabled = disableInputs;
         row.explicitInput.disabled = disableInputs;
         row.explicitInput.hidden = row.modeSelect.value !== 'explicit';
@@ -697,13 +498,13 @@ export class VsilPeerControlsElement extends Part {
         let suppressed = false;
         if (row.localError !== null) {
           noteText = row.localError;
-        } else if (opState.problem !== null) {
+        } else if (op.problem !== null) {
           const text = reasonText({
-            code: opState.problem.code,
-            message: opState.problem.message,
+            code: op.problem.code,
+            message: op.problem.message,
           });
-          noteText = opState.problem.outcome === 'unknown' ? `Outcome unknown: ${text}` : text;
-          suppressed = this.#isSuppressed(opState.problem.code, false);
+          noteText = op.problem.outcome === 'unknown' ? `Outcome unknown: ${text}` : text;
+          suppressed = this.#isSuppressed(op.problem.code, false);
         } else if (blocked !== null) {
           noteText = reasonText(blocked);
           suppressed = this.#isSuppressed(blocked.code, true);
@@ -713,58 +514,28 @@ export class VsilPeerControlsElement extends Part {
       }
 
       emptyNote.textContent = uiText('no-peers');
-      emptyNote.hidden = names.length > 0;
-      setData(this, 'count', String(names.length));
+      emptyNote.hidden = snap.peers.length > 0;
+      setData(this, 'count', String(snap.peers.length));
       setData(this, 'reason', blocked ? blocked.code : null);
-      pinTracker.notify();
+      try {
+        pinTracker.notify();
+      } finally {
+        transientInvalidated.clear();
+      }
+    };
+
+    const onRunBoundarySource = (): void => {
+      if (!alive()) return;
+      if (checkRunBoundary()) render();
     };
 
     this.#render = render;
     this.own(() => {
       this.#render = undefined;
     });
-    this.own(watch(client.status, render));
-    this.own(watch(client.controls, render));
-    this.own(watch(client.scenario, render));
-    if (client.peers) this.own(watch(client.peers, render));
-    if (low?.variables.state) this.own(low.variables.state.subscribe(render));
-    if (low?.session.session) this.own(low.session.session.subscribe(render));
-    if (typeof low?.session.onMessages === 'function') {
-      this.own(
-        low.session.onMessages((batch) => {
-          if (!alive()) return;
-          const activeRunId = low.session.session.get()?.id ?? null;
-          let sawLaunching = false;
-          for (const msg of batch) {
-            if (
-              msg.type === 'event' &&
-              (activeRunId === null || msg.run_id === activeRunId) &&
-              msg.event.event === 'participant'
-            ) {
-              const state =
-                msg.event.state === 'started'
-                  ? 'started'
-                  : msg.event.state === 'joined'
-                    ? 'joined'
-                    : null;
-              if (state !== null) {
-                if (state === 'started' || transientLaunching.get(msg.event.name) !== 'started') {
-                  transientLaunching.set(msg.event.name, state);
-                }
-                sawLaunching = true;
-              }
-            }
-          }
-          if (!sawLaunching) return;
-          try {
-            pinTracker.notify();
-          } finally {
-            transientLaunching.clear();
-          }
-        }),
-      );
-    }
-    this.own(opTracker.subscribe(render));
+    this.own(view.state.subscribe(render));
+    this.own(watch(client.status, onRunBoundarySource));
+    if (low?.session.session) this.own(low.session.session.subscribe(onRunBoundarySource));
     this.own(onReasonTextChange(render));
     this.own(onUiTextChange(render));
     this.own(() => {
@@ -773,6 +544,8 @@ export class VsilPeerControlsElement extends Part {
       peerModes.clear();
       peerExplicitTexts.clear();
       peerLocalErrors.clear();
+      lastLaunchEpochs.clear();
+      transientInvalidated.clear();
       setData(this, 'count', null);
       setData(this, 'reason', null);
     });

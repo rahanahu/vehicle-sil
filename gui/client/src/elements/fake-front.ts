@@ -169,6 +169,12 @@ export const viewOf = (fields: Partial<VariableView> = {}): VariableView =>
   ({
     info: null,
     value: 1,
+    current_value:
+      fields.current_value !== undefined
+        ? fields.current_value
+        : fields.value !== undefined
+          ? fields.value
+          : 1,
     display_value:
       fields.display_value !== undefined
         ? fields.display_value

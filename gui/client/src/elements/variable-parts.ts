@@ -1,15 +1,16 @@
 // The parts of one variable: show it, set it with a slider, number input, enum select, switch, or write button.
-import { tryGetLowClient } from '../front-low';
 import { ActionError, watch } from '../index';
 import { WATCH_PERIODS_MS } from '../low';
 import {
   appliedRangeValue,
   bindMomentary,
+  bindNumberInput,
   createMomentary,
   hasRange,
   normalizeNumberText,
-  parseVariableNumber,
 } from '../ui';
+import type { BindNumberInputOptions, MomentaryControl } from '../ui';
+import type { BindNumberInputInternalOptions } from '../number-input';
 import { REJECTED_VARIABLE_NOTE, noteReasonOf } from '../front-variable';
 import { onUiTextChange, uiText } from './ui-text';
 import {
@@ -35,7 +36,6 @@ import type {
   WriteTargetRef,
   WriteValue,
 } from '../index';
-import type { MomentaryControl } from '../ui';
 import type {
   SliderCommitMode,
   VsilWriteEventMap,
@@ -49,12 +49,14 @@ import {
   bindPinnedWriteButton,
   bindPinnedWriteSelect,
   createStatusPinTracker,
-  sameOptionalPeerTarget,
   sameRunTarget,
-  snapshotPeerTarget,
   snapshotRunTarget,
 } from './target-pin';
 import type { StatusPinTracker } from './target-pin';
+
+const BIND_NUMBER_INPUT_INTERNAL_SYMBOL = Symbol.for(
+  'vehicle-sil.gui-client.bind-number-input-internal',
+);
 
 const WATCH_PERIOD_MS_MIN = WATCH_PERIODS_MS[0];
 const WATCH_PERIOD_MS_MAX = WATCH_PERIODS_MS[WATCH_PERIODS_MS.length - 1];
@@ -1034,16 +1036,8 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
   }
 
   protected build(ctx: VariableDrawContext) {
-    const {
-      variable,
-      root,
-      note,
-      alive,
-      tracker,
-      initiateEnqueue,
-      rejectInput,
-      clearInvalidInput,
-    } = ctx;
+    const { client, root, note, alive, tracker, initiateEnqueue, rejectInput, clearInvalidInput } =
+      ctx;
     const attrMin = parseFiniteAttr(this.getAttribute('min'));
     const attrMax = parseFiniteAttr(this.getAttribute('max'));
     const attrStep = parseStepAttr(this.getAttribute('step'));
@@ -1061,73 +1055,12 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
     root.append(form);
     this.own(onUiTextChange(() => (submit.textContent = submitLabel())));
 
-    interface NumberPin {
-      readonly kind: 'pinned';
-      readonly pin: RunInputPin;
-      readonly peerTarget: WriteTargetRef | null;
-    }
-
-    let editing = false;
-    let composing = false;
-    let validationError: string | null = null;
-    let editPin: NumberPin | { readonly kind: 'invalidated' } | undefined;
-    let submitPin:
-      { readonly pin: RunInputPin; readonly peerTarget: WriteTargetRef | null } | undefined;
-    let inputEnterHeld = false;
-    let blurExpireTimer: ReturnType<typeof setTimeout> | undefined;
-    const pinTracker = tracker!;
-    const currentPeerTarget = () => snapshotPeerTarget(ctx.client, ctx.fallbackRef.peer);
-    // An Apply gesture can't move an older edit into the next pause or next peer generation.
-    const currentEdit = (pin: RunInputPin, peerTarget: WriteTargetRef | null) =>
-      pinTracker.isCurrent(pin, ctx.manual ? 'point' : 'run') &&
-      sameOptionalPeerTarget(peerTarget, currentPeerTarget());
-    const clearBlurExpire = (): void => {
-      clearTimeout(blurExpireTimer);
-      blurExpireTimer = undefined;
-    };
-
-    const schedulePinExpire = (): void => {
-      clearBlurExpire();
-      blurExpireTimer = setTimeout(() => {
-        blurExpireTimer = undefined;
-        const active = submit.ownerDocument.activeElement;
-        if (active === input || active === submit || inputEnterHeld) return;
-        if (!editing || editPin?.kind === 'invalidated') editPin = undefined;
-      }, 0);
-    };
-
-    const restoreInputValue = (v: VariableView): void => {
-      const shown = ctx.manualPending() ?? v.display_value;
-      input.value = typeof shown === 'number' && Number.isFinite(shown) ? String(shown) : '';
-    };
-
-    const invalidateActiveEdit = (): void => {
-      clearBlurExpire();
-      const hadEdit = editing || editPin !== undefined;
-      editing = false;
-      composing = false;
-      validationError = null;
-      if (hadEdit) {
-        editPin = { kind: 'invalidated' };
-        restoreInputValue(variable.get());
-        if (!inputEnterHeld) schedulePinExpire();
-      }
-    };
-
-    const checkEdit = () => {
-      if (editPin?.kind === 'pinned' && !currentEdit(editPin.pin, editPin.peerTarget)) {
-        invalidateActiveEdit();
-      }
-    };
-    this.own(pinTracker.onChange(checkEdit));
-    // An epoch can change without a status change. Drop stale text before the next digit.
-    const lowSession = tryGetLowClient(ctx.client)?.session.session;
-    if (lowSession) this.own(lowSession.subscribe(checkEdit));
-    ctx.onRunBoundary(invalidateActiveEdit);
-    this.own(clearBlurExpire);
-
-    const syncNote = (v: VariableView): void => {
-      if (validationError !== null && v.can_write && !v.problem) {
+    const syncNote = (v: VariableView, validationError: string | null): void => {
+      if (
+        validationError !== null &&
+        v.can_write &&
+        (!v.problem || v.write_status.kind === 'invalid')
+      ) {
         note.textContent = validationError;
         note.hidden = false;
         return;
@@ -1145,190 +1078,46 @@ export class VsilNumberElement extends VsilWritingVariablePartElement {
       }
     };
 
-    const syncControls = (v: VariableView): void => {
-      const sending = v.write_phase === 'sending';
-      const disabled = !v.can_write || sending || ordinaryBusy(ctx, v);
-      input.disabled = disabled;
-      submit.disabled = disabled;
-      if (!editing) {
-        restoreInputValue(v);
-      }
-    };
-
-    const captureEditPin = (): void => {
-      clearBlurExpire();
-      editPin = { kind: 'pinned', pin: pinTracker.capture(), peerTarget: currentPeerTarget() };
-    };
-
-    input.addEventListener('focus', () => {
-      clearBlurExpire();
-      if (editPin === undefined) captureEditPin();
-    });
-    input.addEventListener('blur', (event) => {
-      inputEnterHeld = false;
-      if (event.relatedTarget !== submit) schedulePinExpire();
-    });
-    // Every native click, including label forwarding and implicit Enter,
-    // submits only through the gesture binder.
-    submit.addEventListener('click', (event) => event.preventDefault());
-    this.own(
-      bindPinnedWriteButton({
-        button: submit,
-        root,
-        tracker: pinTracker,
-        alive,
-        peer: ctx.fallbackRef.peer,
-        onInvoke: (_target, pin, peerTarget) => {
-          submitPin = { pin, peerTarget };
-          try {
-            form.requestSubmit(submit);
-          } finally {
-            submitPin = undefined;
-          }
-        },
-      }),
-    );
-    submit.addEventListener('click', () => {
-      // A discarded Apply consumes the stale edit, even without a submit event.
-      if (!inputEnterHeld && editPin?.kind === 'invalidated') editPin = undefined;
-    });
-    submit.addEventListener('blur', schedulePinExpire);
-    input.addEventListener('compositionstart', () => (composing = true));
-    input.addEventListener('compositionend', () => (composing = false));
-    // A held digit or deletion key must not start a new draft after invalidation.
-    let held: { code: string; pin: RunInputPin; peerTarget: WriteTargetRef | null } | undefined;
-    input.addEventListener('keydown', (event) => {
-      if (!event.repeat) {
-        held = { code: event.code, pin: pinTracker.capture(), peerTarget: currentPeerTarget() };
-      } else if (held?.code !== event.code || !currentEdit(held.pin, held.peerTarget)) {
-        event.preventDefault();
-        return;
-      }
-      if (event.key === 'Enter') {
-        if (event.isComposing || composing) {
-          event.preventDefault();
-          return;
-        }
-        inputEnterHeld = true;
-        if (event.repeat) {
-          event.preventDefault();
-          if (editPin === undefined) {
-            clearBlurExpire();
-            editPin = { kind: 'invalidated' };
-          }
-          return;
-        }
-        return;
-      }
-      if (event.key === 'Escape') {
-        editing = false;
-        editPin = undefined;
-        validationError = null;
-        clearInvalidInput();
-        const current = variable.get();
-        restoreInputValue(current);
-        syncNote(current);
-      }
-    });
-    input.addEventListener('keyup', (event) => {
-      if (event.key !== 'Enter' || !inputEnterHeld) return;
-      inputEnterHeld = false;
-      if (editPin?.kind === 'invalidated') editPin = undefined;
-    });
-    input.addEventListener('input', () => {
-      editing = true;
-      validationError = null;
-      clearInvalidInput();
-      if (editPin?.kind !== 'pinned' || !currentEdit(editPin.pin, editPin.peerTarget)) {
-        captureEditPin();
-      }
-      syncNote(variable.get());
-    });
-
-    form.addEventListener('submit', (event) => {
-      event.preventDefault();
-      clearBlurExpire();
-      const pin = editPin;
-      if (!alive() || composing || input.disabled) return;
-      const current = variable.get();
-      if (!current.can_write || current.write_phase === 'sending') return;
-
-      if (
-        pin?.kind === 'invalidated' ||
-        (pin && !currentEdit(pin.pin, pin.peerTarget)) ||
-        (submitPin && !currentEdit(submitPin.pin, submitPin.peerTarget))
-      ) {
-        editing = false;
-        validationError = null;
-        editPin = inputEnterHeld ? { kind: 'invalidated' } : undefined;
-        restoreInputValue(current);
-        syncNote(current);
-        return;
-      }
-      const commitPin = submitPin?.pin ?? pin?.pin ?? pinTracker.capture();
-      const commitPeerTarget =
-        submitPin !== undefined
-          ? submitPin.peerTarget
-          : pin !== undefined
-            ? pin.peerTarget
-            : currentPeerTarget();
-
-      const effectiveMin = attrMin ?? current.min;
-      const effectiveMax = attrMax ?? current.max;
-      const normalized = normalizeNumberText(input.value);
-      const result = parseVariableNumber(
-        { type: current.info?.type ?? 'real', min: effectiveMin, max: effectiveMax },
-        input.value,
-      );
-
-      if ('problem' in result) {
-        let message: string;
-        switch (result.problem) {
-          case 'not-a-number':
-            message = 'enter a finite number';
-            break;
-          case 'not-integer':
-            message = 'enter a whole number';
-            break;
-          case 'invalid-range':
-            message = 'invalid range (min is greater than max)';
-            break;
-          case 'below':
-            message = `value must be at least ${effectiveMin}`;
-            break;
-          case 'above':
-            message = `value must be at most ${effectiveMax}`;
-            break;
-        }
-        const parsedNum = normalized === '' ? Number.NaN : Number(normalized);
-        validationError = message;
+    let syncNumberView: (v: VariableView) => void = () => undefined;
+    const internal: BindNumberInputInternalOptions = {
+      root,
+      tracker: tracker!,
+      alive,
+      onRunBoundary: ctx.onRunBoundary,
+      manualPending: ctx.manualPending,
+      onCommitWrite: initiateEnqueue,
+      onRejectInput: (message, value) => {
         note.textContent = message;
         note.hidden = false;
-        rejectInput(message, Number.isFinite(parsedNum) ? parsedNum : normalized);
-        return;
-      }
-
-      const parsed = result.value;
-      editing = false;
-      validationError = null;
-      editPin = inputEnterHeld ? { kind: 'invalidated' } : undefined;
-      initiateEnqueue(parsed, commitPin.target, commitPin, commitPeerTarget);
+        rejectInput(message, value);
+      },
+      onClearInvalid: clearInvalidInput,
+      onSync: syncNote,
+      registerHostSync: (fn) => {
+        syncNumberView = fn;
+      },
+    };
+    const bindOpts: BindNumberInputOptions = {
+      input,
+      form,
+      submit,
+      min: attrMin,
+      max: attrMax,
+      step: attrStep === null ? null : attrStep === 'any' ? 'any' : Number(attrStep),
+      ...(ctx.manual ? { manual: ctx.manual } : {}),
+    };
+    Object.defineProperty(bindOpts, BIND_NUMBER_INPUT_INTERNAL_SYMBOL, {
+      value: internal,
+      enumerable: false,
+      configurable: true,
+      writable: false,
     });
+    this.own(bindNumberInput(client, ctx.fallbackRef, bindOpts));
 
     return (v: VariableView) => {
-      const effectiveMin = attrMin ?? v.min;
-      const effectiveMax = attrMax ?? v.max;
-      if (effectiveMin !== null && Number.isFinite(effectiveMin)) input.min = String(effectiveMin);
-      else input.removeAttribute('min');
-      if (effectiveMax !== null && Number.isFinite(effectiveMax)) input.max = String(effectiveMax);
-      else input.removeAttribute('max');
-      input.step =
-        attrStep ?? (v.step !== null ? String(v.step) : v.info?.type === 'integer' ? '1' : 'any');
       unit.textContent = v.unit;
       unit.hidden = !v.unit;
-      if (!v.can_write || (v.problem && v.write_status.kind !== 'invalid')) validationError = null;
-      syncNote(v);
-      syncControls(v);
+      syncNumberView(v);
     };
   }
 }

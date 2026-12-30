@@ -778,31 +778,47 @@ TEST_CASE(run_watch_emits_stand_still_and_recovery_lines_via_run_output)
     RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
 
     const auto base = std::chrono::steady_clock::now();
-    std::atomic<int> poll_count{0};
-    std::atomic<std::int64_t> offset_sec{0};
-    auto clean_now = [&]() {
-        // After the initial look records last_ms_ at base, jump +10s so StandStill::look() emits
-        // its 10 s notice through RunOutput::say() without waiting 10 real seconds.
-        if (poll_count.fetch_add(1) >= 1)
+    std::mutex clock_mu;
+    std::condition_variable clock_cv;
+    int poll_count = 0;
+    std::int64_t offset_sec = 0;
+    auto fake_now = [&]() {
+        std::int64_t sec = 0;
         {
-            std::int64_t expected = 0;
-            offset_sec.compare_exchange_strong(expected, 10);
+            const std::lock_guard lock(clock_mu);
+            ++poll_count;
+            sec = offset_sec;
         }
-        return base + std::chrono::seconds(offset_sec.load());
+        clock_cv.notify_all();
+        return base + std::chrono::seconds(sec);
+    };
+    const auto current_polls = [&]() {
+        const std::lock_guard lock(clock_mu);
+        return poll_count;
+    };
+    const auto wait_polls_after = [&](int baseline, int delta) {
+        std::unique_lock lock(clock_mu);
+        return clock_cv.wait_for(lock, vehicle_sil::test::scaled_timeout(5s),
+                                 [&] { return poll_count >= baseline + delta; });
+    };
+    const auto set_offset_sec = [&](std::int64_t sec) {
+        const std::lock_guard lock(clock_mu);
+        offset_sec = sec;
     };
 
     RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim,
-                   outcome, clean_now);
+                   outcome, fake_now);
 
-    // Start paused with blocking disarmed so start_together() never deadlocks in step 0; arm
-    // blocking once started, then resume so Member blocks at its next step (virtual time stands
-    // still while not paused) until StandStill's line is observed, then release so time advances
-    // and StandStill emits the "virtual time advances again" line.
+    // Start paused at t=0 ms to verify paused suppression without waiting 10 real seconds.
+    // Then resume so Member holds step 10 ms via set_step_hold() (without blocking SIL Kit's I/O
+    // thread); confirm BOTH Member and SimulationController have reached t=10 ms unpaused before
+    // establishing the StandStill baseline, jump +10 s to trigger the standstill warning, then
+    // release step 10 ms while holding step 20 ms (before stop_at=30 ms) so recovery is
+    // deterministically emitted via StandStill::look() while Running.
     std::mutex step_mu;
     std::condition_variable step_cv;
-    bool in_step = false;
-    std::atomic<bool> arm_block{false};
-    std::atomic<bool> release_step{false};
+    bool held_10 = false;
+    bool held_20 = false;
 
     vehicle_sil::unit::InProcessRegistry registry;
     SimulationControllerOptions options;
@@ -813,50 +829,116 @@ TEST_CASE(run_watch_emits_stand_still_and_recovery_lines_via_run_output)
     SimulationController controller(options);
     auto peer = std::make_unique<ParticipantRuntime>(
         vehicle_sil::unit::coordinated_options("Member", registry.uri, VirtualTimeOptions{10ms, std::nullopt}));
-    peer->set_step_handler([&](SimTime, SimDuration) {
-        if (!arm_block.load(std::memory_order_acquire) || release_step.load(std::memory_order_acquire))
+    peer->set_step_handler([](SimTime, SimDuration) {});
+    peer->set_step_hold([&](SimTime now, SimDuration) {
+        if (now == SimTime{} + 10ms)
         {
-            return;
-        }
-        std::unique_lock lock(step_mu);
-        if (!release_step.load(std::memory_order_relaxed))
-        {
-            in_step = true;
+            {
+                const std::lock_guard lock(step_mu);
+                held_10 = true;
+            }
             step_cv.notify_all();
-            step_cv.wait_for(lock, vehicle_sil::test::scaled_timeout(5s),
-                             [&] { return release_step.load(std::memory_order_relaxed); });
+            return true;
         }
+        if (now == SimTime{} + 20ms)
+        {
+            {
+                const std::lock_guard lock(step_mu);
+                held_20 = true;
+            }
+            step_cv.notify_all();
+            return true;
+        }
+        return false;
     });
     vehicle_sil::unit::start_together(controller, {peer.get()}, vehicle_sil::test::scaled_timeout(30s));
-    arm_block.store(true, std::memory_order_release);
-    controller.resume();
-
-    {
-        std::unique_lock lock(step_mu);
-        CHECK(step_cv.wait_for(lock, vehicle_sil::test::scaled_timeout(5s), [&] { return in_step; }));
-    }
+    CHECK(controller.wait_until_paused(vehicle_sil::test::scaled_timeout(10s)) == std::optional(SimTime{}));
 
     RunWatch::Watched watched;
     std::thread watcher([&] { watched = watch.watch(controller); });
+    struct Cleanup
+    {
+        StopRequests& stops;
+        RunControls& controls;
+        std::thread& watcher;
+        ParticipantRuntime& peer;
+        bool finished = false;
+        ~Cleanup()
+        {
+            if (finished)
+            {
+                return;
+            }
+            stops.request(stop_source::kEndOfInput);
+            controls.publish();
+            peer.release_step();
+            if (watcher.joinable())
+            {
+                watcher.join();
+            }
+            peer.stop("test cleanup");
+        }
+    } cleanup{stops, controls, watcher, *peer};
 
+    // 1. While paused at t=0 ms, advancing synthetic time by +15 s must NOT emit a warning.
+    // Waiting 2 polls after setting offset ensures a poll that started after the update has also
+    // completed StandStill::look() (which runs after now_() within the same single-threaded poll).
+    CHECK(wait_polls_after(0, 2));
+    set_offset_sec(15);
+    CHECK(wait_polls_after(current_polls(), 2));
+    {
+        const std::lock_guard lock(line_mu);
+        CHECK(lines.empty());
+    }
+
+    // 2. Resume and wait for BOTH Member and SimulationController to reach t=10 ms unpaused,
+    // then wait 2 polls so StandStill::look(10, false, nullopt, base+15s) records the baseline.
+    controller.resume();
+    {
+        std::unique_lock lock(step_mu);
+        CHECK(step_cv.wait_for(lock, vehicle_sil::test::scaled_timeout(10s), [&] { return held_10; }));
+    }
+    CHECK(vehicle_sil::unit::eventually(
+        [&] {
+            const TimeState ts = controller.time_state();
+            return !ts.paused && sim_ms(controller, ts) == 10;
+        },
+        vehicle_sil::test::scaled_timeout(10s)));
+    CHECK(wait_polls_after(current_polls(), 2));
+    {
+        const std::lock_guard lock(line_mu);
+        CHECK(lines.empty());
+    }
+
+    // 3. Advance +10 s past the baseline -> standstill warning emitted via RunOutput::say().
+    set_offset_sec(25);
     bool got_stand_still = false;
     {
         std::unique_lock lock(line_mu);
-        got_stand_still = line_cv.wait_for(lock, vehicle_sil::test::scaled_timeout(3s), [&] { return saw_stand_still; });
+        got_stand_still = line_cv.wait_for(lock, vehicle_sil::test::scaled_timeout(5s), [&] { return saw_stand_still; });
     }
-    {
-        const std::lock_guard lock(step_mu);
-        release_step.store(true, std::memory_order_release);
-    }
-    step_cv.notify_all();
+
+    // 4. Release step 10 ms (Member still holds step 20 ms before stop_at=30 ms) -> recovery line
+    // is emitted via StandStill::look() while the simulation is still Running.
+    peer->release_step();
 
     bool got_recovery = false;
     if (got_stand_still)
     {
         std::unique_lock lock(line_mu);
-        got_recovery = line_cv.wait_for(lock, vehicle_sil::test::scaled_timeout(3s), [&] { return saw_recovery; });
+        got_recovery = line_cv.wait_for(lock, vehicle_sil::test::scaled_timeout(5s), [&] { return saw_recovery; });
     }
-    else
+    const bool running_at_recovery =
+        got_recovery && controller.runtime().state() == SilKit::Services::Orchestration::ParticipantState::Running;
+
+    if (got_stand_still)
+    {
+        std::unique_lock lock(step_mu);
+        CHECK(step_cv.wait_for(lock, vehicle_sil::test::scaled_timeout(10s), [&] { return held_20; }));
+    }
+    peer->release_step();
+
+    if (!got_stand_still || !got_recovery)
     {
         stops.request(stop_source::kEndOfInput);
         controls.publish();
@@ -864,10 +946,16 @@ TEST_CASE(run_watch_emits_stand_still_and_recovery_lines_via_run_output)
 
     watcher.join();
     peer->stop("test done");
+    cleanup.finished = true;
 
     CHECK(got_stand_still);
     CHECK(got_recovery);
+    CHECK(running_at_recovery);
     CHECK(watched.result.end == WatchEnd::Ended);
+    {
+        const std::lock_guard lock(line_mu);
+        CHECK_EQ(lines.size(), std::size_t{2});
+    }
 }
 
 TEST_CASE(run_output_outside_shared_clears_foreign_timer_when_sharing_ends_within_grace)

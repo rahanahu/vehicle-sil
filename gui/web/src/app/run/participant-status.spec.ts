@@ -2295,4 +2295,111 @@ describe('ParticipantStatus peer controls', () => {
     comp.onTogglePeer('DiagA');
     http.verify();
   });
+
+  it('hides stale connected controlLink, keeps Stop label without start inputs on WebSocket disconnect, tracks offline/connecting transitions, and restores on reconnect', async () => {
+    fixture.componentInstance.participants.set([
+      participant('Engine', { controlLink: link('connected', { variables: 4 }) }),
+    ]);
+    await deliver(
+      makeHello('1', [{ name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 }]),
+      { type: 'synced', run_id: '1', last_seq: 1 },
+    );
+
+    const root = fixture.nativeElement as HTMLElement;
+    expect(root.querySelector('[data-testid="control-Engine"]')?.textContent).toContain(
+      'つながった',
+    );
+    expect(toggleButton('Engine')?.textContent?.trim()).toBe('停止');
+    expect(toggleButton('Engine')?.getAttribute('data-action')).toBe('stop');
+    expect(modeSelect('Engine')).toBeNull();
+
+    // WebSocket drops: hide stale connected controlLink, keep Stop label without showing restart
+    // input controls, disable button, and surface offline blocked text.
+    fake.last().close();
+    fixture.detectChanges();
+    expect(root.querySelector('[data-testid="control-Engine"]')).toBeNull();
+    expect(toggleButton('Engine')?.textContent?.trim()).toBe('停止');
+    expect(toggleButton('Engine')?.getAttribute('aria-label')).toContain('停止');
+    expect(toggleButton('Engine')?.getAttribute('data-action')).toBe('none');
+    expect(toggleButton('Engine')?.getAttribute('aria-disabled')).toBe('true');
+    expect(modeSelect('Engine')).toBeNull();
+    expect(peerNote('Engine')?.textContent).toContain('接続が切れている');
+    toggleButton('Engine')!.click();
+    http.verify();
+
+    // Reconnect opens socket before hello/synced: link transitions offline -> connecting and note updates.
+    await vi.advanceTimersByTimeAsync(2000);
+    fake.last().open();
+    fixture.detectChanges();
+    expect(root.querySelector('[data-testid="control-Engine"]')).toBeNull();
+    expect(modeSelect('Engine')).toBeNull();
+    expect(peerNote('Engine')?.textContent).toContain('サーバーへ接続している');
+
+    // Reconnect completes on the same run: connected link and Stop action restore cleanly.
+    await deliver(
+      makeHello('1', [{ name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 }]),
+      { type: 'synced', run_id: '1', last_seq: 2 },
+    );
+    expect(root.querySelector('[data-testid="control-Engine"]')?.textContent).toContain(
+      'つながった',
+    );
+    expect(toggleButton('Engine')?.textContent?.trim()).toBe('停止');
+    expect(toggleButton('Engine')?.getAttribute('data-action')).toBe('stop');
+    expect(toggleButton('Engine')?.getAttribute('aria-disabled')).not.toBe('true');
+    expect(modeSelect('Engine')).toBeNull();
+  });
+
+  it('keeps host-supplied disabled participant non-operable when session.check marks it enabled rather than standby', async () => {
+    const check = makeCheck([
+      makeCheckParticipant('Engine'),
+      makeCheckParticipant('MismatchDisabled', { enabled: true, status: 'ok' }),
+    ]);
+    fixture.componentInstance.participants.set([
+      participant('Engine', { controlLink: link('connected', { variables: 2 }) }),
+      participant('MismatchDisabled', { state: 'disabled', pid: null, controlLink: null }),
+    ]);
+    await deliver(
+      makeHello(
+        '1',
+        [{ name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 }],
+        { check },
+      ),
+      { type: 'synced', run_id: '1', last_seq: 1 },
+    );
+
+    expect(toggleButton('Engine')?.getAttribute('data-action')).toBe('stop');
+    expect(toggleButton('MismatchDisabled')).toBeNull();
+    expect(modeSelect('MismatchDisabled')).toBeNull();
+    const comp = fixture.debugElement.query(By.directive(ParticipantStatus))
+      .componentInstance as unknown as { onTogglePeer(peer: string): void };
+    comp.onTogglePeer('MismatchDisabled');
+    http.verify();
+  });
+
+  it('disables peer controls immediately when front.run.stop() HTTP 200 confirms stopping before any WS event arrives', async () => {
+    const front = TestBed.inject(GUI_FRONT);
+    fixture.componentInstance.participants.set([
+      participant('Engine', { controlLink: link('connected', { variables: 4 }) }),
+    ]);
+    await deliver(
+      makeHello('1', [{ name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 }]),
+      { type: 'synced', run_id: '1', last_seq: 1 },
+    );
+
+    expect(toggleButton('Engine')?.getAttribute('data-action')).toBe('stop');
+    expect(toggleButton('Engine')?.getAttribute('aria-disabled')).not.toBe('true');
+
+    const stopPromise = front.run.stop();
+    http.expectOne('api/stop-session').flush({ ok: true, instance: 'inst-1', run_id: '1' });
+    await stopPromise;
+    fixture.detectChanges();
+
+    expect(front.status.get().run).toBe('stopping');
+    expect(toggleButton('Engine')?.getAttribute('data-action')).toBe('none');
+    expect(toggleButton('Engine')?.getAttribute('aria-disabled')).toBe('true');
+    expect(peerNote('Engine')?.getAttribute('data-outcome')).toBe('blocked');
+    expect(peerNote('Engine')?.textContent).toContain('実行中のシミュレーションがありません');
+    toggleButton('Engine')!.click();
+    http.verify();
+  });
 });

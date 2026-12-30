@@ -1,7 +1,12 @@
 // One variable as the front door shows it: `client.variable('Engine.engine.throttle')`. The value state, whether it can
 // be written, write serialization, compound exclusion, and write status come from the single GuiClient-owned
 // `VariableBinder` (zero shadow write state, single upstream VariableWatch, zero-allocation unsubscribed get()).
-import { type GuiClient, clientErrorSink, clientVariableBinder } from './client';
+import {
+  type GuiClient,
+  clientBatchCoordinator,
+  clientErrorSink,
+  clientVariableBinder,
+} from './client';
 import {
   ActionError,
   type BindRangeOptions,
@@ -14,6 +19,7 @@ import {
   type QueuedWrite,
   type RangeInputLike,
   type Reason,
+  type RunState,
   type VariableSubscribeOptions,
   type VariableView,
   type VariableWriteLatestOptions,
@@ -51,6 +57,7 @@ import {
   OperationView,
   REQUESTED_AT_MS,
   RUN_EPOCH,
+  VariablePeer,
   VariableRef,
   VariableValue,
   VariableWatch,
@@ -67,7 +74,12 @@ import {
   validateWriteTargetsMap,
   validateWriteWaitOptions,
 } from './variables';
-import { REQUIRE_ALL_QUEUED, TIMER_MAX_MS, guardedWriteOptions } from './variables-types';
+import {
+  REQUIRE_ALL_QUEUED,
+  TIMER_MAX_MS,
+  guardedWriteOptions,
+  withWriteDispatchHook,
+} from './variables-types';
 import { failedWriteError } from './variables-wire';
 import { failedOutcome } from './write-outcome';
 
@@ -396,6 +408,8 @@ export function resolveDisplayValue(
 }
 
 export interface ViewOfOptions {
+  readonly run?: RunState;
+  readonly peers?: readonly VariablePeer[];
   readonly writePhase?: WriteOutcomePhase;
   readonly pendingValue?: WriteValue | null;
   readonly peerConnected?: boolean | null;
@@ -414,6 +428,23 @@ export function viewOf(
   extras?: ViewOfOptions,
 ): VariableView {
   const status = bound.writeStatus;
+  const cond = bound.condition;
+  const origin = bound.reading?.sampleConnection;
+  const hasLiveOrigin = typeof origin === 'number' && Number.isSafeInteger(origin) && origin > 0;
+  const measured =
+    bound.availability !== 'inactive' &&
+    hasLiveOrigin &&
+    ((extras?.run === 'paused' &&
+      cond.kind === 'paused' &&
+      cond.reading.paused &&
+      cond.reading.holding !== true &&
+      cond.reading.simNs != null &&
+      cond.reading.timeEpoch != null) ||
+      (extras?.run === 'running' && cond.kind === 'live' && !cond.reading.paused)) &&
+    (extras?.peers?.some(
+      (p) => p.name === bound.ref.peer && p.connected && p.connection_id === origin,
+    ) ??
+      false);
   const failed =
     status.kind === 'invalid' || status.kind === 'dropped' || 'code' in status
       ? ({
@@ -433,6 +464,7 @@ export function viewOf(
   return {
     info: bound.info ?? null,
     value: bound.reading?.value ?? null,
+    current_value: measured ? (bound.reading?.value ?? null) : null,
     display_value: resolveDisplayValue(bound, pendingValue),
     pending_value: pendingValue,
     text: textOf(bound),
@@ -777,6 +809,7 @@ export function toLowWriteOptions(options?: FrontWriteAppliedOptions): WriteOpti
 }
 
 export interface MakeVariableOptions {
+  readonly run?: () => RunState;
   /** Called synchronously whenever the variable drops to 0 active subscribers. */
   readonly onIdle?: () => void;
 }
@@ -888,6 +921,24 @@ function currentRunEpoch(low: GuiClient): number {
   return vars[RUN_EPOCH]?.() ?? vars.runEpoch?.() ?? 0;
 }
 
+function failAppliedWait(
+  binder: ReturnType<typeof clientVariableBinder>,
+  refs: readonly VariableRef[],
+  runId: string,
+  writeRunEpoch: number,
+  ownerId: number | null,
+  error: unknown,
+): ActionError {
+  const failure = writeFailure(error);
+  if (binder) {
+    const reason = { code: failure.code, message: failure.message };
+    for (const ref of refs) {
+      binder.recordWaitProblem(ref, runId, writeRunEpoch, reason, ownerId);
+    }
+  }
+  return failure;
+}
+
 export interface InternalFrontQueuedOperation extends FrontQueuedOperation {
   /** Internal deadline-aware apply wait used by `front.writeVariables()` to share a single monotonic budget. */
   appliedWithDeadline?(deadline: number, options?: WriteAppliedWaitOptions): Promise<OperationView>;
@@ -906,6 +957,7 @@ export function enqueueFrontVariables(
   pinnedTarget: RunTarget | null = copyWriteTarget(options),
   deadline?: number,
   requireAllQueued = false,
+  onDispatch?: () => void,
 ): Promise<InternalFrontQueuedOperation> {
   if (options?.signal?.aborted) {
     return Promise.reject(
@@ -933,9 +985,18 @@ export function enqueueFrontVariables(
   }
 
   const binder = clientVariableBinder(low);
-  const lowOptions = requireAllQueued
+  const writeRunEpoch = currentRunEpoch(low);
+  let writeOwnerId: number | null = null;
+  const refs = Object.entries(grouped).flatMap(([peer, peerWrites]) =>
+    Object.keys(peerWrites).map((name) => ({ peer, name })),
+  );
+  const lowBaseOptions = requireAllQueued
     ? { ...toLowWriteOptions(options), [REQUIRE_ALL_QUEUED]: true as const }
     : toLowWriteOptions(options);
+  const lowOptions =
+    onDispatch !== undefined
+      ? withWriteDispatchHook({ ...(lowBaseOptions ?? {}) }, onDispatch)
+      : lowBaseOptions;
   const enqueuePromise = binder
     ? binder.enqueueExplicit(grouped, {
         pinnedTarget,
@@ -944,6 +1005,9 @@ export function enqueueFrontVariables(
         signal: options?.signal,
         checkGate: refuse,
         toActionError: writeFailure,
+        onOwnerAssigned: (ownerId) => {
+          writeOwnerId = ownerId;
+        },
       })
     : (low.variables.enqueue(
         grouped,
@@ -953,20 +1017,25 @@ export function enqueueFrontVariables(
             ...(pinnedTarget ? { instance: pinnedTarget.instance } : {}),
           },
           refuse,
+          onDispatch,
         ),
       ) as Promise<InternalQueuedOperation>);
 
   return enqueuePromise.then(
     (queuedOp): InternalFrontQueuedOperation => {
+      const runApplied = (waitOptions?: WriteAppliedWaitOptions, waitDeadline?: number) =>
+        waitFrontApplied(low, queuedOp, waitOptions, waitDeadline).catch((error: unknown) => {
+          throw failAppliedWait(binder, refs, queuedOp.run_id, writeRunEpoch, writeOwnerId, error);
+        });
       const frontQueued: InternalFrontQueuedOperation = {
         run_id: queuedOp.run_id,
         seq: queuedOp.seq,
         applied: (waitOptions?: WriteAppliedWaitOptions): Promise<OperationView> =>
-          waitFrontApplied(low, queuedOp, waitOptions),
+          runApplied(waitOptions),
         appliedWithDeadline: (
           waitDeadline: number,
           waitOptions?: WriteAppliedWaitOptions,
-        ): Promise<OperationView> => waitFrontApplied(low, queuedOp, waitOptions, waitDeadline),
+        ): Promise<OperationView> => runApplied(waitOptions, waitDeadline),
       };
       if (typeof queuedOp[ON_SETTLED] === 'function') {
         Object.defineProperty(frontQueued, QUEUED_ON_SETTLED_SYMBOL, {
@@ -1084,18 +1153,7 @@ export function enqueueFrontSingleVariable(
         };
       },
       (error: unknown) => {
-        const failure = writeFailure(error);
-        binder?.recordWaitProblem(
-          ref,
-          queuedOp.run_id,
-          writeRunEpoch,
-          {
-            code: failure.code,
-            message: failure.message,
-          },
-          writeOwnerId,
-        );
-        throw failure;
+        throw failAppliedWait(binder, [ref], queuedOp.run_id, writeRunEpoch, writeOwnerId, error);
       },
     );
 
@@ -1130,6 +1188,7 @@ export function makeVariable(
 ): FrontVariable {
   const onError = clientErrorSink(low) ?? rethrowLater;
   const binder = clientVariableBinder(low);
+  const batch = clientBatchCoordinator(low);
   const sameVariableView = (a: VariableView | null, b: VariableView | null): boolean => {
     if (!sameData(a, b)) return false;
     if (a === null || b === null) return true;
@@ -1170,6 +1229,8 @@ export function makeVariable(
         binder.problem(ref),
         launcher.get(),
         {
+          run: options?.run?.(),
+          peers: low.variables.state.get().peers,
           writePhase: binder.phase(ref),
           pendingValue: binder.pendingLatestValue(ref),
           peerConnected: binder.peerConnectedStatus(ref.peer),
@@ -1188,6 +1249,8 @@ export function makeVariable(
       const bound = once.state.get();
       const peerEntry = low.variables.state.get().peers.find((p) => p.name === ref.peer);
       return viewOf(bound, false, null, launcher.get(), {
+        run: options?.run?.(),
+        peers: low.variables.state.get().peers,
         peerConnected: peerEntry ? peerEntry.connected : null,
       });
     } finally {
@@ -1201,6 +1264,15 @@ export function makeVariable(
     if (count === 0) return next;
     view.set(next);
     return view.get() ?? next;
+  };
+
+  const onUpstream = (): void => {
+    if (count === 0) return;
+    if (batch?.isDeferring()) {
+      batch.scheduleVariable(refresh);
+      return;
+    }
+    refresh();
   };
 
   /** Zero-allocation, side-effect-free unsubscribed read; reference-stable (`Object.is`) when unchanged. */
@@ -1226,7 +1298,7 @@ export function makeVariable(
       [ref],
       desiredPeriod !== undefined ? { periodMs: desiredPeriod } : undefined,
     );
-    const nextStop = nextWatch.values.subscribe(refresh);
+    const nextStop = nextWatch.values.subscribe(onUpstream);
     stopWatch?.();
     activeWatch?.close();
     activeWatch = nextWatch;
@@ -1234,7 +1306,12 @@ export function makeVariable(
     activeWatchPeriod = desiredPeriod;
   };
 
-  const get = (): VariableView => refresh() ?? peek();
+  const get = (): VariableView => {
+    if (count > 0 && batch?.isDeferring()) {
+      return buildView(activeWatch?.value(ref));
+    }
+    return refresh() ?? peek();
+  };
 
   const subscribe: FrontVariable['subscribe'] = (listener, subOptions) => {
     const { periodMs, signal, immediate } = validateFrontSubscribeOptions(subOptions);
@@ -1248,11 +1325,14 @@ export function makeVariable(
         count = 1;
         syncWatchPeriod();
         stops = [
-          low.variables.state.subscribe(refresh),
-          low.session.ready.subscribe(refresh),
-          low.session.session.subscribe(refresh),
-          launcher.subscribe(refresh),
-          ...(binder ? [binder.onChange(ref, refresh), binder.onCompoundChange(refresh)] : []),
+          ...(batch ? [batch.trackSubscriber()] : []),
+          low.variables.state.subscribe(onUpstream),
+          low.session.ready.subscribe(onUpstream),
+          low.session.session.subscribe(onUpstream),
+          launcher.subscribe(onUpstream),
+          ...(binder
+            ? [binder.onChange(ref, onUpstream), binder.onCompoundChange(onUpstream)]
+            : []),
         ];
         refresh();
       } catch (error) {

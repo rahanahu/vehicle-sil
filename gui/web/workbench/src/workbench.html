@@ -349,7 +349,7 @@
                   @for (lane of group.lanes; track $index) {
                     <div class="lane">
                       @for (item of lane; track item.name) {
-                        @for (operationPin of operationPins(); track operationPin) {
+                        @if (operationPins()[0]; as operationPin) {
                           <app-io-row
                             [front]="front()!"
                             [manual]="manual()!"

@@ -512,7 +512,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
       if (typeof incarnation !== 'string' || incarnation.length === 0) continue;
       const previous = this.lastPeerIncarnations.get(peer.name);
       if (previous !== undefined && previous !== incarnation) {
-        this.watches.clearPeerReadings(peer.name, touched);
+        this.watches.clearPeerReadings(peer.name, touched, peer.connection_id);
       }
       this.lastPeerIncarnations.set(peer.name, incarnation);
     }

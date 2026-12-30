@@ -1,4 +1,4 @@
-import { clientPartsOf } from './client';
+import { clientBatchCoordinator, clientPartsOf, registerObservableBatch } from './client';
 // Run lifecycle registry, RunHandle, RunVariable, and start() (v0.13.0 PR4a).
 // Single-source-of-truth authority: SessionFeed commits transitions atomically (including superseded
 // same-batch sessions); HTTP Ack never overwrites current; bounded O(1) memory retention.
@@ -501,6 +501,7 @@ function makeReplacedVariableView(
   return {
     info: lastView?.info ?? null,
     value: lastView?.value ?? null,
+    current_value: null,
     display_value: lastView?.value ?? null,
     pending_value: null,
     text: lastView?.text ?? '',
@@ -1719,6 +1720,8 @@ class RunHandleImpl implements RunHandle {
         );
       },
     };
+    const batch = clientBatchCoordinator(this.registry.deps.low);
+    if (batch) registerObservableBatch(runVar, batch);
     return runVar;
   }
 

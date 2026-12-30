@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Custom HTML/CSS vehicle-sil screen</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%231e3a5f'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="style.css" />
+    <script type="module" src="main.js"></script>
+  </head>
+  <body>
+    <main>
+      <header class="card">
+        <h1>Custom HTML/CSS vehicle-sil screen</h1>
+        <p class="subtitle">
+          Plain HTML/CSS + <code>@vehicle-sil/gui-client</code> (no <code>&lt;vsil-*&gt;</code> parts)
+        </p>
+        <div class="status-grid">
+          <div><span class="label">Link</span> <strong id="link-state">connecting</strong></div>
+          <div><span class="label">Run</span> <strong id="run-state">none</strong></div>
+          <div><span class="label">Virtual time</span> <strong id="sim-clock">—</strong></div>
+        </div>
+        <p id="action-message" class="alert" role="alert"></p>
+        <div class="button-row">
+          <button type="button" id="btn-start" disabled>Start</button>
+          <button type="button" id="btn-start-paused" disabled>Start paused (0 ms)</button>
+          <button type="button" id="btn-pause" disabled>Pause</button>
+          <button type="button" id="btn-step-10" disabled>Step 10 ms</button>
+          <button type="button" id="btn-step-100" disabled>Step 100 ms</button>
+          <button type="button" id="btn-resume" disabled>Resume</button>
+          <button type="button" id="btn-stop" disabled>Stop</button>
+        </div>
+      </header>
+
+      <section class="card">
+        <h2>Measured readings &amp; recent live waveform</h2>
+        <div class="metrics-grid">
+          <div class="metric">
+            <span class="label">Engine speed (measured)</span>
+            <output id="rpm-value" class="value">—</output>
+            <small id="rpm-state" class="meta">connecting</small>
+          </div>
+          <div class="metric">
+            <span class="label">Throttle (measured)</span>
+            <output id="throttle-measured" class="value">—</output>
+            <small id="throttle-state" class="meta">connecting</small>
+          </div>
+        </div>
+        <div class="wave-wrap">
+          <canvas id="rpm-wave" width="600" height="140" aria-label="Recent engine speed waveform"></canvas>
+          <small id="wave-meta" class="meta">
+            0 pts — live display ring buffer (<code>createWaveforms</code>, virtual-time <code>sampleMs</code>;
+            for persistent full-run records, start with <code>record: [...]</code> and fetch
+            <code>front.timeline()</code>).
+          </small>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>1. Ordinary input (<code>bindRange</code> + <code>ManualInputs</code>)</h2>
+        <p class="hint">
+          While running, edits coalesce via <code>writeLatest</code>. While paused (after Step 0), edits stay
+          local (0 write requests) until this screen's <strong>Step</strong> or <strong>Resume</strong> sends them once.
+        </p>
+        <div class="control-row">
+          <label for="throttle-slider">Throttle slider</label>
+          <input id="throttle-slider" type="range" min="0" max="100" step="1" value="0" disabled />
+        </div>
+        <form id="throttle-form" class="control-row" novalidate>
+          <label for="throttle-input">Numeric input</label>
+          <input
+            id="throttle-input"
+            type="text"
+            inputmode="decimal"
+            autocomplete="off"
+            placeholder="0..100"
+            disabled
+          />
+          <button type="submit" id="throttle-apply" disabled>Apply</button>
+        </form>
+        <div class="button-row">
+          <button type="button" id="preset-15" data-preset="15" disabled>15 %</button>
+          <button type="button" id="preset-75" data-preset="75" disabled>75 %</button>
+          <button type="button" id="preset-85" data-preset="85" disabled>85 %</button>
+        </div>
+        <dl class="axes">
+          <dt>Unsent paused edit (target fixed at edit)</dt>
+          <dd id="draft-status">none</dd>
+          <dt>In-flight coalesced pending</dt>
+          <dd id="coalesced-status">none</dd>
+          <dt>Last write phase / problem</dt>
+          <dd id="write-status">idle</dd>
+          <dt>Time command failure after receipt</dt>
+          <dd id="time-failure-status">none</dd>
+        </dl>
+      </section>
+
+      <section class="card">
+        <h2>2. Explicit immediate send (<code>enqueue</code> / <code>applied</code>)</h2>
+        <p class="hint">
+          Bypasses <code>ManualInputs</code> local pause staging and queues directly on the ECU. Separates
+          <strong>receipt</strong> (<code>queued #seq</code>), <strong>application</strong> (<code>applied</code>),
+          and <strong>interrupted wait</strong> (<code>unknown</code>).
+        </p>
+        <div class="button-row">
+          <button type="button" id="btn-enqueue-50" disabled>Enqueue 50 % now</button>
+        </div>
+        <p id="explicit-status" class="meta">idle</p>
+      </section>
+
+      <section class="card">
+        <h2>3. Momentary press-and-hold (<code>createMomentary</code> + <code>bindMomentary</code>)</h2>
+        <p class="hint">
+          Writes <code>80 %</code> while pressed and <code>20 %</code> on release, blur, tab hide, or page exit.
+        </p>
+        <div class="button-row">
+          <button type="button" id="btn-momentary" disabled>Hold 80 % (release → 20 %)</button>
+        </div>
+        <p id="momentary-status" class="meta">released</p>
+      </section>
+    </main>
+  </body>
+</html>
