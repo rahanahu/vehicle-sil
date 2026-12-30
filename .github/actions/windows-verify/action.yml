@@ -34,15 +34,21 @@ runs:
         PRESETS: ${{ inputs.presets }}
       run: |
         extra=()
-        if [ -n "$CTEST_FILTER" ]; then
-          extra+=(--tests "$CTEST_FILTER")
-        else
-          extra+=(--cmake-arg=-DVEHICLE_SIL_BATCH_UNIT_TESTS=ON)
-        fi
         # Pure Python script/template-fetch checks (not touching scripts/verify.py) need no C++ build on Windows; configure only.
         if [ "$CTEST_FILTER" = '^(scripts\.|template\.get_tools$)' ] && [ "$PRESETS" = '[]' ]; then
           cmake --preset windows-mingw-release
+          extra+=(--tests "$CTEST_FILTER")
           extra+=(--no-build)
+        else
+          extra+=(
+            --cmake-arg=-DCMAKE_C_COMPILER_LAUNCHER=ccache
+            --cmake-arg=-DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          )
+          if [ -n "$CTEST_FILTER" ]; then
+            extra+=(--tests "$CTEST_FILTER")
+          else
+            extra+=(--cmake-arg=-DVEHICLE_SIL_BATCH_UNIT_TESTS=ON)
+          fi
         fi
         python scripts/verify.py windows-mingw-release --tag ci "${extra[@]}" || exit $?
         # CTest can truncate a passing batch's JUnit output before the last startup records.
@@ -78,6 +84,8 @@ runs:
         mkdir -p build/logs
         set -o pipefail
         cmake --preset windows-mingw-control \
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
           -DCMAKE_C_FLAGS_DEBUG=-g1 \
           -DCMAKE_CXX_FLAGS_DEBUG=-g1 \
           2>&1 | tee build/logs/ci-windows-mingw-control-configure.log

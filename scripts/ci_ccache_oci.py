@@ -35,6 +35,7 @@ MAIN = "refs/heads/main"
 ARCHIVE = "ccache.tar.zst"
 CHANNEL = "channel.json"
 FORMAT_EPOCH = 1
+RESTORE_BACKDATE_SECONDS = 86400
 MAX_TAG_PAGES = 100
 MAX_TAG_PAGE_BYTES = 4 * 1024 * 1024
 MAX_TOKEN_BYTES = 65536
@@ -955,7 +956,7 @@ def restore(archive, identity, status, entry, destination):
         destination.unlink()
     elif destination.exists():
         shutil.rmtree(destination)
-    result = dict(ccache_restore_corrupt=False)
+    result = dict(ccache_restore_corrupt=False, snapshot_restored=False)
     try:
         if status in ("ok", "missing") and (entry is None or not check_compat(entry, identity)):
             print("::warning::No compatible compiler snapshot")
@@ -966,7 +967,8 @@ def restore(archive, identity, status, entry, destination):
             require(archive.is_file() and not archive.is_symlink()
                     and archive.stat().st_size == entry["size_bytes"], "missing or incomplete relay")
             verify_archive(archive, entry["archive_sha256"], PRESET_SPECS[identity["preset"]][0],
-                           destination, objects_only=True)
+                           destination, objects_only=True, backdate_seconds=RESTORE_BACKDATE_SECONDS)
+            result["snapshot_restored"] = True
             return result
     except ERRORS:
         result["ccache_restore_corrupt"] = True

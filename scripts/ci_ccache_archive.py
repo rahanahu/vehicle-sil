@@ -9,6 +9,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import time
 
 from ci_msys2 import HEX, matches, require
 
@@ -93,8 +94,10 @@ def scan_tar(stream, length):
         require(not any(stream.read(-member.size % 512)), "nonzero file padding")
 
 
-def verify_archive(path, expected, cap, destination=None, *, objects_only=False):
+def verify_archive(path, expected, cap, destination=None, *, objects_only=False, backdate_seconds=0):
     path = Path(path)
+    require(isinstance(backdate_seconds, int) and not isinstance(backdate_seconds, bool) and backdate_seconds >= 0,
+            "invalid backdate_seconds")
     require(0 < path.stat().st_size <= cap and matches(HEX, expected) and sha256(path) == expected,
             "archive size or SHA-256 mismatch")
     # zstd -d accepts concatenated frames, even empty and skippable ones.
@@ -123,6 +126,7 @@ def verify_archive(path, expected, cap, destination=None, *, objects_only=False)
         if destination is not None:
             destination = Path(destination)
             require(not destination.exists(), "destination already exists")
+            restored_mtime = max(86400, int(time.time()) - backdate_seconds) if backdate_seconds else None
             with tempfile.TemporaryDirectory(dir=destination.parent) as staging:
                 root = Path(staging) / "cache"
                 for name, offset, size in entries:
@@ -135,5 +139,7 @@ def verify_archive(path, expected, cap, destination=None, *, objects_only=False)
                             require(chunk, "truncated cache file")
                             output.write(chunk)
                             size -= len(chunk)
+                    if restored_mtime is not None:
+                        os.utime(target, (restored_mtime, restored_mtime))
                 root.rename(destination)
         return dict(objects=sum(is_object(name) for name, _, _ in entries), expanded_bytes=length)

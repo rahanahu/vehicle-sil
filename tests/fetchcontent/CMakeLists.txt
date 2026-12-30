@@ -19,6 +19,8 @@ add_test(
           -DBUILD_TYPE=${CMAKE_BUILD_TYPE}
           -DC_COMPILER=${CMAKE_C_COMPILER}
           -DCXX_COMPILER=${CMAKE_CXX_COMPILER}
+          "-DC_COMPILER_LAUNCHER=${CMAKE_C_COMPILER_LAUNCHER}"
+          "-DCXX_COMPILER_LAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER}"
           # The consumer does not use vehicle-sil's .venv; it gets the Python found here.
           -DPYTHON=${VEHICLE_SIL_J1939_CODEGEN_PYTHON}
           -P ${CMAKE_CURRENT_SOURCE_DIR}/run_consumer.cmake)
@@ -38,6 +40,8 @@ if(TARGET vehicle_sil_launch)
             -DLAUNCH=$<TARGET_FILE:vehicle_sil_launch>
             -DC_COMPILER=${CMAKE_C_COMPILER}
             -DCXX_COMPILER=${CMAKE_CXX_COMPILER}
+            "-DC_COMPILER_LAUNCHER=${CMAKE_C_COMPILER_LAUNCHER}"
+            "-DCXX_COMPILER_LAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER}"
             "-DC_FLAGS_DEBUG=${CMAKE_C_FLAGS_DEBUG}"
             "-DCXX_FLAGS_DEBUG=${CMAKE_CXX_FLAGS_DEBUG}"
             -P ${CMAKE_CURRENT_SOURCE_DIR}/run_template.cmake)

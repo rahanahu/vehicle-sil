@@ -772,6 +772,7 @@ class WorkflowInvariants(unittest.TestCase):
             self.assertIn(f"needs.{fetch_job}.outputs.channel_status || 'unavailable'", reader["env"]["CHANNEL_STATUS"])
             self.assertIn("ci_ccache_oci.py restore", reader["run"])
             self.assertIn("ccache_restore_corrupt=true", reader["run"])
+            self.assertIn("snapshot_restored=false", reader["run"])
             self.assertIn("rm -rf -- .ccache", reader["run"])
             self.assertEqual(ids["ccache-restore"]["if"], "needs.changes.outputs.ccache_source == 'cache'")
             save = next(s for s in steps if s.get("name") == "Save compiler cache")
@@ -817,6 +818,126 @@ class WorkflowInvariants(unittest.TestCase):
                            env=dict(os.environ, GITHUB_OUTPUT=output.as_posix()))
             self.assertEqual(list((Path(tmp) / ".ccache").iterdir()), [])
             self.assertIn("ccache_restore_corrupt=true", output.read_text().splitlines())
+            self.assertIn("snapshot_restored=false", output.read_text().splitlines())
+
+    def test_ccache_passed_via_cmake_args_and_control_pr_fetchcontent_alignment(self):
+        # None of the 5 C++ CI jobs may export CMAKE_*_COMPILER_LAUNCHER in job env (which forces
+        # CMake 3.28+ try_compile scratch probes through ccache and causes recurring misses).
+        for job_name in ("linux", "linux-tsan", "linux-oldest-cmake", "windows", "windows-mingw-control"):
+            env = JOBS[job_name].get("env") or {}
+            self.assertNotIn("CMAKE_C_COMPILER_LAUNCHER", env, job_name)
+            self.assertNotIn("CMAKE_CXX_COMPILER_LAUNCHER", env, job_name)
+
+        # Every Linux C++ build step and the Windows verify action must pass ccache via CMake args.
+        for job_name in ("linux", "linux-tsan", "linux-oldest-cmake"):
+            build_step = next(s for s in JOBS[job_name]["steps"] if s.get("name") == "Configure, build and test")
+            self.assertIn("-DCMAKE_C_COMPILER_LAUNCHER=ccache", build_step["run"], job_name)
+            self.assertIn("-DCMAKE_CXX_COMPILER_LAUNCHER=ccache", build_step["run"], job_name)
+        fc_step = next(s for s in JOBS["linux"]["steps"] if s.get("name") == "The template built with FetchContent")
+        self.assertIn("-DCMAKE_C_COMPILER_LAUNCHER=ccache", fc_step["run"])
+        self.assertIn("-DCMAKE_CXX_COMPILER_LAUNCHER=ccache", fc_step["run"])
+        for step_name in ("Configure, build and test", "Configure and build launcher (shared gRPC)"):
+            win_step = next(s for s in VERIFY_STEPS if s.get("name") == step_name)
+            self.assertIn("-DCMAKE_C_COMPILER_LAUNCHER=ccache", win_step["run"], step_name)
+            self.assertIn("-DCMAKE_CXX_COMPILER_LAUNCHER=ccache", win_step["run"], step_name)
+
+        # In `linux`, ccache-reader must precede apt-grpc so warm same-repo PRs reuse FetchContent gRPC
+        # matching main's GHCR snapshot while cold/fork PRs fall back to apt gRPC.
+        linux_steps = JOBS["linux"]["steps"]
+        idx_reader = next(i for i, s in enumerate(linux_steps) if s.get("id") == "ccache-reader")
+        idx_grpc_src = next(i for i, s in enumerate(linux_steps) if s.get("id") == "grpc-src")
+        idx_apt_grpc = next(i for i, s in enumerate(linux_steps) if s.get("id") == "apt-grpc")
+        self.assertLess(idx_reader, idx_apt_grpc)
+        self.assertLess(idx_grpc_src, idx_apt_grpc)
+        self.assertEqual(
+            linux_steps[idx_grpc_src]["if"],
+            "matrix.preset == 'linux-gcc-control' && (github.event_name != 'pull_request' || steps.ccache-reader.outputs.snapshot_restored == 'true')",
+        )
+        apt_install = next(s for s in linux_steps if s.get("name") == "gRPC of the distribution (pull requests)")
+        self.assertIn("steps.ccache-reader.outputs.snapshot_restored != 'true'", apt_install["if"])
+        self.assertIn("steps.grpc-src.outputs.cache-hit != 'true'", apt_install["if"])
+        grpc_save = next(s for s in linux_steps if (s.get("with") or {}).get("path") == "~/.cache/grpc-src" and "save" in s.get("uses", ""))
+        self.assertIn("github.event_name != 'pull_request'", grpc_save["if"])
+        linux_build = next(s for s in linux_steps if s.get("name") == "Configure, build and test")
+        self.assertEqual(linux_build["env"]["SNAPSHOT_RESTORED"], "${{ steps.ccache-reader.outputs.snapshot_restored }}")
+        self.assertIn("-DCMAKE_DISABLE_FIND_PACKAGE_gRPC=ON", linux_build["run"])
+
+    @unittest.skipUnless(BASH, "requires Bash")
+    def test_windows_verify_configure_only_omits_cmake_arg_with_no_build(self):
+        # Regression test: windows-verify configure-only (--no-build) must not pass --cmake-arg to verify.py.
+        # Uses bash function stubs and POSIX paths via env vars so it works identically on Linux and MSYS2 Windows.
+        import io
+        import unittest.mock as mock
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            import verify as verify_mod
+        finally:
+            if sys.path and sys.path[0] == str(ROOT / "scripts"):
+                sys.path.pop(0)
+
+        step = next(s for s in VERIFY_STEPS if s.get("name") == "Configure, build and test")
+        stubs = (
+            'cmake() { printf "%s\\n" "$*" >> "$CMAKE_LOG"; }\n'
+            'python() { printf "%s\\0" "$@" > "$PY_LOG"; }\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cmake_log = Path(tmp) / "cmake.log"
+            py_log = Path(tmp) / "verify.log"
+            base_env = dict(os.environ, CMAKE_LOG=cmake_log.as_posix(), PY_LOG=py_log.as_posix())
+
+            def run_case(ctest_filter: str, presets: str) -> tuple[str, list[str]]:
+                cmake_log.unlink(missing_ok=True)
+                py_log.unlink(missing_ok=True)
+                env = dict(base_env, CTEST_FILTER=ctest_filter, PRESETS=presets)
+                proc = subprocess.run([BASH, "-euo", "pipefail", "-c", stubs + step["run"]], cwd=ROOT, env=env,
+                                      capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                cmake_out = cmake_log.read_text(encoding="utf-8") if cmake_log.exists() else ""
+                argv = [a for a in py_log.read_bytes().decode("utf-8").split("\0") if a]
+                self.assertGreaterEqual(len(argv), 2)
+                self.assertEqual(argv[0], "scripts/verify.py")
+                return cmake_out, argv[1:]
+
+            # 1. Configure-only scripts PR: invokes cmake directly, passes --no-build and no --cmake-arg.
+            cmake_out, args_cfg = run_case(r"^(scripts\.|template\.get_tools$)", "[]")
+            self.assertIn("--preset windows-mingw-release", cmake_out)
+            self.assertIn("--no-build", args_cfg)
+            self.assertIn("--tests", args_cfg)
+            self.assertFalse(any(a.startswith("--cmake-arg") for a in args_cfg), args_cfg)
+
+            # 2. Filtered build PR: passes both compiler launchers and --tests, no --no-build.
+            cmake_out_flt, args_flt = run_case(r"^(scripts\.|template\.get_tools$)|^launch_run\.trace_files$", '["linux-gcc-debug"]')
+            self.assertEqual(cmake_out_flt, "")
+            self.assertNotIn("--no-build", args_flt)
+            self.assertIn("--cmake-arg=-DCMAKE_C_COMPILER_LAUNCHER=ccache", args_flt)
+            self.assertIn("--cmake-arg=-DCMAKE_CXX_COMPILER_LAUNCHER=ccache", args_flt)
+            self.assertIn("--tests", args_flt)
+
+            # 3. Full build: passes both compiler launchers and batch unit tests, no --no-build.
+            cmake_out_full, args_full = run_case("", '["linux-gcc-debug"]')
+            self.assertEqual(cmake_out_full, "")
+            self.assertNotIn("--no-build", args_full)
+            self.assertIn("--cmake-arg=-DCMAKE_C_COMPILER_LAUNCHER=ccache", args_full)
+            self.assertIn("--cmake-arg=-DCMAKE_CXX_COMPILER_LAUNCHER=ccache", args_full)
+            self.assertIn("--cmake-arg=-DVEHICLE_SIL_BATCH_UNIT_TESTS=ON", args_full)
+
+            # Exercise real scripts/verify.py CLI argument validation on all three captured argvs (without running builds).
+            dummy_res = verify_mod.Result(name="windows-mingw-release", kind="preset", ok=True, total=1)
+            for label, captured in (("configure-only", args_cfg), ("filtered", args_flt), ("full", args_full)):
+                with self.subTest(path=label), \
+                        mock.patch.object(sys, "argv", ["scripts/verify.py", *captured]), \
+                        mock.patch.object(verify_mod, "host_system", return_value="Windows"), \
+                        mock.patch.object(verify_mod, "run_preset", return_value=dummy_res), \
+                        mock.patch("sys.stdout", new_callable=io.StringIO):
+                    self.assertEqual(verify_mod.main(), 0)
+            # Negative control: combining --no-build and --cmake-arg must still exit 2.
+            with mock.patch.object(sys, "argv", ["scripts/verify.py", *args_cfg, "--cmake-arg=-DFOO=1"]), \
+                    mock.patch.object(verify_mod, "host_system", return_value="Windows"), \
+                    mock.patch.object(verify_mod, "run_preset", return_value=dummy_res), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO):
+                with self.assertRaises(SystemExit) as cm:
+                    verify_mod.main()
+                self.assertEqual(cm.exception.code, 2)
 
     def test_optional_fetch_never_skips_a_required_build(self):
         self.assertNotIn("ccache-fetch", JOBS)
