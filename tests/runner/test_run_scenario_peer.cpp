@@ -178,6 +178,7 @@ struct DummyStepper
         opts.lifecycle_mode = LifecycleMode::Autonomous;
         opts.virtual_time = VirtualTimeOptions{step, std::nullopt};
         opts.wait_for_controller_ready = std::string(config::kControllerName);
+        opts.shutdown_timeout = 200ms;
         runtime = std::make_unique<ParticipantRuntime>(std::move(opts));
         runtime->set_step_handler([](SimTime, SimDuration) {});
         starter = std::thread([this] {
@@ -1384,7 +1385,9 @@ TEST_CASE(scenario_peer_internal_watch_stop_and_start_end_to_end)
     const RunWatch::Watched watched = watch.watch(controller, &transport);
     const int interrupts = watch.settle(controller, watched);
     std::exception_ptr teardown_err;
-    participants.end_children(/*ran=*/true, interrupts, teardown_err);
+    // The dummy process_helper children are not SIL Kit participants, so skip the ran=true
+    // self-exit wait and signal/reap them directly via end_children(false, ...).
+    participants.end_children(/*ran=*/false, interrupts, teardown_err);
     CHECK(!teardown_err);
 
     if (target_stopper.joinable())
@@ -1525,7 +1528,7 @@ TEST_CASE(scenario_peer_watch_rejects_stopping_last_live_ecu_and_handover_on_glo
         const RunWatch::Watched watched = watch.watch(controller, &transport);
         const int interrupts = watch.settle(controller, watched);
         std::exception_ptr err;
-        participants.end_children(true, interrupts, err);
+        participants.end_children(/*ran=*/false, interrupts, err);
         CHECK(!err);
         if (shutdown_stopper.joinable())
         {
@@ -1656,7 +1659,7 @@ TEST_CASE(scenario_peer_watch_rejects_stopping_last_live_ecu_and_handover_on_glo
         const RunWatch::Watched watched = watch.watch(controller, &transport);
         const int interrupts = watch.settle(controller, watched);
         std::exception_ptr err;
-        participants.end_children(true, interrupts, err);
+        participants.end_children(/*ran=*/false, interrupts, err);
         CHECK(!err);
         if (shutdown_stopper.joinable())
         {
