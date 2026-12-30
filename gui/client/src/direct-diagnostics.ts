@@ -11,217 +11,47 @@
  * 4. Reconnect or server-instance change while `open === true`
  */
 
-import type { AbortSignalLike } from './abort-signal';
 import { clientErrorSink } from './client';
+import {
+  abortedActionError,
+  activeRunTarget,
+  buildStopPlan,
+  isSameDirectCandidate,
+  linkAbortSignals,
+  toActionError,
+  validateDirectOptions,
+  type DirectDiagnosticsController,
+  type DirectDiagnosticsOptions,
+  type DirectDiagnosticsSnapshot,
+  type DirectPreparedChoice,
+  type DirectRefreshTrigger,
+  type DirectStartOptions,
+  type DirectStopAllOptions,
+  type DirectStopOutcome,
+  type DirectStopPlan,
+} from './direct-diagnostics-helpers';
 import { isFrontClosed, tryGetLowClient } from './front-low';
-import { ActionError, type Front, type FrontStatus } from './front-types';
+import { ActionError, type Front } from './front-types';
 import type {
   DirectCandidate,
-  DirectChannel,
   DirectRequestOptions,
   DirectStarted,
   DirectStopResponse,
-  DirectTarget,
 } from './protocol-public';
-import type { RunTarget } from './run-target';
 import { sessionHelloResyncSeq } from './session';
-import type { Readable, SubscribeOptions } from './values';
 import { Writable, validateSubscribeOptions } from './values';
 
-/** Captured pin of the currently displayed stop targets (direct targets + optional active SIL Run). */
-export interface DirectStopPlan {
-  readonly key: string;
-  readonly instance: string;
-  readonly targets: readonly string[];
-  readonly run: Readonly<RunTarget> | null;
-}
-
-/** One-shot channel selection returned by `prepare()`, pinned to the server instance that issued it. */
-export interface DirectPreparedChoice {
-  readonly instance: string;
-  readonly candidate: Readonly<DirectCandidate>;
-  readonly preparation: {
-    readonly version: string;
-    readonly peer: string;
-    readonly channels: readonly Readonly<DirectChannel>[];
-  };
-}
-
-/** Options accepted by `DirectDiagnosticsController.start()`. */
-export interface DirectStartOptions extends DirectRequestOptions {
-  /** Optional expected preparation version to guard against stale UI bindings. */
-  readonly version?: string | undefined;
-}
-
-/** Options accepted by `DirectDiagnosticsController.stopAll()`. */
-export interface DirectStopAllOptions extends DirectRequestOptions {
-  /** Also stop the pinned active SIL Run in parallel (default: false). */
-  readonly includeRun?: boolean | undefined;
-  /** Pin captured from `snapshot.stopPlan` to ensure the user stops exactly what was shown. */
-  readonly plan?: DirectStopPlan | undefined;
-}
-
-/** Per-call outcome returned by `DirectDiagnosticsController.stopAll()`. */
-export interface DirectStopOutcome {
-  readonly instance: string;
-  readonly requestedTargets: readonly string[];
-  readonly runTarget: Readonly<RunTarget> | null;
-  readonly runIncluded: boolean;
-  /** True only when `front.run.stop` resolved cleanly for the pinned Run. */
-  readonly runStopped: boolean;
-  readonly runError: ActionError | null;
-  /** Confirmed per-target response from `POST api/direct/stop-all`, or `null` if the call failed. */
-  readonly direct: DirectStopResponse | null;
-  readonly directError: ActionError | null;
-  /**
-   * True only when `POST api/direct/stop-all` succeeded AND every requested target reported
-   * `release === 'released'`. Never treats stop-request acceptance (`request === 'sent'`) as release.
-   */
-  readonly allDirectReleased: boolean;
-}
-
-/** Why the controller most recently refreshed direct diagnostic state. */
-export type DirectRefreshTrigger = 'open' | 'manual' | 'action' | 'reconnect';
-
-/** Immutable snapshot published by `createDirectDiagnostics()`. */
-export interface DirectDiagnosticsSnapshot {
-  readonly open: boolean;
-  readonly closed: boolean;
-  /** True when the underlying `Front` WebSocket link is synced (`link === 'online'`). */
-  readonly ready: boolean;
-  /**
-   * True when mutating operations (`prepare`, `start`, `stopAll`) may be issued against the shown view:
-   * link is online, status is fresh and un-stale, no stop is in progress, and `candidates.instance`,
-   * `status.instance`, and the live session instance (when known) all match.
-   */
-  readonly current: boolean;
-  /** Server instance reported by the latest `candidates()` response, or `null` if unloaded. */
-  readonly instance: string | null;
-  readonly candidates: readonly DirectCandidate[];
-  readonly status: {
-    readonly instance: string;
-    readonly targets: readonly Readonly<DirectTarget>[];
-  } | null;
-  readonly targets: readonly DirectTarget[];
-  readonly prepared: DirectPreparedChoice | null;
-  readonly loading: boolean;
-  readonly refreshing: boolean;
-  readonly awaitingStatus: boolean;
-  readonly preparing: boolean;
-  readonly starting: boolean;
-  readonly stopping: boolean;
-  readonly stale: boolean;
-  /** Epoch ms of the most recent successful `status()` response, or `null` if none yet. */
-  readonly lastUpdatedAt: number | null;
-  readonly lastRefreshTrigger: DirectRefreshTrigger | null;
-  readonly lastError: ActionError | null;
-  readonly lastStop: DirectStopOutcome | null;
-  /** Current exact displayed stop target set, or `null` when nothing is displayed to stop. */
-  readonly stopPlan: DirectStopPlan | null;
-}
-
-/** Options for `createDirectDiagnostics()`. */
-export interface DirectDiagnosticsOptions {
-  /** Start opened and trigger an initial on-demand `load()` (default: false). */
-  readonly open?: boolean | undefined;
-  /** Automatically close the controller when aborted. */
-  readonly signal?: AbortSignalLike | undefined;
-}
-
-/** On-demand Direct Vector XL diagnostics UI controller bound to an existing `Front`. */
-export interface DirectDiagnosticsController extends Readable<DirectDiagnosticsSnapshot> {
-  get(): DirectDiagnosticsSnapshot;
-  subscribe(
-    listener: (snapshot: DirectDiagnosticsSnapshot) => void,
-    options?: SubscribeOptions,
-  ): () => void;
-  /** Opens or collapses the diagnostics view. Opening loads candidates + status; collapsing cancels preparation and suppresses reconnect fetches. */
-  setOpen(open: boolean): Promise<DirectDiagnosticsSnapshot>;
-  /** Reloads approved candidates and active direct targets (manual refresh). */
-  load(options?: DirectRequestOptions): Promise<DirectDiagnosticsSnapshot>;
-  /** Refreshes active direct targets without reloading candidates (manual refresh). */
-  refresh(options?: DirectRequestOptions): Promise<DirectDiagnosticsSnapshot>;
-  /** Runs live discovery for one approved candidate (`POST api/direct/prepare`). */
-  prepare(
-    candidate: DirectCandidate,
-    options?: DirectRequestOptions,
-  ): Promise<DirectPreparedChoice>;
-  /** Cancels any in-flight or displayed one-shot preparation without sending HTTP requests. */
-  cancel(): void;
-  /** Consumes the current one-shot preparation once, starts the chosen channel, and refreshes status. */
-  start(channelId: string, options?: DirectStartOptions): Promise<DirectStarted>;
-  /** Stops the exact displayed direct targets (and optionally the pinned SIL Run in parallel), then refreshes status. */
-  stopAll(options?: DirectStopAllOptions): Promise<DirectStopOutcome>;
-  /** Permanently unsubscribes from `Front` and aborts in-flight read/prepare requests. */
-  close(): void;
-}
-
-function toActionError(error: unknown, fallbackCode = 'unknown'): ActionError {
-  if (error instanceof ActionError) return error;
-  const message = error instanceof Error ? error.message : String(error);
-  return new ActionError(fallbackCode, message || fallbackCode, 'unknown');
-}
-
-function abortedActionError(
-  signal: AbortSignalLike | undefined,
-  fallbackMessage: string,
-): ActionError {
-  const reason = signal?.reason;
-  if (reason instanceof ActionError) return reason;
-  const message =
-    reason instanceof Error && reason.message
-      ? reason.message
-      : typeof reason === 'string' && reason
-        ? reason
-        : fallbackMessage;
-  return new ActionError('aborted', message, 'refused');
-}
-
-function linkAbortSignals(callerSignal: AbortSignalLike | undefined): {
-  readonly controller: AbortController;
-  readonly cleanup: () => void;
-} {
-  const controller = new AbortController();
-  if (!callerSignal) {
-    return { controller, cleanup: () => undefined };
-  }
-  if (callerSignal.aborted) {
-    controller.abort(callerSignal.reason);
-    return { controller, cleanup: () => undefined };
-  }
-  const onAbort = () => controller.abort(callerSignal.reason);
-  callerSignal.addEventListener('abort', onAbort, { once: true });
-  return {
-    controller,
-    cleanup: () => callerSignal.removeEventListener('abort', onAbort),
-  };
-}
-
-function activeRunTarget(status: FrontStatus): Readonly<RunTarget> | null {
-  if (!status.target) return null;
-  if (status.run === 'none' || status.run === 'ended' || status.run === 'crashed') return null;
-  return Object.freeze({ instance: status.target.instance, run_id: status.target.run_id });
-}
-
-function buildStopPlan(
-  status: DirectDiagnosticsSnapshot['status'],
-  run: Readonly<RunTarget> | null,
-): DirectStopPlan | null {
-  if (!status) return null;
-  const targets = status.targets.map((t) => t.target);
-  if (!run && targets.length === 0) return null;
-  const instance = status.instance;
-  return Object.freeze({
-    key: JSON.stringify([instance, run, targets]),
-    instance,
-    targets: Object.freeze(targets),
-    run,
-  });
-}
-
-function isSameDirectCandidate(a: DirectCandidate, b: DirectCandidate): boolean {
-  return a.id === b.id && a.version === b.version && a.label === b.label;
-}
+export type {
+  DirectDiagnosticsController,
+  DirectDiagnosticsOptions,
+  DirectDiagnosticsSnapshot,
+  DirectPreparedChoice,
+  DirectRefreshTrigger,
+  DirectStartOptions,
+  DirectStopAllOptions,
+  DirectStopOutcome,
+  DirectStopPlan,
+} from './direct-diagnostics-helpers';
 
 /**
  * Creates an on-demand Direct Vector XL diagnostics controller bound to an existing `Front`.
@@ -368,16 +198,18 @@ export function createDirectDiagnostics(
   const refreshInternal = async (
     trigger: DirectRefreshTrigger,
     reqOptions?: DirectRequestOptions,
+    clearError = true,
   ): Promise<DirectDiagnosticsSnapshot> => {
     if (closed) {
       throw new ActionError('closed', 'the direct diagnostics controller was closed', 'refused');
     }
-    if (reqOptions?.signal?.aborted) {
-      throw abortedActionError(reqOptions.signal, 'direct status refresh was aborted');
+    const validated = validateDirectOptions(reqOptions, 'direct status refresh');
+    if (validated instanceof ActionError) {
+      throw validated;
     }
     const seq = ++statusSeq;
     const prevAc = statusAc;
-    const { controller, cleanup } = linkAbortSignals(reqOptions?.signal);
+    const { controller, cleanup } = linkAbortSignals(validated.signal);
     statusAc = controller;
     prevAc?.abort(new ActionError('aborted', 'direct status refresh was superseded', 'refused'));
     refreshing = true;
@@ -385,7 +217,7 @@ export function createDirectDiagnostics(
 
     try {
       const nextStatus = await front.direct.status({
-        ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
+        ...(validated.timeoutMs !== undefined ? { timeoutMs: validated.timeoutMs } : {}),
         signal: controller.signal,
       });
       if (closed || seq !== statusSeq) {
@@ -400,16 +232,29 @@ export function createDirectDiagnostics(
       refreshing = false;
       lastUpdatedAt = Date.now();
       lastRefreshTrigger = trigger;
-      lastError = null;
+      if (clearError) {
+        lastError = null;
+      }
       return emit();
     } catch (error) {
-      const err = toActionError(error);
-      if (!closed && seq === statusSeq) {
-        stale = true;
-        refreshing = false;
-        lastError = err;
-        emit();
+      if (validated.signal?.aborted) {
+        const abortErr = abortedActionError(validated.signal, 'direct status refresh was aborted');
+        if (!closed && seq === statusSeq) {
+          stale = true;
+          refreshing = false;
+          lastError = abortErr;
+          emit();
+        }
+        throw abortErr;
       }
+      if (closed || seq !== statusSeq) {
+        return state.get();
+      }
+      const err = toActionError(error);
+      stale = true;
+      refreshing = false;
+      lastError = err;
+      emit();
       throw err;
     } finally {
       cleanup();
@@ -424,15 +269,16 @@ export function createDirectDiagnostics(
     if (closed) {
       throw new ActionError('closed', 'the direct diagnostics controller was closed', 'refused');
     }
-    if (reqOptions?.signal?.aborted) {
-      throw abortedActionError(reqOptions.signal, 'direct diagnostics load was aborted');
+    const validated = validateDirectOptions(reqOptions, 'direct diagnostics load');
+    if (validated instanceof ActionError) {
+      throw validated;
     }
     cancelPreparationInternal(
       new ActionError('aborted', 'preparation cancelled by reload', 'refused'),
     );
     const seq = ++candidatesSeq;
     const prevAc = candidatesAc;
-    const { controller, cleanup } = linkAbortSignals(reqOptions?.signal);
+    const { controller, cleanup } = linkAbortSignals(validated.signal);
     candidatesAc = controller;
     prevAc?.abort(new ActionError('aborted', 'candidate load was superseded', 'refused'));
 
@@ -443,15 +289,16 @@ export function createDirectDiagnostics(
     loadedAtHelloSeq = readHelloSeq();
     emit();
 
-    const statusPromise = refreshInternal(trigger, reqOptions).then(
+    const statusPromise = refreshInternal(trigger, validated).then(
       () => null as ActionError | null,
       (err) => toActionError(err),
     );
+    const myStatusSeq = statusSeq;
 
     let candError: ActionError | null = null;
     try {
       const list = await front.direct.candidates({
-        ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
+        ...(validated.timeoutMs !== undefined ? { timeoutMs: validated.timeoutMs } : {}),
         signal: controller.signal,
       });
       if (!closed && seq === candidatesSeq) {
@@ -461,8 +308,15 @@ export function createDirectDiagnostics(
         emit();
       }
     } catch (error) {
-      candError = toActionError(error);
-      if (!closed && seq === candidatesSeq) {
+      if (validated.signal?.aborted) {
+        candError = abortedActionError(validated.signal, 'direct diagnostics load was aborted');
+        if (!closed && seq === candidatesSeq) {
+          loading = false;
+          lastError = candError;
+          emit();
+        }
+      } else if (!closed && seq === candidatesSeq) {
+        candError = toActionError(error);
         loading = false;
         lastError = candError;
         emit();
@@ -473,6 +327,9 @@ export function createDirectDiagnostics(
     }
 
     const statusError = await statusPromise;
+    if (validated.signal?.aborted) {
+      throw abortedActionError(validated.signal, 'direct diagnostics load was aborted');
+    }
     if (closed || seq !== candidatesSeq) {
       return state.get();
     }
@@ -482,7 +339,9 @@ export function createDirectDiagnostics(
       emit();
       throw firstError;
     }
-    lastError = null;
+    if (statusSeq === myStatusSeq) {
+      lastError = null;
+    }
     return emit();
   };
 
@@ -520,7 +379,10 @@ export function createDirectDiagnostics(
       status !== null &&
       status.instance === instance &&
       (sessionInstance === null || sessionInstance === instance) &&
-      (helloSeq === null || loadedAtHelloSeq === null || helloSeq === loadedAtHelloSeq);
+      (helloSeq === null ||
+        loadedAtHelloSeq === null ||
+        helloSeq === loadedAtHelloSeq ||
+        (loadedAtHelloSeq === 0 && helloSeq === 1));
 
     prevOnline = isOnline;
     if (isOnline) {
@@ -629,8 +491,9 @@ export function createDirectDiagnostics(
       ) {
         throw new ActionError('invalid-argument', 'prepare requires a valid candidate', 'refused');
       }
-      if (reqOptions?.signal?.aborted) {
-        throw abortedActionError(reqOptions.signal, 'direct preparation was aborted before send');
+      const validated = validateDirectOptions(reqOptions, 'direct preparation');
+      if (validated instanceof ActionError) {
+        throw validated;
       }
       const snap = state.get();
       if (starting || stopping) {
@@ -656,7 +519,7 @@ export function createDirectDiagnostics(
         new ActionError('aborted', 'previous preparation was superseded', 'refused'),
       );
       const gen = ++prepareGen;
-      const { controller, cleanup } = linkAbortSignals(reqOptions?.signal);
+      const { controller, cleanup } = linkAbortSignals(validated.signal);
       prepareAc = controller;
       preparing = true;
       lastError = null;
@@ -666,7 +529,7 @@ export function createDirectDiagnostics(
         const preparation = await front.direct.prepare(
           { instance: capturedInstance, id: candidate.id, version: candidate.version },
           {
-            ...(reqOptions?.timeoutMs !== undefined ? { timeoutMs: reqOptions.timeoutMs } : {}),
+            ...(validated.timeoutMs !== undefined ? { timeoutMs: validated.timeoutMs } : {}),
             signal: controller.signal,
           },
         );
@@ -730,8 +593,19 @@ export function createDirectDiagnostics(
           'refused',
         );
       }
-      if (reqOptions?.signal?.aborted) {
-        throw abortedActionError(reqOptions.signal, 'direct start was aborted before send');
+      const validated = validateDirectOptions(reqOptions, 'direct start');
+      if (validated instanceof ActionError) {
+        throw validated;
+      }
+      if (
+        reqOptions?.version !== undefined &&
+        (typeof reqOptions.version !== 'string' || reqOptions.version.trim().length === 0)
+      ) {
+        throw new ActionError(
+          'invalid-argument',
+          'start version must be a non-empty string',
+          'refused',
+        );
       }
       const snap = state.get();
       if (starting || stopping) {
@@ -786,6 +660,7 @@ export function createDirectDiagnostics(
       lastError = null;
       emit();
 
+      let actionFailed = false;
       try {
         const started = await front.direct.start(
           {
@@ -793,11 +668,12 @@ export function createDirectDiagnostics(
             version: activePrepared.preparation.version,
             id: channelId,
           },
-          reqOptions,
+          validated,
         );
         return started;
       } catch (error) {
         const err = toActionError(error);
+        actionFailed = true;
         if (!closed) {
           lastError = err;
         }
@@ -807,7 +683,7 @@ export function createDirectDiagnostics(
           awaitingStatus = true;
           emit();
           if (open) {
-            await refreshInternal('action').catch(() => undefined);
+            await refreshInternal('action', undefined, !actionFailed).catch(() => undefined);
           }
           if (!closed) {
             starting = false;
@@ -821,8 +697,29 @@ export function createDirectDiagnostics(
       if (closed) {
         throw new ActionError('closed', 'the direct diagnostics controller was closed', 'refused');
       }
-      if (reqOptions?.signal?.aborted) {
-        throw abortedActionError(reqOptions.signal, 'direct stopAll was aborted before send');
+      const validated = validateDirectOptions(reqOptions, 'direct stopAll');
+      if (validated instanceof ActionError) {
+        throw validated;
+      }
+      if (reqOptions?.includeRun !== undefined && typeof reqOptions.includeRun !== 'boolean') {
+        throw new ActionError('invalid-argument', 'includeRun must be a boolean', 'refused');
+      }
+      if (reqOptions?.plan !== undefined) {
+        const plan = reqOptions.plan as unknown;
+        if (
+          typeof plan !== 'object' ||
+          plan === null ||
+          Array.isArray(plan) ||
+          typeof (plan as DirectStopPlan).key !== 'string' ||
+          typeof (plan as DirectStopPlan).instance !== 'string' ||
+          (plan as DirectStopPlan).instance.trim().length === 0
+        ) {
+          throw new ActionError(
+            'invalid-argument',
+            'stopAll plan must be a valid DirectStopPlan',
+            'refused',
+          );
+        }
       }
       const snap = state.get();
       if (stopping) {
@@ -872,17 +769,23 @@ export function createDirectDiagnostics(
       let runError: ActionError | null = null;
       let directReply: DirectStopResponse | null = null;
       let directError: ActionError | null = null;
+      let actionFailed = false;
 
       try {
         const runPromise = runTarget
-          ? front.run.stop({ target: runTarget }).then(
-              () => {
-                runStopped = true;
-              },
-              (err) => {
-                runError = toActionError(err);
-              },
-            )
+          ? front.run
+              .stop({
+                target: runTarget,
+                ...(validated.signal ? { signal: validated.signal } : {}),
+              })
+              .then(
+                () => {
+                  runStopped = true;
+                },
+                (err) => {
+                  runError = toActionError(err);
+                },
+              )
           : Promise.resolve();
 
         const directPromise = front.direct
@@ -891,7 +794,7 @@ export function createDirectDiagnostics(
               instance: currentPlan.instance,
               targets: [...currentPlan.targets],
             },
-            reqOptions,
+            validated,
           )
           .then(
             (reply) => {
@@ -921,6 +824,7 @@ export function createDirectDiagnostics(
           allDirectReleased,
         });
 
+        actionFailed = (directError ?? runError) !== null;
         if (!closed) {
           lastStop = outcome;
           lastError = directError ?? runError;
@@ -931,7 +835,7 @@ export function createDirectDiagnostics(
           awaitingStatus = true;
           emit();
           if (open) {
-            await refreshInternal('action').catch(() => undefined);
+            await refreshInternal('action', undefined, !actionFailed).catch(() => undefined);
           }
           if (!closed) {
             stopping = false;

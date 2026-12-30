@@ -1,7 +1,7 @@
 import { createDirectDiagnostics } from './direct-diagnostics';
 import { createFrontWithTransport } from './front';
 import { ActionError, type DirectCandidate, type DirectChannel, type DirectStatus } from './index';
-import { HttpError } from './http';
+import { HttpError, type HttpTransport } from './http';
 import {
   ProtocolError,
   readDirectList,
@@ -753,6 +753,313 @@ describe('createDirectDiagnostics on-demand controller', () => {
     expect(renders.some((r) => r.targets === 1 && r.current)).toBe(true);
     expect(renders.at(-1)).toMatchObject({ targets: 0, trigger: 'action' });
     http.verify();
+    front.close();
+  });
+
+  it('retains snapshot.lastError after post-action status refresh when start() or stopAll() fails', async () => {
+    vi.useFakeTimers();
+    const { http, front } = setupOnlineFront('inst-1');
+    await vi.advanceTimersByTimeAsync(0);
+    http.expectOne('api/app').flush(APP_RESP);
+
+    const direct = createDirectDiagnostics(front);
+    const openP = direct.setOpen(true);
+    flushOpenLoad(http, 'inst-1', [CANDIDATE_A], []);
+    await openP;
+
+    // 1) start() fails with 502 launcher-start (mutated: true -> unknown), follow-up GET api/direct succeeds
+    const prepP = direct.prepare(CANDIDATE_A);
+    http.expectOne('api/direct/prepare').flush({
+      version: 'prep-err',
+      peer: 'Diag',
+      channels: [CHANNEL_V1],
+    });
+    await prepP;
+
+    const startP = direct.start('ch-v1');
+    http.expectOne('api/direct/start').flush(
+      {
+        error: {
+          code: 'launcher-start',
+          message: 'diagnostic exited before ready',
+          detail: { target: 'D1', mutated: true },
+        },
+      },
+      { status: 502, statusText: 'Bad Gateway' },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    http.expectOne('api/direct').flush({
+      instance: 'inst-1',
+      targets: [
+        {
+          target: 'D1',
+          peer: 'Diag',
+          channel: 'virtual:1',
+          state: 'unreleased',
+          result: null,
+          shared_bus: false,
+        },
+      ],
+    });
+    await expect(startP).rejects.toMatchObject({
+      code: 'launcher-start',
+      outcome: 'unknown',
+    });
+    expect(direct.get().lastError).toMatchObject({
+      code: 'launcher-start',
+      outcome: 'unknown',
+    });
+    expect(direct.get().targets[0].state).toBe('unreleased');
+
+    // 2) stopAll() fails with 409 selection-stale, follow-up GET api/direct succeeds -> lastError retained
+    const stopP = direct.stopAll();
+    http.expectOne('api/direct/stop-all').flush(
+      {
+        error: {
+          code: 'selection-stale',
+          message: 'refresh targets',
+          detail: { mutated: false },
+        },
+      },
+      { status: 409, statusText: 'Conflict' },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    http.expectOne('api/direct').flush({
+      instance: 'inst-1',
+      targets: [
+        {
+          target: 'D2',
+          peer: 'Diag',
+          channel: 'virtual:1',
+          state: 'running',
+          result: null,
+          shared_bus: false,
+        },
+      ],
+    });
+    const out = await stopP;
+    expect(out.directError?.code).toBe('selection-stale');
+    expect(direct.get().lastError).toMatchObject({
+      code: 'selection-stale',
+      outcome: 'refused',
+    });
+
+    // Manual refresh subsequently clears lastError
+    const refP = direct.refresh();
+    http.expectOne('api/direct').flush({
+      instance: 'inst-1',
+      targets: [
+        {
+          target: 'D2',
+          peer: 'Diag',
+          channel: 'virtual:1',
+          state: 'running',
+          result: null,
+          shared_bus: false,
+        },
+      ],
+    });
+    await refP;
+    expect(direct.get().lastError).toBeNull();
+
+    direct.close();
+    front.close();
+  });
+
+  it('rejects invalid options pre-send with zero state mutation, zero consumed preparation, and zero Run stop', async () => {
+    vi.useFakeTimers();
+    const { http, front, sock } = setupOnlineFront('inst-1');
+    await vi.advanceTimersByTimeAsync(0);
+    http.expectOne('api/app').flush(APP_RESP);
+
+    const direct = createDirectDiagnostics(front);
+    const openP = direct.setOpen(true);
+    flushOpenLoad(
+      http,
+      'inst-1',
+      [CANDIDATE_A],
+      [
+        {
+          target: 'D1',
+          peer: 'Diag',
+          channel: 'virtual:1',
+          state: 'running',
+          result: null,
+          shared_bus: false,
+        },
+      ],
+    );
+    await openP;
+    sendRunningSession(sock, 'inst-1-1', 3);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const prepP = direct.prepare(CANDIDATE_A);
+    http.expectOne('api/direct/prepare').flush({
+      version: 'prep-keep',
+      peer: 'Diag',
+      channels: [CHANNEL_V1],
+    });
+    await prepP;
+
+    // Invalid timeoutMs on prepare, start, stopAll must NOT mutate prepared or stop the active SIL Run
+    await expect(direct.prepare(CANDIDATE_A, { timeoutMs: -1 })).rejects.toMatchObject({
+      code: 'invalid-argument',
+      outcome: 'refused',
+    });
+    expect(direct.get().prepared?.preparation.version).toBe('prep-keep');
+
+    await expect(direct.start('ch-v1', { timeoutMs: 0 })).rejects.toMatchObject({
+      code: 'invalid-argument',
+      outcome: 'refused',
+    });
+    expect(direct.get().prepared?.preparation.version).toBe('prep-keep');
+
+    await expect(direct.stopAll({ includeRun: true, timeoutMs: Number.NaN })).rejects.toMatchObject(
+      {
+        code: 'invalid-argument',
+        outcome: 'refused',
+      },
+    );
+    await expect(direct.stopAll({ plan: null as unknown as never })).rejects.toMatchObject({
+      code: 'invalid-argument',
+      outcome: 'refused',
+    });
+    expect(direct.get().prepared?.preparation.version).toBe('prep-keep');
+    expect(direct.get().stopping).toBe(false);
+    http.expectNone('api/stop-session');
+    http.expectNone('api/direct/stop-all');
+    http.expectNone('api/direct/start');
+    http.expectNone('api/direct');
+    http.verify();
+
+    direct.close();
+    front.close();
+  });
+
+  it('handles overlapping load() superseded by refresh() cleanly under a signal-aware HTTP transport', async () => {
+    vi.useFakeTimers();
+    const pending: {
+      path: string;
+      aborted: boolean;
+      resolve: (body: unknown) => void;
+    }[] = [];
+    const transport: HttpTransport = (req, done) => {
+      let settled = false;
+      const entry = {
+        path: req.path,
+        aborted: false,
+        resolve: (body: unknown) => {
+          if (settled) return;
+          settled = true;
+          done({ ok: true, body });
+        },
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        entry.aborted = true;
+        done({ ok: false, error: new HttpError(0, 'aborted', null) });
+      };
+      if (req.signal?.aborted) {
+        onAbort();
+        return;
+      }
+      req.signal?.addEventListener('abort', onAbort, { once: true });
+      pending.push(entry);
+    };
+
+    const sockets = new FakeWebSockets();
+    const front = createFrontWithTransport({
+      baseUrl: 'http://127.0.0.1:8765/',
+      token: 'secret-token',
+      http: transport,
+      socket: sockets.factory,
+      batchMs: 0,
+    });
+    const sock = sockets.last();
+    sock.open();
+    sock.send({
+      ...helloMsg({
+        instance: 'inst-1',
+        session: null,
+        allowed: serverAllowed(1, startOk, notRunning),
+      }),
+      stream_seq: 1,
+    });
+    sock.send({ type: 'synced', run_id: null, last_seq: null, stream_seq: 2 });
+    await vi.advanceTimersByTimeAsync(0);
+    pending.shift()!.resolve(APP_RESP);
+
+    const direct = createDirectDiagnostics(front);
+    const loadP = direct.load();
+    const status1 = pending.find((p) => p.path === 'api/direct')!;
+    const cand1 = pending.find((p) => p.path === 'api/direct/candidates')!;
+    // Start a newer refresh while load() is in flight -> aborts status1 via AbortSignal
+    const refreshP = direct.refresh();
+    expect(status1.aborted).toBe(true);
+    const status2 = pending.filter((p) => p.path === 'api/direct').at(-1)!;
+    expect(status2.aborted).toBe(false);
+
+    status2.resolve({
+      instance: 'inst-1',
+      targets: [
+        {
+          target: 'D1',
+          peer: 'Diag',
+          channel: 'virtual:1',
+          state: 'running',
+          result: null,
+          shared_bus: false,
+        },
+      ],
+    });
+    cand1.resolve({ instance: 'inst-1', candidates: [CANDIDATE_A] });
+
+    await expect(refreshP).resolves.toMatchObject({ stale: false, lastError: null });
+    await expect(loadP).resolves.toMatchObject({ current: true, lastError: null });
+    expect(direct.get().current).toBe(true);
+    expect(direct.get().lastError).toBeNull();
+    expect(direct.get().targets.map((t) => t.target)).toEqual(['D1']);
+
+    direct.close();
+    front.close();
+  });
+
+  it('avoids redundant reconnect load when created with { open: true } before initial WS hello+synced', async () => {
+    vi.useFakeTimers();
+    const http = new FakeHttp();
+    const sockets = new FakeWebSockets();
+    const front = createFrontWithTransport({
+      baseUrl: 'http://127.0.0.1:8765/',
+      token: 'secret-token',
+      http: http.transport,
+      socket: sockets.factory,
+      batchMs: 0,
+    });
+    const direct = createDirectDiagnostics(front, { open: true });
+    http.expectOne('api/app').flush(APP_RESP);
+    flushOpenLoad(http, 'inst-1', [CANDIDATE_A], []);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const sock = sockets.last();
+    sock.open();
+    sock.send({
+      ...helloMsg({
+        instance: 'inst-1',
+        session: null,
+        allowed: serverAllowed(1, startOk, notRunning),
+      }),
+      stream_seq: 1,
+    });
+    sock.send({ type: 'synced', run_id: null, last_seq: null, stream_seq: 2 });
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Already current for inst-1 -> zero duplicate cold-start fetch
+    expect(direct.get().current).toBe(true);
+    http.expectNone('api/direct/candidates');
+    http.expectNone('api/direct');
+
+    direct.close();
     front.close();
   });
 });
