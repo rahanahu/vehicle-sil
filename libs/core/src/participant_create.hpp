@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace vehicle_sil::detail {
 
@@ -35,12 +36,19 @@ inline constexpr std::string_view kJoinTimeoutText = "Timeout while waiting for 
 using ParticipantFactory = std::function<std::unique_ptr<SilKit::IParticipant>()>;
 using Notice = std::function<void(std::string_view)>;
 
-/// create_participant() with `create` in place of SilKit::CreateParticipant(): calls it again
-/// while the name is in use (until `name_in_use_wait` from now has passed) and once after a join
-/// timeout, telling `notice` (one line) that it does so. Neither retry extends the other's limit.
+struct RetryClock
+{
+    std::function<std::chrono::steady_clock::time_point()> now = std::chrono::steady_clock::now;
+    std::function<void(std::chrono::milliseconds)> sleep_for =
+        [](std::chrono::milliseconds delay) { std::this_thread::sleep_for(delay); };
+};
+
+/// Same retry rules as create_participant(), with the SIL Kit call, notice and clock supplied
+/// separately so tests can advance time during a call without waiting for a real timeout.
 [[nodiscard]] std::unique_ptr<SilKit::IParticipant> create_participant_retrying(const ParticipantFactory& create,
                                                                               const std::string& name,
                                                                               std::chrono::milliseconds name_in_use_wait,
-                                                                              const Notice& notice);
+                                                                              const Notice& notice,
+                                                                              const RetryClock& clock = {});
 
 } // namespace vehicle_sil::detail

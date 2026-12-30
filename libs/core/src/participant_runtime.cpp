@@ -138,23 +138,24 @@ bool is_join_timeout(std::string_view what) noexcept
 
 std::unique_ptr<SilKit::IParticipant> create_participant_retrying(const ParticipantFactory& create, const std::string& name,
                                                                   std::chrono::milliseconds name_in_use_wait,
-                                                                  const Notice& notice)
+                                                                  const Notice& notice, const RetryClock& clock)
 {
     if (name_in_use_wait < std::chrono::milliseconds::zero())
     {
         throw std::invalid_argument("name_in_use_wait must not be negative");
     }
-    // Fixed here: a join timeout (about 10 s) that is retried does not give the name more time.
-    const auto give_up = std::chrono::steady_clock::now() + name_in_use_wait;
+    auto give_up = clock.now() + name_in_use_wait;
     bool join_retried = false;
     for (;;)
     {
+        const auto attempt_start = clock.now();
         try
         {
             return create();
         }
         catch (const std::exception& e)
         {
+            const auto attempt_end = clock.now();
             const std::string what = e.what();
             if (is_join_timeout(what))
             {
@@ -169,6 +170,12 @@ std::unique_ptr<SilKit::IParticipant> create_participant_retrying(const Particip
                         "running and can be reached from this computer, or end them)");
                 }
                 join_retried = true;
+                // The registry may still hold our own name after this attempt. Exclude just
+                // the timed-out call, keeping any time already spent waiting for the name.
+                if (name_in_use_wait > std::chrono::milliseconds::zero())
+                {
+                    give_up += attempt_end - attempt_start;
+                }
                 notice("participant \"" + name +
                        "\" timed out joining the simulation and is created once more (a participant that had "
                        "just ended was probably still on the registry's list): " +
@@ -178,7 +185,7 @@ std::unique_ptr<SilKit::IParticipant> create_participant_retrying(const Particip
             {
                 throw;
             }
-            else if (std::chrono::steady_clock::now() >= give_up)
+            else if (attempt_end >= give_up)
             {
                 throw NameInUseError(
                     what + " (the registry refused the name \"" + name + "\" for " + std::to_string(name_in_use_wait.count()) +
@@ -187,7 +194,7 @@ std::unique_ptr<SilKit::IParticipant> create_participant_retrying(const Particip
                     "one)");
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        clock.sleep_for(std::chrono::milliseconds(50));
     }
 }
 

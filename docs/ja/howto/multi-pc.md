@@ -246,7 +246,7 @@ timeout 5 bash -c '</dev/tcp/192.0.2.10/8500' && echo reachable
 | ECU が約 5 秒後に終わり、`... already exists ... (the registry refused the name "<名前>" for 5000 ms: ...)` と表示する | 同じ名前の participant が、すでに参加しています。 | `--name` を確認します。 |
 | ランチャーが `participant 'x' joined the simulation, but this run has no participant of that name (...)` と表示する | `--name` が、設定ファイルの名前と違います。 | その ECU を Ctrl+C で止め、設定ファイルの名前で起動し直します。 |
 
-2 行目の `Timeout during connection handshake` は SIL Kit のメッセージで、同じ名前の participant を疑う文が続きます。ポートを転送した構成で、ファイアウォールが接続を止めたときに表示されました。3 行目は、同じ名前ですぐに起動し直しただけのときにも表示されます。ECU は、registry に名前を断られている間、5 秒まで参加をやり直します（`--start-timeout-ms` がそれより短ければ、その時間まで）。その間に registry が前の participant の終わりを知れば、そのまま参加できます。4 行目の、名前を間違えた ECU は、シミュレーションが始まらないまま待ち続けます。
+2 行目の `Timeout during connection handshake` は SIL Kit のメッセージで、同じ名前の participant を疑う文が続きます。ポートを転送した構成で、ファイアウォールが接続を止めたときに表示されました。3 行目は、同じ名前ですぐに起動し直しただけのときにも表示されます。ECU は同名での再試行に 5 秒間（`--start-timeout-ms` がより短ければその時間）を使えます。既知の participant の応答待ちで最初に時間切れになった呼び出しの所要時間は含めません。その間に registry が前の participant の終わりを知れば、そのまま参加できます。4 行目の、名前を間違えた ECU は、シミュレーションが始まらないまま待ち続けます。
 
 ## 手順 4: 結果を確認する
 

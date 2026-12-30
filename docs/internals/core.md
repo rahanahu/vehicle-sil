@@ -299,12 +299,13 @@ The reason for TCP only: a SIL Kit registry that cannot listen on its TCP port k
 
 ### Recreating the participant when the name is taken
 
-`ParticipantRuntime` creates the participant with `create_participant()`. While the registry rejects the name as in use ("A participant with the same name ... already exists"), it creates the participant again every 50 ms, for up to `ParticipantRuntimeOptions::name_in_use_wait`.
+`ParticipantRuntime` creates the participant with `create_participant()`. While the registry rejects the name as in use ("A participant with the same name ... already exists"), it waits 50 ms before trying again if the `ParticipantRuntimeOptions::name_in_use_wait` budget has not expired.
 
 - The default of `name_in_use_wait` is 5000 ms. `PeerOptions` has the same option. `Simulation` uses a value no greater than `start_timeout`.
 - The retry exists because, for a process restarted with the same name, the registry may not yet have noticed that the previous connection ended (on a slow computer, or across a network).
-- When the time runs out, it throws `NameInUseError` (a `SilKit::ProtocolError`) with SIL Kit's message, extended with how long it waited and the hint that another participant may be using the same name.
-- After a join that timed out waiting for replies from known participants ("Timeout while waiting for replies from known participants"; see "SIL Kit: a participant that joins while another one leaves waits for the one that left" in [dependencies.md](../dependencies.md#sil-kit-a-participant-that-joins-while-another-one-leaves-waits-for-the-one-that-left)), it creates the participant once more and writes one line saying so to `std::cerr`. A second such timeout is thrown as a `SilKit::ProtocolError` with SIL Kit's message and a note that it tried again. This retry happens once in all and does not extend `name_in_use_wait`, so the whole wait is at most `name_in_use_wait` and two join timeouts.
+- A name refusal at or after the deadline throws `NameInUseError` (a `SilKit::ProtocolError`) with SIL Kit's message, extended with the configured budget and the hint that another participant may be using the same name.
+- If [a known participant does not reply](../dependencies.md#sil-kit-a-participant-that-joins-while-another-one-leaves-waits-for-the-one-that-left), `create_participant()` reports the timeout on `std::cerr` and retries the join once, even with a zero name budget. A second join timeout throws `SilKit::ProtocolError` with SIL Kit's message and a note that it tried again.
+- The name budget starts at the first attempt. Only time inside the first creation call that times out waiting for known participants is excluded. Otherwise that call alone could exhaust the budget while the registry still holds the name from that very attempt. Earlier attempts, ordinary slow calls, the notice and all retry delays count. A zero budget disables retries for name refusals. The budget does not bound total elapsed time because calls in progress are not interrupted.
 - Any other failure is thrown at once.
 - Programs that create a SIL Kit participant themselves (such as the raw Agent in the tests) can use this function too.
 
