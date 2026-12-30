@@ -273,8 +273,9 @@ void RunWatch::note_timing(SimulationController& controller)
 void RunWatch::close_peer_ops(std::exception_ptr& error)
 {
     auto dropped = RunControlsAccess::close_peer_op_intake(ctx_.controls);
+    auto dropped_private = scenario_.close_action_intake();
     auto handed = participants_.hand_over_active_peer_op(hub_);
-    if (handed.stop || handed.start)
+    if ((handed.stop || handed.start) && std::exchange(active_peer_op_external_, false))
     {
         RunControlsAccess::finish_peer_op(ctx_.controls);
     }
@@ -289,6 +290,20 @@ void RunWatch::close_peer_ops(std::exception_ptr& error)
     {
         try_notify(error, [&] {
             notify_peer_start_rejected(std::move(*dropped.start), PeerStartRejection::NotRunning,
+                                       "the simulation is stopping or has ended");
+        });
+    }
+    if (dropped_private.stop)
+    {
+        try_notify(error, [&] {
+            notify_peer_stop_rejected(std::move(*dropped_private.stop), PeerStopRejection::NotRunning,
+                                      "the simulation is stopping or has ended");
+        });
+    }
+    if (dropped_private.start)
+    {
+        try_notify(error, [&] {
+            notify_peer_start_rejected(std::move(*dropped_private.start), PeerStartRejection::NotRunning,
                                        "the simulation is stopping or has ended");
         });
     }
@@ -318,7 +333,10 @@ void RunWatch::complete_peer_start(const RunParticipants::ActiveStartStep& step,
             ctx_.commands.detach(failure_clause(outcome_.end, outcome_.participants, outcome_.outside));
         });
     }
-    RunControlsAccess::finish_peer_op(ctx_.controls);
+    if (std::exchange(active_peer_op_external_, false))
+    {
+        RunControlsAccess::finish_peer_op(ctx_.controls);
+    }
 
     if (result.completion == PeerStartCompletion::Started)
     {
@@ -377,7 +395,10 @@ bool RunWatch::complete_peer_stop(const RunParticipants::ActiveStopStep& step, S
         detached_for_no_virtual_ecus =
             TimeCommandsAccess::try_detach_for_no_virtual_ecus(ctx_.commands, error);
     }
-    RunControlsAccess::finish_peer_stop(ctx_.controls);
+    if (std::exchange(active_peer_op_external_, false))
+    {
+        RunControlsAccess::finish_peer_stop(ctx_.controls);
+    }
 
     // Publish only committed results. A failed observer cannot change a completion to HandedOver.
     if (ctx_.plan.record_events && (result.completion == PeerStopCompletion::Stopped ||
@@ -581,7 +602,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
     // point. Re-read the controller *after* polling (stop_at may have won), but before
     // publishing an exit: a slow or throwing observer cannot erase a known failure.
     const auto note_exit = [&](const ParticipantRun& run, std::exception_ptr& error,
-                               std::optional<PeerStopRequest> request = {}) {
+                               std::optional<PeerStopRequest> request = {}, bool release_external_op = true) {
         const bool running = controller_running();
         bool fault_from_left_peer = false;
         std::optional<PeerStartRequest> start_request{};
@@ -618,7 +639,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                 }
             }
         }
-        if (request || start_request)
+        if ((request && release_external_op) || start_request)
         {
             RunControlsAccess::finish_peer_op(ctx_.controls);
         }
@@ -852,6 +873,10 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                     std::rethrow_exception(reap_error);
                 }
             }
+            auto internal = ctx_.scenario != nullptr && ctx_.scenario->has_peer_actions && !participants_.has_active_peer_op()
+                                ? scenario_.take_action()
+                                : DroppedPeerOp{};
+            const bool from_scenario = internal.start.has_value() || internal.stop.has_value();
             if (participants_.has_active_peer_stop())
             {
                 if (!global_stop_claimed() && controller_running())
@@ -898,12 +923,78 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                     }
                 }
             }
-            else if (RunControlsAccess::has_pending_peer_stop(ctx_.controls))
+            else if (internal.stop || (!from_scenario && RunControlsAccess::has_pending_peer_stop(ctx_.controls)))
             {
-                if (auto req = RunControlsAccess::take_pending_peer_stop(ctx_.controls))
+                if (auto req = internal.stop ? std::move(internal.stop)
+                                             : RunControlsAccess::take_pending_peer_stop(ctx_.controls))
                 {
+                    bool stop_op_finished = false;
+                    bool stop_notified = false;
+                    const auto finish_stop_op = [&] {
+                        if (!stop_op_finished)
+                        {
+                            stop_op_finished = true;
+                            if (!from_scenario)
+                            {
+                                RunControlsAccess::finish_peer_stop(ctx_.controls);
+                            }
+                        }
+                    };
+                    struct StopBeginUnwindGuard
+                    {
+                        RunControls& controls;
+                        const RunParticipants& participants;
+                        PeerStopRequest& req;
+                        bool from_scenario;
+                        bool& stop_op_finished;
+                        bool& stop_notified;
+                        bool& active_external;
+                        bool disarmed = false;
+
+                        ~StopBeginUnwindGuard() noexcept
+                        {
+                            if (disarmed)
+                            {
+                                return;
+                            }
+                            try
+                            {
+                                std::exception_ptr ignored;
+                                if (participants.has_active_peer_stop())
+                                {
+                                    return;
+                                }
+                                active_external = false;
+                                if (!stop_op_finished)
+                                {
+                                    stop_op_finished = true;
+                                    if (!from_scenario)
+                                    {
+                                        RunControlsAccess::finish_peer_stop(controls);
+                                    }
+                                }
+                                if (!stop_notified && (req.on_decision || req.on_complete))
+                                {
+                                    stop_notified = true;
+                                    PeerStopRequest fallback = std::move(req);
+                                    try_notify(ignored, [&] {
+                                        notify_peer_stop_rejected(
+                                            std::move(fallback), PeerStopRejection::NotRunning,
+                                            "individual stop aborted by an internal or observer exception");
+                                    });
+                                }
+                            }
+                            catch (...)
+                            {
+                            }
+                        }
+                    } stop_unwind{ctx_.controls, participants_, *req, from_scenario,
+                                  stop_op_finished, stop_notified, active_peer_op_external_};
+
                     const auto reject_and_release = [&](PeerStopRejection code, std::string detail) {
-                        RunControlsAccess::finish_peer_stop(ctx_.controls);
+                        stop_unwind.disarmed = true;
+                        stop_notified = true;
+                        finish_stop_op();
                         notify_peer_stop_rejected(std::move(*req), code, std::move(detail));
                     };
                     if (global_stop_claimed() || !controller_running())
@@ -911,7 +1002,8 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                         reject_and_release(PeerStopRejection::NotRunning,
                                            "global stop or run end arrived before individual stop acceptance");
                     }
-                    else if (ctx_.scenario != nullptr || TimeCommandsAccess::dynamic_scenario_running(ctx_.commands))
+                    else if (!from_scenario &&
+                             (ctx_.scenario != nullptr || TimeCommandsAccess::dynamic_scenario_running(ctx_.commands)))
                     {
                         reject_and_release(PeerStopRejection::ScenarioRunning,
                                            "cannot stop an individual participant while a scenario is running");
@@ -929,12 +1021,20 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                         {
                             if (participants_.poll_child_exit_now(*slot))
                             {
-                                note_exit(outcome_.participants[*slot], exit_error, std::move(req));
+                                stop_unwind.disarmed = true;
+                                stop_notified = true;
+                                stop_op_finished = true;
+                                note_exit(outcome_.participants[*slot], exit_error, std::move(req), !from_scenario);
                                 if (exit_error)
                                 {
                                     std::rethrow_exception(exit_error);
                                 }
                                 return processFailed;
+                            }
+                            else if (from_scenario && !participants_.has_other_live_virtual_ecu(*slot))
+                            {
+                                reject_and_release(PeerStopRejection::PermissionDenied,
+                                                   "scenario cannot stop the last live virtual ECU");
                             }
                             else if (!participants_.has_other_live_virtual_ecu(*slot) && ctx_.check.time_lock.locked &&
                                      !req->allow_run_end)
@@ -1006,7 +1106,10 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                                         ((!hub_matched || child_incarnation_mismatch) &&
                                          participants_.poll_child_exit_now(*slot)))
                                     {
-                                        note_exit(outcome_.participants[*slot], exit_error, std::move(req));
+                                        stop_unwind.disarmed = true;
+                                        stop_notified = true;
+                                        stop_op_finished = true;
+                                        note_exit(outcome_.participants[*slot], exit_error, std::move(req), !from_scenario);
                                         if (exit_error)
                                         {
                                             std::rethrow_exception(exit_error);
@@ -1048,10 +1151,13 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                                     decision.participant = req->participant;
                                     decision.connection_id = accepted_connection_id;
                                     decision.incarnation = std::move(accepted_incarnation);
+                                    active_peer_op_external_ = !from_scenario;
                                     const auto& accepted_decision = participants_.begin_individual_stop(
                                         *slot, std::move(decision),
                                         now + std::chrono::milliseconds(ctx_.plan.stop_timeout_ms),
                                         std::move(req->on_complete));
+                                    stop_unwind.disarmed = true;
+                                    stop_notified = true;
                                     std::exception_ptr error;
                                     try_notify(error, [&] {
                                         out_.say("stopping " + accepted_decision.participant + " (individual stop)");
@@ -1093,20 +1199,99 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                     }
                 }
             }
-            else if (RunControlsAccess::has_pending_peer_start(ctx_.controls))
+            else if (internal.start || (!from_scenario && RunControlsAccess::has_pending_peer_start(ctx_.controls)))
             {
-                if (auto req = RunControlsAccess::take_pending_peer_start(ctx_.controls))
+                if (auto req = internal.start ? std::move(internal.start)
+                                              : RunControlsAccess::take_pending_peer_start(ctx_.controls))
                 {
                     bool peer_op_finished = false;
                     const auto finish_op = [&] {
                         if (!peer_op_finished)
                         {
                             peer_op_finished = true;
-                            RunControlsAccess::finish_peer_op(ctx_.controls);
+                            if (!from_scenario)
+                            {
+                                RunControlsAccess::finish_peer_op(ctx_.controls);
+                            }
                         }
                     };
+                    bool decision_notified = false;
+                    struct StartBeginUnwindGuard
+                    {
+                        RunControls& controls;
+                        const RunParticipants& participants;
+                        PeerStartRequest& req;
+                        bool from_scenario;
+                        bool& peer_op_finished;
+                        bool& decision_notified;
+                        bool& active_external;
+                        bool disarmed = false;
+
+                        ~StartBeginUnwindGuard() noexcept
+                        {
+                            if (disarmed)
+                            {
+                                return;
+                            }
+                            try
+                            {
+                                std::exception_ptr ignored;
+                                if (participants.has_active_peer_start())
+                                {
+                                    // Child and active_start_op_ are already committed: notify
+                                    // the accepted decision here and let watch() -> close_peer_ops()
+                                    // hand over active_start_op_ and release peer_op_busy_ if external.
+                                    if (!decision_notified && req.on_decision)
+                                    {
+                                        decision_notified = true;
+                                        PeerStartDecision dec;
+                                        dec.accepted = true;
+                                        dec.rejection = PeerStartRejection::None;
+                                        dec.participant = req.participant;
+                                        try_notify(ignored, [&] { req.on_decision(dec); });
+                                    }
+                                    return;
+                                }
+                                // Unwinding before active_start_op_ was armed: release
+                                // peer_op_busy_ (only if external) and deliver rejection callbacks
+                                // so neither the slot busy flag nor caller promises are ever lost.
+                                active_external = false;
+                                if (!peer_op_finished)
+                                {
+                                    peer_op_finished = true;
+                                    if (!from_scenario)
+                                    {
+                                        RunControlsAccess::finish_peer_op(controls);
+                                    }
+                                }
+                                if (req.on_decision || req.on_complete)
+                                {
+                                    PeerStartRequest fallback;
+                                    fallback.participant = req.participant;
+                                    if (!decision_notified)
+                                    {
+                                        decision_notified = true;
+                                        fallback.on_decision = std::move(req.on_decision);
+                                    }
+                                    fallback.on_complete = std::move(req.on_complete);
+                                    try_notify(ignored, [&] {
+                                        notify_peer_start_rejected(
+                                            std::move(fallback), PeerStartRejection::RevalidationFailed,
+                                            "mid-run start aborted by an internal or observer exception");
+                                    });
+                                }
+                            }
+                            catch (...)
+                            {
+                            }
+                        }
+                    } unwind_guard{ctx_.controls, participants_, *req, from_scenario,
+                                   peer_op_finished, decision_notified, active_peer_op_external_};
+
                     const auto reject_start = [&](PeerStartRejection code, std::string detail,
                                                   std::vector<config::Finding> findings = {}) {
+                        unwind_guard.disarmed = true;
+                        active_peer_op_external_ = false;
                         finish_op();
                         notify_peer_start_rejected(std::move(*req), code, std::move(detail), std::move(findings));
                     };
@@ -1115,7 +1300,8 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                         reject_start(PeerStartRejection::NotRunning,
                                      "global stop or run end arrived before mid-run start acceptance");
                     }
-                    else if (ctx_.scenario != nullptr || TimeCommandsAccess::dynamic_scenario_running(ctx_.commands))
+                    else if (!from_scenario &&
+                             (ctx_.scenario != nullptr || TimeCommandsAccess::dynamic_scenario_running(ctx_.commands)))
                     {
                         reject_start(PeerStartRejection::ScenarioRunning,
                                      "cannot start an individual participant while a scenario is running");
@@ -1127,72 +1313,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                     }
                     else
                     {
-                        bool decision_notified = false;
-                        struct StartBeginUnwindGuard
-                        {
-                            RunControls& controls;
-                            const RunParticipants& participants;
-                            PeerStartRequest& req;
-                            bool& peer_op_finished;
-                            bool& decision_notified;
-                            bool disarmed = false;
-
-                            ~StartBeginUnwindGuard() noexcept
-                            {
-                                if (disarmed)
-                                {
-                                    return;
-                                }
-                                try
-                                {
-                                    std::exception_ptr ignored;
-                                    if (participants.has_active_peer_start())
-                                    {
-                                        // Child and active_start_op_ are already committed: notify
-                                        // the accepted decision here and let watch() -> close_peer_ops()
-                                        // hand over active_start_op_ and release peer_op_busy_.
-                                        if (!decision_notified && req.on_decision)
-                                        {
-                                            decision_notified = true;
-                                            PeerStartDecision dec;
-                                            dec.accepted = true;
-                                            dec.rejection = PeerStartRejection::None;
-                                            dec.participant = req.participant;
-                                            try_notify(ignored, [&] { req.on_decision(dec); });
-                                        }
-                                        return;
-                                    }
-                                    // Unwinding before active_start_op_ was armed: release
-                                    // peer_op_busy_ and deliver rejection callbacks so neither
-                                    // the slot busy flag nor caller promises are ever lost.
-                                    if (!peer_op_finished)
-                                    {
-                                        peer_op_finished = true;
-                                        RunControlsAccess::finish_peer_op(controls);
-                                    }
-                                    if (req.on_decision || req.on_complete)
-                                    {
-                                        PeerStartRequest fallback;
-                                        fallback.participant = req.participant;
-                                        if (!decision_notified)
-                                        {
-                                            decision_notified = true;
-                                            fallback.on_decision = std::move(req.on_decision);
-                                        }
-                                        fallback.on_complete = std::move(req.on_complete);
-                                        try_notify(ignored, [&] {
-                                            notify_peer_start_rejected(
-                                                std::move(fallback), PeerStartRejection::RevalidationFailed,
-                                                "mid-run start aborted by an internal or observer exception");
-                                        });
-                                    }
-                                }
-                                catch (...)
-                                {
-                                }
-                            }
-                        } unwind_guard{ctx_.controls, participants_, *req, peer_op_finished, decision_notified};
-
+                        active_peer_op_external_ = !from_scenario;
                         auto began = participants_.begin_individual_start(
                             *req, controller, *hub_, *transport, notes_, recorder_, now, global_stop_claimed);
                         unwind_guard.disarmed = true;
@@ -1210,6 +1331,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                         }
                         else if (began.immediate_outcome)
                         {
+                            active_peer_op_external_ = false;
                             finish_op();
                             std::exception_ptr cb_err;
                             try_notify(cb_err, [&] {
@@ -1361,6 +1483,30 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
             initialCheck = false;
             return controller.wait_until_finished(std::chrono::milliseconds(0));
         }
+        const auto compute_op_wait_timeout = [&](std::chrono::milliseconds base_timeout, bool active_stop_during_stop,
+                                                 bool optional_reaping,
+                                                 std::optional<std::chrono::steady_clock::time_point> op_deadline) {
+            std::chrono::milliseconds wait_timeout = base_timeout;
+            if (!op_deadline)
+            {
+                return wait_timeout;
+            }
+            const bool confirming = participants_.active_peer_op_confirming() || optional_reaping;
+            const auto now_wall = now_();
+            if (now_wall >= *op_deadline)
+            {
+                return (active_stop_during_stop && confirming)
+                           ? std::min(wait_timeout, std::chrono::milliseconds(25))
+                           : std::chrono::milliseconds(0);
+            }
+            const auto rem = std::chrono::ceil<std::chrono::milliseconds>(*op_deadline - now_wall);
+            wait_timeout = std::min(wait_timeout, std::max(rem, std::chrono::milliseconds(1)));
+            if (confirming)
+            {
+                wait_timeout = std::min(wait_timeout, std::chrono::milliseconds(25));
+            }
+            return wait_timeout;
+        };
         if (ctx_.scenario == nullptr)
         {
             std::chrono::milliseconds wait_timeout = timeout;
@@ -1381,25 +1527,9 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                     op_deadline = op_deadline ? std::min(*op_deadline, *opt_dl) : *opt_dl;
                 }
             }
-            if (((peer_ops && !global_stop_claimed()) || active_stop_during_stop) && op_deadline)
+            if ((peer_ops && !global_stop_claimed()) || active_stop_during_stop)
             {
-                const bool confirming = participants_.active_peer_op_confirming() || optional_reaping;
-                const auto now_wall = now_();
-                if (now_wall >= *op_deadline)
-                {
-                    wait_timeout = (active_stop_during_stop && confirming)
-                                       ? std::min(wait_timeout, std::chrono::milliseconds(25))
-                                       : std::chrono::milliseconds(0);
-                }
-                else
-                {
-                    const auto rem = std::chrono::ceil<std::chrono::milliseconds>(*op_deadline - now_wall);
-                    wait_timeout = std::min(wait_timeout, std::max(rem, std::chrono::milliseconds(1)));
-                    if (confirming)
-                    {
-                        wait_timeout = std::min(wait_timeout, std::chrono::milliseconds(25));
-                    }
-                }
+                wait_timeout = compute_op_wait_timeout(timeout, active_stop_during_stop, optional_reaping, op_deadline);
             }
             return controller.wait_until_finished(wait_timeout, [this, &observe_left, &seenGateWake,
                                                                  &interrupt_pending, &detachedForNoVirtualEcus,
@@ -1419,7 +1549,34 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                 return false;
             });
         }
-        if (ctx_.stop_requested() || TimeCommandsAccess::gate_wake_seq(ctx_.commands) != seenGateWake)
+        if (participants_.has_active_peer_op())
+        {
+            const bool running = controller_running();
+            const bool active_stop_during_stop =
+                ctx_.plan.autonomous_batch_start && hub_ != nullptr && !running &&
+                participants_.has_active_peer_stop() && !interrupt_pending();
+            std::chrono::milliseconds wait_timeout = timeout;
+            if ((running && !global_stop_claimed()) || active_stop_during_stop)
+            {
+                wait_timeout = compute_op_wait_timeout(timeout, active_stop_during_stop, /*optional_reaping=*/false,
+                                                       participants_.active_peer_op_deadline());
+            }
+            return controller.wait_until_finished(wait_timeout, [this, &observe_left, &seenGateWake,
+                                                                 &interrupt_pending] {
+                if (scenario_.over() || interrupt_pending() ||
+                    TimeCommandsAccess::gate_wake_seq(ctx_.commands) != seenGateWake)
+                {
+                    return true;
+                }
+                if (const auto left = observe_left())
+                {
+                    return left->error || ctx_.plan.autonomous_batch_start;
+                }
+                return false;
+            });
+        }
+        if (ctx_.stop_requested() || scenario_.over() || scenario_.has_pending_action() ||
+            TimeCommandsAccess::gate_wake_seq(ctx_.commands) != seenGateWake)
         {
             return controller.wait_until_finished(std::chrono::milliseconds(0));
         }

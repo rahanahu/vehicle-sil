@@ -483,7 +483,8 @@ void execute_planned_run(runner::RunPlan plan,
                          runner::RunControls& controls,
                          ControlEndpoint* server_of_run,
                          RunReport& report,
-                         const std::function<void()>& maybe_write_control_metrics)
+                         const std::function<void()>& maybe_write_control_metrics,
+                         std::vector<detail::PreparedIndividualPeer> starts = {})
 {
     struct DetachPeerControl
     {
@@ -503,7 +504,64 @@ void execute_planned_run(runner::RunPlan plan,
         ~DetachPeerControl() { detach(); }
     };
 
+    // Prepare only explicitly named registered starts. Assign final per-slot sample_every_step
+    // after planning (including --record selection) and before request conversion.
+    auto occupants_box = std::make_shared<std::shared_ptr<runner::detail::ActiveOccupantsTable>>();
+    const bool actions = plan.scenario() != nullptr && plan.scenario()->has_peer_actions;
+    if (actions)
+    {
+        auto cfg = std::make_shared<const config::SimulationConfig>(plan.run_fixed_config());
+        const auto& participants = plan.config().participants;
+        for (detail::PreparedIndividualPeer& prepared : starts)
+        {
+            const auto slot = std::ranges::find(participants, prepared.effective_participant.name,
+                                                &config::ParticipantConfig::name);
+            if (slot == participants.end())
+            {
+                throw std::logic_error("prepared scenario start names unknown participant '" +
+                                       prepared.effective_participant.name + "'");
+            }
+            const auto idx = static_cast<std::size_t>(slot - participants.begin());
+            if (idx >= plan.members.size())
+            {
+                throw std::logic_error("prepared scenario start slot out of range for participant '" +
+                                       prepared.effective_participant.name + "'");
+            }
+            prepared.sample_every_step = plan.members[idx].sample_every_step;
+            auto held_occupants = std::make_shared<std::vector<config::detail::ActiveOccupant>>();
+            auto live = [cfg, base = plan.base, occupants_box, held_occupants]()
+                -> detail::IndividualRevalidationContext {
+                detail::IndividualRevalidationContext ctx;
+                ctx.current_run_id = ctx.expected_run_id = "static";
+                ctx.vehicle_config = cfg.get();
+                ctx.default_base = base;
+                if (const auto& table = *occupants_box)
+                {
+                    *held_occupants = table->snapshot();
+                    ctx.occupants = *held_occupants;
+                }
+                else
+                {
+                    ctx.run_stopping = true;
+                }
+                return ctx;
+            };
+            run_observers.scenario_starts.push_back(
+                detail::make_mid_run_peer_start_request(std::move(prepared), std::move(live)));
+        }
+    }
+
     runner::detail::Runner runner(std::move(plan), std::move(run_observers), lent.events, controls);
+    std::shared_ptr<runner::detail::ActiveOccupantsTable> occupants;
+    if (actions)
+    {
+        occupants = runner.enable_active_occupants();
+        if (!occupants)
+        {
+            throw std::runtime_error("failed to enable active occupants tracking for scenario peer actions");
+        }
+        *occupants_box = occupants;
+    }
     DetachPeerControl detach_peer_control{server_of_run, {}};
     // The control server between the Runner's two stages: after the run's files are open, before
     // the registry listens. The Runner does not know the server; it is told what became of it.
@@ -515,7 +573,10 @@ void execute_planned_run(runner::RunPlan plan,
         try
         {
             server_of_run->set_can_log(runner.can_log());
-            const std::shared_ptr<runner::detail::ActiveOccupantsTable> occupants = runner.enable_active_occupants();
+            if (!occupants)
+            {
+                occupants = runner.enable_active_occupants();
+            }
             if (!occupants)
             {
                 throw std::runtime_error("failed to enable active occupants tracking for control server");
@@ -780,7 +841,8 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
     execute_planned_run(
         runner::plan_run(report.check, detail::scenario_of(report.check), report.check.participant_base,
                          choices, limits, server_of_run != nullptr),
-        std::move(run_observers), lent, controls, server_of_run, report, maybe_write_control_metrics);
+        std::move(run_observers), lent, controls, server_of_run, report, maybe_write_control_metrics,
+        std::move(starts));
     return report;
 }
 

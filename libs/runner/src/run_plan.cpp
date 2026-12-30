@@ -27,7 +27,9 @@ namespace {
 
 bool can_use_autonomous_batch_start(const config::CheckReport& check, const RunPlan& plan)
 {
-    if (plan.scenario() != nullptr)
+    if (plan.scenario() != nullptr &&
+        (!plan.scenario()->has_peer_actions || plan.detailed_can || !check.outside.empty() || check.time_lock.locked ||
+         plan.after_scenario == config::AfterScenario::Pause))
     {
         return false;
     }
@@ -79,7 +81,7 @@ bool can_use_autonomous_batch_start(const config::CheckReport& check, const RunP
         {
             any_required = true;
         }
-        else if (!check.outside.empty())
+        else if (!check.outside.empty() || (plan.scenario() != nullptr && plan.scenario()->has_peer_actions))
         {
             return false;
         }
