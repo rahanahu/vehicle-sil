@@ -470,6 +470,7 @@ void wait_pid_exited_or_zombie(long pid, std::chrono::milliseconds timeout = 30s
         throw std::runtime_error("invalid pid " + std::to_string(pid));
     }
     const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(timeout);
+    std::optional<std::chrono::steady_clock::time_point> echild_deadline;
     while (true)
     {
         // Use waitid(..., WNOWAIT) rather than /proc/<pid>/stat + /proc/<pid>/task: during a
@@ -485,6 +486,7 @@ void wait_pid_exited_or_zombie(long pid, std::chrono::milliseconds timeout = 30s
             {
                 return;
             }
+            echild_deadline.reset();
         }
         else if (errno == EINTR)
         {
@@ -496,8 +498,19 @@ void wait_pid_exited_or_zombie(long pid, std::chrono::milliseconds timeout = 30s
             {
                 return;
             }
-            throw std::runtime_error("waitid(P_PID, " + std::to_string(pid) +
-                                     ") returned ECHILD while process is still alive");
+            // Concurrent ::waitpid() by Runner can transition the child to EXIT_DEAD (waitid ->
+            // ECHILD) briefly before release_task() unhashes its PID (kill(pid, 0) -> ESRCH).
+            // Retry briefly before rejecting an alive non-child PID.
+            const auto now = std::chrono::steady_clock::now();
+            if (!echild_deadline)
+            {
+                echild_deadline = std::min(deadline, now + scaled_timeout(500ms));
+            }
+            if (now >= *echild_deadline)
+            {
+                throw std::runtime_error("waitid(P_PID, " + std::to_string(pid) +
+                                         ") returned ECHILD while process is still alive");
+            }
         }
         else
         {
@@ -3297,6 +3310,21 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
                 const control::ConnectionId live_h = lv_vec.front().connection_id;
                 const std::string live_inc = lv_vec.front().incarnation;
 
+                struct ReleaseHubOnExit
+                {
+                    std::mutex& mu;
+                    std::condition_variable& cv;
+                    bool& release;
+                    ~ReleaseHubOnExit()
+                    {
+                        {
+                            const std::lock_guard lk(mu);
+                            release = true;
+                        }
+                        cv.notify_all();
+                    }
+                } const release_on_exit{hold_mu, hold_cv, release_hub};
+
                 hub_holder = TestThread(
                     [&, live_h, live_inc] {
                         bool released = false;
@@ -3318,7 +3346,9 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
                     });
                 {
                     std::unique_lock lk(hold_mu);
-                    require(hold_cv.wait_for(lk, scaled_timeout(10s), [&] { return hub_locked; }),
+                    const bool ready = hold_cv.wait_for(lk, scaled_timeout(10s),
+                                                        [&] { return hub_locked || release_hub; });
+                    require(ready && hub_locked,
                             "concurrent HubTransport end race: hub_holder did not lock Hub::mutex_");
                 }
                 // Trigger real child ~AgentTransport() final-word message while Hub::mutex_ is held;
@@ -3327,11 +3357,6 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
                 // published LinkState::Ended and is now waiting on Hub::mutex_).
                 write_file_atomic(race_trig, "drop\n");
                 wait_for_file_exists(race_done);
-                {
-                    const std::lock_guard lk(hold_mu);
-                    release_hub = true;
-                }
-                hold_cv.notify_all();
             };
 
             const auto race_res = detail::run_initial_individual_peer(race_sreq, race_rreq, race_obs, race_lent);
@@ -3415,6 +3440,26 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
                     wait_for_file_exists(late_done);
                     return;
                 }
+                struct ReleaseHubOnThrow
+                {
+                    std::mutex& mu;
+                    std::condition_variable& cv;
+                    bool& release;
+                    bool armed = true;
+                    ~ReleaseHubOnThrow()
+                    {
+                        if (!armed)
+                        {
+                            return;
+                        }
+                        {
+                            const std::lock_guard lk(mu);
+                            release = true;
+                        }
+                        cv.notify_all();
+                    }
+                } release_on_throw{hold_mu, hold_cv, release_hub};
+
                 hub_holder = TestThread(
                     [&, live_h, live_inc] {
                         bool released = false;
@@ -3436,8 +3481,9 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
                     });
                 {
                     std::unique_lock lk(hold_mu);
-                    require(hold_cv.wait_for(lk, scaled_timeout(10s), [&] { return hub_locked; }),
-                            "fault-then-Stop: hub_holder did not lock Hub::mutex_");
+                    const bool ready = hold_cv.wait_for(lk, scaled_timeout(10s),
+                                                        [&] { return hub_locked || release_hub; });
+                    require(ready && hub_locked, "fault-then-Stop: hub_holder did not lock Hub::mutex_");
                 }
                 fault_then_stopper = TestThread(
                     [&, late_pid] {
@@ -3470,6 +3516,7 @@ void individual_initial_start_pre_commit_exits_stop_and_zero_hold(const fs::path
                     hook_left = true;
                 }
                 hold_cv.notify_all();
+                release_on_throw.armed = false;
             };
             struct LateStopTapSink final : RunEventSink
             {
