@@ -602,19 +602,37 @@ export function createPeerControlView(
     // updates, and PeerOpTracker changes).
     let settledSession = low.session.session.get();
     let settledAllowed = low.session.allowed.get();
+    let settledReady = low.session.ready.get();
+    let settledRejected = low.session.rejected?.get() ?? false;
+    let settledIncompatible = low.session.incompatible?.get() ?? null;
     const markBatchSettled = (): void => {
       settledSession = low.session.session.get();
       settledAllowed = low.session.allowed.get();
+      settledReady = low.session.ready.get();
+      settledRejected = low.session.rejected?.get() ?? false;
+      settledIncompatible = low.session.incompatible?.get() ?? null;
+    };
+    const syncVarConnBaseline = (): void => {
+      const vars = low.variables.state.get();
+      lastVarConnByPeer.clear();
+      if (vars.status !== 'ready') return;
+      for (const p of vars.peers) {
+        lastVarConnByPeer.set(p.name, varPeerConnSig(p));
+      }
     };
     const settleAndRefresh = (): void => {
       markBatchSettled();
+      syncVarConnBaseline();
       refresh();
     };
     const refreshIfNotMidBatch = (): void => {
       if (closed) return;
       if (
         low.session.session.get() !== settledSession ||
-        low.session.allowed.get() !== settledAllowed
+        low.session.allowed.get() !== settledAllowed ||
+        low.session.ready.get() !== settledReady ||
+        (low.session.rejected?.get() ?? false) !== settledRejected ||
+        (low.session.incompatible?.get() ?? null) !== settledIncompatible
       ) {
         return;
       }
@@ -636,7 +654,6 @@ export function createPeerControlView(
           if (msg.type === 'hello' || msg.type === 'session') {
             const sessRec = rawRecordOf(msg.session);
             if (sessRec) {
-              inspectVariablesPayload(sessRec['variables']);
               const sc = rawRecordOf(sessRec['scenario']);
               if (
                 sc &&

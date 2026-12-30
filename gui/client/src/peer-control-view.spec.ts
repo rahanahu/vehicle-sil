@@ -1197,4 +1197,271 @@ describe('createPeerControlView', () => {
       rig.front.close();
     }
   });
+
+  it('defers synced-batch notifications until onMessages completes so in-subscriber pins stay valid and replay batches notify once', async () => {
+    const startFresh = async () => {
+      const http = new FakeHttp();
+      const sockets = new FakeWebSockets();
+      const front = createFrontWithTransport({
+        baseUrl: 'http://127.0.0.1:18765/',
+        token: 'tok',
+        batchMs: BATCH_MS,
+        http: http.transport,
+        socket: sockets.factory,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      http.expectOne('api/app').flush({
+        vehicle_sil_gui: 7,
+        version: '0.15.0',
+        instance: 'inst-1',
+        file: 'sim.yaml',
+        limits: { step_ms_max: 10000, speed_min: 0.1, speed_max: 100, speed_default: 1 },
+      });
+      const socket = sockets.last();
+      socket.open();
+      const rig: TestRig = {
+        front,
+        http,
+        socket,
+        streamSeq: 0,
+        eventSeq: 10,
+        stateRev: 1,
+        runId: 'run-1',
+      };
+      return rig;
+    };
+
+    // 1. Two-batch startup: [hello] -> [variables(disconnected)] -> [variables(connected), synced].
+    //    Pin captured synchronously inside view.state subscriber must remain valid after the batch.
+    {
+      const rig = await startFresh();
+      const view = createPeerControlView(rig.front);
+      try {
+        const ls = stateEvent(1);
+        const sess = summary(
+          {
+            launcher_state: ls,
+            allowed: serverAllowed(1, alreadyRunning),
+            check: { ok: true, participants: defaultCheckParticipants() },
+            participants: [{ name: 'Engine', state: 'joined', manual: false }],
+          },
+          rig.runId,
+        );
+        await deliver(
+          rig,
+          helloMsg({
+            instance: 'inst-1',
+            session: sess,
+            allowed: serverAllowed(1, alreadyRunning),
+          }),
+        );
+        await deliver(rig, varsMsg(rig.runId, [{ name: 'Engine', connected: false }]));
+
+        let capturedPin: PeerActionPin | null = null;
+        let notifications = 0;
+        const off = view.state.subscribe((snap) => {
+          notifications += 1;
+          if (snap.blocked === null && snap.peer('Engine').canAct) {
+            capturedPin = view.captureAction('Engine');
+          }
+        });
+        await deliver(
+          rig,
+          varsMsg(rig.runId, [
+            { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+          ]),
+          { type: 'synced', run_id: rig.runId, last_seq: rig.eventSeq },
+        );
+        off();
+        expect(notifications).toBe(1);
+        expect(capturedPin).not.toBeNull();
+        expect(view.isActionCurrent(capturedPin)).toBe(true);
+      } finally {
+        view.close();
+        rig.front.close();
+      }
+    }
+
+    // 2. Two-batch startup with [variables(connecting), variables(ready), synced]:
+    //    pin captured inside the subscriber notification must remain valid after the batch.
+    {
+      const rig = await startFresh();
+      const view = createPeerControlView(rig.front);
+      try {
+        const ls = stateEvent(1);
+        const sess = summary(
+          {
+            launcher_state: ls,
+            allowed: serverAllowed(1, alreadyRunning),
+            check: { ok: true, participants: defaultCheckParticipants() },
+            participants: [{ name: 'Engine', state: 'joined', manual: false }],
+            variables: varsMsg(rig.runId, [
+              { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+            ]).variables,
+          },
+          rig.runId,
+        );
+        await deliver(
+          rig,
+          helloMsg({
+            instance: 'inst-1',
+            session: sess,
+            allowed: serverAllowed(1, alreadyRunning),
+          }),
+        );
+
+        let capturedPin: PeerActionPin | null = null;
+        let notifications = 0;
+        const off = view.state.subscribe((snap) => {
+          notifications += 1;
+          if (snap.blocked === null && snap.peer('Engine').canAct) {
+            capturedPin = view.captureAction('Engine');
+          }
+        });
+        await deliver(
+          rig,
+          varsMsg(
+            rig.runId,
+            [{ name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 }],
+            'connecting',
+          ),
+          varsMsg(
+            rig.runId,
+            [{ name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 }],
+            'ready',
+          ),
+          { type: 'synced', run_id: rig.runId, last_seq: rig.eventSeq },
+        );
+        off();
+        expect(notifications).toBe(1);
+        expect(capturedPin).not.toBeNull();
+        expect(view.isActionCurrent(capturedPin)).toBe(true);
+      } finally {
+        view.close();
+        rig.front.close();
+      }
+    }
+
+    // 3. Replay batch [stale participant(started, seq <= lastSeq), synced] must notify strictly once.
+    {
+      const rig = await startFresh();
+      const view = createPeerControlView(rig.front);
+      try {
+        const ls = stateEvent(1);
+        const sess = summary(
+          {
+            launcher_state: ls,
+            allowed: serverAllowed(1, alreadyRunning),
+            check: { ok: true, participants: defaultCheckParticipants() },
+            participants: [
+              { name: 'Engine', state: 'joined', manual: false },
+              { name: 'Dashboard', state: 'ended', manual: false },
+            ],
+            variables: varsMsg(rig.runId, [
+              { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+              { name: 'Dashboard', connected: false },
+            ]).variables,
+          },
+          rig.runId,
+        );
+        await deliver(
+          rig,
+          helloMsg({
+            instance: 'inst-1',
+            session: sess,
+            allowed: serverAllowed(1, alreadyRunning),
+          }),
+          { type: 'event', run_id: rig.runId, seq: 11, event: ls },
+        );
+
+        const trace: { blocked: string | null; dashEpoch: number }[] = [];
+        const off = view.state.subscribe((snap) => {
+          trace.push({
+            blocked: snap.blocked?.code ?? null,
+            dashEpoch: snap.peer('Dashboard').launchEpoch,
+          });
+        });
+        await deliver(
+          rig,
+          {
+            type: 'event',
+            run_id: rig.runId,
+            seq: 5,
+            event: {
+              event: 'participant',
+              seq: 5,
+              t_ms: 50,
+              name: 'Dashboard',
+              state: 'started',
+              pid: 5,
+            },
+          },
+          { type: 'synced', run_id: rig.runId, last_seq: 11 },
+        );
+        off();
+        expect(trace).toEqual([{ blocked: null, dashEpoch: 1 }]);
+      } finally {
+        view.close();
+        rig.front.close();
+      }
+    }
+
+    // 4. Pre-hello view (standard UI mount order) syncs baseline connected peers from hello
+    //    session.variables so a subsequent same-batch omit -> reappear invalidates held Stop pin,
+    //    while normal unchanged variables keeps a held Stop pin valid.
+    {
+      const rig = await startFresh();
+      const view = createPeerControlView(rig.front);
+      try {
+        const ls = stateEvent(1);
+        const sess = summary(
+          {
+            launcher_state: ls,
+            allowed: serverAllowed(1, alreadyRunning),
+            check: { ok: true, participants: defaultCheckParticipants() },
+            participants: [{ name: 'Engine', state: 'joined', manual: false }],
+            variables: varsMsg(rig.runId, [
+              { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+            ]).variables,
+          },
+          rig.runId,
+        );
+        await deliver(
+          rig,
+          helloMsg({
+            instance: 'inst-1',
+            session: sess,
+            allowed: serverAllowed(1, alreadyRunning),
+          }),
+          { type: 'synced', run_id: rig.runId, last_seq: 11 },
+        );
+
+        // Normal control: unchanged variables preserves held Stop pin.
+        const normalPin = view.captureAction('Engine');
+        expect(normalPin?.action).toBe('stop');
+        await deliver(
+          rig,
+          varsMsg(rig.runId, [
+            { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+          ]),
+        );
+        expect(view.isActionCurrent(normalPin)).toBe(true);
+
+        // Same-batch omit -> reappear with identical incarnation/connection_id invalidates Stop pin.
+        const omitPin = view.captureAction('Engine');
+        expect(omitPin?.action).toBe('stop');
+        await deliver(
+          rig,
+          varsMsg(rig.runId, []),
+          varsMsg(rig.runId, [
+            { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+          ]),
+        );
+        expect(view.isActionCurrent(omitPin)).toBe(false);
+      } finally {
+        view.close();
+        rig.front.close();
+      }
+    }
+  });
 });
