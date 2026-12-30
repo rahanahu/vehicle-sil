@@ -184,6 +184,47 @@ export function failedOutcome(operation: OperationView | null): 'refused' | 'unk
 }
 
 /**
+ * Formats a concise human-readable failure message for a settled non-`applied` operation,
+ * distinguishing cancelled/rejected operations with explicit `0`, positive `applied_writes`,
+ * and unknown (`null`) applied count.
+ */
+export function formatFailedOperationMessage(operation: OperationView): string {
+  if (failedOutcome(operation) === 'refused') {
+    return `the write (operation ${operation.seq}) did not apply: ${operation.state}`;
+  }
+  const peers = Object.values(operation.peers);
+  const isPositiveCount = (k: number | null): k is number =>
+    typeof k === 'number' && Number.isInteger(k) && k > 0;
+  const isDefinitivelyZeroPeer = (peer: OperationPeer): boolean =>
+    DEFINITIVELY_ZERO_APPLIED_PEER_STATES.has(peer.state) ||
+    (PARTIAL_APPLY_CAPABLE_PEER_STATES.has(peer.state) && peer.applied_writes === 0);
+  const hasAppliedPeer = peers.some((p) => p.state === 'applied');
+  const positivePartialPeers = peers.filter(
+    (p) => PARTIAL_APPLY_CAPABLE_PEER_STATES.has(p.state) && isPositiveCount(p.applied_writes),
+  );
+  const singleExactPositive =
+    !hasAppliedPeer &&
+    positivePartialPeers.length === 1 &&
+    peers.every((p) => p === positivePartialPeers[0] || isDefinitivelyZeroPeer(p));
+  if (operation.state === 'cancelled') {
+    if (singleExactPositive) {
+      return `the write (operation ${operation.seq}) was cancelled (${positivePartialPeers[0]!.applied_writes} applied)`;
+    }
+    if (hasAppliedPeer || positivePartialPeers.length > 0) {
+      return `the write (operation ${operation.seq}) was cancelled (partially applied)`;
+    }
+    return `the write (operation ${operation.seq}) was cancelled (applied count unknown)`;
+  }
+  if (hasAppliedPeer || positivePartialPeers.length > 0) {
+    if (singleExactPositive) {
+      return `the write (operation ${operation.seq}) was partially applied (${positivePartialPeers[0]!.applied_writes} applied): ${operation.state}`;
+    }
+    return `the write (operation ${operation.seq}) was partially applied: ${operation.state}`;
+  }
+  return `the write (operation ${operation.seq}) outcome is unknown (applied count unknown): ${operation.state}`;
+}
+
+/**
  * Computes the lossless per-item settlement phase (`'applied' | 'not-applied' | 'unknown'`) for
  * `(peer, name)` using the exact serialized wire key order (`Object.keys(grouped[peer])`).
  */

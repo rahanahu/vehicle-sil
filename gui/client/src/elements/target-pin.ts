@@ -376,45 +376,57 @@ export function bindPinnedSpeedSelect(options: {
   });
 }
 
-interface WritePin {
+interface WritePin<TExtra = undefined> {
   readonly kind: 'pinned';
   readonly pin: RunInputPin;
   readonly peerTarget: WriteTargetRef | null;
+  readonly extra: TExtra;
 }
 
 /** Pins a variable or bus-gate write from the start of a button gesture (including peer generation when `peer` is given). */
-export function bindPinnedWriteButton(options: {
+export function bindPinnedWriteButton<TExtra = undefined>(options: {
   readonly button: HTMLButtonElement;
   readonly root?: Node;
   readonly tracker: StatusPinTracker;
   readonly alive: () => boolean;
   readonly peer?: string;
+  readonly captureExtra?: () => TExtra | null;
+  readonly isExtraValid?: (extra: TExtra) => boolean;
   readonly onInvoke: (
     target: RunTarget | null,
     pin: RunInputPin,
     peerTarget: WriteTargetRef | null,
+    extra: TExtra,
   ) => void;
 }): () => void {
-  const { button, root, tracker, alive, peer, onInvoke } = options;
+  const { button, root, tracker, alive, peer, captureExtra, isExtraValid, onInvoke } = options;
   const isDisabled = () => button.disabled || button.getAttribute('aria-disabled') === 'true';
   const currentPeer = (): WriteTargetRef | null =>
     peer !== undefined ? snapshotPeerTarget(tracker.client, peer) : null;
 
-  return bindPinnedButtonGesture<WritePin>({
+  return bindPinnedButtonGesture<WritePin<TExtra>>({
     button,
     root,
     tracker,
     alive,
     isDisabled,
-    capture: () =>
-      isDisabled()
-        ? { kind: 'invalidated' }
-        : { kind: 'pinned', pin: tracker.capture(), peerTarget: currentPeer() },
-    isValid: ({ pin, peerTarget }) =>
+    capture: () => {
+      if (isDisabled()) return { kind: 'invalidated' };
+      const extra = captureExtra ? captureExtra() : (undefined as TExtra);
+      if (captureExtra && extra === null) return { kind: 'invalidated' };
+      return {
+        kind: 'pinned',
+        pin: tracker.capture(),
+        peerTarget: currentPeer(),
+        extra: extra as TExtra,
+      };
+    },
+    isValid: ({ pin, peerTarget, extra }) =>
       tracker.isCurrent(pin) &&
-      (peer === undefined || sameOptionalPeerTarget(peerTarget, currentPeer())),
-    onCommit: ({ pin, peerTarget }) =>
-      onInvoke(pin.target, pin, peerTarget ? copyWriteTargetRef(peerTarget) : null),
+      (peer === undefined || sameOptionalPeerTarget(peerTarget, currentPeer())) &&
+      (!isExtraValid || isExtraValid(extra)),
+    onCommit: ({ pin, peerTarget, extra }) =>
+      onInvoke(pin.target, pin, peerTarget ? copyWriteTargetRef(peerTarget) : null, extra),
   });
 }
 
@@ -446,7 +458,7 @@ export function bindPinnedWriteSelect(options: {
     capture: () =>
       isDisabled()
         ? { kind: 'invalidated' }
-        : { kind: 'pinned', pin: tracker.capture(), peerTarget: currentPeer() },
+        : { kind: 'pinned', pin: tracker.capture(), peerTarget: currentPeer(), extra: undefined },
     isValid: isPinValid,
     onChange: (choice) => {
       if (isDisabled() || (choice && (choice.kind === 'invalidated' || !isPinValid(choice)))) {

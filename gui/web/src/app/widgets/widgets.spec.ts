@@ -1,5 +1,6 @@
 import { Type } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
+import { GUI_CLIENT } from '../core/session/gui-client';
 import { BusConnection } from './bus-connection';
 import { BusGates } from './bus-gates';
 import { writeText } from './labels';
@@ -1197,7 +1198,7 @@ describe('variable widgets', () => {
     const req1 = writes();
     expect(req1).toHaveLength(1);
     req1[0].flush({ run_id: '1', operation: 31 });
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
     fixture.detectChanges();
     expect(text(fixture, 'bus-gate-write')).toContain('受け付けました');
 
@@ -1260,7 +1261,7 @@ describe('variable widgets', () => {
     const req1 = writes();
     expect(req1).toHaveLength(1);
     req1[0].flush({ run_id: '1', operation: 21 });
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
     fixture.detectChanges();
     expect(rxBtn.getAttribute('aria-pressed')).toBe('true');
 
@@ -1275,7 +1276,7 @@ describe('variable widgets', () => {
     const req2 = writes();
     expect(req2).toHaveLength(1);
     req2[0].flush({ run_id: '1', operation: 22 });
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
     fixture.detectChanges();
     expect(connectedBtn.getAttribute('aria-pressed')).toBe('true');
     expect(text(fixture, 'bus-gate-write')).toContain('受け付けました');
@@ -1291,7 +1292,7 @@ describe('variable widgets', () => {
     const req3 = writes();
     expect(req3).toHaveLength(1);
     req3[0].flush({ code: 'write-busy', message: 'busy' }, { status: 409, statusText: 'Conflict' });
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
     fixture.detectChanges();
     expect(text(fixture, 'bus-gate-write')).toContain('サーバーが断りました');
     expect(connectedBtn.getAttribute('aria-pressed')).toBe('true');
@@ -1303,7 +1304,7 @@ describe('variable widgets', () => {
     const req4 = writes();
     expect(req4).toHaveLength(1);
     req4[0].flush({ run_id: '1', operation: 24 });
-    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
     fixture.detectChanges();
     await deliver(fixture, operation(22, 'applied', true, { applied_at_ms: 120 }));
     expect(txBtn.getAttribute('aria-pressed')).toBe('true');
@@ -1330,6 +1331,15 @@ describe('variable widgets', () => {
     reconnectSocket.open();
     reconnectSocket.send({ ...hello('ready', '1'), stream_seq: rig.nextStreamSeq() });
     await vi.advanceTimersByTimeAsync(BATCH_MS);
+
+    const client = TestBed.inject(GUI_CLIENT);
+    const origWatch = client.variables.watch.bind(client.variables);
+    let latestWatch: ReturnType<typeof origWatch> | null = null;
+    const watchSpy = vi.spyOn(client.variables, 'watch').mockImplementation((refs, opts) => {
+      const watch = origWatch(refs, opts);
+      latestWatch = watch;
+      return watch;
+    });
 
     const fixture = TestBed.createComponent(BusGates);
     fixture.componentRef.setInput('gates', [gate]);
@@ -1367,12 +1377,9 @@ describe('variable widgets', () => {
     expect(row.dataset['mode']).toBe('rx-cut');
 
     // Consecutive live boundary resets (r1 -> r2 -> r3) while watch still returns r1 values must stay unknown.
-    const activeWatch = (
-      fixture.componentInstance as unknown as { activeWatch: { values: { get: () => unknown } } }
-    ).activeWatch;
+    const activeWatch = latestWatch!;
     const staleR1 = activeWatch.values.get();
-    const origGet = activeWatch.values.get;
-    activeWatch.values.get = () => staleR1;
+    const getSpy = vi.spyOn(activeWatch.values, 'get').mockReturnValue(staleR1);
     reconnectSocket.send({ ...hello('ready', '2'), stream_seq: rig.nextStreamSeq() });
     reconnectSocket.send({ ...synced('2'), stream_seq: rig.nextStreamSeq() });
     await vi.advanceTimersByTimeAsync(BATCH_MS);
@@ -1384,7 +1391,8 @@ describe('variable widgets', () => {
     await vi.advanceTimersByTimeAsync(BATCH_MS);
     fixture.detectChanges();
     expect(row.dataset['mode']).toBe('unknown');
-    activeWatch.values.get = origGet;
+    getSpy.mockRestore();
+    watchSpy.mockRestore();
   });
 
   it('BusGates shows peer badges when showPeer is true or when gates span multiple peers', async () => {

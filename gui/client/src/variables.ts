@@ -103,6 +103,10 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
   private resyncedBeforeHello = false;
   private readonly defaultWatchPeriod: number;
   private readonly lastPeerIncarnations = new Map<string, string>();
+  private readonly peerConnSigs = new Map<string, string>();
+  private readonly peerEpochMap = new Map<string, number>();
+  private peerEpochSeq = 0;
+  private notReadyCounter = 0;
   private readonly stateValue: Writable<VariablesState>;
   private readonly operationsValue: Writable<readonly OperationView[]>;
   private readonly problemValue: Writable<WatchProblem | null>;
@@ -367,6 +371,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
                 this.watches.clearAwaitingRefresh();
               }
               this.invalidateRestartedPeerReadings(next, touched);
+              this.recordUpstreamEpochs(next);
               this.stateValue.set(next);
               notifyOperations();
               if (
@@ -448,6 +453,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
             this.watches.clearAwaitingRefresh();
           }
           this.invalidateRestartedPeerReadings(next, touched);
+          this.recordUpstreamEpochs(next);
           this.stateValue.set(next);
           break;
         }
@@ -506,6 +512,45 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
    * generation's first sample arrives. Same-incarnation reconnects and temporary disconnects
    * (empty/omitted incarnation while stopped) keep their cached readings intact.
    */
+  currentNotReadySeq(): number {
+    return this.notReadyCounter;
+  }
+
+  currentPeerEpoch(peer: string): number {
+    return this.peerEpochMap.get(peer) ?? 0;
+  }
+
+  private recordUpstreamEpochs(next: VariablesState): void {
+    if (next.status !== 'ready') {
+      this.notReadyCounter += 1;
+    }
+    const seen = new Set<string>();
+    for (const peer of next.peers) {
+      seen.add(peer.name);
+      const hasTarget =
+        typeof peer.incarnation === 'string' &&
+        peer.incarnation.length > 0 &&
+        typeof peer.connection_id === 'number' &&
+        Number.isSafeInteger(peer.connection_id) &&
+        peer.connection_id >= 1;
+      const conn = peer.connected ? '1' : '0';
+      const sig = hasTarget ? `${conn}:${peer.incarnation}\u0000${peer.connection_id}` : conn;
+      const prev = this.peerConnSigs.get(peer.name);
+      if (prev === undefined) {
+        this.peerConnSigs.set(peer.name, sig);
+      } else if (prev !== sig) {
+        this.peerEpochMap.set(peer.name, ++this.peerEpochSeq);
+        this.peerConnSigs.set(peer.name, sig);
+      }
+    }
+    for (const [name, prev] of [...this.peerConnSigs]) {
+      if (!seen.has(name) && prev !== '') {
+        this.peerEpochMap.set(name, ++this.peerEpochSeq);
+        this.peerConnSigs.set(name, '');
+      }
+    }
+  }
+
   private invalidateRestartedPeerReadings(next: VariablesState, touched: Set<string>): void {
     for (const peer of next.peers) {
       const incarnation = peer.incarnation;
@@ -577,6 +622,15 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
     this.epoch += 1;
     this.lastValuesSimMs = null;
     this.lastPeerIncarnations.clear();
+    if (status !== 'ready') {
+      this.notReadyCounter += 1;
+    }
+    for (const [name, prevSig] of [...this.peerConnSigs]) {
+      if (prevSig !== '') {
+        this.peerEpochMap.set(name, ++this.peerEpochSeq);
+        this.peerConnSigs.set(name, '');
+      }
+    }
     this.watches.clearReadingsAndHistories();
     const initial = { ...NO_VARIABLES, run_id: runId, status };
     const notifyValuesSimMs = this.valuesSimMsValue.setDeferred(null);
@@ -701,6 +755,16 @@ export function registerVariablesState(state: Readable<VariablesState>, feed: Va
 /** Internal helper: latest monotonic `values` frame generation received by `vars`. */
 export function currentValuesFrameGen(vars: ClientVariables): number {
   return feedByState.get(vars.state)?.currentFrameGen() ?? 0;
+}
+
+/** Internal helper: monotonic counter incremented before subscriber flush whenever variables become non-ready. */
+export function variablesNotReadySeq(vars: ClientVariables): number {
+  return feedByState.get(vars.state)?.currentNotReadySeq() ?? 0;
+}
+
+/** Internal helper: monotonic per-peer connection/generation epoch incremented before subscriber flush. */
+export function variablesPeerEpoch(vars: ClientVariables, peer: string): number {
+  return feedByState.get(vars.state)?.currentPeerEpoch(peer) ?? 0;
 }
 
 /** Internal helper: generation of the `values` frame that last reported `ref` (null if none). */
