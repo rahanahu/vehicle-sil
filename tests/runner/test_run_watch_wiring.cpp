@@ -413,22 +413,28 @@ RejectedStopObservation expect_peer_stop_rejected(WatchStack& stack, SimulationC
                                                   PeerStopRejection expected)
 {
     using vehicle_sil::test::scaled_timeout;
-    std::promise<PeerStopDecision> dec_p;
-    std::promise<PeerStopOutcome> comp_p;
-    auto dec_f = dec_p.get_future();
-    auto comp_f = comp_p.get_future();
+    // Keep promises and observation heap-owned so if a wait times out or CHECK throws before an
+    // outer watcher guard joins RunWatch::watch(), delayed callbacks never touch destroyed stack.
+    struct CallbackState
+    {
+        std::promise<PeerStopDecision> dec_p;
+        std::promise<PeerStopOutcome> comp_p;
+        RejectedStopObservation obs;
+    };
+    auto cb = std::make_shared<CallbackState>();
+    auto dec_f = cb->dec_p.get_future();
+    auto comp_f = cb->comp_p.get_future();
     // Inspect single-threaded RunParticipants state inside on_complete (watcher thread) so
     // TSan never observes unsynchronized cross-thread reads against RunWatch::watch().
-    RejectedStopObservation obs;
     PeerStopRequest req;
     req.participant = std::move(participant);
     req.connection_id = conn_id;
     req.incarnation = std::move(inc);
-    req.on_decision = [&](const PeerStopDecision& d) { dec_p.set_value(d); };
-    req.on_complete = [&](const PeerStopOutcome& o) {
-        obs.can_stop_after = stack.participants.can_individually_stop(slot);
-        obs.active_incarnation_after = std::string(stack.participants.active_incarnation(slot));
-        comp_p.set_value(o);
+    req.on_decision = [cb](const PeerStopDecision& d) { cb->dec_p.set_value(d); };
+    req.on_complete = [cb, &stack, slot](const PeerStopOutcome& o) {
+        cb->obs.can_stop_after = stack.participants.can_individually_stop(slot);
+        cb->obs.active_incarnation_after = std::string(stack.participants.active_incarnation(slot));
+        cb->comp_p.set_value(o);
     };
     CHECK(stack.controls.request_peer_stop(std::move(req)).accepted_for_watch);
     controller.runtime().wake_waiters();
@@ -439,8 +445,8 @@ RejectedStopObservation expect_peer_stop_rejected(WatchStack& stack, SimulationC
     CHECK(!d.accepted);
     CHECK(d.rejection == expected);
     CHECK(o.completion == PeerStopCompletion::Rejected);
-    CHECK(obs.can_stop_after);
-    return obs;
+    CHECK(cb->obs.can_stop_after);
+    return cb->obs;
 }
 
 CheckReport single_member_check(bool with_bridge)
@@ -2489,7 +2495,29 @@ enum class OptionalLateStopMode
     UnregisteredPeerRejected,
 };
 
-void check_optional_late_connect_stop(OptionalLateStopMode mode)
+std::string_view optional_late_stop_mode_name(OptionalLateStopMode mode) noexcept
+{
+    switch (mode)
+    {
+    case OptionalLateStopMode::ReplacementAndAbaRejected:
+        return "ReplacementAndAbaRejected";
+    case OptionalLateStopMode::SameGenerationReconnectAccepted:
+        return "SameGenerationReconnectAccepted";
+    case OptionalLateStopMode::ForgetPeerReplacementAndAbaRejected:
+        return "ForgetPeerReplacementAndAbaRejected";
+    case OptionalLateStopMode::ForgetPeerSameGenerationReconnectAccepted:
+        return "ForgetPeerSameGenerationReconnectAccepted";
+    case OptionalLateStopMode::FirstConnectIdOnlyAccepted:
+        return "FirstConnectIdOnlyAccepted";
+    case OptionalLateStopMode::FirstConnectExplicitIncarnationAccepted:
+        return "FirstConnectExplicitIncarnationAccepted";
+    case OptionalLateStopMode::UnregisteredPeerRejected:
+        return "UnregisteredPeerRejected";
+    }
+    return "Unknown";
+}
+
+void check_optional_late_connect_stop_impl(OptionalLateStopMode mode)
 {
     using vehicle_sil::test::scaled_timeout;
 
@@ -2524,6 +2552,38 @@ void check_optional_late_connect_stop(OptionalLateStopMode mode)
                      WatchStack::HubBinding::External, &hub);
 
     CHECK(stack.participants.start_children(registry.uri, RunParticipants::Which::Others));
+    bool cleaned_up = false;
+    struct ChildAndPeerCleanup
+    {
+        WatchStack& stack;
+        std::unique_ptr<ParticipantRuntime>& peerA;
+        std::unique_ptr<ParticipantRuntime>& peerB;
+        bool& cleaned_up;
+        ~ChildAndPeerCleanup() noexcept
+        {
+            if (cleaned_up)
+            {
+                return;
+            }
+            try
+            {
+                if (peerB)
+                {
+                    peerB->stop("unwind cleanup");
+                    peerB.reset();
+                }
+                if (peerA)
+                {
+                    peerA->stop("unwind cleanup");
+                }
+                std::exception_ptr err;
+                stack.participants.end_children(false, 0, err);
+            }
+            catch (...)
+            {
+            }
+        }
+    } const child_cleanup{stack, peerA, peerB, cleaned_up};
     CHECK(ready.wait(scaled_timeout(30s)));
     // Simulate late-connecting optional B: startup_connection_id == 0 and active_incarnation == "".
     CHECK_EQ(stack.outcome.participants[1].startup_connection_id, control::ConnectionId{0});
@@ -2536,23 +2596,63 @@ void check_optional_late_connect_stop(OptionalLateStopMode mode)
 
     RunWatch::Watched watched;
     std::thread watcher([&] { watched = stack.watch.watch(controller); });
+    // Always stop, unblock, and join watcher before stack/hub/peers/controller unwind.
+    struct WatcherGuard
+    {
+        WatchStack& stack;
+        SimulationController& controller;
+        std::thread& watcher;
+        ~WatcherGuard() noexcept
+        {
+            if (watcher.joinable())
+            {
+                try
+                {
+                    stack.stops.request(stop_source::kEndOfInput);
+                    stack.controls.publish();
+                    controller.abort();
+                    controller.runtime().wake_waiters();
+                }
+                catch (...)
+                {
+                }
+                watcher.join();
+            }
+        }
+    } const watcher_guard{stack, controller, watcher};
 
     const auto expect_rejected = [&](control::ConnectionId conn_id, std::string inc, PeerStopRejection expected) {
         static_cast<void>(expect_peer_stop_rejected(stack, controller, "B", 1, conn_id, std::move(inc), expected));
     };
 
-    const auto expect_accepted_stop = [&](control::ConnectionId conn_id, std::string req_inc,
-                                          std::string_view expected_inc) {
+    struct StopPromises
+    {
         std::promise<PeerStopDecision> dec_p;
         std::promise<PeerStopOutcome> comp_p;
-        auto dec_f = dec_p.get_future();
-        auto comp_f = comp_p.get_future();
+    };
+
+    const auto expect_accepted_stop = [&](control::ConnectionId conn_id, std::string req_inc,
+                                          std::string_view expected_inc) {
+        // Optional B is outside controller's required_participants, so start_together() does
+        // not wait for B's asynchronous SIL Kit Running status to reach controller. Synchronize
+        // only here when acceptance is expected, leaving rejection-only modes unchanged.
+        CHECK(controller.runtime().wait_for_peer(
+            "B",
+            [](const PeerStatus& status) {
+                return status.state &&
+                       *status.state == SilKit::Services::Orchestration::ParticipantState::Running;
+            },
+            scaled_timeout(30s)));
+
+        auto cb = std::make_shared<StopPromises>();
+        auto dec_f = cb->dec_p.get_future();
+        auto comp_f = cb->comp_p.get_future();
         PeerStopRequest req;
         req.participant = "B";
         req.connection_id = conn_id;
         req.incarnation = std::move(req_inc);
-        req.on_decision = [&](const PeerStopDecision& d) { dec_p.set_value(d); };
-        req.on_complete = [&](const PeerStopOutcome& o) { comp_p.set_value(o); };
+        req.on_decision = [cb](const PeerStopDecision& d) { cb->dec_p.set_value(d); };
+        req.on_complete = [cb](const PeerStopOutcome& o) { cb->comp_p.set_value(o); };
         CHECK(stack.controls.request_peer_stop(std::move(req)).accepted_for_watch);
         controller.runtime().wake_waiters();
         CHECK(dec_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
@@ -2573,15 +2673,14 @@ void check_optional_late_connect_stop(OptionalLateStopMode mode)
         CHECK(o.exit.has_value() && !o.exit->signal && o.exit->code == 0);
 
         // Next valid operation after stop commit: re-stopping B rejects with UnknownParticipant.
-        std::promise<PeerStopDecision> again_dec_p;
-        std::promise<PeerStopOutcome> again_comp_p;
-        auto again_dec_f = again_dec_p.get_future();
-        auto again_comp_f = again_comp_p.get_future();
+        auto again_cb = std::make_shared<StopPromises>();
+        auto again_dec_f = again_cb->dec_p.get_future();
+        auto again_comp_f = again_cb->comp_p.get_future();
         PeerStopRequest again;
         again.participant = "B";
         again.connection_id = conn_id;
-        again.on_decision = [&](const PeerStopDecision& ad) { again_dec_p.set_value(ad); };
-        again.on_complete = [&](const PeerStopOutcome& ao) { again_comp_p.set_value(ao); };
+        again.on_decision = [again_cb](const PeerStopDecision& ad) { again_cb->dec_p.set_value(ad); };
+        again.on_complete = [again_cb](const PeerStopOutcome& ao) { again_cb->comp_p.set_value(ao); };
         CHECK(stack.controls.request_peer_stop(std::move(again)).accepted_for_watch);
         controller.runtime().wake_waiters();
         CHECK(again_dec_f.wait_for(scaled_timeout(30s)) == std::future_status::ready);
@@ -2717,10 +2816,24 @@ void check_optional_late_connect_stop(OptionalLateStopMode mode)
 
     std::exception_ptr cleanup_error;
     stack.participants.end_children(false, 0, cleanup_error);
+    cleaned_up = true;
     CHECK(!cleanup_error);
     CHECK(watched.result.end == WatchEnd::Ended);
     CHECK(stack.outcome.end.simulation == SimulationEnd::ReachedStopAt);
     CHECK(stack.outcome.end.failed_participant.empty());
+}
+
+void check_optional_late_connect_stop(OptionalLateStopMode mode)
+{
+    try
+    {
+        check_optional_late_connect_stop_impl(mode);
+    }
+    catch (const vehicle_sil::unit::Failure& e)
+    {
+        throw vehicle_sil::unit::Failure(std::string(e.what()) + " [mode=" +
+                                         std::string(optional_late_stop_mode_name(mode)) + "]");
+    }
 }
 
 enum class HubFaultCase
