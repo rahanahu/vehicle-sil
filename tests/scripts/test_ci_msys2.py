@@ -666,7 +666,9 @@ class OfflineLockfileTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, rel_inv + "extra-pkg 1.0-1\n", "")
             return fake_runner(cmd, **kwargs)
 
-        with mock.patch.object(ci.time, "sleep"), self.assertRaisesRegex(ValueError, "pacman -Q hash mismatch"):
+        with mock.patch.object(ci.time, "sleep"), mock.patch.object(ci, "_is_windows", return_value=True), \
+                mock.patch.object(ci, "_to_msys_path", side_effect=lambda p: str(Path(p).resolve())), \
+                self.assertRaisesRegex(ValueError, "pacman -Q hash mismatch"):
             ci.install_lock(lock, "release", dest_bad, opener=fake_opener, runner=mismatch_runner, max_workers=1)
 
         # Corrupt package SHA-256 fails closed before pacman runs.
@@ -677,7 +679,9 @@ class OfflineLockfileTests(unittest.TestCase):
             if url == base["url"]:
                 raise OSError("skip primary")
             return FakeResp(bad_blobs[url])
-        with mock.patch.object(ci.time, "sleep"), self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+        with mock.patch.object(ci.time, "sleep"), \
+                mock.patch.object(ci, "_to_msys_path", side_effect=lambda p: str(Path(p).resolve())), \
+                self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
             ci.install_lock(lock, "release", dest_sha, opener=bad_opener, runner=fake_runner, max_workers=1)
 
     def test_compare_lock_header_only_bump_no_diff_and_fetch_error(self):
