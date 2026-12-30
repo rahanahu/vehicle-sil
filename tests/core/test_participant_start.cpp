@@ -986,3 +986,112 @@ TEST_CASE(participant_stop_after_a_start_timeout_returns_without_waiting_for_shu
         }
     }
 }
+
+TEST_CASE(start_together_recovers_and_rethrows_primary_error_without_terminating)
+{
+    InProcessRegistry registry;
+
+    auto make_autonomous_peer = [&](std::string name, bool with_step_handler) {
+        ParticipantRuntimeOptions popts;
+        popts.participant_name = std::move(name);
+        popts.registry_uri = registry.uri;
+        popts.lifecycle_mode = LifecycleMode::Autonomous;
+        popts.virtual_time = VirtualTimeOptions{10ms, std::nullopt};
+        popts.wait_for_controller_ready = "Ctrl";
+        auto peer = std::make_unique<ParticipantRuntime>(popts);
+        if (with_step_handler)
+        {
+            peer->set_step_handler([](SimTime, SimDuration) {});
+        }
+        return peer;
+    };
+
+    // 1. controller.start() throws via set_start_window() while a starter thread is blocked in
+    //    runtime->start(long_timeout): the starter must be woken promptly via give_up, joined,
+    //    and the primary controller error rethrown cleanly without std::terminate().
+    {
+        SimulationControllerOptions copts;
+        copts.participant_name = "Ctrl";
+        copts.registry_uri = registry.uri;
+        copts.required_participants = {"PeerA1"};
+        copts.autonomous_participants = true;
+        SimulationController controller(copts);
+        controller.set_start_window(
+            [](const StartWindow&) { throw std::runtime_error("simulated start window failure"); });
+        auto peerA = make_autonomous_peer("PeerA1", true);
+
+        const auto long_timeout = unit::scaled_timeout(30s);
+        const auto start = std::chrono::steady_clock::now();
+        std::string caught;
+        try
+        {
+            vehicle_sil::unit::start_together(controller, {peerA.get()}, long_timeout);
+        }
+        catch (const std::runtime_error& e)
+        {
+            caught = e.what();
+        }
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        peerA->stop("test");
+        controller.abort();
+        CHECK(caught.find("simulated start window failure") != std::string::npos);
+        CHECK(caught.find("given up") == std::string::npos);
+        CHECK(elapsed < unit::scaled_timeout(5s));
+    }
+
+    // 2. A starter thread throws immediately while controller and a sibling starter wait on a long
+    //    timeout: both must give up promptly, join cleanly, and rethrow the starter's exact type.
+    {
+        SimulationControllerOptions copts;
+        copts.participant_name = "Ctrl";
+        copts.registry_uri = registry.uri;
+        copts.required_participants = {"PeerBad2", "PeerWait2"};
+        copts.autonomous_participants = true;
+        SimulationController controller(copts);
+        auto peerBad = make_autonomous_peer("PeerBad2", false);
+        auto peerWait = make_autonomous_peer("PeerWait2", true);
+
+        const auto long_timeout = unit::scaled_timeout(30s);
+        const auto start = std::chrono::steady_clock::now();
+        std::string caught;
+        try
+        {
+            vehicle_sil::unit::start_together(controller, {peerBad.get(), peerWait.get()}, long_timeout);
+        }
+        catch (const std::logic_error& e)
+        {
+            caught = e.what();
+        }
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        peerWait->stop("test");
+        controller.abort();
+        CHECK(caught.find("set_step_handler") != std::string::npos);
+        CHECK(elapsed < unit::scaled_timeout(5s));
+    }
+
+    // 3. An optional peer's starter throws while the required peer allows controller.start() to
+    //    succeed: the starter's exception must still be joined and rethrown (never lost/terminated).
+    {
+        SimulationControllerOptions copts;
+        copts.participant_name = "Ctrl";
+        copts.registry_uri = registry.uri;
+        copts.required_participants = {"PeerOk3"};
+        copts.autonomous_participants = true;
+        SimulationController controller(copts);
+        auto peerOk = make_autonomous_peer("PeerOk3", true);
+        auto peerBad = make_autonomous_peer("PeerBad3", false);
+
+        std::string caught;
+        try
+        {
+            vehicle_sil::unit::start_together(controller, {peerOk.get(), peerBad.get()}, unit::scaled_timeout(30s));
+        }
+        catch (const std::logic_error& e)
+        {
+            caught = e.what();
+        }
+        peerOk->stop("test");
+        controller.abort();
+        CHECK(caught.find("set_step_handler") != std::string::npos);
+    }
+}

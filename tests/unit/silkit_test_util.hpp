@@ -12,7 +12,9 @@
 #include <silkit/vendor/CreateSilKitRegistry.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -144,20 +146,111 @@ inline void busy_for(std::chrono::microseconds busy)
 }
 
 /// Starts every runtime from its own thread, the way separate processes would, then the
-/// controller, and waits until every start() has returned.
+/// controller, and waits until every start() has returned. On any startup exception (from the
+/// controller or a participant starter), signals the remaining starts to give up, joins every
+/// starter thread, and rethrows the first exception instead of terminating on unwind.
 inline void start_together(SimulationController& controller, const std::vector<ParticipantRuntime*>& runtimes,
                            std::chrono::milliseconds timeout)
 {
+    std::atomic<bool> failed{false};
+    std::mutex error_mutex;
+    std::exception_ptr first_error;
+
+    auto wake_all = [&]() noexcept {
+        controller.runtime().wake_waiters();
+        for (auto* runtime : runtimes)
+        {
+            if (runtime)
+            {
+                runtime->wake_waiters();
+            }
+        }
+    };
+
+    auto record_failure = [&](std::exception_ptr err) noexcept {
+        {
+            const std::lock_guard lock(error_mutex);
+            if (!first_error)
+            {
+                first_error = std::move(err);
+            }
+        }
+        failed.store(true, std::memory_order_release);
+        wake_all();
+    };
+
+    const auto give_up = [&failed]() -> std::string {
+        return failed.load(std::memory_order_acquire) ? std::string("another participant or controller failed to start")
+                                                      : std::string{};
+    };
+
     std::vector<std::thread> starters;
     starters.reserve(runtimes.size());
+    struct JoinGuard
+    {
+        std::vector<std::thread>& starters;
+        std::atomic<bool>& failed;
+        decltype(wake_all)& wake;
+        ~JoinGuard() noexcept
+        {
+            bool any_joinable = false;
+            for (auto& starter : starters)
+            {
+                if (starter.joinable())
+                {
+                    any_joinable = true;
+                    break;
+                }
+            }
+            if (any_joinable)
+            {
+                failed.store(true, std::memory_order_release);
+                wake();
+                for (auto& starter : starters)
+                {
+                    if (starter.joinable())
+                    {
+                        starter.join();
+                    }
+                }
+            }
+        }
+    } const join_guard{starters, failed, wake_all};
+
     for (auto* runtime : runtimes)
     {
-        starters.emplace_back([runtime, timeout] { runtime->start(timeout); });
+        starters.emplace_back([runtime, timeout, &give_up, &record_failure] {
+            try
+            {
+                runtime->start(timeout, give_up);
+            }
+            catch (...)
+            {
+                record_failure(std::current_exception());
+            }
+        });
     }
-    controller.start(timeout);
+
+    try
+    {
+        controller.start(timeout, give_up);
+    }
+    catch (...)
+    {
+        record_failure(std::current_exception());
+    }
+
     for (auto& starter : starters)
     {
-        starter.join();
+        if (starter.joinable())
+        {
+            starter.join();
+        }
+    }
+
+    if (first_error)
+    {
+        std::rethrow_exception(first_error);
     }
 }
 
