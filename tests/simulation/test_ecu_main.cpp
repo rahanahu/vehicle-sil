@@ -692,9 +692,9 @@ TEST_CASE(ecu_main_says_only_the_name_when_the_registry_refuses_it)
     const Result r = call({"--registry-uri", registry.uri, "--start-timeout-ms", "60"}, probe);
     require(r.code == 3, "exit 3", r);
     require(lines(r.err) == 1, "one line", r);
-    require(contains(r.err, "(the registry refused the name \"Engine\" for 60 ms: another participant of this simulation "
-                            "uses it"),
-            "the name, and how long (no longer than --start-timeout-ms)", r);
+    require(contains(r.err, "(the registry refused the name \"Engine\", name retry budget 60 ms: another participant "
+                            "of this simulation uses it"),
+            "the name and retry budget capped by --start-timeout-ms", r);
     require(!contains(r.err, "(check that"), "nothing of a registry that cannot be reached", r);
     CHECK_EQ(probe.made, 0);
 }

@@ -156,6 +156,21 @@ test.describe('forever.yaml with control server', () => {
     const floor = page.locator('#floor');
     const floorNote = page.locator('#floor-note');
     const floorError = page.locator('#floor-error');
+    const rpmGauge = page.locator('#rpm');
+    const rpmFill = page.locator('#rpm-fill');
+    const rpmNeedle = page.locator('#rpm-needle');
+    const rpmText = page.locator('#rpm-text');
+    const rpmNote = page.locator('#rpm-note');
+
+    // Before a run: custom gauge has no current reading (clears value, unit, fill, needle, and aria-valuenow)
+    await expect(rpmGauge).toHaveAttribute('role', 'meter');
+    await expect(rpmGauge).toHaveAttribute('data-current', 'false');
+    await expect(rpmGauge).toHaveAttribute('data-stale', 'true');
+    await expect(rpmGauge).not.toHaveAttribute('aria-valuenow', /.*/);
+    await expect(rpmGauge).toHaveAttribute('aria-valuetext', 'No current reading');
+    await expect(rpmText).toHaveText('—');
+    await expect(rpmFill).toBeHidden();
+    await expect(rpmNeedle).toBeHidden();
 
     // Before a run: the in-run direct-write button is visibly disabled with an honest reason and sends no write
     await expect(floor).toHaveAttribute('aria-disabled', 'true');
@@ -188,16 +203,25 @@ test.describe('forever.yaml with control server', () => {
     await expect(sliderOutput).toHaveText('100 %');
     await expect(warning).toHaveAttribute('data-on', 'true');
     await expect(floorError).toHaveText('');
-    // The display of its own
-    await expect(page.locator('#rpm-text')).toHaveText(/^\d+ rpm$/);
-    await expect(page.locator('#rpm')).toHaveAttribute('data-stale', 'false');
+    // The custom accessible gauge driven by view.current_value
+    await expect(rpmText).toHaveText(/^\d+ rpm$/);
+    await expect(rpmGauge).toHaveAttribute('data-current', 'true');
+    await expect(rpmGauge).toHaveAttribute('data-stale', 'false');
+    await expect(rpmGauge).toHaveAttribute('aria-valuenow', /^\d+$/);
+    await expect(rpmGauge).toHaveAttribute('aria-valuetext', /^\d+ rpm$/);
+    await expect(rpmFill).toBeVisible();
+    await expect(rpmNeedle).toBeVisible();
 
     // (b) Paused state: direct write disables with slider guidance, preserves staged slider edit (40), sends no write
     await button('Pause').click();
     await expect(status).toHaveAttribute('data-run', 'paused', { timeout: RUN_TIMEOUT });
-    // At a confirmed pause point with a sample, `note` explains the paused time while `stale` remains false
-    await expect(page.locator('#rpm')).toHaveAttribute('data-stale', 'false');
-    await expect(page.locator('#rpm-note')).toHaveText(/\S/);
+    // At a confirmed pause point with a sample, `current_value` stays valid while `note` explains the paused time
+    await expect(rpmGauge).toHaveAttribute('data-current', 'true');
+    await expect(rpmGauge).toHaveAttribute('data-stale', 'false');
+    await expect(rpmGauge).toHaveAttribute('aria-valuenow', /^\d+$/);
+    await expect(rpmNeedle).toBeVisible();
+    await expect(rpmNote).toBeVisible();
+    await expect(rpmNote).toHaveText(/\S/);
     await expect(floor).toHaveAttribute('aria-disabled', 'true');
     await expect(floor).toHaveAttribute('data-reason', 'run-paused');
     await expect(floorNote).toBeVisible();
@@ -226,6 +250,33 @@ test.describe('forever.yaml with control server', () => {
     await expect(floor).toHaveAttribute('aria-disabled', 'true');
     await expect(floor).toHaveAttribute('data-reason', 'run-paused');
 
+    // Verify 0 rpm is preserved as a valid current reading (never confused with null/missing):
+    // fake Control Server computes speed = int(demand*10 + offset) + start_ms; enqueue demand=0 and offset=-(sim_ms+10), then step 10 ms.
+    await page.evaluate(async () => {
+      const session = document.querySelector('vsil-session') as unknown as {
+        front: {
+          clock: { get(): { sim_ms: number | null } };
+          enqueueVariables(writes: Record<string, number>): Promise<unknown>;
+          time: { step(ms: number): Promise<unknown> };
+        };
+      };
+      const simMs = session.front.clock.get().sim_ms;
+      if (typeof simMs !== 'number') {
+        throw new Error(`expected numeric sim_ms, got ${String(simMs)}`);
+      }
+      await session.front.enqueueVariables({
+        'Engine.engine.demand': 0,
+        'Engine.engine.offset': -(Math.round(simMs) + 10),
+      });
+      await session.front.time.step(10);
+    });
+    await expect(rpmText).toHaveText('0 rpm', { timeout: RUN_TIMEOUT });
+    await expect(rpmGauge).toHaveAttribute('data-current', 'true');
+    await expect(rpmGauge).toHaveAttribute('data-stale', 'false');
+    await expect(rpmGauge).toHaveAttribute('aria-valuenow', '0');
+    await expect(rpmGauge).toHaveAttribute('aria-valuetext', '0 rpm');
+    await expect(rpmNeedle).toBeVisible();
+
     await button('Resume').click();
     await expect(status).toHaveAttribute('data-run', 'running', { timeout: RUN_TIMEOUT });
     await expect(floor).toHaveAttribute('aria-disabled', 'false');
@@ -247,8 +298,14 @@ test.describe('forever.yaml with control server', () => {
     await expect(floor).toHaveAttribute('aria-disabled', 'true');
     await expect(floor).toHaveAttribute('data-reason', 'not-running');
     await expect(floorError).toHaveText('');
-    // What is not a live value any more is marked (style.css dims it), also in the display of its own
-    await expect(page.locator('#rpm')).toHaveAttribute('data-stale', 'true');
+    // On run end, view.current_value becomes null: custom gauge clears value, unit, fill, needle, and ARIA value
+    await expect(rpmGauge).toHaveAttribute('data-current', 'false');
+    await expect(rpmGauge).toHaveAttribute('data-stale', 'true');
+    await expect(rpmGauge).not.toHaveAttribute('aria-valuenow', /.*/);
+    await expect(rpmGauge).toHaveAttribute('aria-valuetext', 'No current reading');
+    await expect(rpmText).toHaveText('—');
+    await expect(rpmFill).toBeHidden();
+    await expect(rpmNeedle).toBeHidden();
     expect(sockets).toHaveLength(1);
     expect(errors).toEqual([]);
   });

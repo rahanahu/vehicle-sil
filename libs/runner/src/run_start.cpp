@@ -1207,7 +1207,7 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
     else
     {
         ctx_.controls.set_phase(Phase::Running);
-        if (ctx_.plan.individual_initial_start)
+        if (ctx_.scenario == nullptr)
         {
             controller.release_startup_guard();
         }

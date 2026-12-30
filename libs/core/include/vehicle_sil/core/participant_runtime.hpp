@@ -39,8 +39,8 @@ public:
 
 /// create_participant() (and so the ParticipantRuntime constructor) gave up: the registry still
 /// refused the name as in use when the wait ran out. A SilKit::ProtocolError, so a handler of that
-/// type or of std::exception gets it as well. The message is SIL Kit's, with the time waited and
-/// what it may mean.
+/// type or of std::exception gets it as well. The message is SIL Kit's, with the configured name wait
+/// and what the refusal may mean.
 class NameInUseError : public SilKit::ProtocolError
 {
 public:
@@ -83,17 +83,16 @@ struct VirtualTimeOptions
     std::optional<SimTime> end{};
 };
 
-/// SilKit::CreateParticipant(), tried again for up to `name_in_use_wait` while the registry refuses
-/// the name as in use ("A participant with the same name ... already exists"): the registry may not
-/// yet have seen the end of an earlier participant with this name (a process restarted at once;
-/// over a network it takes longer). After that, NameInUseError (a SilKit::ProtocolError) with SIL
-/// Kit's message, the time waited and what it may mean. Tried again once, after a line on
-/// std::cerr, when joining timed out waiting for replies from known participants (a participant
-/// that had just ended may still be on the registry's list, see docs/dependencies.md); a second
-/// such timeout is a SilKit::ProtocolError with SIL Kit's message and what it may mean. The join
-/// retry does not extend `name_in_use_wait`. Other failures are thrown at once; a negative wait is
-/// std::invalid_argument. ParticipantRuntime uses it; so can a program that makes its own SIL Kit
-/// participants.
+/// Creates a SIL Kit participant. When the registry refuses the name as already in use,
+/// retries after 50 ms if the name_in_use_wait budget has not expired. A refusal
+/// at or after the deadline throws NameInUseError. Zero disables name retries. A negative budget
+/// throws std::invalid_argument.
+///
+/// If a known participant does not reply in time, writes a notice to std::cerr and retries once
+/// even with a zero name budget. A second join timeout throws SilKit::ProtocolError. Only the
+/// duration of the first timed-out join call is excluded from the name budget, measured from the
+/// first attempt. Earlier attempts, the notice and retry delays still count. This is not a limit
+/// on total elapsed time, since calls in progress are not interrupted. Other failures propagate.
 [[nodiscard]] std::unique_ptr<SilKit::IParticipant> create_participant(
     std::shared_ptr<SilKit::Config::IParticipantConfiguration> config, const std::string& name,
     const std::string& registry_uri, std::chrono::milliseconds name_in_use_wait);
@@ -114,10 +113,8 @@ struct ParticipantRuntimeOptions
     std::optional<bool> listen_on_network{};
     /// Upper bound for stop() and the destructor to wait for the lifecycle to shut down.
     std::chrono::milliseconds shutdown_timeout{5000};
-    /// How long the constructor tries again while the registry refuses the name as in use ("A
-    /// participant with the same name ... already exists"): the registry may not yet have seen the
-    /// end of an earlier participant with this name (a process restarted at once). After that, the
-    /// refusal is thrown with the time waited. Negative: std::invalid_argument.
+    /// Retry budget for a name still in use. See create_participant() for how a join timeout
+    /// affects the budget. Negative values throw std::invalid_argument.
     std::chrono::milliseconds name_in_use_wait{5000};
     LifecycleMode lifecycle_mode = LifecycleMode::Autonomous;
     /// Empty: no time synchronisation; the participant runs in wall-clock time.
@@ -205,6 +202,9 @@ public:
     /// Connects to the registry (see ParticipantRuntimeOptions::name_in_use_wait). Throws
     /// SilKit::SilKitError (or a subclass) on failure.
     explicit ParticipantRuntime(ParticipantRuntimeOptions options);
+    /// As above, but checks give_up on the calling thread before each creation attempt.
+    /// A nonempty reason throws std::runtime_error. Does not interrupt a call in progress.
+    ParticipantRuntime(ParticipantRuntimeOptions options, const std::function<std::string()>& give_up);
     ~ParticipantRuntime();
 
     ParticipantRuntime(const ParticipantRuntime&) = delete;

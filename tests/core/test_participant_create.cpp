@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstddef>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <stdexcept>
@@ -37,21 +38,34 @@ struct FakeSilKit
     explicit FakeSilKit(std::vector<std::string> failures_first) : failures(std::move(failures_first)) {}
 
     std::vector<std::string> failures;
+    std::vector<std::chrono::milliseconds> call_times;
+    std::chrono::milliseconds notice_time{};
+    std::chrono::steady_clock::time_point now{};
     std::size_t calls = 0;
     std::vector<std::string> notices;
 
-    std::unique_ptr<SilKit::IParticipant> create(std::chrono::milliseconds name_in_use_wait = 0ms)
+    std::unique_ptr<SilKit::IParticipant> create(std::chrono::milliseconds name_in_use_wait = 0ms,
+                                                 const std::function<std::string()>& cancel = {})
     {
         return detail::create_participant_retrying(
             [this]() -> std::unique_ptr<SilKit::IParticipant> {
                 const auto i = calls++;
+                if (i < call_times.size())
+                {
+                    now += call_times[i];
+                }
                 if (i < failures.size())
                 {
                     throw SilKit::ProtocolError(failures[i]);
                 }
                 return nullptr;
             },
-            "Engine", name_in_use_wait, [this](std::string_view text) { notices.emplace_back(text); });
+            "Engine", name_in_use_wait,
+            [this](std::string_view text) {
+                notices.emplace_back(text);
+                now += notice_time;
+            },
+            {.now = [this] { return now; }, .sleep_for = [this](auto delay) { now += delay; }}, cancel);
     }
 };
 
@@ -94,12 +108,67 @@ TEST_CASE(create_participant_does_not_retry_other_failures)
     CHECK(silkit.notices.empty());
 }
 
-TEST_CASE(create_participant_join_retry_does_not_extend_the_name_in_use_wait)
+TEST_CASE(create_participant_zero_name_wait_still_allows_one_join_retry)
 {
-    // The join timeout's retry comes after the wait for the name has run out: a refusal of the
-    // name then ends the attempts at once.
     FakeSilKit silkit({kTimeout, kNameInUse});
+    silkit.call_times = {10s};
     CHECK(throws<NameInUseError>([&] { static_cast<void>(silkit.create(0ms)); }));
+    CHECK_EQ(silkit.calls, 2u);
+}
+
+TEST_CASE(create_participant_retries_a_transient_name_refusal_after_a_slow_join_timeout)
+{
+    FakeSilKit silkit({kTimeout, kNameInUse});
+    silkit.call_times = {10s};
+    CHECK(silkit.create(5s) == nullptr);
+    CHECK_EQ(silkit.calls, 3u);
+    CHECK_EQ(silkit.notices.size(), 1u);
+}
+
+TEST_CASE(create_participant_name_wait_expires_after_a_slow_join_timeout)
+{
+    FakeSilKit silkit({kTimeout, kNameInUse, kNameInUse, kNameInUse});
+    silkit.call_times = {10s};
+    // The two retry delays consume the whole budget.
+    CHECK(throws<NameInUseError>([&] { static_cast<void>(silkit.create(100ms)); }));
+    CHECK_EQ(silkit.calls, 3u);
+}
+
+TEST_CASE(create_participant_join_timeout_preserves_only_the_remaining_name_wait)
+{
+    FakeSilKit silkit({kNameInUse, kTimeout, kNameInUse, kNameInUse, kNameInUse});
+    silkit.call_times = {100ms, 10s};
+    // The first refusal and delay use 150 ms. The next two delays use the remaining 100 ms.
+    CHECK(throws<NameInUseError>([&] { static_cast<void>(silkit.create(250ms)); }));
+    CHECK_EQ(silkit.calls, 4u);
+}
+
+TEST_CASE(create_participant_uses_the_actual_join_duration_and_the_remainder_of_five_seconds)
+{
+    FakeSilKit silkit({kNameInUse, kTimeout, kNameInUse, kNameInUse});
+    // 2950 ms and the first delay spend 3 s. Exclude the 7 s join, then spend exactly the
+    // remaining 2 s on two delays and a slow refusal. A fresh budget would allow a fifth call.
+    silkit.call_times = {2950ms, 7s, 1900ms};
+    CHECK(throws_with<NameInUseError>([&] { static_cast<void>(silkit.create(5s)); }, "name retry budget 5000 ms"));
+    CHECK_EQ(silkit.calls, 4u);
+    CHECK(silkit.now.time_since_epoch() == 12s);
+}
+
+TEST_CASE(create_participant_checks_for_cancellation_before_the_join_retry)
+{
+    FakeSilKit silkit({kTimeout});
+    const auto cancel = [&] { return silkit.notices.empty() ? "" : "stop during join"; };
+    CHECK(throws_with<std::runtime_error>([&] { static_cast<void>(silkit.create(2s, cancel)); }, "stop during join"));
+    CHECK_EQ(silkit.calls, 1u);
+    CHECK_EQ(silkit.notices.size(), 1u);
+}
+
+TEST_CASE(create_participant_notice_counts_towards_the_name_wait)
+{
+    FakeSilKit silkit({kTimeout, kNameInUse});
+    silkit.call_times = {10s};
+    silkit.notice_time = 50ms;
+    CHECK(throws<NameInUseError>([&] { static_cast<void>(silkit.create(100ms)); }));
     CHECK_EQ(silkit.calls, 2u);
 }
 

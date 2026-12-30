@@ -69,7 +69,7 @@ vehicle-sil-gui --web my-screen simulation.yaml   # ブラウザを開く（開�
 端末に URL が表示され、ブラウザに「My vehicle-sil screen」という画面が開きます（ブラウザを開かないときは、`--no-browser` を付けて起動します）。テンプレートの画面だけで一連のライフサイクルをすぐ確認できます。
 
 1. **開始**: **Start** を押すと画面の一番上の行が仮想時間つきの `running` になります（**Start paused** をオンにしてから **Start** を押すと `0 ms` で一時停止開始します）。
-2. **入力と観測**: **Throttle** スライダー（`<vsil-slider>`）を動かすと **Engine speed**（`<vsil-value>` と独自 `<meter>`）が変わります。実行中に **Throttle to 100 % (while running)** を押すと `100` が直接書き込まれます。一時停止中はこの直接書込みボタンが無効になり、**Step** や **Resume** 向けの保留入力には **Throttle** スライダーを使うよう案内が表示されます。
+2. **入力と観測**: **Throttle** スライダー（`<vsil-slider>`）を動かすと **Engine speed**（`<vsil-value>` と `main.js` の独自 `role="meter"` ゲージ）が変わります。実行中に **Throttle to 100 % (while running)** を押すと `100` が直接書き込まれます。一時停止中はこの直接書込みボタンが無効になり、**Step** や **Resume** 向けの保留入力には **Throttle** スライダーを使うよう案内が表示されます。
 3. **停止と再実行**: **Stop** を押すと値が終了時の表示（薄表示）に切り替わり、そのままもう一度 **Start** を押すとサーバーを再起動せずに新しい実行を始められます。
 
 ```text
@@ -412,7 +412,9 @@ document.querySelector('#start').addEventListener('click', () => {
 });
 
 watch(client.variable('Engine.engine.speed'), (view) => {
-  document.querySelector('#speed').textContent = view.value === null ? '-' : `${view.text} ${view.unit}`;
+  const text = view.current_value ?? '—';
+  document.querySelector('#speed').textContent =
+    view.current_value !== null && view.unit ? `${text} ${view.unit}` : String(text);
 });
 ```
 
@@ -422,12 +424,12 @@ watch(client.variable('Engine.engine.speed'), (view) => {
 vehicle-sil-gui --web web simulation.yaml
 ```
 
-`<vsil-*>` を使わない独自 HTML/CSS で通常入力（`bindRange(input, { manual })` と同じ `ManualInputs` の `step` / `resume`）・明示送信（`enqueue` / `applied`）・モーメンタリ・`createWaveforms` を備えた実行可能な作例は [examples/gui_custom](../../../examples/gui_custom/README.ja.md) を参照してください。モーメンタリ操作（`true -> false`）や `paused` と `running` の状態の扱いは、[gui/client/README.ja.md のレシピ 6](../../../gui/client/README.ja.md#6-モーメンタリ-ui-ボタンtrue---falseと-paused--running-状態の扱い) を参照してください。
+`<vsil-*>` を使わない独自 HTML/CSS で `view.current_value`・`bindActionButton`・`bindNumberInput`・通常入力（`bindRange(input, { manual })` と同じ `ManualInputs` の `step` / `resume`）・明示送信（`enqueue` / `applied`）・モーメンタリ・`createWaveforms` を備えた実行可能な作例は [examples/gui_custom](../../../examples/gui_custom/README.ja.md) を参照してください。モーメンタリ操作（`true -> false`）や `paused` と `running` の状態の扱いは、[gui/client/README.ja.md のレシピ 6](../../../gui/client/README.ja.md#6-モーメンタリ-ui-ボタンtrue---falseと-paused--running-状態の扱い) を参照してください。
 
 ## 次に読むもの
 
 - スクリプトで、自分の表示、ボタン、ルールを足す → テンプレートの `main.js`、[gui/client/README.md](../../../gui/client/README.ja.md#正面の口connect) の「正面の口（`connect()`）」。スクリプトは部品と同じ接続を使います。
-- TypeScript とフレームワーク（React、Vue、Angular など）で作る（部品は custom element なので、どのテンプレートにも書けます） → [examples/gui_starter/README.md](../../../examples/gui_starter/README.ja.md#フレームワークのプロジェクト) の「フレームワークのプロジェクト」（正面の口だけでの実行の一巡と、Angular の signal があります）
+- TypeScript とフレームワーク（React、Vue、Angular など）で作る（部品は custom element なので、どのテンプレートにも書けます） → [examples/gui_starter/README.ja.md](../../../examples/gui_starter/README.ja.md#フレームワークのプロジェクト) の「フレームワークのプロジェクト」（正面の口だけでの実行の一巡と、Angular の signal があります）
 - シナリオの実行の時間の軸を自分の画面に出す（スクリプト 1 つとタグ 1 つ。フレームワークを選びません）、または起動中の GUI サーバーの `/timeline/` で既存の `.timeline.json` を開く → [gui-custom-screen.md](../gui-custom-screen.md#自分の画面に時間の軸を置く) の「自分の画面に時間の軸を置く」
 - 自分の画面から `createCanQueryController()`（`@vehicle-sil/gui-client/can`）や `getLowClient(front).queryCanFrames()`・`queryCanJ1939Messages()`（`@vehicle-sil/gui-client/low`）でライブ・保持済み CAN / J1939 履歴を照会する → [gui/client/README.ja.md のレシピ 7](../../../gui/client/README.ja.md#7-ライブおよび保持済み-canj1939-履歴の照会createcanquerycontrollergetlowclient)
 - 配信されるファイル、CSP、開発サーバー、守るルールを調べる → [gui-custom-screen.md](../gui-custom-screen.md#自分の画面のリファレンス) の「自分の画面のリファレンス」

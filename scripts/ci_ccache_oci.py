@@ -4,6 +4,7 @@
 
 import argparse
 import base64
+import concurrent.futures
 from datetime import datetime
 import hashlib
 import http.client
@@ -521,8 +522,8 @@ def validate_compat(identity):
     if windows:
         keys.update(("msys2_source", "msys2_env_id_or_pkg_hash"))
         source = identity["msys2_source"]
-        require(source in ("cache", "ghcr") and matches(
-            r"[0-9a-f]{16}" if source == "ghcr" else r"[0-9a-f]{12}",
+        require(source in ("cache", "lockfile") and matches(
+            r"[0-9a-f]{16}" if source == "lockfile" else r"[0-9a-f]{12}",
             identity["msys2_env_id_or_pkg_hash"]), "invalid Windows environment")
     require(set(identity) == keys and identity["os"] == ("Windows" if windows else "Linux")
             and identity["arch"] in ("X64", "ARM64")
@@ -542,7 +543,7 @@ def runner_identity():
     if identity["os"] == "Windows":
         source = env["MSYS2_SOURCE"]
         actual = env["MSYS2_ID"]
-        if source == "ghcr":
+        if source == "lockfile":
             require(actual == env["ADOPTED_ID"], "unadopted MSYS2 pair")
         identity.update(msys2_source=source, msys2_env_id_or_pkg_hash=actual)
     return validate_compat(identity)
@@ -897,22 +898,51 @@ def scheduled_presets(env):
     return result
 
 
+def parse_preset_filter(raw):
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.startswith("["):
+        items = json.loads(text)
+        require(isinstance(items, list) and all(type(p) is str for p in items), "invalid preset filter")
+    else:
+        items = [part.strip() for part in text.split(",")]
+        require(all(items), "invalid preset filter")
+    require(all(p in PRESET_SPECS for p in items), "unexpected preset in filter")
+    return set(items)
+
+
 def fetch_snapshots(registry, presets, root, *, verify=False):
     result = resolve_channel(registry)
     entries = result["channel_json"]
     ready, rejected = [], []
     if verify:
         require(set(entries) == set(PRESET_SPECS), "incomplete private channel")
-    for preset in sorted(presets & entries.keys()):
+    targets = sorted(presets & entries.keys())
+
+    def fetch_one(preset):
         try:
             retry(lambda: registry.snapshot(preset, entries[preset], relay=root / preset, verify_zstd=not verify))
-            ready.append(preset)
+            return preset, None
         except ERRORS as exc:
-            if verify:
-                raise
-            if not transport_error(exc):
-                rejected.append(preset)
-            print(f"::warning::Cannot relay {preset}, building cold")
+            return preset, exc
+
+    if len(targets) <= 1:
+        outcomes = [fetch_one(preset) for preset in targets]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(5, len(targets))) as pool:
+            outcomes = list(pool.map(fetch_one, targets))
+    for preset, exc in outcomes:
+        if exc is None:
+            ready.append(preset)
+            continue
+        if verify:
+            raise exc
+        if not transport_error(exc):
+            rejected.append(preset)
+        print(f"::warning::Cannot relay {preset}, building cold")
     if verify:
         (root / CHANNEL).write_text(encode(entries), encoding="utf-8")
     return dict(**result, ready=ready, rejected=rejected)
@@ -925,10 +955,9 @@ def restore(archive, identity, status, entry, destination):
         destination.unlink()
     elif destination.exists():
         shutil.rmtree(destination)
-    result = dict(ccache_restore_corrupt=False, seed_allowed=False)
+    result = dict(ccache_restore_corrupt=False)
     try:
         if status in ("ok", "missing") and (entry is None or not check_compat(entry, identity)):
-            result["seed_allowed"] = identity.get("msys2_source") == "ghcr"
             print("::warning::No compatible compiler snapshot")
         elif status in ("unknown", "unavailable"):
             print("::warning::Channel unavailable, building cold")
@@ -977,19 +1006,61 @@ def probe(cache, preset, run_id, *, verify):
             print(f"{preset}: restored 2/2 direct hits, edit 1 hit + 1 miss")
 
 
-def verify_restored(root, presets):
+def _load_adopted_msys2_lock(settings, msys2_lockfile=None):
+    lock_path = msys2_lockfile or os.environ.get("MSYS2_LOCKFILE")
+    if lock_path:
+        lock = ci_msys2.load(Path(lock_path))
+    else:
+        _sha, lock, _hist = ci_msys2.fetch_lock_from_git(branch=settings["lock_branch"])
+        require(lock is not None, "missing adopted MSYS2 lockfile")
+    return ci_msys2.validate_lock(
+        lock,
+        expected_recipe_version=settings["recipe_version"],
+        repo_base_url=settings["repo_base_url"],
+        fallback_base_url=settings["base_installer_fallback_base_url"],
+    )
+
+
+def verify_restored(root, presets, *, msys2_lockfile=None):
     entries = load(root / CHANNEL)
     for preset in sorted(presets):
         entry = validate_entry(preset, entries[preset])
-        compiler = "clang++" if preset.startswith("linux-clang-") else "g++"
+        windows = PRESET_SPECS[preset][1]
+        compiler = "g++.exe" if windows else ("clang++" if preset.startswith("linux-clang-") else "g++")
         banner = subprocess.check_output([compiler, "--version"]).splitlines()[0] + b"\n"
         os.environ.update(CCACHE_PRESET=preset, COMPILER_HASH=hashlib.sha256(banner).hexdigest()[:12])
-        if PRESET_SPECS[preset][1]:
+        if windows:
             settings = ci_msys2.read_config()
             profile = preset.removeprefix("windows-mingw-")
-            require(settings["ci_source"] == "cache", "expected the bootstrap Windows toolchain")
-            os.environ.update(MSYS2_SOURCE="cache", MSYS2_ID=ci_msys2.config_outputs(settings)[profile + "_pkg_hash"])
-        require(check_compat(entry, runner_identity()), f"incompatible verification toolchain for {preset}")
+            if settings["ci_source"] == "lockfile":
+                lock = _load_adopted_msys2_lock(settings, msys2_lockfile=msys2_lockfile)
+                adopted_id = lock["env_id"]
+                existing_source = os.environ.get("MSYS2_SOURCE")
+                if existing_source is not None:
+                    require(existing_source == "lockfile",
+                            f"MSYS2_SOURCE mismatch: env has {existing_source!r}, expected 'lockfile'")
+                existing_msys2_id = os.environ.get("MSYS2_ID")
+                if existing_msys2_id is not None:
+                    require(existing_msys2_id == adopted_id,
+                            f"MSYS2_ID mismatch: env has {existing_msys2_id!r}, adopted lockfile has {adopted_id!r}")
+                existing_adopted_id = os.environ.get("ADOPTED_ID")
+                if existing_adopted_id is not None:
+                    require(existing_adopted_id == adopted_id,
+                            f"ADOPTED_ID mismatch: env has {existing_adopted_id!r}, adopted lockfile has {adopted_id!r}")
+                installed = subprocess.check_output(["pacman", "-Q"], text=True)
+                actual_packages_hash = ci_msys2.sha(ci_msys2.encode(
+                    ci_msys2.normalize_packages(installed, profile, lock["recipe_version"])
+                ))
+                expected_packages_hash = lock["profiles"][profile]["packages_hash"]
+                require(actual_packages_hash == expected_packages_hash,
+                        f"installed MSYS2 packages_hash {actual_packages_hash} != adopted {profile} {expected_packages_hash}")
+                os.environ.update(MSYS2_SOURCE="lockfile", MSYS2_ID=adopted_id, ADOPTED_ID=adopted_id)
+            else:
+                require(settings["ci_source"] == "cache", "expected the bootstrap Windows toolchain")
+                os.environ.update(MSYS2_SOURCE="cache", MSYS2_ID=ci_msys2.config_outputs(settings)[profile + "_pkg_hash"])
+        actual = runner_identity()
+        require(check_compat(entry, actual),
+                f"incompatible verification toolchain for {preset}: expected={entry['compat']} actual={actual}")
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "restored"
             verify_archive(root / preset / ARCHIVE, entry["archive_sha256"], PRESET_SPECS[preset][0],
@@ -1060,10 +1131,20 @@ def execute(args):
         if cmd == "fetch":
             require(config["ccache_source"] == "ghcr" or config["publish_enabled"], "snapshots disabled")
             presets = scheduled_presets(os.environ) if config["ccache_source"] == "ghcr" else set()
+            subset = parse_preset_filter(args.presets if args.presets is not None else os.environ.get("FETCH_PRESETS"))
+            if subset is not None:
+                presets &= subset
         else:
-            presets = {p for p, (_, win) in PRESET_SPECS.items() if win == (os.environ["RUNNER_OS"] == "Windows")}
+            os_presets = {p for p, (_, win) in PRESET_SPECS.items() if win == (os.environ["RUNNER_OS"] == "Windows")}
             if cmd == "verify-restore":
-                return verify_restored(root, presets)
+                if args.preset:
+                    selected = set(args.preset)
+                    require(selected <= os_presets, "preset does not match runner OS")
+                    presets = selected
+                else:
+                    presets = os_presets
+                return verify_restored(root, presets, msys2_lockfile=args.msys2_lockfile)
+            presets = os_presets
         root.mkdir()
         return fetch_snapshots(Registry(config), presets, root, verify=cmd == "fetch-verification")
     if cmd == "verify-archive":
@@ -1139,9 +1220,14 @@ def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--config", type=Path, default=CONFIG)
     commands = cli.add_subparsers(dest="command", required=True)
-    for name in ("read-config", "fetch", "fetch-verification", "verify-restore", "restore",
+    for name in ("read-config", "fetch-verification", "restore",
                  "decide-upload", "validate-local"):
         commands.add_parser(name)
+    fetch = commands.add_parser("fetch")
+    fetch.add_argument("--presets", default=None)
+    vr = commands.add_parser("verify-restore")
+    vr.add_argument("--preset", action="append", choices=sorted(PRESET_SPECS))
+    vr.add_argument("--msys2-lockfile", type=Path)
     pack = commands.add_parser("pack-archive")
     mode = pack.add_mutually_exclusive_group(required=True)
     mode.add_argument("--candidate", action="store_true")

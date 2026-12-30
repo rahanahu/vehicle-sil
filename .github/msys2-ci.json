@@ -1,15 +1,15 @@
 {
   "schema": 1,
-  "schedule_enabled": false,
-  "publish_enabled": false,
-  "ci_source": "cache",
-  "registry": "ghcr.io/rahanahu/vehicle-sil-msys2-ci",
-  "channel_tag": "current",
-  "recipe_version": 1,
+  "schedule_enabled": true,
+  "publish_enabled": true,
+  "ci_source": "lockfile",
+  "lock_branch": "ci-data/msys2-lock",
   "retention_count": 3,
+  "recipe_version": 2,
+  "repo_base_url": "https://repo.msys2.org",
+  "base_installer_fallback_base_url": "https://github.com/msys2/msys2-installer/releases/download",
   "cache_headroom_bytes": 200000000,
   "cache_limit_bytes": 10000000000,
-  "weekly_seed_cap_bytes": 300000000,
   "profiles": {
     "release": {
       "msystem": "UCRT64",

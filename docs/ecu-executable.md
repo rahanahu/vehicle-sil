@@ -129,7 +129,7 @@ A timeout means that there is no controller or that the required participants di
 
 The message when the registry cannot be reached (`cannot join the simulation at "<URI>": ...`) lists what to check: that `vehicle_sil_launch run` was started first and is waiting, the address and port of the URI, the firewall of that computer, and a participant with the same name.
 
-When the registry refuses the participant because its name is in use, the ECU retries creating the participant for 5 seconds before it fails (or for `--start-timeout-ms`, if that is shorter). The reason: when you restart a participant with the same name right away, the registry may not yet have noticed that the previous process ended. The message then mentions only the time it waited and the name. Because the registry was reached, the message leaves out the list of things to check.
+If you restart a participant immediately, the registry may still hold its name. The ECU allows 5 seconds for name retries (less if `--start-timeout-ms` is shorter), starting with the first attempt. Only the call that first times out waiting for replies from known participants is excluded. The error message gives the configured wait and the name. Because the registry was reached, the message leaves out the list of things to check.
 
 ### ECU-specific arguments
 

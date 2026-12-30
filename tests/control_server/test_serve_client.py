@@ -2368,6 +2368,59 @@ class ServeClientTest(unittest.TestCase):
                 res2 = run2.wait(timeout=scaled(120.0))
                 self.assertEqual(res2["result"], "stopped", res2)
 
+    def test_run_until_zero_from_initial_hold_allows_immediate_stop_and_start_peer(self) -> None:
+        """Real-launcher E2E: leaving initial hold via run_until(ms(0)) must wait for
+        Phase::Running before returning so immediate StopPeer and StartPeer succeed."""
+        cfg = _config("serve_run_until_zero_peer_ops")
+
+        with Serve(LAUNCH, cfg, control=True, startup_timeout=scaled(30.0)) as runner:
+            with runner.start(start_paused=True, speed="max", timeout=scaled(60.0)) as run1:
+                with run1.control(timeout=scaled(20.0)) as c1:
+                    t0 = c1.sim.run_until(ms(0), timeout=scaled(20.0))
+                    self.assertEqual(t0.now, ms(0))
+
+                    h_eng1 = c1.peer_handle("Engine", timeout=scaled(20.0))
+                    stop_res = h_eng1.stop(timeout=scaled(30.0))
+                    self.assertEqual(stop_res.run, run1.id)
+                    self.assertEqual(stop_res.peer, "Engine")
+                    self.assertEqual(stop_res.connection_id, h_eng1.connection_id)
+
+                    h_eng2 = c1.start_peer(
+                        "Engine",
+                        initial_inputs={"engine.throttle": 45.0},
+                        timeout=scaled(30.0),
+                    )
+                    self.assertEqual(h_eng2.run, run1.id)
+                    self.assertEqual(h_eng2.peer, "Engine")
+                    self.assertGreater(h_eng2.connection_id, h_eng1.connection_id)
+
+                    t1 = c1.sim.step(ms(10), timeout=scaled(20.0))
+                    self.assertEqual(t1.now, ms(10))
+                    s_eng2 = c1.sample("Engine", at=t1.now, timeout=scaled(20.0))
+                    self.assertEqual(s_eng2.connection_id, h_eng2.connection_id)
+                    self.assertAlmostEqual(s_eng2.values["engine.throttle"], 45.0, places=3)
+                    c1.sim.stop()
+                res1 = run1.wait(timeout=scaled(120.0))
+                self.assertEqual(res1["result"], "stopped", res1)
+
+            with runner.start(peer="Engine", start_paused=True, speed="max", timeout=scaled(60.0)) as run2:
+                with run2.control(timeout=scaled(20.0)) as c2:
+                    t0_2 = c2.sim.run_until(ms(0), timeout=scaled(20.0))
+                    self.assertEqual(t0_2.now, ms(0))
+
+                    h_dash = c2.start_peer("Dashboard", timeout=scaled(30.0))
+                    self.assertEqual(h_dash.run, run2.id)
+                    self.assertEqual(h_dash.peer, "Dashboard")
+
+                    t1_2 = c2.sim.step(ms(10), timeout=scaled(20.0))
+                    self.assertEqual(t1_2.now, ms(10))
+                    snap = c2.snapshot(["Engine", "Dashboard"], settle=True, timeout=scaled(20.0))
+                    self.assertTrue(snap.peers["Engine"].connected)
+                    self.assertTrue(snap.peers["Dashboard"].connected)
+                    c2.sim.stop()
+                res2 = run2.wait(timeout=scaled(120.0))
+                self.assertEqual(res2["result"], "stopped", res2)
+
 
 if __name__ == "__main__":
     unittest.main()

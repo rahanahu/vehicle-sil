@@ -1,6 +1,12 @@
 // Test-only dynamic loader for examples/gui_custom/screen.js. Do not import from production code.
 import type { ActionError, CanFrame, Front, VariableView, watch } from '../index';
-import type { bindMomentary, createMomentary, createWaveforms } from '../ui';
+import type {
+  bindActionButton,
+  bindMomentary,
+  bindNumberInput,
+  createMomentary,
+  createWaveforms,
+} from '../ui';
 
 export interface CustomScreenModule {
   THROTTLE_REF: string;
@@ -26,6 +32,7 @@ export interface CustomScreenModule {
     ref: string,
   ): {
     draftValue: unknown;
+    pendingTarget: 'none' | 'match' | 'mismatch' | 'unknown';
     draftDiscarded: boolean;
     coalescedPending: unknown;
     writePhase: string;
@@ -43,6 +50,12 @@ export interface CustomScreenModule {
     canWrite: boolean;
   };
   copyPublicCanFrame(frame: CanFrame): CanFrame;
+  buildWaveformSegments(
+    points: readonly { sampleMs: number; value: unknown }[],
+    breakAfterMs: Iterable<number> | null | undefined,
+    simMs: number | null,
+    windowMs: number,
+  ): { sampleMs: number; value: number }[][];
   mountCustomScreen(
     front: Front,
     doc: unknown,
@@ -52,6 +65,8 @@ export interface CustomScreenModule {
       createWaveforms: typeof createWaveforms;
       createMomentary: typeof createMomentary;
       bindMomentary: typeof bindMomentary;
+      bindActionButton: typeof bindActionButton;
+      bindNumberInput: typeof bindNumberInput;
       ownsFront?: boolean;
     },
   ): () => void;

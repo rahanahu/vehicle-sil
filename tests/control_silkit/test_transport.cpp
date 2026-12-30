@@ -33,6 +33,7 @@
 #include <set>
 #include <span>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <utility>
@@ -558,34 +559,72 @@ TEST_CASE(the_time_and_then_all_values_are_never_older_than_the_time_while_the_s
         return {};
     };
 
-    std::atomic<bool> stop{false};
+    std::atomic<bool> failed{false};
     std::atomic<std::uint64_t> looks{0};
     std::atomic<std::uint64_t> moving{0};     ///< looks at a time that went on
     std::atomic<std::uint64_t> still{0};      ///< looks at a time that stood still
     std::atomic<std::uint64_t> consistent{0}; ///< of those: no value after it
+    std::atomic<std::size_t> final_still{0};
+    std::atomic<std::size_t> final_consistent{0};
     std::mutex failure_mutex;
     std::string failure;
-    std::vector<std::thread> readers;
+    const auto record_failure = [&](std::string what) {
+        {
+            const std::lock_guard lock(failure_mutex);
+            if (failure.empty())
+            {
+                failure = std::move(what);
+            }
+        }
+        failed.store(true);
+    };
+    // Stopped and joined by its destructor too, so a failed CHECK below never terminates.
+    std::vector<std::jthread> readers;
+    readers.reserve(2);
     for (int r = 0; r < 2; ++r)
     {
-        readers.emplace_back([&] {
-            while (!stop.load())
+        readers.emplace_back([&](const std::stop_token& stop) {
+            try
             {
-                const Look l = look();
-                const std::string what = wrong(l);
-                if (!what.empty())
+                for (;;)
                 {
-                    const std::lock_guard lock(failure_mutex);
-                    failure = what;
-                    return;
+                    // Read stop before look() so that after the main thread holds the final pause
+                    // and requests stop, every live reader completes one full look() while the
+                    // simulation stands still before exiting.
+                    const bool final_look = stop.stop_requested();
+                    const Look l = look();
+                    const std::string what = wrong(l);
+                    if (!what.empty())
+                    {
+                        record_failure(what);
+                        return;
+                    }
+                    looks.fetch_add(1);
+                    moving.fetch_add(l.time.paused ? 0 : 1);
+                    if (l.time.paused)
+                    {
+                        still.fetch_add(1);
+                        const bool ok = none_after(l.values, l.time.now);
+                        consistent.fetch_add(ok ? 1 : 0);
+                        if (final_look)
+                        {
+                            final_still.fetch_add(1);
+                            final_consistent.fetch_add(ok ? 1 : 0);
+                        }
+                    }
+                    if (final_look)
+                    {
+                        break;
+                    }
                 }
-                looks.fetch_add(1);
-                moving.fetch_add(l.time.paused ? 0 : 1);
-                if (l.time.paused)
-                {
-                    still.fetch_add(1);
-                    consistent.fetch_add(none_after(l.values, l.time.now) ? 1 : 0);
-                }
+            }
+            catch (const std::exception& e)
+            {
+                record_failure(std::string("reader thread threw: ") + e.what());
+            }
+            catch (...)
+            {
+                record_failure("reader thread threw unknown exception");
             }
         });
     }
@@ -596,7 +635,7 @@ TEST_CASE(the_time_and_then_all_values_are_never_older_than_the_time_while_the_s
     const auto give_up = Wall::now() + scaled_timeout(120s);
     constexpr std::uint64_t kMoving = 20000;
     int rounds = 0;
-    for (; (rounds < 40 || moving.load() < kMoving) && Wall::now() < give_up; ++rounds)
+    for (; (rounds < 40 || moving.load() < kMoving) && !failed.load() && Wall::now() < give_up; ++rounds)
     {
         if (rounds % 4 != 3)
         {
@@ -617,7 +656,11 @@ TEST_CASE(the_time_and_then_all_values_are_never_older_than_the_time_while_the_s
         CHECK(wrong(l).empty());
         CHECK(none_after(l.values, l.time.now));
     }
-    stop.store(true);
+    // Keep the final pause held while readers complete their final_look and join.
+    for (auto& reader : readers)
+    {
+        reader.request_stop();
+    }
     for (auto& reader : readers)
     {
         reader.join();
@@ -633,6 +676,8 @@ TEST_CASE(the_time_and_then_all_values_are_never_older_than_the_time_while_the_s
     CHECK(looks.load() > moving.load());
     CHECK(still.load() > 0);
     CHECK(consistent.load() > 0);
+    CHECK_EQ(final_still.load(), readers.size());
+    CHECK_EQ(final_consistent.load(), readers.size());
     CHECK_EQ(side.transport->stats().late_messages, std::uint64_t{0});
 }
 

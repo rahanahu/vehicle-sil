@@ -3,6 +3,7 @@
 """Trusted main-only ccache writer. Treat CI artifacts as data, never as scripts."""
 
 import argparse
+import concurrent.futures
 from datetime import datetime, timezone
 import json
 import os
@@ -18,9 +19,19 @@ import ci_msys2
 from ci_msys2 import DIGEST, encode, integer, load, matches, require
 
 WORKFLOW = ".github/workflows/ci.yml"
-API = f"repos/{oci.REPO}/actions"
+REPO_API = f"repos/{oci.REPO}"
+API = f"{REPO_API}/actions"
 CHECKS = {"all checks", "linux (linux-clang-tsan)"}
 PREFIX = "ccache-candidate-"
+
+
+def repo_api(endpoint, *, accept=None):
+    cmd = ["gh", "api"]
+    if accept:
+        cmd.extend(["-H", f"Accept: {accept}"])
+    cmd.append(f"{REPO_API}/{endpoint}")
+    stdout = subprocess.run(cmd, stdout=subprocess.PIPE, check=True, timeout=300).stdout
+    return stdout if accept == "application/vnd.github.raw+json" else json.loads(stdout)
 
 
 def api(endpoint, *, output=subprocess.PIPE):
@@ -49,12 +60,40 @@ def git(*args):
     return subprocess.check_output(["git", *args], text=True, timeout=30).strip()
 
 
+def verify_ancestor(base_sha, tip_sha, *, reason="main checkout is stale"):
+    require(matches(r"[0-9a-f]{40}", base_sha) and matches(r"[0-9a-f]{40}", tip_sha), reason)
+    if base_sha == tip_sha:
+        return
+    data = repo_api(f"compare/{base_sha}...{tip_sha}")
+    require(isinstance(data, dict) and data.get("status") in ("ahead", "identical")
+            and integer(data.get("behind_by", 0), 0) == 0, reason)
+
+
+def fetch_live_config_at(ref):
+    require(matches(r"[0-9a-f]{40}", ref), "invalid remote main sha")
+    raw = repo_api(f"contents/.github/ccache-ci.json?ref={ref}", accept="application/vnd.github.raw+json")
+    require(isinstance(raw, (bytes, bytearray)) and 0 < len(raw) <= 65536, "invalid remote ccache config")
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "ccache-ci.json"
+        path.write_bytes(raw)
+        return oci.read_config(path)
+
+
 def live_config():
     head = git("rev-parse", "HEAD")
     require(os.environ["GITHUB_REPOSITORY"] == oci.REPO and os.environ["GITHUB_REF"] == oci.MAIN
-            and git("rev-parse", "origin/main") == head
-            and git("ls-remote", "origin", oci.MAIN) == f"{head}\t{oci.MAIN}", "main checkout is stale")
-    return head, oci.read_config()
+            and matches(r"[0-9a-f]{40}", head) and git("rev-parse", "origin/main") == head,
+            "main checkout is stale")
+    remote = git("ls-remote", "origin", oci.MAIN)
+    suffix = f"\t{oci.MAIN}"
+    require(remote.endswith(suffix), "main checkout is stale")
+    live_tip = remote[:-len(suffix)]
+    require(matches(r"[0-9a-f]{40}", live_tip), "main checkout is stale")
+    local_config = oci.read_config()
+    if live_tip != head:
+        verify_ancestor(head, live_tip)
+        require(fetch_live_config_at(live_tip) == local_config, "live ccache configuration changed")
+    return live_tip, local_config
 
 
 def eligible_run(run, workflow_id):
@@ -101,14 +140,18 @@ def preflight():
     if action in ("validate", "verify-restore") or (automatic and (preparing or not config["publish_enabled"])):
         return {}
     require(config["publish_enabled"], "publication disabled")
-    plan = dict(head=head, epoch=config["publish_epoch"], action=action)
+    plan = dict(head=head, epoch=config["publish_epoch"], action=action, config=config)
     if action == "rollback":
+        # Emergency rollback intentionally bypasses the newer-successful-CI check while enforcing config parity and :current optimistic locking.
         target = event["inputs"]["target_digest"].removeprefix("@")
-        require(head == os.environ["GITHUB_SHA"] and matches(DIGEST, target), "invalid rollback request")
+        require(matches(DIGEST, target), "invalid rollback request")
+        verify_ancestor(os.environ["GITHUB_SHA"], head, reason="invalid rollback request")
         return dict(plan, target=target)
     initial = action in ("inspect-from-run", "bootstrap")
-    require((initial and preparing and head == os.environ["GITHUB_SHA"])
-            or (not preparing and action == "publish-from-run"), "wrong phase or stale main tip")
+    require((initial and preparing) or (not preparing and action == "publish-from-run"),
+            "wrong phase or stale main tip")
+    if initial:
+        verify_ancestor(os.environ["GITHUB_SHA"], head, reason="wrong phase or stale main tip")
     workflow = api("workflows/ci.yml")
     workflow_id = integer(workflow["id"])
     require(workflow["path"] == WORKFLOW, "unexpected workflow path")
@@ -126,7 +169,6 @@ def preflight():
     require_checks(run)
     ids = artifacts(run)
     if initial:
-        require(run["head_sha"] == head, "initial candidates must come from current main")
         require_complete(ids)
     if not ids:
         return {}
@@ -192,15 +234,16 @@ def require_adopted_windows(batch):
         return
     settings = ci_msys2.read_config()
     source = settings["ci_source"]
-    if source == "ghcr":
+    if source == "lockfile":
         # An adoption may have happened while this CI run was building or queued.
-        registry = oci.Registry(settings, anonymous=True)
-        adopted = registry.channel(registry.resolve(), ci_msys2.inspect_channel)["env_id"]
+        _sha, lock, _hist = ci_msys2.fetch_lock_from_git(branch=settings["lock_branch"])
+        require(lock is not None, "MSYS2 lock branch missing")
+        adopted = lock["env_id"]
     else:
         packages = ci_msys2.config_outputs(settings)
     for identity in windows:
         profile = identity["preset"].removeprefix("windows-mingw-")
-        expected = adopted if source == "ghcr" else packages[profile + "_pkg_hash"]
+        expected = adopted if source == "lockfile" else packages[profile + "_pkg_hash"]
         require(identity["msys2_source"] == source and identity["msys2_env_id_or_pkg_hash"] == expected,
                 "MSYS2 environment no longer adopted")
 
@@ -236,11 +279,22 @@ def publish(registry, config, plan, root, guard, *, check_tip=None):
         require(not current or (current["source_run_number"] < plan["number"]
                 and current["publish_epoch"] == plan["epoch"]), "stale source run or epoch")
         batch = verified_batch(plan, root)
-        for preset, entry in batch.items():
-            guard()
+        targets = sorted(batch)
+
+        def stage_one(preset):
+            entry = dict(batch[preset])
             entry["digest"] = stage(registry, root / preset / oci.ARCHIVE, f"{tag}-{preset}")
             entry["published_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             registry.snapshot(preset, entry)
+            return preset, entry
+
+        guard()
+        if len(targets) <= 1 or registry.layout is not None:
+            staged_entries = [stage_one(preset) for preset in targets]
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+                staged_entries = list(pool.map(stage_one, targets))
+        batch = {preset: entry for preset, entry in staged_entries}
         candidate = oci.build_channel_manifest(config, current, base, batch)
     path = root / oci.CHANNEL
     path.write_text(encode(candidate), encoding="utf-8")
@@ -257,7 +311,9 @@ def publish(registry, config, plan, root, guard, *, check_tip=None):
         tags = registry.list_tags()
         require(tag + "-channel" in tags and registry.tag not in tags, "cannot prove bootstrap absence")
     oci.validate_publish_guard(config, live, live_digest, base, sequence, candidate, target_digest, target)
-    (check_tip or guard)()
+    guard()
+    if check_tip:
+        check_tip()
     registry.run("tag", f"{registry.repo}@{staged}", registry.tag)
 
 
@@ -285,15 +341,29 @@ def main():
         oci.write_outputs(dict(should_publish=bool(plan), plan=plan))
         return
     plan = json.loads(os.environ["PUBLISH_PLAN"])
+    require(isinstance(plan, dict) and isinstance(plan.get("config"), dict),
+            "source, configuration or artifacts changed")
+    config = oci.read_config()
+    require(config == plan["config"], "source, configuration or artifacts changed")
+    seen_head = [plan.get("head", "")]
 
     def guard():
-        require(plan and preflight() == plan, "source, configuration or artifacts changed")
+        current_plan = preflight()
+        require(bool(plan) and bool(current_plan), "source, configuration or artifacts changed")
+        current_body = {k: v for k, v in current_plan.items() if k != "head"}
+        expected_body = {k: v for k, v in plan.items() if k != "head"}
+        require(current_body == expected_body, "source, configuration or artifacts changed")
+        current_head = current_plan.get("head", "")
+        verify_ancestor(seen_head[0], current_head, reason="source, configuration or artifacts changed")
+        seen_head[0] = current_head
 
     def check_tip():
-        require(live_config() == (plan["head"], config), "main tip or configuration changed")
+        live_tip, live_cfg = live_config()
+        require(live_cfg == plan["config"] and live_cfg == config, "main tip or configuration changed")
+        verify_ancestor(seen_head[0], live_tip, reason="main tip or configuration changed")
+        seen_head[0] = live_tip
 
     guard()
-    config = oci.read_config()
     with tempfile.TemporaryDirectory() as tmp:
         publish(oci.Registry(config), config, plan, Path(tmp), guard, check_tip=check_tip)
 
