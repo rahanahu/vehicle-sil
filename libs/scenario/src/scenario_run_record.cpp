@@ -91,6 +91,18 @@ void ScenarioEngine::close_record()
     {
         // A write can be observed by an ECU even when no condition watches any samples. Keep
         // writes reached by the controller, but not future writes submitted ahead of its step.
+        // Also preserve confirmed passed steps, observation-incomplete steps, and confirmed series
+        // gaps up to `now_` so `TimelineRecord::close(to)` never erases confirmed `ecu_stopped`
+        // gaps, explicit stop availability clears, or completed peer lifecycle steps.
+        for (const ScenarioStepRun& step : run_.steps)
+        {
+            if (step.at && *step.at <= now_ &&
+                (step.status == StepStatus::Passed ||
+                 (step.status == StepStatus::Unfinished && !step.code.empty())))
+            {
+                to = std::max(to, *step.at);
+            }
+        }
         for (const auto& series : record_->series())
         {
             for (const auto& point : series.written)
@@ -98,6 +110,13 @@ void ScenarioEngine::close_record()
                 if (point.at <= now_)
                 {
                     to = std::max(to, point.at);
+                }
+            }
+            for (const auto& gap : series.gaps)
+            {
+                if (gap.after <= now_)
+                {
+                    to = std::max(to, gap.after);
                 }
             }
         }

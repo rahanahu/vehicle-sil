@@ -8,12 +8,18 @@
 #include "failure_trace.hpp"
 #include "launch_late_join_grpc_support.hpp"
 
+#include "vehicle_sil/launch/events.hpp"
+
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <filesystem>
+#include <mutex>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -34,45 +40,85 @@ fs::path write_admin_credentials(const fs::path& dir)
     return path;
 }
 
-class ControlAddrLatch
+class LifecycleEventLatch final : public launch::EventStream
 {
 public:
-    void on_line(std::string_view line)
+    LifecycleEventLatch(scenario::StepKind target_kind, scenario::StepStatus target_status)
+      : launch::EventStream([](std::string_view bytes) { return launch::EventWrite{bytes.size()}; }, nullptr),
+        target_kind_(target_kind), target_status_(target_status)
     {
-        constexpr std::string_view kPrefix = "[vehicle_sil_launch] control server at ";
-        if (line.size() <= kPrefix.size() || line.substr(0, kPrefix.size()) != kPrefix)
-        {
-            return;
-        }
-        std::string addr(line.substr(kPrefix.size()));
-        if (const std::size_t sp = addr.find(' '); sp != std::string::npos)
-        {
-            addr.resize(sp);
-        }
-        while (!addr.empty() && (addr.back() == '\r' || addr.back() == '\n'))
-        {
-            addr.pop_back();
-        }
+    }
+
+    void control_server(const std::string& address, bool tls, bool credentials) override
+    {
         {
             const std::lock_guard lock(mu_);
-            addr_ = std::move(addr);
+            addr_ = address;
+        }
+        cv_.notify_all();
+        launch::EventStream::control_server(address, tls, credentials);
+    }
+
+    void scenario_step(const scenario::ScenarioStepRun& step) override
+    {
+        if (step.kind == target_kind_ && step.status == target_status_)
+        {
+            {
+                const std::lock_guard lock(mu_);
+                reached_ = true;
+            }
+            cv_.notify_all();
+        }
+        launch::EventStream::scenario_step(step);
+    }
+
+    void abort(std::string reason)
+    {
+        {
+            const std::lock_guard lock(mu_);
+            if (aborted_.empty())
+            {
+                aborted_ = std::move(reason);
+            }
         }
         cv_.notify_all();
     }
 
-    std::string wait()
+    std::string wait_addr()
     {
         std::unique_lock lock(mu_);
-        require(cv_.wait_for(lock, scaled_timeout(30s), [&] { return !addr_.empty(); }),
+        require(cv_.wait_for(lock, scaled_timeout(30s), [&] { return !addr_.empty() || !aborted_.empty(); }),
                 "timed out waiting for control server address");
+        require(!addr_.empty(), "run ended before control server started: " + aborted_);
         return addr_;
     }
 
+    void wait_step(const std::string& label)
+    {
+        std::unique_lock lock(mu_);
+        require(cv_.wait_for(lock, scaled_timeout(30s), [&] { return reached_ || !aborted_.empty(); }),
+                label + ": timed out waiting for scenario step event");
+        require(reached_, label + ": run ended before target scenario step event: " + aborted_);
+    }
+
 private:
+    scenario::StepKind target_kind_;
+    scenario::StepStatus target_status_;
     std::mutex mu_;
     std::condition_variable cv_;
     std::string addr_;
+    bool reached_ = false;
+    std::string aborted_;
 };
+
+runner::RunControls::Observers make_control_observers(launch::RunEventSink* sink)
+{
+    runner::RunControls::Observers out;
+    out.on_phase = [sink](runner::Phase phase) { sink->phase(phase); };
+    out.on_command = [sink](const runner::Command& c, std::string_view source) { sink->command(c, source); };
+    out.on_state = [sink](const runner::RunState& state) { sink->state(state); };
+    return out;
+}
 
 GrpcCallStatus call_write_int(ControlService::Stub& stub, const std::string& peer, const std::string& var_name,
                               std::int64_t value, const std::string& token)
@@ -150,27 +196,28 @@ void part_real_grpc_rejects_external_ops_across_lifecycle_phases(const fs::path&
                           "steps:\n"
                           "  - at_ms: 400\n"
                           "    stop: B\n"
-                          "  - after_ms: 1500\n"
+                          "  - after_ms: 5000\n"
                           "    start: B\n"
-                          "  - after_ms: 10000\n"
+                          "  - after_ms: 30000\n"
                           "    expect: { A.step_count: { ge: 1 } }\n");
 
         launch::RunRequest asked = sim_of(sub, /*start_paused=*/false);
         asked.intent.scenario = process::shown_path(scn);
-        asked.intent.speed = 1.0; // real-time pacing gives deterministic windows for active, stopped gap, post-restart
+        asked.intent.speed = 1.0; // real-time pacing with wide windows + EventStream step latch
         asked.host.control.emplace().listen = "127.0.0.1:0";
         asked.host.control->credentials = process::shown_path(creds);
 
-        ControlAddrLatch addr_latch;
+        LifecycleEventLatch event_latch(scenario::StepKind::Stop, scenario::StepStatus::Passed);
         runner::StopRequests stops;
-        runner::RunControls controls(stops, /*start_paused=*/false, {}, /*scenario=*/true, /*allow_scenarios=*/false);
+        runner::RunControls controls(stops, /*start_paused=*/false, make_control_observers(&event_latch),
+                                     /*scenario=*/true, /*allow_scenarios=*/false);
         controls.set_control_server(true);
         HubLatch hub_latch;
         runner::RunObservers obs;
         obs.before_start = [&](const std::shared_ptr<control::Hub>& h) { hub_latch.set(h); };
-        obs.write_line = [&](std::string_view line) { addr_latch.on_line(line); };
         launch::RunLent lent;
         lent.controls = &controls;
+        lent.events = &event_latch;
 
         std::exception_ptr driver_err;
         long a_pid = 0, b_pid1 = 0, b_pid2 = 0;
@@ -179,7 +226,7 @@ void part_real_grpc_rejects_external_ops_across_lifecycle_phases(const fs::path&
                 try
                 {
                     const auto h = hub_latch.wait();
-                    auto channel = grpc::CreateChannel(addr_latch.wait(), grpc::InsecureChannelCredentials());
+                    auto channel = grpc::CreateChannel(event_latch.wait_addr(), grpc::InsecureChannelCredentials());
                     auto stub = ControlService::NewStub(channel);
 
                     eventually([&] { return try_int_value(*h, "A", "step_count").value_or(0) >= 2; },
@@ -192,7 +239,9 @@ void part_real_grpc_rejects_external_ops_across_lifecycle_phases(const fs::path&
                     assert_all_external_ops_rejected(*stub, "A", a_info.connection_id, a_info.incarnation, "B",
                                                      "phase1-active-wait");
 
-                    // Phase 2: Stopped gap (B has exited and is disconnected while waiting 1500ms before start: B).
+                    // Phase 2: Stopped gap signaled directly by EventStream when `stop: B` confirms
+                    // (giving the full 5000ms stopped-gap window without polling lag).
+                    event_latch.wait_step("grpc_lifecycle: stop B passed");
                     eventually(
                         [&] {
                             const auto b = find_peer_info(*h, "B");
@@ -224,11 +273,13 @@ void part_real_grpc_rejects_external_ops_across_lifecycle_phases(const fs::path&
                 }
             }),
             [&] {
+                event_latch.abort("exited");
                 hub_latch.abort("exited");
                 request_global_stop(stops, controls);
             });
 
         const launch::RunReport rep = launch::run_file(asked, obs, lent);
+        event_latch.abort(rep.message());
         hub_latch.abort(rep.message());
         driver.join();
         if (driver_err)
@@ -265,21 +316,22 @@ void part_real_grpc_rejects_external_ops_across_lifecycle_phases(const fs::path&
         launch::RunRequest asked = sim_of(sub, /*start_paused=*/false);
         asked.intent.scenario = process::shown_path(scn);
         asked.intent.speed = 1.0;
-        asked.intent.record_after_fail_ms = 5000;
+        asked.intent.record_after_fail_ms = 60000;
         asked.host.timeline = process::shown_path(sub / "fail_tail.timeline.json");
         asked.host.control.emplace().listen = "127.0.0.1:0";
         asked.host.control->credentials = process::shown_path(creds);
 
-        ControlAddrLatch addr_latch;
+        LifecycleEventLatch event_latch(scenario::StepKind::Expect, scenario::StepStatus::Failed);
         runner::StopRequests stops;
-        runner::RunControls controls(stops, /*start_paused=*/false, {}, /*scenario=*/true, /*allow_scenarios=*/false);
+        runner::RunControls controls(stops, /*start_paused=*/false, make_control_observers(&event_latch),
+                                     /*scenario=*/true, /*allow_scenarios=*/false);
         controls.set_control_server(true);
         HubLatch hub_latch;
         runner::RunObservers obs;
         obs.before_start = [&](const std::shared_ptr<control::Hub>& h) { hub_latch.set(h); };
-        obs.write_line = [&](std::string_view line) { addr_latch.on_line(line); };
         launch::RunLent lent;
         lent.controls = &controls;
+        lent.events = &event_latch;
 
         std::exception_ptr driver_err;
         long a_pid = 0;
@@ -288,12 +340,11 @@ void part_real_grpc_rejects_external_ops_across_lifecycle_phases(const fs::path&
                 try
                 {
                     const auto h = hub_latch.wait();
-                    auto channel = grpc::CreateChannel(addr_latch.wait(), grpc::InsecureChannelCredentials());
+                    auto channel = grpc::CreateChannel(event_latch.wait_addr(), grpc::InsecureChannelCredentials());
                     auto stub = ControlService::NewStub(channel);
 
-                    // Wait until B stopped and we are past step 2 (inside the 5000ms failure tail).
-                    eventually([&] { return try_int_value(*h, "A", "step_count").value_or(0) >= 25; },
-                               "grpc_fail_tail: inside failure tail");
+                    // Wait deterministically via EventStream until step 2 fails and FailingTail begins.
+                    event_latch.wait_step("grpc_fail_tail: step 2 failed");
                     const control::PeerInfo a_info = connected_peer_of(*h, "A");
                     a_pid = read_pid_file(sub / "A.pid");
 
@@ -310,11 +361,13 @@ void part_real_grpc_rejects_external_ops_across_lifecycle_phases(const fs::path&
                 }
             }),
             [&] {
+                event_latch.abort("exited");
                 hub_latch.abort("exited");
                 request_global_stop(stops, controls);
             });
 
         const launch::RunReport rep = launch::run_file(asked, obs, lent);
+        event_latch.abort(rep.message());
         hub_latch.abort(rep.message());
         driver.join();
         if (driver_err)

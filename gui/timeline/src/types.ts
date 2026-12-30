@@ -71,7 +71,7 @@ export function faultNetworkKindBadge(kind: TimelineNetworkKind | null): string 
 
 /** The values this page knows. Anything else is shown by name and text, and not drawn (the format only adds). */
 export const KNOWN = {
-  stepKind: ['set', 'ramp', 'wave', 'dither', 'expect', 'wait_until'],
+  stepKind: ['set', 'ramp', 'wave', 'dither', 'expect', 'wait_until', 'start', 'stop'],
   stepStatus: ['passed', 'failed', 'unfinished', 'not_run', 'skipped'],
   mode: ['at', 'always', 'once', 'during'],
   op: ['eq', 'ne', 'ge', 'le', 'gt', 'lt', 'near'],

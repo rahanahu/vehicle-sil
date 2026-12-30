@@ -414,10 +414,11 @@ void part_stale_value_negatives_and_delayed_exit_wrapper(const fs::path& self_ex
         const TempDir sub_dir(scratch, "delayed_exit_wrap");
         const fs::path& sub = sub_dir.path;
         const fs::path wrap_pid_file = sub / "wrap.pid";
+        const fs::path release_marker = sub / "release_wrapper.go";
         write_engine_dashboard_sim(
             sub,
-            {process::shown_path(self_exe), "--delay-exit-wrap", "500", process::shown_path(wrap_pid_file),
-             process::shown_path(engine_exe)},
+            {process::shown_path(self_exe), "--delay-exit-wrap", process::shown_path(release_marker),
+             process::shown_path(wrap_pid_file), process::shown_path(engine_exe)},
             dashboard_exe);
         const fs::path scn = sub / "delayed_stop.yaml";
         write_file_atomic(scn,
@@ -436,13 +437,58 @@ void part_stale_value_negatives_and_delayed_exit_wrapper(const fs::path& self_ex
 
         launch::RunRequest req = sim_of(sub, /*start_paused=*/false);
         req.intent.scenario = process::shown_path(scn);
-        req.intent.speed = 1.0; // real-time pacing so 500ms wall delay > 300ms virtual Dashboard timeout
         req.intent.record_events = true;
         req.intent.record = {"Dashboard.dashboard.engine_lost"};
         const fs::path tl_path = sub / "delayed.timeline.json";
         req.host.timeline = process::shown_path(tl_path);
 
-        const launch::RunReport rep = launch::run_file(req);
+        // Event-synchronized release gate: keep the Engine wrapper alive after child exit until
+        // Dashboard has genuinely observed engine_lost == true on the Hub, then release atomically.
+        runner::StopRequests stops;
+        runner::RunControls controls(stops, /*start_paused=*/false, {}, /*scenario=*/true, /*allow_scenarios=*/false);
+        HubLatch hub_latch;
+        runner::RunObservers obs;
+        obs.before_start = [&](const std::shared_ptr<control::Hub>& h) { hub_latch.set(h); };
+        launch::RunLent lent;
+        lent.controls = &controls;
+
+        std::exception_ptr driver_err;
+        JoinGuard driver(
+            std::thread([&] {
+                try
+                {
+                    const auto h = hub_latch.wait();
+                    eventually(
+                        [&] {
+                            const auto eng = find_peer_info(*h, "Engine");
+                            return (!eng.has_value() || !eng->connected) &&
+                                   try_bool_value(*h, "Dashboard", "dashboard.engine_lost") ==
+                                       std::optional<bool>(true);
+                        },
+                        "delayed_exit: waiting for Engine disconnect and Dashboard.dashboard.engine_lost == true");
+                    write_file_atomic(release_marker, "release\n");
+                }
+                catch (...)
+                {
+                    driver_err = std::current_exception();
+                    write_file_atomic(release_marker, "error-cleanup\n");
+                    request_global_stop(stops, controls);
+                }
+            }),
+            [&] {
+                write_file_atomic(release_marker, "cleanup\n");
+                hub_latch.abort("exited");
+                request_global_stop(stops, controls);
+            });
+
+        const launch::RunReport rep = launch::run_file(req, obs, lent);
+        write_file_atomic(release_marker, "done\n");
+        hub_latch.abort(rep.message());
+        driver.join();
+        if (driver_err)
+        {
+            std::rethrow_exception(driver_err);
+        }
         require(rep.ok(), "delayed_exit_wrap failed: " + rep.message() + " findings=" + format_findings(rep.findings));
 
         const ryml::Tree tree = parse_json(read_file_text(tl_path), "delayed_exit timeline");
@@ -724,7 +770,7 @@ int run_delay_exit_wrapper(int argc, char** argv)
     {
         return 2;
     }
-    const long long delay_ms = std::stoll(argv[2]);
+    const fs::path release_marker = process::path_from_utf8(argv[2]);
     const fs::path pid_file = process::path_from_utf8(argv[3]);
     const fs::path child_exe = process::path_from_utf8(argv[4]);
     std::vector<std::string> args;
@@ -761,11 +807,12 @@ int run_delay_exit_wrapper(int argc, char** argv)
     std::optional<int> code;
     while (!code.has_value())
     {
-        code = child.wait_for(100ms);
+        code = child.wait_for(20ms);
     }
-    if (delay_ms > 0)
+    const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
+    while (!file_exists(release_marker) && std::chrono::steady_clock::now() < deadline)
     {
-        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+        std::this_thread::sleep_for(20ms);
     }
     return *code;
 }
