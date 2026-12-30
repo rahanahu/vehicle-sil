@@ -4,6 +4,34 @@ Changes of vehicle-sil by version, in the format of [Keep a Changelog 1.1.0](htt
 
 The version comes from `project(vehicle_sil VERSION ...)` and `VEHICLE_SIL_VERSION_PRERELEASE` (`""` for a release) in the root `CMakeLists.txt` (`vehicle_sil_launch version` and `vehicle_sil` in the `--describe` output of an ECU print it). When the version is raised, write the same number in `gui/server/pyproject.toml`, `python/pyproject.toml`, `__version__` in `python/vehicle_sil_control/__init__.py` and in `gui/server/src/vehicle_sil_gui/__init__.py`, `VERSION` in `template/get_tools.py`, `GIT_TAG` in `template/CMakeLists.txt`, `VEHICLE_SIL_GIT_TAG` in `examples/fetchcontent_consumer/CMakeLists.txt`, the version written in `template/README.md` and `template/README.ja.md`, and the heading in this file, `## [<version>] - Unreleased` until the release (`scripts/package.py version --sync` updates the derived files and `uv.lock` from `CMakeLists.txt`). The commit that is tagged `v<version>` replaces `Unreleased` with the release date (`YYYY-MM-DD`). `scripts/package.py version` finds mismatches; with `--expect v<version>`, which the release workflow runs for the tag, it also refuses a heading without the date. The release notes are this version's section.
 
+## [0.15.0-rc.2] - 2026-12-30
+
+The second release candidate for 0.15.0 builds on rc.1 with safer live ECU observations, clearer write and control outcomes, easier custom GUI development, and improved participant restart reliability. See the [0.15.0-rc.1 release](https://github.com/rahanahu/vehicle-sil/releases/tag/v0.15.0-rc.1) for the full feature set and migration from 0.14.0.
+
+### Upgrading from 0.15.0-rc.1
+
+- Update the tools, template, GUI server, Python SDK and custom GUI client together; rebuild ECUs with the matching libraries. For custom screens, install `npm install --save-exact @vehicle-sil/gui-client@0.15.0-rc.2`. The new client requires the server's `sample-provenance-v1` capability even though the GUI protocol remains version 7 (#992, #999).
+- For live measured values in custom screens, use `view.current_value` (which is `null` when a reading is not valid for the current connection) rather than treating the last observed `view.value` as current. Keep `value` for last-known/history displays. See [the custom screen guide](docs/gui-custom-screen.md).
+
+### Added
+
+- `current_value` on GUI client variable views and acquisition-time `sample_connection_id` on GUI server value updates; samples from an old ECU generation or connection cannot appear as current values (#992, #999).
+- `ManualInputs.pendingTarget(ref)` and `discardPending()` let a screen identify and explicitly discard staged inputs belonging to a replaced ECU without sending writes or advancing time (#989). `queuedFailure.timeOutcome` distinguishes refused, unknown and other time-command outcomes (#1003).
+- Shared `createPeerControlView`, `bindActionButton` and `bindNumberInput` helpers in `@vehicle-sil/gui-client/ui`; updated HTML/CSS/JS custom screen example and guidance reuse these helpers and existing Run and ECU target pins (#991, #993, #1002, #1015).
+
+### Changed
+
+- Coalesced same-batch Front notifications and confirmed-stop publication while preserving resync and Run boundaries (#996). Shared peer-control availability logic across standard GUI and custom elements (#993, #1006).
+- Improved write receipt and settlement tracking for partial acceptance, interrupted waits and confirmed zero-operation refusal, without automatically retrying unknown outcomes or rebinding stale targets (#1003).
+- Consolidated internal runner, scenario, control server, GUI server, timeline and test helpers without adding new lifecycle operations.
+- Reworked CI cache handling and MSYS2 environment maintenance to improve build reproducibility and cache reuse (#954, #970, #985, #987, #988, #1004, #1009, #1019, #1021).
+
+### Fixed
+
+- Preserve the configured duplicate-name retry budget after the first SIL Kit join timeout for ECU creation and CAN monitor startup, while preserving retry and cancellation limits (#1008).
+- Preserve focused numeric input drafts across incoming live updates in the workbench and standard GUI (#1005, #1014).
+- Hardened regression tests for individual peer operation, recording, timeline gaps, paused writes, and final snapshot recovery (#1000, #1001, #1011, #1016, #1017, #1020).
+
 ## [0.15.0-rc.1] - 2026-12-30
 
 This first release candidate for 0.15.0 lets you start a single ECU, add others to a running simulation, and stop or restart one ECU while observing the rest. Try the [GUI](docs/gui.md) or the [Python Control API](docs/control-api.md).
