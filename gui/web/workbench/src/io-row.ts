@@ -6,6 +6,7 @@ import {
   effect,
   inject,
   input,
+  linkedSignal,
   output,
   signal,
 } from '@angular/core';
@@ -45,68 +46,71 @@ const viewport = new IntersectionObserver(
       >
       <div class="value">
         @if (info().writable) {
-          @switch (info().type) {
-            @case ('bool') {
-              <input
-                class="switch"
-                type="checkbox"
-                switch
-                role="switch"
-                [attr.aria-label]="info().name"
-                [checked]="switchValue() === true"
-                [disabled]="blocked()"
-                [attr.aria-disabled]="switchWaiting() || null"
-                [attr.aria-busy]="switchWaiting() || null"
-                [title]="view()?.why?.message ?? ''"
-                (click)="toggle($event)"
-              />
-              <span class="switch-state">{{ view()?.value == null ? '—' : lampText() }}</span>
-            }
-            @case ('enum') {
-              <select
-                [attr.aria-label]="info().name"
-                [disabled]="blocked()"
-                [title]="view()?.why?.message ?? ''"
-                (change)="send(+$any($event.target).value)"
-              >
-                <option disabled [selected]="shown() == null">—</option>
-                @for (item of info().enum; track item.value) {
-                  <option [value]="item.value" [selected]="shown() === item.value">
-                    {{ item.name }}
-                  </option>
-                }
-              </select>
-            }
-            @default {
-              @if (info().min != null && info().max != null && info().min! < info().max!) {
+          @for (pin of [operationPin()]; track pin) {
+            @switch (info().type) {
+              @case ('bool') {
                 <input
-                  type="range"
-                  [attr.aria-label]="'Adjust ' + info().name"
-                  [min]="info().min!"
-                  [max]="info().max!"
-                  [step]="info().step ?? (info().type === 'integer' ? 1 : 'any')"
-                  [value]="shown() ?? info().min!"
+                  class="switch"
+                  type="checkbox"
+                  switch
+                  role="switch"
+                  [attr.aria-label]="info().name"
+                  [checked]="switchValue() === true"
+                  [disabled]="blocked()"
+                  [attr.aria-disabled]="switchWaiting() || null"
+                  [attr.aria-busy]="switchWaiting() || null"
+                  [title]="view()?.why?.message ?? ''"
+                  (click)="toggle($event, pin)"
+                />
+                <span class="switch-state">{{ view()?.value == null ? '—' : lampText() }}</span>
+              }
+              @case ('enum') {
+                <select
+                  [attr.aria-label]="info().name"
                   [disabled]="blocked()"
                   [title]="view()?.why?.message ?? ''"
-                  (input)="edit($any($event.target).value)"
-                  (change)="send($any($event.target).valueAsNumber)"
-                />
+                  (change)="send(+$any($event.target).value, pin)"
+                >
+                  <option disabled [selected]="shown() == null">—</option>
+                  @for (item of info().enum; track item.value) {
+                    <option [value]="item.value" [selected]="shown() === item.value">
+                      {{ item.name }}
+                    </option>
+                  }
+                </select>
               }
-              <input
-                type="number"
-                [attr.aria-label]="info().name"
-                [disabled]="blocked()"
-                [min]="info().min"
-                [max]="info().max"
-                [step]="info().type === 'integer' ? 1 : 'any'"
-                [value]="draft() ?? shown() ?? ''"
-                (input)="edit($any($event.target).value)"
-                (blur)="clearEdit()"
-                (keydown.enter)="commit($any($event.target))"
-                (keydown.escape)="clearEdit()"
-                [title]="view()?.why?.message ?? ''"
-              />
-              <span>{{ info().unit }}</span>
+              @default {
+                @if (info().min != null && info().max != null && info().min! < info().max!) {
+                  <input
+                    type="range"
+                    [attr.aria-label]="'Adjust ' + info().name"
+                    [min]="info().min!"
+                    [max]="info().max!"
+                    [step]="info().step ?? (info().type === 'integer' ? 1 : 'any')"
+                    [value]="shown() ?? info().min!"
+                    [disabled]="blocked()"
+                    [title]="view()?.why?.message ?? ''"
+                    (input)="edit($any($event.target).value)"
+                    (change)="send($any($event.target).valueAsNumber, pin)"
+                  />
+                }
+                <input
+                  type="number"
+                  [attr.aria-label]="info().name"
+                  [disabled]="blocked()"
+                  [min]="info().min"
+                  [max]="info().max"
+                  [step]="info().type === 'integer' ? 1 : 'any'"
+                  [value]="draft() ?? shownText()"
+                  (focus)="beginEdit($any($event.target))"
+                  (input)="edit($any($event.target).value)"
+                  (blur)="clearEdit($any($event.target))"
+                  (keydown.enter)="commit($any($event.target), pin)"
+                  (keydown.escape)="cancelEdit($any($event.target))"
+                  [title]="view()?.why?.message ?? ''"
+                />
+                <span>{{ info().unit }}</span>
+              }
             }
           }
         } @else if (info().type === 'bool') {
@@ -169,7 +173,6 @@ export class IoRow {
   private readonly editor = signal<VariableEditor | null>(null);
   private readonly editing = signal<VariableEditorState | null>(null);
   readonly view = computed(() => this.editing()?.view ?? null);
-  readonly draft = signal<string | null>(null);
   readonly error = computed(() => this.view()?.problem?.message ?? '');
   readonly uncertain = computed(() => {
     const view = this.view();
@@ -179,17 +182,27 @@ export class IoRow {
     );
   });
   private readonly manualRevision = signal(0);
-  private readonly ref = computed(() => ({ peer: this.peer(), name: this.info().name }));
+  private readonly ref = computed(() => ({ peer: this.peer(), name: this.info().name }), {
+    equal: (a, b) => a.peer === b.peer && a.name === b.name,
+  });
   readonly pending = computed(() => {
     this.manualRevision();
     return this.manual().pending(this.ref());
   });
   readonly shown = computed(() => this.pending() ?? this.editing()?.shown ?? null);
+  readonly shownText = computed(() => {
+    const value = this.shown();
+    return value == null ? '' : String(value);
+  });
   readonly switchValue = computed(() => this.pending() ?? this.view()?.value ?? null);
   readonly switchWaiting = computed(() => this.editing()?.waiting ?? false);
   readonly blocked = computed(() => {
     this.manualRevision();
     return !this.editing()?.canWrite || this.manual().busy;
+  });
+  readonly draft = linkedSignal({
+    source: () => [this.operationPin(), this.peer(), this.info().name, this.blocked()] as const,
+    computation: (): string | null => null,
   });
   readonly lampText = computed(() =>
     this.view()?.value == null ? 'No sample' : this.view()?.value ? 'ON' : 'OFF',
@@ -257,29 +270,53 @@ export class IoRow {
     });
   }
 
-  toggle(event: MouseEvent) {
+  toggle(event: MouseEvent, pin = this.operationPin()) {
     event.preventDefault();
-    if (!this.blocked()) void this.send(this.switchValue() !== true);
+    if (!this.blocked()) void this.send(this.switchValue() !== true, pin);
   }
 
-  commit(element: HTMLInputElement) {
-    if (element.reportValidity()) void this.send(element.valueAsNumber);
+  beginEdit(element: HTMLInputElement) {
+    if (this.draft() === null) {
+      this.draft.set(element.value);
+    }
+  }
+
+  commit(element: HTMLInputElement, pin = this.operationPin()) {
+    if (!element.reportValidity()) return;
+    const value = element.valueAsNumber;
+    const result = this.send(value, pin);
+    if (result === 'staged' && element.ownerDocument.activeElement === element) {
+      this.draft.set(String(value));
+    }
   }
 
   edit(value: string) {
     this.draft.set(value);
   }
 
-  clearEdit() {
-    this.draft.set(null);
+  cancelEdit(element: HTMLInputElement) {
+    const text = this.shownText();
+    element.value = text;
+    this.draft.set(element.ownerDocument.activeElement === element ? text : null);
   }
 
-  send(value: WriteValue) {
-    const result = this.manual().stage(this.ref(), value, this.operationPin());
+  clearEdit(element?: HTMLInputElement) {
+    this.draft.set(null);
+    if (element) {
+      const text = this.shownText();
+      if (element.value !== text || element.validity.badInput) {
+        element.value = text;
+      }
+    }
+  }
+
+  send(value: WriteValue, pin = this.operationPin()): 'running' | 'staged' | 'refused' {
+    const result = this.manual().stage(this.ref(), value, pin);
     if (result === 'staged' || (result === 'running' && this.editor()?.write(value))) {
       this.clearEdit();
     } else if (result === 'refused') {
       this.clearEdit();
     }
+    return result;
   }
 }
