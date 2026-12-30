@@ -560,7 +560,20 @@ private:
         return (!scenario_.has_peer_actions || sent_.empty()) && pending_false_sets_.empty();
     }
     void snapshot_before_p(SimTime p);
-    void evaluate_pending_conditions(SimTime from_exclusive, SimTime to_inclusive, bool at_start);
+    struct ConditionEvalOutcome
+    {
+        enum class Kind
+        {
+            Matched,
+            NotMatched,
+            FailClosed,
+        };
+        Kind kind = Kind::NotMatched;
+        std::string fail_code{};
+        std::string fail_message{};
+        std::shared_ptr<const StepConditionResult> result{};
+    };
+    [[nodiscard]] ConditionEvalOutcome evaluate_step_condition(std::size_t step_index, SimTime at) const;
     void settle_peer_failure();
     void issue(std::optional<SimTime> window_end = std::nullopt, bool observing = false);
     void issue_step(std::size_t index, SimTime time, bool update_base = true);

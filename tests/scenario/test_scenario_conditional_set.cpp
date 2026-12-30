@@ -393,3 +393,274 @@ TEST_CASE(scenario_if_fails_closed_on_p_zero_missing_samples_and_post_restart)
         CHECK(!run.steps[0].condition->samples[0].sample.has_value());
     }
 }
+
+TEST_CASE(scenario_if_multiclause_compound_availability_order_invariance_and_unusable_line)
+{
+    // Regression 1: Under `samples: as_sent`, a compound `{ availability: active, ge: 5.0 }` clause
+    // whose latest value predates `availability_since_time` MUST fail closed regardless of YAML key order
+    // (never short-circuited to false by an earlier false clause).
+    const auto run_order = [](const std::string& ifBlock) {
+        control::VariableInfo bodyLevel;
+        bodyLevel.name = "level";
+        bodyLevel.type = control::ValueType::Integer;
+        bodyLevel.causality = control::Causality::Input;
+
+        control::VariableInfo doorAvail;
+        doorAvail.name = "avail_real";
+        doorAvail.type = control::ValueType::Real;
+        doorAvail.causality = control::Causality::Output;
+        doorAvail.availability = control::Availability::Unknown;
+        doorAvail.reports_availability = true;
+
+        control::VariableInfo doorOut;
+        doorOut.name = "out";
+        doorOut.type = control::ValueType::Integer;
+        doorOut.causality = control::Causality::Input;
+
+        ScenarioCatalog cat;
+        CatalogParticipant bodyPart;
+        bodyPart.name = "Body";
+        bodyPart.step = 10ms;
+        bodyPart.variables = {bodyLevel};
+        cat.push_back(std::move(bodyPart));
+
+        CatalogParticipant doorPart;
+        doorPart.name = "Door";
+        doorPart.step = 10ms;
+        doorPart.variables = {doorAvail, doorOut};
+        cat.push_back(std::move(doorPart));
+
+        const Scenario s = read(
+            "vehicle_sil_scenario: 2\n"
+            "samples: as_sent\n"
+            "steps:\n"
+            "  - at_ms: 30\n"
+            "    if:\n" +
+                ifBlock +
+                "    set: { Door.out: 7 }\n",
+            cat);
+
+        struct CountingPort : ScenarioPort
+        {
+            int writes = 0;
+            std::uint64_t write(std::vector<control::PeerWrite>, SimTime) override { return static_cast<std::uint64_t>(++writes); }
+            void settle() override {}
+            std::optional<control::OperationResult> result(std::uint64_t) override { return std::nullopt; }
+            std::optional<control::OperationResult> wait_done(std::uint64_t) override { return std::nullopt; }
+        } port;
+
+        ScenarioEngine engine(s, 10ms, port);
+        std::vector<EnginePeer> peers;
+        std::size_t bodyIdx = 0;
+        std::size_t doorIdx = 1;
+        for (std::size_t i = 0; i < s.participants.size(); ++i)
+        {
+            if (s.participants[i].name == "Body")
+            {
+                bodyIdx = i;
+                peers.push_back(EnginePeer{true, {bodyLevel}, SimTime{0ms}});
+            }
+            else
+            {
+                doorIdx = i;
+                peers.push_back(EnginePeer{true, {doorAvail, doorOut}, SimTime{0ms}});
+            }
+        }
+        engine.begin(peers);
+
+        auto bodySnap = std::make_shared<control::Snapshot>();
+        bodySnap->time = SimTime{10ms};
+        bodySnap->sequence = 1;
+        bodySnap->values = {std::int64_t{1}}; // does NOT match `Body.level: 99`
+        engine.sample(bodyIdx, bodySnap);
+
+        // Door.avail_real value arrives at 0 ms, then availability transitions to active at 10 ms
+        // WITHOUT a newer value sample at or after 10 ms.
+        auto doorSnap = std::make_shared<control::Snapshot>();
+        doorSnap->time = SimTime{0ms};
+        doorSnap->sequence = 1;
+        doorSnap->values = {10.0, std::int64_t{0}};
+        engine.sample(doorIdx, doorSnap);
+
+        auto availSnap = std::make_shared<control::AvailabilitySnapshot>();
+        availSnap->time = SimTime{10ms};
+        availSnap->version = 1;
+        availSnap->states = {control::Availability::Active, control::Availability::Unknown};
+        availSnap->since = {SimTime{10ms}, std::nullopt};
+        engine.availability(doorIdx, availSnap);
+
+        (void)engine.tick(SimTime{0ms});
+        (void)engine.tick(SimTime{10ms});
+        (void)engine.tick(SimTime{20ms}); // window (20, 30] contains T=30 ms, boundary P=20 ms
+        CHECK_EQ(port.writes, 0);
+        return engine.run();
+    };
+
+    const ScenarioRun orderA = run_order(
+        "      Body.level: 99\n"
+        "      Door.avail_real: { availability: active, ge: 5.0 }\n");
+    const ScenarioRun orderB = run_order(
+        "      Door.avail_real: { availability: active, ge: 5.0 }\n"
+        "      Body.level: 99\n");
+
+    CHECK(orderA.status == ScenarioStatus::Failed);
+    CHECK(orderB.status == ScenarioStatus::Failed);
+    CHECK(orderA.steps[0].status == StepStatus::Failed);
+    CHECK(orderB.steps[0].status == StepStatus::Failed);
+    CHECK(orderA.steps[0].message.find("since availability became active") != std::string::npos);
+    CHECK(orderB.steps[0].message.find("since availability became active") != std::string::npos);
+
+    // Regression 2: unusable() failure on an `if:` clause populates `failed_line` with the failing
+    // `if:` clause line (distinct from the step line).
+    {
+        const Scenario s = read(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 20\n"
+            "    if:\n"
+            "      Body.level: 10\n"
+            "      Door.level: 20\n"
+            "    set: { Body.level: 30 }\n");
+        struct NullPort : ScenarioPort
+        {
+            std::uint64_t write(std::vector<control::PeerWrite>, SimTime) override { return 1; }
+            void settle() override {}
+            std::optional<control::OperationResult> result(std::uint64_t) override { return std::nullopt; }
+            std::optional<control::OperationResult> wait_done(std::uint64_t) override { return std::nullopt; }
+        } port;
+        ScenarioEngine engine(s, 10ms, port);
+        // Door has no `level` variable at bind -> unusable() fails on Door.level clause (line 6)!
+        std::vector<control::VariableInfo> doorMissing;
+        for (const auto& v : model_variables())
+        {
+            if (v.name != "level")
+            {
+                doorMissing.push_back(v);
+            }
+        }
+        engine.begin({EnginePeer{true, model_variables(), SimTime{0ms}},
+                      EnginePeer{true, doorMissing, SimTime{0ms}}});
+        CHECK(engine.over());
+        const ScenarioRun& run = engine.run();
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].status == StepStatus::Failed);
+        CHECK_EQ(run.steps[0].line, std::size_t{3});
+        CHECK_EQ(run.steps[0].failed_line, std::size_t{6});
+        CHECK(run.steps[0].failure.has_value());
+        CHECK(!run.steps[0].failure->conditions.empty());
+        CHECK(run.steps[0].failure->conditions[0].variable == "Door.level");
+    }
+
+    // Wide-set inheritance stays conservative when a conditional narrow `set` sits between a wide `set` and a `ramp`.
+    {
+        const ScenarioRead r = read_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Body.level: 3000000000 }\n"
+            "  - at_ms: 20\n"
+            "    if: { Door.lamp: true }\n"
+            "    set: { Body.level: 10 }\n"
+            "  - at_ms: 30\n"
+            "    ramp: { Body.level: { to: 50, over_ms: 20 } }\n",
+            catalog());
+        CHECK(!r.scenario.has_value());
+        CHECK(lines(r.findings).find("scenario-value:") != std::string::npos);
+    }
+}
+
+TEST_CASE(scenario_if_same_window_chronological_ordering)
+{
+    // Regression 3A: Same send window (10 ms, 20 ms] with Step 0 valid `set` at 15 ms and Step 1
+    // fail-closed conditional `set` at 20 ms -> Step 0 MUST still be sent before Step 1 fails closed.
+    {
+        const ScenarioCatalog cat = catalog(5ms, 5ms);
+        const Scenario s = read(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 15\n"
+            "    set: { Body.level: 42 }\n"
+            "  - at_ms: 20\n"
+            "    if: { Door.level: 1 }\n"
+            "    set: { Body.level: 99 }\n",
+            cat);
+        World w;
+        w.tick = 10ms;
+        w.ecus[0].step = 5ms;
+        w.ecus[1].step = 5ms;
+        w.ecus[1].sample_period = 50ms; // Door misses its 5 ms sample before P=10 ms -> Step 1 fails closed!
+        const ScenarioRun run = w.run(s);
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK_EQ(w.write_calls(), std::size_t{1});
+        CHECK(run.steps[0].issued);
+        CHECK(run.steps[0].status == StepStatus::Unfinished);
+        CHECK(run.steps[1].status == StepStatus::Failed);
+        CHECK(!run.steps[1].issued);
+        CHECK(run.steps[1].condition != nullptr);
+        CHECK(applied(w, "Body.level").find("99@20") == std::string::npos);
+    }
+
+    // Regression 3B: Same send window (10 ms, 20 ms] with Step 0 immediately refused at 15 ms and Step 1
+    // `if: false` conditional `set` at 20 ms -> Step 0 fails, Step 1 stays NotRun with condition == nullptr.
+    {
+        const ScenarioCatalog cat = catalog(5ms, 5ms);
+        const Scenario s = read(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 15\n"
+            "    set: { Body.level: 42 }\n"
+            "  - at_ms: 20\n"
+            "    if: { Body.level: 999 }\n"
+            "    set: { Door.level: 77 }\n",
+            cat);
+        World w;
+        w.tick = 10ms;
+        w.ecus[0].step = 5ms;
+        w.ecus[1].step = 5ms;
+        w.refused_by_hub = true;
+        w.refuse = [](const std::string& peer, SimTime at) -> std::optional<control::TargetResult> {
+            if (peer == "Body" && at == SimTime{15ms})
+            {
+                control::TargetResult tr;
+                tr.peer = peer;
+                tr.status = control::TargetStatus::Rejected;
+                tr.reason = "hub rejected write";
+                return tr;
+            }
+            return std::nullopt;
+        };
+        const ScenarioRun run = w.run(s);
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[0].status == StepStatus::Failed);
+        CHECK(run.steps[1].status == StepStatus::NotRun);
+        CHECK(!run.steps[1].issued);
+        CHECK(run.steps[1].condition == nullptr);
+    }
+
+    // Regression 3C: Same timestamp t = 20 ms with Step 0 valid `set` and Step 1 fail-closed conditional `set`
+    // -> Step 0 is sent before Step 1 fails closed.
+    {
+        const ScenarioCatalog cat = catalog(5ms, 5ms);
+        const Scenario s = read(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 20\n"
+            "    set: { Body.level: 42 }\n"
+            "  - at_ms: 20\n"
+            "    if: { Door.level: 1 }\n"
+            "    set: { Door.level: 99 }\n",
+            cat);
+        World w;
+        w.tick = 10ms;
+        w.ecus[0].step = 5ms;
+        w.ecus[1].step = 5ms;
+        w.ecus[1].sample_period = 50ms;
+        const ScenarioRun run = w.run(s);
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK_EQ(w.write_calls(), std::size_t{1});
+        CHECK(run.steps[0].issued);
+        CHECK(run.steps[1].status == StepStatus::Failed);
+        CHECK(!run.steps[1].issued);
+        CHECK(applied(w, "Door.level").find("99@20") == std::string::npos);
+    }
+}

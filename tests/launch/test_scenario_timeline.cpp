@@ -4296,3 +4296,72 @@ TEST_CASE(timeline_written_gaps_due_gate_closure_and_incomplete_observation_diag
         CHECK(has_incomplete);
     }
 }
+
+TEST_CASE(timeline_conditional_set_unusable_failure_and_condition_provenance)
+{
+    // Regression 2: unusable() failure on an `if:` clause populates non-empty `variable` and `expected`
+    // in `failure.conditions[]` (never blank from reading empty `step.conditions`).
+    {
+        const ScenarioCatalog cat = catalog();
+        const Scenario s = read(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 20\n"
+            "    if:\n"
+            "      Body.level: 10\n"
+            "      Door.level: { ge: 20 }\n"
+            "    set: { Body.level: 30 }\n",
+            cat);
+        struct NullPort : ScenarioPort
+        {
+            std::uint64_t write(std::vector<control::PeerWrite>, SimTime) override { return 1; }
+            void settle() override {}
+            std::optional<control::OperationResult> result(std::uint64_t) override { return std::nullopt; }
+            std::optional<control::OperationResult> wait_done(std::uint64_t) override { return std::nullopt; }
+        } port;
+        TimelineRecord rec(s);
+        ScenarioEngine engine(s, 10ms, port, {}, &rec);
+        std::vector<control::VariableInfo> doorMissing;
+        for (const auto& v : model_variables())
+        {
+            if (v.name != "level")
+            {
+                doorMissing.push_back(v);
+            }
+        }
+        engine.begin({EnginePeer{true, model_variables(), SimTime{0ms}},
+                      EnginePeer{true, doorMissing, SimTime{0ms}}});
+        const ScenarioRun& run = engine.run();
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK_EQ(run.steps[0].failed_line, std::size_t{6});
+
+        TimelineInput in;
+        in.file = "simulation.yaml";
+        in.time_step_ms = 10;
+        in.catalog = &cat;
+        in.scenario = &s;
+        in.run = &run;
+        in.record = &rec;
+        const std::string tl_json = format_timeline_json(in);
+        CHECK(tl_json.find("\"variable\": \"Door.level\"") != std::string::npos);
+        CHECK(tl_json.find("\"variable\": \"\"") == std::string::npos);
+        CHECK(tl_json.find("\"op\": \"ge\"") != std::string::npos);
+    }
+
+    // Condition provenance on true/false conditional `set` steps is emitted cleanly in timeline JSON.
+    {
+        const std::string tl_json = timeline_of(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Body.level: 50 }\n"
+            "  - at_ms: 20\n"
+            "    if: { Body.level: { ge: 80 } }\n"
+            "    set: { Body.level: 20 }\n",
+            10ms);
+        CHECK(tl_json.find("\"condition\": {") != std::string::npos);
+        CHECK(tl_json.find("\"matched\": false") != std::string::npos);
+        CHECK(tl_json.find("\"evaluated_at_ms\": 10") != std::string::npos);
+        CHECK(tl_json.find("\"generation\": 1") != std::string::npos);
+    }
+}

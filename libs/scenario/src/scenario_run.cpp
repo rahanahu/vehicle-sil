@@ -2014,6 +2014,7 @@ void ScenarioEngine::superseded()
             step.message.clear();
             step.failure.reset();
             step.can_evidence.reset();
+            step.condition.reset();
         }
         else if (step.status == StepStatus::Unfinished)
         {
