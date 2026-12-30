@@ -4,6 +4,24 @@ Changes of vehicle-sil by version, in the format of [Keep a Changelog 1.1.0](htt
 
 The version comes from `project(vehicle_sil VERSION ...)` and `VEHICLE_SIL_VERSION_PRERELEASE` (`""` for a release) in the root `CMakeLists.txt` (`vehicle_sil_launch version` and `vehicle_sil` in the `--describe` output of an ECU print it). When the version is raised, write the same number in `gui/server/pyproject.toml`, `python/pyproject.toml`, `__version__` in `python/vehicle_sil_control/__init__.py` and in `gui/server/src/vehicle_sil_gui/__init__.py`, `VERSION` in `template/get_tools.py`, `GIT_TAG` in `template/CMakeLists.txt`, `VEHICLE_SIL_GIT_TAG` in `examples/fetchcontent_consumer/CMakeLists.txt`, the version written in `template/README.md` and `template/README.ja.md`, and the heading in this file, `## [<version>] - Unreleased` until the release (`scripts/package.py version --sync` updates the derived files and `uv.lock` from `CMakeLists.txt`). The commit that is tagged `v<version>` replaces `Unreleased` with the release date (`YYYY-MM-DD`). `scripts/package.py version` finds mismatches; with `--expect v<version>`, which the release workflow runs for the tag, it also refuses a heading without the date. The release notes are this version's section.
 
+## [0.16.0-rc.1] - 2026-12-31
+
+This first release candidate lets a YAML scenario stop and restart one ECU while the others keep running. For example, stop the engine ECU, check that the dashboard detects the lost signal, then restart the engine and check recovery.
+
+### Upgrading from 0.15.0
+
+- Update the tools, template, GUI server and Python SDK together and rebuild your ECUs. For custom screens, install `npm install --save-exact @vehicle-sil/gui-client@0.16.0-rc.1`.
+- Use the updated [Timeline viewer](docs/timeline.md) for recordings with ECU stops. The format stays at version 4, but older viewers may display a stale value during an `ecu_stopped` gap.
+
+### Added
+
+- Use `start` and `stop` in [YAML scenarios](docs/scenario.md) for managed virtual-time ECUs. Each restart begins a new generation. Timelines show where observations stop and resume (#1030, #1031, #1032, #1033).
+- Custom screens can use `createBusGates` to control ECU bus communication and `createDirectDiagnostics` for standalone Vector XL diagnostics. Both are available from [the GUI client UI module](docs/gui-client-low-level.md) (#1036, #1039).
+
+### Fixed
+
+- The runner preserves an earlier coordinated failure when a stop request arrives during shutdown (#1037).
+
 ## [0.15.0] - 2026-12-31
 
 The 0.15.0 release lets you start a single ECU, add standby ECUs to a running simulation, and stop or restart individual ECUs while observing the rest, alongside safer live GUI observations, custom screen helpers, and external CAN diagnostic sessions. This summary covers all changes since 0.14.0, including the 0.15.0-rc.1 and 0.15.0-rc.2 pre-releases and post-rc.2 fixes. Try the [GUI](docs/gui.md) or the [Python Control API](docs/control-api.md).
