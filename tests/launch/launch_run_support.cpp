@@ -773,7 +773,7 @@ Captured launch(const Options& o, const std::vector<std::string>& args, const fs
         {
             proc.kill_tree();
         }
-        proc.finish_output(10s);
+        proc.finish_output(scaled_timeout(10s));
         Captured cap;
         if (status)
         {

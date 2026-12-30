@@ -617,7 +617,7 @@ void interrupt_twice(const Options& o)
     wait_for_line("): the simulation was stopped\n");
     interrupt_it();
     const auto status = launcher.wait_for(scaled_timeout(120s));
-    launcher.finish_output(10s);
+    launcher.finish_output(scaled_timeout(10s));
     const bool gone = all_gone(dir, {"Deaf.pid"}, 30s);
     require(status.has_value() && status->code == 130, "the launcher ends with 130 after the second interrupt");
     const std::lock_guard lock(mutex);
@@ -698,7 +698,7 @@ void ended_early(const Options& o)
         }
         ask_to_stop(read_pid((dir / "Engine.pid").string(), 60s));
         const auto jsonStatus = launcher.wait_for(scaled_timeout(120s));
-        launcher.finish_output(10s);
+        launcher.finish_output(scaled_timeout(10s));
         require(jsonStatus.has_value() && jsonStatus->code == 1, "FreeRun --json exit 1");
         const std::lock_guard lock(mutex);
         require(contains(jsonOut, "\"result\": \"failed\"") && contains(jsonOut, "\"end\": \"failed\"") &&
@@ -753,7 +753,7 @@ void ended_early(const Options& o)
         }
         ask_to_stop(read_pid((dir / "Engine.pid").string(), 60s));
         const auto status = launcher.wait_for(scaled_timeout(120s));
-        launcher.finish_output(10s);
+        launcher.finish_output(scaled_timeout(10s));
         require(status.has_value() && status->code == 1, "Coordinated scenario exit 1");
         const std::lock_guard lock(mutex);
         require(contains(jsonOut, "\"result\": \"failed\"") && contains(jsonOut, "\"end\": \"completed\"") &&
@@ -813,7 +813,7 @@ void interrupt_ending(const Options& o)
     ::kill(static_cast<pid_t>(launcher.id()), SIGINT);
 #endif
     const auto status = launcher.wait_for(scaled_timeout(120s));
-    launcher.finish_output(10s);
+    launcher.finish_output(scaled_timeout(10s));
     const bool gone = all_gone(dir, {"Stuck.pid"}, 30s);
     require(status.has_value() && status->code == 130, "the launcher ends with 130 when interrupted while it waits");
     const std::lock_guard lock(mutex);
@@ -1720,10 +1720,61 @@ void autonomous_batch_start(const Options& o)
             vehicle_sil::process::Process launcher(
                 o.launch, fixture_run_arguments(dir, {"run", "--json", "--stop-at-ms", "100", "sim.yaml"}),
                 std::move(options));
+#ifdef __linux__
+            // Declared after `launcher` so unwinding on any throw releases `on_line` before
+            // `~Process()` joins the stderr reader thread (preventing a teardown deadlock).
+            struct ReleaseStderrGuard
             {
-                std::unique_lock lock(mutex);
-                require(changed.wait_for(lock, scaled_timeout(120s), [&] { return running; }),
-                        "simulation did not reach running:\n" + err);
+                std::mutex& mutex;
+                std::condition_variable& changed;
+                bool& release;
+                ~ReleaseStderrGuard()
+                {
+                    {
+                        const std::lock_guard lock(mutex);
+                        release = true;
+                    }
+                    changed.notify_all();
+                }
+            } const release_stderr_guard{mutex, changed, releaseStderr};
+#endif
+            {
+                const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(120s);
+                bool started = false;
+                bool exited = false;
+                {
+                    std::unique_lock lock(mutex);
+                    while (!running && !exited && std::chrono::steady_clock::now() < deadline)
+                    {
+                        static_cast<void>(changed.wait_for(lock, 100ms, [&] { return running; }));
+                        if (!running)
+                        {
+                            exited = launcher.poll().has_value();
+                        }
+                    }
+                    started = running;
+                    if (!started && !exited)
+                    {
+                        exited = launcher.poll().has_value();
+                    }
+                }
+                if (!started)
+                {
+#ifdef __linux__
+                    {
+                        const std::lock_guard lock(mutex);
+                        releaseStderr = true;
+                    }
+                    changed.notify_all();
+#endif
+                    if (!exited)
+                    {
+                        launcher.kill_tree();
+                    }
+                    launcher.finish_output(scaled_timeout(10s));
+                    const std::lock_guard lock(mutex);
+                    require(exited && running, "simulation did not reach running:\n" + err);
+                }
             }
 #ifdef __linux__
             const auto exited_or_zombie = [](long pid) {
@@ -1756,7 +1807,7 @@ void autonomous_batch_start(const Options& o)
             changed.notify_all();
 #endif
             const auto status = launcher.wait_for(scaled_timeout(120s));
-            launcher.finish_output(10s);
+            launcher.finish_output(scaled_timeout(10s));
             require(status.has_value() && status->code == 0,
                     "normal auto-end under stderr backpressure must exit 0 (round " + std::to_string(round) +
                         "):\n" + jsonOut);
@@ -2320,7 +2371,7 @@ void autonomous_batch_failures(const Options& o)
             ::kill(static_cast<pid_t>(launcher.id()), SIGINT);
 #endif
             const auto status = launcher.wait_for(scaled_timeout(120s));
-            launcher.finish_output(10s);
+            launcher.finish_output(scaled_timeout(10s));
             const std::lock_guard lock(mutex);
             require(status.has_value() && status->code == 130,
                     "extra signal interrupt during end_children preserves exit 130:\n" + jsonOut);

@@ -16,11 +16,13 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -33,6 +35,13 @@
 namespace {
 
 using namespace std::chrono_literals;
+
+std::uint32_t scaled_settle_ms(std::chrono::milliseconds base)
+{
+    const auto scaled = vehicle_sil::test::scaled_timeout(base).count();
+    return static_cast<std::uint32_t>(
+        std::clamp<std::chrono::milliseconds::rep>(scaled, 0, std::numeric_limits<std::uint32_t>::max()));
+}
 using namespace vehicle_sil;
 namespace v1 = vehicle_sil::control::v1;
 using vehicle_sil::unit::InProcessRegistry;
@@ -162,7 +171,7 @@ struct Client
                           std::string* refusal_reason = nullptr) const
     {
         grpc::ClientContext context;
-        context.set_deadline(std::chrono::system_clock::now() + 20s);
+        context.set_deadline(std::chrono::system_clock::now() + vehicle_sil::test::scaled_timeout(20s));
         v1::GetSnapshotRequest request;
         for (const auto& peer : peers)
         {
@@ -186,7 +195,7 @@ struct Client
     grpc::Status peers(v1::ListPeersReply& reply) const
     {
         grpc::ClientContext context;
-        context.set_deadline(std::chrono::system_clock::now() + 20s);
+        context.set_deadline(std::chrono::system_clock::now() + vehicle_sil::test::scaled_timeout(20s));
         reply.Clear();
         return stub->ListPeers(&context, v1::ListPeersRequest{}, &reply);
     }
@@ -408,7 +417,7 @@ TEST_CASE(control_server_snapshots_are_never_older_than_their_time_while_the_sim
     auto engine_link = std::make_unique<control_silkit::AgentTransport>(engine.agent(), engine.runtime());
     auto body_link = std::make_unique<control_silkit::AgentTransport>(body.agent(), body.runtime());
     start_together(controller, {&engine, &body});
-    CHECK(time->wait_paused(20s) == SimTime{});
+    CHECK(time->wait_paused(vehicle_sil::test::scaled_timeout(20s)) == SimTime{});
 
     // What is wrong with a reply ("" if nothing).
     const auto wrong = [&](const v1::GetSnapshotReply& reply) -> std::string {
@@ -530,7 +539,7 @@ TEST_CASE(control_server_snapshots_are_never_older_than_their_time_while_the_sim
         {
             time->step(13ms);
         }
-        const auto paused = time->wait_paused(30s);
+        const auto paused = time->wait_paused(vehicle_sil::test::scaled_timeout(30s));
         CHECK(paused.has_value());
         final_paused_ns.store(paused->time_since_epoch().count());
         v1::GetSnapshotReply reply;
@@ -706,14 +715,15 @@ TEST_CASE(control_server_snapshot_liveness_step_and_settle)
     CHECK(reply.consistent() && reply.settled());
 
     // Scheduled step (10ms): settle_timeout_ms > 0 waits event-driven until both Engine & Dash arrive.
+    const std::uint32_t settle_limit_ms = scaled_settle_ms(5000ms);
     time.set(at(10ms), true, false, true, 5ms);
-    std::thread feed([&] {
+    std::jthread feed([&] {
         std::this_thread::sleep_for(15ms);
         engine.sample(at(10ms), 10.0);
         std::this_thread::sleep_for(15ms);
         dash.sample(at(10ms), 20.0);
     });
-    CHECK(client.snapshot({"Engine", "Dash", "Device", "Gridless", "Nobody"}, reply, 5000).ok());
+    CHECK(client.snapshot({"Engine", "Dash", "Device", "Gridless", "Nobody"}, reply, settle_limit_ms).ok());
     feed.join();
     CHECK(reply.consistent() && reply.settled());
     CHECK_EQ(reply.values(0).snapshot().time_ns(), ns(10ms));
@@ -725,21 +735,21 @@ TEST_CASE(control_server_snapshot_liveness_step_and_settle)
     CHECK(timed_out.error_code() == grpc::StatusCode::DEADLINE_EXCEEDED);
 
     // Mid-wait disconnect wakes GetSnapshot immediately and reports connected == false, settled == true.
-    std::thread drop_dash([&] {
+    std::jthread drop_dash([&] {
         std::this_thread::sleep_for(15ms);
         server.hub().agent_disconnected(dash.connection);
     });
-    CHECK(client.snapshot({"Dash"}, reply, 5000).ok());
+    CHECK(client.snapshot({"Dash"}, reply, settle_limit_ms).ok());
     drop_dash.join();
     CHECK(reply.consistent() && reply.settled());
     CHECK(!reply.values(0).connected() && !reply.values(0).has_snapshot());
 
     // Mid-wait unpause exits promptly with fresh state (paused == false, consistent == false, settled == false).
-    std::thread unpauser([&] {
+    std::jthread unpauser([&] {
         std::this_thread::sleep_for(15ms);
         time.set(at(20ms), false, false, true, 5ms);
     });
-    CHECK(client.snapshot({"Engine"}, reply, 5000).ok());
+    CHECK(client.snapshot({"Engine"}, reply, settle_limit_ms).ok());
     unpauser.join();
     CHECK(!reply.time().paused() && !reply.consistent() && !reply.settled());
 
@@ -796,7 +806,7 @@ TEST_CASE(control_server_snapshot_settle_real_silkit)
     auto engine_link = std::make_unique<control_silkit::AgentTransport>(engine.agent(), engine.runtime());
     auto dash_link = std::make_unique<control_silkit::AgentTransport>(dash.agent(), dash.runtime());
     start_together(controller, {&engine, &dash});
-    CHECK(time->wait_paused(20s) == SimTime{});
+    CHECK(time->wait_paused(vehicle_sil::test::scaled_timeout(20s)) == SimTime{});
 
     const Client client(server);
     v1::ListPeersReply peers;
@@ -812,7 +822,8 @@ TEST_CASE(control_server_snapshot_settle_real_silkit)
     // Step 5ms at a time up to 40ms: at 5,15,25,35 neither schedules a sample (0 wait, previous 10ms sample);
     // at 0,10,20,30,40 both schedule a sample and settle deterministically to exact t == now.
     v1::GetSnapshotReply reply;
-    CHECK(client.snapshot({}, reply, 5000).ok());
+    const std::uint32_t settle_limit_ms = scaled_settle_ms(5000ms);
+    CHECK(client.snapshot({}, reply, settle_limit_ms).ok());
     CHECK(reply.consistent() && reply.settled());
     CHECK_EQ(reply.time().time_step_ns(), ns(5ms));
     CHECK_EQ(reply.values(0).snapshot().time_ns(), ns(0ms));
@@ -821,9 +832,9 @@ TEST_CASE(control_server_snapshot_settle_real_silkit)
     for (int step_i = 1; step_i <= 8; ++step_i)
     {
         time->step(5ms);
-        const auto paused = time->wait_paused(20s);
+        const auto paused = time->wait_paused(vehicle_sil::test::scaled_timeout(20s));
         CHECK(paused == at(5ms * step_i));
-        CHECK(client.snapshot({}, reply, 5000).ok());
+        CHECK(client.snapshot({}, reply, settle_limit_ms).ok());
         CHECK(reply.consistent() && reply.settled());
         const SimTime expected_sample = at(10ms * (step_i / 2));
         for (const auto& pv : reply.values())
@@ -866,7 +877,7 @@ TEST_CASE(control_server_snapshot_includes_final_values_after_simulation_end_and
         auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials());
         auto stub = v1::ControlService::NewStub(channel);
         grpc::ClientContext ctx;
-        ctx.set_deadline(std::chrono::system_clock::now() + 20s);
+        ctx.set_deadline(std::chrono::system_clock::now() + vehicle_sil::test::scaled_timeout(20s));
         ctx.AddMetadata("authorization", "Bearer secret-token-for-drain-test");
         v1::GetSnapshotRequest req;
         for (const auto& p : peers)
@@ -895,8 +906,9 @@ TEST_CASE(control_server_snapshot_includes_final_values_after_simulation_end_and
     time.set(at(50ms), false, /*ended=*/true, /*running=*/false, 10ms);
     std::atomic<bool> drain_finished{false};
     const auto drain_start = std::chrono::steady_clock::now();
-    std::thread drainer([&] {
-        server.wait_for_final_snapshot(vehicle_sil::test::scaled_timeout(5000ms));
+    std::jthread drainer([&](const std::stop_token& stop) {
+        server.wait_for_final_snapshot(vehicle_sil::test::scaled_timeout(5000ms),
+                                       [&stop] { return stop.stop_requested(); });
         drain_finished.store(true);
     });
 
@@ -968,7 +980,7 @@ TEST_CASE(control_server_wait_for_final_snapshot_waits_for_all_peers_on_split_re
     auto stub = v1::ControlService::NewStub(channel);
     const auto authed_snapshot = [&](const std::vector<std::string>& peers, v1::GetSnapshotReply& out) {
         grpc::ClientContext ctx;
-        ctx.set_deadline(std::chrono::system_clock::now() + 20s);
+        ctx.set_deadline(std::chrono::system_clock::now() + vehicle_sil::test::scaled_timeout(20s));
         ctx.AddMetadata("authorization", "Bearer secret-token-for-split-drain");
         v1::GetSnapshotRequest req;
         for (const auto& p : peers)
@@ -981,8 +993,9 @@ TEST_CASE(control_server_wait_for_final_snapshot_waits_for_all_peers_on_split_re
 
     std::atomic<bool> drain_finished{false};
     const auto drain_start = std::chrono::steady_clock::now();
-    std::thread drainer([&] {
-        server.wait_for_final_snapshot(vehicle_sil::test::scaled_timeout(5000ms));
+    std::jthread drainer([&](const std::stop_token& stop) {
+        server.wait_for_final_snapshot(vehicle_sil::test::scaled_timeout(5000ms),
+                                       [&stop] { return stop.stop_requested(); });
         drain_finished.store(true);
     });
 
