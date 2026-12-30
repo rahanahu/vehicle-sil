@@ -6,6 +6,7 @@ export {
   MAX_CAN_CODEC_DECODE_BATCH_ITEMS,
   PHASES,
   PROTOCOL_VERSION,
+  SAMPLE_PROVENANCE_FEATURE,
   ProtocolError,
   buildCanBucketsQueryPath,
   buildCanCodecsListPath,

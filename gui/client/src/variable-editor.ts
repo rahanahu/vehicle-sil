@@ -142,12 +142,13 @@ export function createVariableEditor(
       binder?.hasActiveWrite(named) ?? frontView.writing,
       binder?.problem(named) ?? frontView.problem,
       { ok: true, reason: null, caution: null },
-      binder
-        ? {
-            writePhase: binder.phase(named),
-            pendingValue: binder.pendingLatestValue(named),
-          }
-        : undefined,
+      {
+        run: front.status.get().run,
+        peers: client.variables.state.get().peers,
+        writePhase: binder?.phase(named),
+        pendingValue: binder?.pendingLatestValue(named),
+        peerConnected: binder?.peerConnectedStatus(named.peer),
+      },
     );
     const view: VariableView = {
       ...boundView,
@@ -273,6 +274,7 @@ export function createVariableEditor(
   const unsubscribeReady = client.session.ready.subscribe(onUpstream);
   const unsubscribeControls = front.controls.subscribe(onUpstream);
   const unsubscribeStatus = front.status.subscribe(onUpstream);
+  const unsubscribeVariables = client.variables.state.subscribe(onUpstream);
 
   const getState = (): VariableEditorState => {
     if (batch?.isDeferring()) {
@@ -361,6 +363,7 @@ export function createVariableEditor(
       unsubscribeReady();
       unsubscribeControls();
       unsubscribeStatus();
+      unsubscribeVariables();
       stopFlush?.();
       stopTrack?.();
       reset();

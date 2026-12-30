@@ -229,6 +229,7 @@ function makeHarness(
     socket!.open();
     await send('hello', {
       vehicle_sil_gui: 7,
+      features: ['sample-provenance-v1'],
       version: '0.15.0',
       instance,
       allowed: { start: ok, stop: ok, force: ok, save: ok },
@@ -697,6 +698,7 @@ describe('Front notification consistency across batches and re-entrancy', () => 
           type: 'hello',
           stream_seq: s1,
           vehicle_sil_gui: 7,
+          features: ['sample-provenance-v1'],
           version: '0.15.0',
           instance: 'srv-1',
           allowed: { start: h.ok, stop: h.ok, force: h.ok, save: h.ok },

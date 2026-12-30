@@ -140,6 +140,7 @@ export function helloMsg<T extends Record<string, unknown> = Record<string, neve
     allowed: serverAllowed(1, startOk) as unknown,
     replay: null as unknown,
     runtime: defaultRuntime as unknown,
+    features: ['sample-provenance-v1'] as unknown,
     ...more,
   };
 }
@@ -296,6 +297,7 @@ export function useFrontHarness(): FrontHarness {
         allowed: serverAllowed(3, alreadyRunning),
         replay: null,
         runtime: defaultRuntime,
+        features: ['sample-provenance-v1'],
       },
       event(state),
       event(timeEvent(30, 500)),

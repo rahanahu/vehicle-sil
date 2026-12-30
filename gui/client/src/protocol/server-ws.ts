@@ -412,6 +412,7 @@ export interface ValuesMessage {
       sample_ms: number;
       sample_ns?: bigint | null;
       sample_seq?: bigint | null;
+      sample_connection_id?: number;
       values: Record<string, number | boolean | null>;
     }
   >;
@@ -547,6 +548,8 @@ export type ServerMessage =
       can_monitor?: CanMonitorSummary | null;
       /** Retained timelines currently held by the GUI server (oldest first). */
       timelines?: RetainedTimelineSummary[];
+      /** GUI server capability features advertised on WebSocket `hello`. */
+      features: string[];
     }
   | { type: 'runtime'; stream_seq: number; runtime: RuntimeStatus }
   /**
@@ -639,6 +642,8 @@ export const readServerMessage = (value: unknown): ServerMessage | null => {
               ),
             }),
         timelines: f['timelines'] === undefined ? [] : readTimelinesField(f, path),
+        features:
+          f['features'] === undefined ? [] : field(f, path, 'features', array(nonEmptyString)),
       };
     }
     case 'runtime':
@@ -745,6 +750,9 @@ export const readServerMessage = (value: unknown): ServerMessage | null => {
                   );
             return {
               sample_ms: field(peer, p, 'sample_ms', number),
+              ...(peer['sample_connection_id'] === undefined
+                ? {}
+                : { sample_connection_id: field(peer, p, 'sample_connection_id', uint53) }),
               ...(sampleNs === undefined ? {} : { sample_ns: sampleNs }),
               ...(sampleSeq === undefined ? {} : { sample_seq: sampleSeq }),
               values: field(
