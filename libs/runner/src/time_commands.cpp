@@ -113,6 +113,9 @@ struct TimeCommands::State
     std::deque<Waiting> waiting{};
     /// In hold_before_start(), and no resume, step or run_until yet.
     bool holding = false;
+    /// True while RunControls is in Phase::Waiting awaiting Phase::Running (prevents wait_paused()
+    /// and inspect_time() from exposing post-hold step 0 as settled/running before Phase::Running).
+    bool awaiting_running = false;
     /// Incremented on accepted stop commands and wake_hold() so hold_before_start() rechecks
     /// give_up() immediately instead of waiting for its poll interval.
     std::uint64_t hold_wake_generation = 0;
@@ -792,6 +795,7 @@ template <typename S> void detach_locked(S& s, std::string end, std::exception_p
     s.controller = nullptr;
     s.detached = true;
     s.holding = false;
+    s.awaiting_running = false;
     if (!was_detached)
     {
         detail::try_notify(error, [&] { tell(s); });
@@ -844,6 +848,19 @@ bool detail::TimeCommandsAccess::pause_for_zero_ecus(TimeCommands& commands, Sim
     }
     s.wait_signal->notify();
     return true;
+}
+
+bool detail::TimeCommandsAccess::set_awaiting_running_locked(TimeCommands& commands, bool awaiting) noexcept
+{
+    TimeCommands::State& s = *commands.state_;
+    const bool cleared = s.awaiting_running && !awaiting;
+    s.awaiting_running = awaiting;
+    return cleared;
+}
+
+void detail::TimeCommandsAccess::notify_wait_signal(TimeCommands& commands) noexcept
+{
+    commands.state_->wait_signal->notify();
 }
 
 void TimeCommands::detach(std::string end)
@@ -1000,6 +1017,11 @@ TimeCommands::Stage TimeCommands::inspect_time(const std::function<void(const Ti
     if (f)
     {
         TimeView view = time_view_of(*s.controller, s.holding);
+        if (!s.holding && s.awaiting_running)
+        {
+            view.paused = false;
+            view.running = false;
+        }
         view.time_epoch = s.time_epoch;
         f(view);
     }
@@ -1075,7 +1097,7 @@ std::optional<SimTime> TimeCommands::wait_paused(std::chrono::milliseconds timeo
             {
                 return SimTime{};
             }
-            if (SimulationController* c = s.controller)
+            if (SimulationController* c = s.controller; c != nullptr && !s.awaiting_running)
             {
                 // As SimulationController::wait_until_paused(), without waiting under the gate's lock.
                 // A lifecycle that has ended will not stand still again: wait for detach() (or the
