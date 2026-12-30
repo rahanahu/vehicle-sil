@@ -378,10 +378,20 @@ TEST_CASE(hold_before_start_and_stop_wake_react_immediately_to_non_signal_stops)
         std::promise<void> entered;
         auto enteredFuture = entered.get_future();
         TimeCommands::Hold result = TimeCommands::Hold::None;
-        std::thread holder([&] {
+        std::jthread holder([&] {
             result = controls.time().hold_before_start([&] { return stops.count() > 0; }, scaled_timeout(5s),
                                                        [&] { entered.set_value(); });
         });
+        struct WakeHolderOnExit
+        {
+            StopRequests& stops;
+            RunControls& controls;
+            ~WakeHolderOnExit()
+            {
+                stops.request(vehicle_sil::runner::stop_source::kStopCommand);
+                controls.time().wake_hold();
+            }
+        } const wake_holder{stops, controls};
         CHECK(enteredFuture.wait_for(scaled_timeout(2s)) == std::future_status::ready);
         std::this_thread::sleep_for(10ms);
 
@@ -414,10 +424,20 @@ TEST_CASE(hold_before_start_and_stop_wake_react_immediately_to_non_signal_stops)
         std::promise<void> entered;
         auto enteredFuture = entered.get_future();
         TimeCommands::Hold result = TimeCommands::Hold::None;
-        std::thread holder([&] {
+        std::jthread holder([&] {
             result = controls.time().hold_before_start([&] { return stops.count() > 0; }, scaled_timeout(5s),
                                                        [&] { entered.set_value(); });
         });
+        struct WakeHolderOnExit
+        {
+            StopRequests& stops;
+            RunControls& controls;
+            ~WakeHolderOnExit()
+            {
+                stops.request(vehicle_sil::runner::stop_source::kStopCommand);
+                controls.time().wake_hold();
+            }
+        } const wake_holder{stops, controls};
         CHECK(enteredFuture.wait_for(scaled_timeout(2s)) == std::future_status::ready);
         std::this_thread::sleep_for(10ms);
 
@@ -443,10 +463,20 @@ TEST_CASE(hold_before_start_and_stop_wake_react_immediately_to_non_signal_stops)
         std::promise<void> entered;
         auto enteredFuture = entered.get_future();
         TimeCommands::Hold result = TimeCommands::Hold::None;
-        std::thread holder([&] {
+        std::jthread holder([&] {
             result = controls.time().hold_before_start([&] { return stops.count() > 0; }, scaled_timeout(5s),
                                                        [&] { entered.set_value(); });
         });
+        struct WakeHolderOnExit
+        {
+            StopRequests& stops;
+            RunControls& controls;
+            ~WakeHolderOnExit()
+            {
+                stops.request(vehicle_sil::runner::stop_source::kStopCommand);
+                controls.time().wake_hold();
+            }
+        } const wake_holder{stops, controls};
         CHECK(enteredFuture.wait_for(scaled_timeout(2s)) == std::future_status::ready);
         std::this_thread::sleep_for(10ms);
 
@@ -1765,16 +1795,26 @@ TEST_CASE(stop_requested_refuses_time_progression_with_latest_cas_and_preserves_
 
         std::promise<void> in_hold;
         auto in_hold_future = in_hold.get_future();
-        std::thread holder([&] {
+        std::jthread holder([&] {
             static_cast<void>(controls.time().hold_before_start([&] { return stops.count() > 0; },
                                                                 scaled_timeout(5s), [&] { in_hold.set_value(); }));
         });
+        struct WakeRaceHolder
+        {
+            StopRequests& stops;
+            RunControls& controls;
+            ~WakeRaceHolder()
+            {
+                stops.request(stop_source::kControlStop);
+                controls.time().wake_hold();
+            }
+        } const wake_race_holder{stops, controls};
         CHECK(in_hold_future.wait_for(scaled_timeout(2s)) == std::future_status::ready);
 
         const std::uint64_t e0 = controls.time().time_epoch();
         std::atomic<int> ready{0};
         std::atomic<bool> go{false};
-        std::thread t_step([&] {
+        std::jthread t_step([&] {
             ready.fetch_add(1, std::memory_order_release);
             while (!go.load(std::memory_order_acquire))
             {
@@ -1785,7 +1825,7 @@ TEST_CASE(stop_requested_refuses_time_progression_with_latest_cas_and_preserves_
             step.if_time_epoch = e0;
             static_cast<void>(controls.time().apply(step, "stdin"));
         });
-        std::thread t_stop([&] {
+        std::jthread t_stop([&] {
             ready.fetch_add(1, std::memory_order_release);
             while (!go.load(std::memory_order_acquire))
             {
@@ -1794,6 +1834,11 @@ TEST_CASE(stop_requested_refuses_time_progression_with_latest_cas_and_preserves_
             static_cast<void>(controls.time().apply(
                 named("stop"), "control_server", [&] { stops.request(stop_source::kControlStop); }));
         });
+        struct ReleaseGo
+        {
+            std::atomic<bool>& go;
+            ~ReleaseGo() { go.store(true, std::memory_order_release); }
+        } const release_go{go};
         while (ready.load(std::memory_order_acquire) < 2)
         {
             std::this_thread::yield();
@@ -2844,5 +2889,268 @@ TEST_CASE(run_controls_waiting_phase_gates_wait_paused_and_inspect_time_until_ru
             CHECK(refusal->reason == reason::kNotRunning);
             CHECK(refusal->message.find("startup aborted") != std::string::npos);
         }
+    }
+}
+
+TEST_CASE(peer_op_intake_and_request_peer_stop_honor_controller_stop_requested)
+{
+    using vehicle_sil::test::scaled_timeout;
+    using namespace vehicle_sil::runner;
+    using namespace vehicle_sil::runner::detail;
+
+    vehicle_sil::unit::InProcessRegistry registry;
+    vehicle_sil::SimulationControllerOptions options;
+    options.registry_uri = registry.uri;
+    options.required_participants = {"Member"};
+    options.time_control = vehicle_sil::TimeControlOptions{.step = 10ms, .start_paused = true};
+    vehicle_sil::SimulationController controller(options);
+    auto peer = std::make_unique<vehicle_sil::ParticipantRuntime>(vehicle_sil::unit::coordinated_options(
+        "Member", registry.uri, vehicle_sil::VirtualTimeOptions{10ms, std::nullopt}));
+    peer->set_step_handler([](vehicle_sil::SimTime, vehicle_sil::SimDuration) {});
+
+    vehicle_sil::unit::start_together(controller, {peer.get()}, scaled_timeout(30s));
+    CHECK(controller.wait_until_paused(scaled_timeout(10s)) == std::optional(vehicle_sil::SimTime{}));
+
+    StopRequests stops;
+    RunControls controls(stops, /*start_paused=*/true);
+    controls.set_time_lock({});
+    vehicle_sil::runner::detail::attach_controller(controls.time(), controller, 10, std::nullopt);
+    controls.set_phase(Phase::Waiting);
+    RunControlsAccess::open_peer_op_intake(controls);
+    controls.set_phase(Phase::Running);
+
+    struct Cleanup
+    {
+        RunControls& controls;
+        vehicle_sil::SimulationController& controller;
+        vehicle_sil::ParticipantRuntime& peer;
+        ~Cleanup()
+        {
+            controls.time().detach("cleanup");
+            controller.stop("cleanup");
+            peer.stop("cleanup");
+        }
+    } const cleanup{controls, controller, *peer};
+
+    CHECK(controls.peer_start_available());
+
+    // Stop the controller directly without touching StopRequests or TimeCommands::apply("stop").
+    // Both request_peer_stop and request_peer_start must reject immediately at intake via
+    // facts.situation.stop_requested rather than accepting into RunWatch.
+    controller.stop("controller stop");
+    CHECK(!stops.requested());
+    CHECK(!TimeCommandsAccess::stop_requested(controls.time()));
+    CHECK(controller.runtime().stop_requested());
+
+    PeerStopRequest stop_req;
+    stop_req.participant = "Member";
+    stop_req.connection_id = 1;
+    PeerStopRejection observed_stop_rejection = PeerStopRejection::None;
+    stop_req.on_decision = [&](const PeerStopDecision& d) { observed_stop_rejection = d.rejection; };
+    const PeerStopIntake stop_intake = controls.request_peer_stop(std::move(stop_req));
+    CHECK(!stop_intake.accepted_for_watch);
+    CHECK(stop_intake.rejection == PeerStopRejection::NotRunning);
+    CHECK(observed_stop_rejection == PeerStopRejection::NotRunning);
+    CHECK(!RunControlsAccess::has_pending_peer_stop(controls));
+
+    CHECK(!controls.peer_start_available());
+    PeerStartRequest start_req;
+    start_req.participant = "Other";
+    const PeerStartIntake start_intake = controls.request_peer_start(std::move(start_req));
+    CHECK(!start_intake.accepted_for_watch);
+    CHECK(start_intake.rejection == PeerStartRejection::NotRunning);
+
+    // open_peer_op_intake() on a fresh RunControls attached to an already-stopping controller
+    // must also honor facts.situation.stop_requested and leave intake closed.
+    StopRequests stops2;
+    RunControls controls2(stops2, /*start_paused=*/true);
+    controls2.set_time_lock({});
+    vehicle_sil::runner::detail::attach_controller(controls2.time(), controller, 10, std::nullopt);
+    controls2.set_phase(Phase::Waiting);
+    RunControlsAccess::open_peer_op_intake(controls2);
+    controls2.set_phase(Phase::Running);
+    CHECK(!controls2.peer_start_available());
+    controls2.time().detach("cleanup");
+}
+
+TEST_CASE(stop_command_throwing_on_command_still_records_stop_and_wakes_hold)
+{
+    using Clock = std::chrono::steady_clock;
+    using vehicle_sil::test::scaled_timeout;
+    using namespace vehicle_sil::runner;
+    using namespace vehicle_sil::runner::detail;
+
+    // Case 1 & 2: throwing on_command alone, and both on_command + on_state throwing on the same
+    // broken sink. Both must preserve the original on_command exception, record StopRequests,
+    // notify on_stop_wake_ and wait_signal, and wake hold_before_start() immediately.
+    for (const bool throw_on_state : {false, true})
+    {
+        StopRequests stops;
+        RunControls::Observers obs;
+        obs.on_command = [](const Command& cmd, std::string_view) {
+            if (cmd.accepted && cmd.name == std::optional<std::string>("stop"))
+            {
+                throw std::runtime_error("injected on_command failure");
+            }
+        };
+        if (throw_on_state)
+        {
+            obs.on_state = [](const RunState& st) {
+                if (st.stop_requests > 0 && st.holding)
+                {
+                    throw std::runtime_error("injected on_state failure");
+                }
+            };
+        }
+        RunControls controls(stops, /*start_paused=*/true, std::move(obs), false);
+        controls.set_time_lock({});
+        std::atomic<int> wakes{0};
+        controls.set_stop_wake([&wakes] { wakes.fetch_add(1, std::memory_order_relaxed); });
+
+        std::promise<void> entered;
+        auto entered_future = entered.get_future();
+        TimeCommands::Hold hold_result = TimeCommands::Hold::None;
+        std::jthread holder([&] {
+            hold_result = controls.time().hold_before_start([&] { return stops.count() > 0; }, scaled_timeout(5s),
+                                                            [&] { entered.set_value(); });
+        });
+        struct WakeOnExit
+        {
+            StopRequests& stops;
+            RunControls& controls;
+            ~WakeOnExit()
+            {
+                stops.request(stop_source::kStopCommand);
+                controls.time().wake_hold();
+                controls.time().detach("cleanup");
+            }
+        } const wake_on_exit{stops, controls};
+
+        CHECK(entered_future.wait_for(scaled_timeout(2s)) == std::future_status::ready);
+        const std::uint64_t seq_before = TimeCommandsAccess::gate_wake_seq(controls.time());
+
+        const auto t0 = Clock::now();
+        bool threw = false;
+        try
+        {
+            static_cast<void>(controls.time().apply(
+                named("stop"), "stdin", [&stops] { stops.request(stop_source::kStopCommand); }));
+        }
+        catch (const std::runtime_error& e)
+        {
+            threw = std::string_view(e.what()).find("injected on_command failure") != std::string_view::npos;
+        }
+        CHECK(threw);
+        CHECK(stops.requested());
+        CHECK_EQ(stops.count(), 1);
+        CHECK_EQ(stops.first(), stop_source::kStopCommand);
+        CHECK_EQ(wakes.load(), 1);
+        CHECK(TimeCommandsAccess::gate_wake_seq(controls.time()) > seq_before);
+        holder.join();
+        const auto elapsed = Clock::now() - t0;
+        CHECK(hold_result == TimeCommands::Hold::GaveUp);
+        CHECK(elapsed < scaled_timeout(500ms));
+    }
+
+    // Case 3: non-throwing on_command + throwing on_state during normal apply("stop") return
+    // propagates the exception cleanly (no std::terminate()), still fires on_stop_wake_ and
+    // notifies wait_signal, and a refused post-detach control_server stop does not bump wake seq.
+    {
+        StopRequests stops;
+        RunControls::Observers obs;
+        obs.on_state = [](const RunState& st) {
+            if (st.stop_requests > 0)
+            {
+                throw std::runtime_error("injected normal on_state failure");
+            }
+        };
+        RunControls controls(stops, /*start_paused=*/false, std::move(obs), false);
+        controls.set_time_lock({});
+        std::atomic<int> wakes{0};
+        controls.set_stop_wake([&wakes] { wakes.fetch_add(1, std::memory_order_relaxed); });
+
+        const std::uint64_t seq_before = TimeCommandsAccess::gate_wake_seq(controls.time());
+        bool threw_state = false;
+        try
+        {
+            static_cast<void>(controls.time().apply(
+                named("stop"), "stdin", [&stops] { stops.request(stop_source::kStopCommand); }));
+        }
+        catch (const std::runtime_error& e)
+        {
+            threw_state =
+                std::string_view(e.what()).find("injected normal on_state failure") != std::string_view::npos;
+        }
+        CHECK(threw_state);
+        CHECK(stops.requested());
+        CHECK_EQ(wakes.load(), 1);
+        CHECK(TimeCommandsAccess::gate_wake_seq(controls.time()) > seq_before);
+
+        try
+        {
+            controls.time().detach("done");
+        }
+        catch (const std::runtime_error&)
+        {
+        }
+        const std::uint64_t seq_detached = TimeCommandsAccess::gate_wake_seq(controls.time());
+        const Command refused = controls.time().apply(named("stop"), "control_server");
+        CHECK(!refused.accepted);
+        CHECK_EQ(TimeCommandsAccess::gate_wake_seq(controls.time()), seq_detached);
+    }
+
+    // Case 4: publish() with throwing on_state after an external stop still fires on_stop_wake_
+    // and wakes hold_before_start() promptly.
+    {
+        StopRequests stops;
+        RunControls::Observers obs;
+        obs.on_state = [](const RunState& st) {
+            if (st.stop_requests > 0 && st.holding)
+            {
+                throw std::runtime_error("injected publish on_state failure");
+            }
+        };
+        RunControls controls(stops, /*start_paused=*/true, std::move(obs), false);
+        controls.set_time_lock({});
+        std::atomic<int> wakes{0};
+        controls.set_stop_wake([&wakes] { wakes.fetch_add(1, std::memory_order_relaxed); });
+
+        std::promise<void> entered;
+        auto entered_future = entered.get_future();
+        TimeCommands::Hold hold_result = TimeCommands::Hold::None;
+        std::jthread holder([&] {
+            hold_result = controls.time().hold_before_start([&] { return stops.count() > 0; }, scaled_timeout(5s),
+                                                            [&] { entered.set_value(); });
+        });
+        struct WakePublishOnExit
+        {
+            StopRequests& stops;
+            RunControls& controls;
+            ~WakePublishOnExit()
+            {
+                stops.request(stop_source::kStopCommand);
+                controls.time().wake_hold();
+                controls.time().detach("cleanup");
+            }
+        } const wake_publish_on_exit{stops, controls};
+
+        CHECK(entered_future.wait_for(scaled_timeout(2s)) == std::future_status::ready);
+        const auto t0 = Clock::now();
+        stops.request(2);
+        bool threw_publish = false;
+        try
+        {
+            controls.publish();
+        }
+        catch (const std::runtime_error& e)
+        {
+            threw_publish =
+                std::string_view(e.what()).find("injected publish on_state failure") != std::string_view::npos;
+        }
+        CHECK(threw_publish);
+        CHECK_EQ(wakes.load(), 1);
+        holder.join();
+        CHECK(hold_result == TimeCommands::Hold::GaveUp);
+        CHECK((Clock::now() - t0) < scaled_timeout(500ms));
     }
 }

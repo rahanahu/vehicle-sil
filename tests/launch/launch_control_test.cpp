@@ -25,6 +25,9 @@
 #include "participant_runtime_probe.hpp"
 #include "process_test_hooks.hpp"
 
+#include <silkit/config/IParticipantConfiguration.hpp>
+#include <silkit/vendor/CreateSilKitRegistry.hpp>
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -9068,6 +9071,232 @@ void startup_phase_running_barrier_step_run_until_zero_and_hold(const fs::path& 
     }
 }
 
+// Coordinated runs (autonomous_batch_start == false, via external registry) must preserve an
+// already-confirmed required participant failure (process non-zero exit or SIL Kit Error) when an
+// operator Stop arrives before the next RunWatch poll, while still letting a healthy coordinated
+// run stop cleanly as Stopped.
+void coordinated_prior_fault_preserved_before_operator_stop(const fs::path& ecu, const fs::path&, const fs::path& dir)
+{
+    auto registry = SilKit::Vendor::Vector::CreateSilKitRegistry(
+        SilKit::Config::ParticipantConfigurationFromString(std::string(default_registry_configuration())));
+    const std::string listened = registry->StartListening("silkit://127.0.0.1:0");
+
+    const auto run_fault_race = [&](const std::string& tag, const std::string& a_behaviour) {
+        const fs::path sub = dir / tag;
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << a_behaviour;
+        std::ofstream(sub / "B.behaviour") << "step-ms 10\n";
+        std::ofstream(sub / "sim.yaml")
+            << "vehicle_sil_simulation: 3\n"
+               "networks: []\n"
+               "participants:\n"
+               "  - name: A\n"
+               "    command: [" << yaml_quote(process::shown_path(ecu)) << "]\n"
+               "  - name: B\n"
+               "    command: [" << yaml_quote(process::shown_path(ecu)) << "]\n";
+
+        std::mutex mu;
+        std::condition_variable cv;
+        bool entered_barrier = false;
+        bool release_barrier = false;
+        bool entered_running = false;
+        bool run_done = false;
+
+        runner::StopRequests stops;
+        runner::RunControls controls(stops, /*start_paused=*/false);
+        runner::RunObservers watching;
+        watching.write_line = [&](std::string_view line) {
+            if (line == "[vehicle_sil_launch] simulation running")
+            {
+                std::unique_lock lock(mu);
+                entered_running = true;
+                entered_barrier = true;
+                cv.notify_all();
+                cv.wait(lock, [&] { return release_barrier; });
+            }
+        };
+
+        std::string driver_error;
+        std::jthread driver([&] {
+            struct ReleaseOnExit
+            {
+                std::mutex& mu;
+                std::condition_variable& cv;
+                bool& release;
+                runner::StopRequests& stops;
+                runner::RunControls& controls;
+                ~ReleaseOnExit()
+                {
+                    {
+                        const std::lock_guard lock(mu);
+                        release = true;
+                    }
+                    cv.notify_all();
+                    stops.request(runner::stop_source::kControlStop);
+                    controls.publish();
+                }
+            } const guard{mu, cv, release_barrier, stops, controls};
+            try
+            {
+                {
+                    std::unique_lock lock(mu);
+                    require(cv.wait_for(lock, scaled_timeout(30s), [&] { return entered_barrier || run_done; }) &&
+                                entered_barrier,
+                            tag + ": never reached simulation running barrier");
+                }
+                // Wait until A has actually failed and left the simulation while the main thread
+                // is held right before RunWatch::watch().
+                const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(30s);
+                bool a_left = false;
+                while (!a_left && std::chrono::steady_clock::now() < deadline)
+                {
+                    const auto stage = controls.time().inspect_left_participant(
+                        [&](const std::optional<LeftParticipant>& left) {
+                            if (left && left->name == "A")
+                            {
+                                a_left = true;
+                            }
+                        });
+                    if (stage == runner::TimeCommands::Stage::Detached)
+                    {
+                        break;
+                    }
+                    if (!a_left)
+                    {
+                        std::this_thread::sleep_for(5ms);
+                    }
+                }
+                require(a_left, tag + ": required participant A did not leave before barrier release");
+                // Send an operator Stop BEFORE releasing the barrier so both interrupt_pending()
+                // and A's confirmed failure are already present when RunWatch::watch() begins.
+                const auto stop_res = controls.time().apply(
+                    runner::Command::make("stop"), "control_server",
+                    [&] { stops.request(runner::stop_source::kControlStop); });
+                require(stop_res.accepted, tag + ": operator stop was refused: " + stop_res.message);
+                {
+                    const std::lock_guard lock(mu);
+                    release_barrier = true;
+                }
+                cv.notify_all();
+            }
+            catch (const std::exception& e)
+            {
+                driver_error = e.what();
+            }
+        });
+
+        launch::RunRequest asked = sim_of(sub);
+        asked.host.external_registry_uri = listened;
+        launch::RunLent lent;
+        lent.controls = &controls;
+        runner::RunLimits limits;
+        const launch::RunReport report = launch::run_file(asked, watching, lent, limits);
+        {
+            const std::lock_guard lock(mu);
+            run_done = true;
+            release_barrier = true;
+        }
+        cv.notify_all();
+        driver.join();
+        require(driver_error.empty(), tag + " driver failed: " + driver_error);
+        require(entered_running, tag + ": simulation never reached running");
+        require(report.run.has_value(), tag + ": missing run outcome");
+        require(report.result() == launch::RunResult::Failed,
+                tag + ": expected RunResult::Failed (prior fault preserved over Stop):\n" +
+                    launch::format_run_text(report));
+        require(report.run->end.simulation == runner::SimulationEnd::Aborted,
+                tag + ": expected SimulationEnd::Aborted");
+        require(report.run->end.failed_participant == "A",
+                tag + ": expected failed_participant 'A', got '" + report.run->end.failed_participant + "'");
+        const bool has_participant_failed =
+            std::any_of(report.findings.begin(), report.findings.end(), [](const config::Finding& f) {
+                return f.code == "participant-failed" && f.participant == "A";
+            });
+        require(has_participant_failed, tag + ": missing participant-failed finding for A");
+    };
+
+    // 1. Required participant exits non-zero before operator Stop arrives.
+    run_fault_race("coordinated_exit_before_stop", "step-ms 10\nexit-at-ms 20 7\n");
+    // 2. Required participant throws (SIL Kit Error) before operator Stop arrives.
+    run_fault_race("coordinated_throw_before_stop", "step-ms 10\nthrow-at-ms 20\n");
+
+    // 3. Positive contrast: healthy coordinated run stopped by operator Stop still ends Stopped.
+    {
+        const std::string tag = "coordinated_healthy_stop";
+        const fs::path sub = dir / tag;
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "step-ms 10\n";
+        std::ofstream(sub / "B.behaviour") << "step-ms 10\n";
+        std::ofstream(sub / "sim.yaml")
+            << "vehicle_sil_simulation: 3\n"
+               "networks: []\n"
+               "participants:\n"
+               "  - name: A\n"
+               "    command: [" << yaml_quote(process::shown_path(ecu)) << "]\n"
+               "  - name: B\n"
+               "    command: [" << yaml_quote(process::shown_path(ecu)) << "]\n";
+
+        std::mutex mu;
+        std::condition_variable cv;
+        bool running = false;
+        bool run_done = false;
+        runner::StopRequests stops;
+        runner::RunControls controls(stops, /*start_paused=*/false);
+        runner::RunObservers watching;
+        watching.write_line = [&](std::string_view line) {
+            if (line == "[vehicle_sil_launch] simulation running")
+            {
+                const std::lock_guard lock(mu);
+                running = true;
+                cv.notify_all();
+            }
+        };
+
+        std::string driver_error;
+        std::jthread driver([&] {
+            try
+            {
+                {
+                    std::unique_lock lock(mu);
+                    require(cv.wait_for(lock, scaled_timeout(30s), [&] { return running || run_done; }) && running,
+                            tag + ": never reached simulation running");
+                }
+                const auto stop_res = controls.time().apply(
+                    runner::Command::make("stop"), "control_server",
+                    [&] { stops.request(runner::stop_source::kControlStop); });
+                require(stop_res.accepted, tag + ": healthy operator stop refused: " + stop_res.message);
+            }
+            catch (const std::exception& e)
+            {
+                driver_error = e.what();
+                stops.request(runner::stop_source::kControlStop);
+                controls.publish();
+            }
+        });
+
+        launch::RunRequest asked = sim_of(sub);
+        asked.host.external_registry_uri = listened;
+        launch::RunLent lent;
+        lent.controls = &controls;
+        runner::RunLimits limits;
+        const launch::RunReport report = launch::run_file(asked, watching, lent, limits);
+        {
+            const std::lock_guard lock(mu);
+            run_done = true;
+        }
+        cv.notify_all();
+        driver.join();
+        require(driver_error.empty(), tag + " driver failed: " + driver_error);
+        require(report.run.has_value(), tag + ": missing run outcome");
+        require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0,
+                tag + ": healthy coordinated stop expected Stopped(0):\n" + launch::format_run_text(report));
+        require(report.run->end.simulation == runner::SimulationEnd::Interrupted,
+                tag + ": expected SimulationEnd::Interrupted");
+        require(report.run->end.failed_participant.empty(),
+                tag + ": unexpected failed_participant '" + report.run->end.failed_participant + "'");
+    }
+}
+
 } // namespace
 
 static int run_case(int argc, char** argv)
@@ -9160,6 +9389,8 @@ static int run_case(int argc, char** argv)
          launch::test_individual_start::individual_initial_start_stop_reaping_and_ordinary_stdin},
         {"startup_phase_running_barrier_step_run_until_zero_and_hold",
          startup_phase_running_barrier_step_run_until_zero_and_hold},
+        {"coordinated_prior_fault_preserved_before_operator_stop",
+         coordinated_prior_fault_preserved_before_operator_stop},
     };
     std::string names;
     for (const auto& [name, part] : parts)

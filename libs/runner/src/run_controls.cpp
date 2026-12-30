@@ -5,6 +5,7 @@
 #include "time_commands_internal.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <utility>
 
 namespace vehicle_sil::runner {
@@ -166,6 +167,32 @@ void RunControls::tell(const TimeFacts& facts)
     {
         notified_stops_ = stop_count;
     }
+    struct StopWakeOnExit
+    {
+        bool fire;
+        const std::function<void()>& wake;
+        ~StopWakeOnExit() noexcept(false)
+        {
+            if (!fire || !wake)
+            {
+                return;
+            }
+            if (std::uncaught_exceptions() == 0)
+            {
+                wake();
+            }
+            else
+            {
+                try
+                {
+                    wake();
+                }
+                catch (...)
+                {
+                }
+            }
+        }
+    } const stop_wake{new_stop, on_stop_wake_};
     RunState now = compose(facts);
     now.rev = told_.rev;
     if (told_.rev == 0 || now != told_)
@@ -180,10 +207,6 @@ void RunControls::tell(const TimeFacts& facts)
             }
             on_state_(told_);
         }
-    }
-    if (new_stop && on_stop_wake_)
-    {
-        on_stop_wake_();
     }
 }
 
@@ -207,26 +230,44 @@ void RunControls::set_before_paused_state(std::function<void()> hook)
 
 void RunControls::publish()
 {
-    bool wake_hold = false;
+    struct WakeHoldOnExit
+    {
+        TimeCommands& time;
+        bool wake = false;
+        ~WakeHoldOnExit() noexcept
+        {
+            if (wake)
+            {
+                time.wake_hold();
+            }
+        }
+    } wake_hold{time_};
     time_.look([this, &wake_hold](const TimeFacts& facts) {
         const int stop_count = stops_.count();
         if (facts.holding && stop_count > notified_hold_stops_)
         {
             notified_hold_stops_ = stop_count;
-            wake_hold = true;
+            wake_hold.wake = true;
         }
         tell(facts);
     });
-    if (wake_hold)
-    {
-        time_.wake_hold();
-    }
 }
 
 void detail::RunControlsAccess::look_time(RunControls& controls, SimulationController& controller, bool publish_state,
                                           const std::function<void(const TimeState& gate)>& emit_time)
 {
-    bool wake_hold = false;
+    struct WakeHoldOnExit
+    {
+        TimeCommands& time;
+        bool wake = false;
+        ~WakeHoldOnExit() noexcept
+        {
+            if (wake)
+            {
+                time.wake_hold();
+            }
+        }
+    } wake_hold{controls.time_};
     TimeCommandsAccess::look_with_gate(controls.time_, controller, [&](const TimeState& gate, const TimeFacts& facts) {
         emit_time(gate);
         if (publish_state)
@@ -235,22 +276,18 @@ void detail::RunControlsAccess::look_time(RunControls& controls, SimulationContr
             if (facts.holding && stop_count > controls.notified_hold_stops_)
             {
                 controls.notified_hold_stops_ = stop_count;
-                wake_hold = true;
+                wake_hold.wake = true;
             }
             controls.tell(facts);
         }
     });
-    if (wake_hold)
-    {
-        controls.time_.wake_hold();
-    }
 }
 
 void detail::RunControlsAccess::open_peer_op_intake(RunControls& controls)
 {
     controls.time_.look([&controls](const TimeFacts& facts) {
         const Phase p = controls.phase_.load();
-        if (!controls.stops_.requested() && !detail::TimeCommandsAccess::stop_requested(controls.time_) &&
+        if (!facts.situation.stop_requested &&
             (p == Phase::Waiting || p == Phase::Running) && facts.situation.stage == ControlStage::Attached)
         {
             controls.peer_op_intake_open_ = true;
@@ -401,7 +438,7 @@ PeerStopIntake RunControls::request_peer_stop(PeerStopRequest request)
             intake.detail = "individual stop requires a non-empty participant name and non-zero connection_id";
             return;
         }
-        if (stops_.requested() || detail::TimeCommandsAccess::stop_requested(time_) ||
+        if (facts.situation.stop_requested ||
             phase_.load() != Phase::Running || facts.situation.stage != ControlStage::Attached)
         {
             intake.rejection = PeerStopRejection::NotRunning;
@@ -446,7 +483,7 @@ PeerStopIntake RunControls::request_peer_stop(PeerStopRequest request)
 
 PeerStartIntake RunControls::check_peer_start(const TimeFacts& facts) const
 {
-    if (facts.situation.stop_requested || stops_.requested() || detail::TimeCommandsAccess::stop_requested(time_) ||
+    if (facts.situation.stop_requested ||
         phase_.load() != Phase::Running || facts.situation.stage != ControlStage::Attached)
     {
         return {false, PeerStartRejection::NotRunning,
