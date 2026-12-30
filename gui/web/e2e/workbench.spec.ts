@@ -1557,6 +1557,13 @@ test.describe('workbench handover (simulation.yaml)', () => {
     await expect(page.getByRole('alert')).toContainText('Clear Start paused');
     await startPaused.uncheck();
 
+    const writes: Record<string, unknown>[] = [];
+    page.context().on('request', (request) => {
+      if (request.url().endsWith('/api/write') && request.method() === 'POST') {
+        writes.push((request.postDataJSON() ?? {}) as Record<string, unknown>);
+      }
+    });
+
     await start.click();
     await expect(page.getByTestId('handover-notice')).toContainText('1000 ms', {
       timeout: RUN_TIMEOUT,
@@ -1564,6 +1571,10 @@ test.describe('workbench handover (simulation.yaml)', () => {
     await expect(page.getByRole('button', { name: '1 step', exact: true })).toBeEnabled();
     await expect(page.getByRole('button', { name: 'Resume', exact: true })).toBeEnabled();
     await expectHandoverPausedSession(page, server.url, server.token);
+    const sessionResp = await page.request.get(new URL('api/session', server.url).href, {
+      headers: { Authorization: `Bearer ${server.token}` },
+    });
+    const runId = ((await sessionResp.json()) as { session: { id: string } }).session.id;
     await expect(page.getByText('Sim 1.000 s')).toBeVisible();
 
     const [ecu] = await Promise.all([
@@ -1598,12 +1609,26 @@ test.describe('workbench handover (simulation.yaml)', () => {
     await ecu.bringToFront();
     await detachedDemand.fill('75');
     await detachedDemand.press('Enter');
+    await expect(detachedDemand).toHaveValue('75');
     await expect(detachedEdit).toBeVisible();
+    const writesBeforeDetachedStep = writes.length;
     const detachedAdmission = ecu.waitForResponse(
       (response) => response.url().endsWith('/api/write') && response.ok(),
     );
     await detachedStep.click();
     expect(await (await detachedAdmission).json()).toMatchObject({ all_queued: true });
+    expect(writes.slice(writesBeforeDetachedStep)).toHaveLength(1);
+    expect(writes[writesBeforeDetachedStep]).toMatchObject({
+      run_id: runId,
+      writes: { Engine: { 'engine.demand': 75 } },
+    });
+    expect(JSON.stringify(writes)).not.toContain('"engine.demand":65');
+    await expect(detachedEdit).toHaveCount(0, { timeout: RUN_TIMEOUT });
+    await expect(ecu.getByText('Sim 1.005 s')).toHaveCount(0, { timeout: RUN_TIMEOUT });
+    await expect(
+      ecu.getByRole('slider', { name: 'Adjust engine.demand', exact: true }),
+    ).toHaveValue('75', { timeout: RUN_TIMEOUT });
+    await expect(detachedDemand).toHaveValue('75', { timeout: RUN_TIMEOUT });
     await ecu.close();
     await page.bringToFront();
 
@@ -1624,6 +1649,229 @@ test.describe('workbench handover (simulation.yaml)', () => {
     await expect(page.getByTestId('handover-notice')).toHaveCount(0);
     await page.getByRole('button', { name: 'Results', exact: true }).click();
     await expect(page.getByText('Scenario: failed', { exact: true })).toBeVisible();
+  });
+
+  test('detached numeric input preserves user typing, paste, and fill when live value arrives after step', async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'], {
+      origin: new URL('/', server.url).origin,
+    });
+    let holdDemandValues: number | null = null;
+    const heldMessages: string[] = [];
+    let detachedClient: WebSocketRoute | null = null;
+    const releaseHeldValues = () => {
+      holdDemandValues = null;
+      while (heldMessages.length > 0) {
+        const msg = heldMessages.shift()!;
+        detachedClient?.send(msg);
+      }
+    };
+    let wsCount = 0;
+    await page.context().routeWebSocket(/\/ws$/, (client) => {
+      wsCount += 1;
+      const isDetached = wsCount >= 2;
+      if (isDetached) detachedClient = client;
+      const upstream = client.connectToServer();
+      client.onMessage((message) => upstream.send(message));
+      upstream.onMessage((message) => {
+        if (isDetached && holdDemandValues !== null && typeof message === 'string') {
+          try {
+            const parsed = JSON.parse(message) as {
+              type?: string;
+              peers?: Record<string, { values?: Record<string, unknown> }>;
+            };
+            if (
+              parsed.type === 'values' &&
+              parsed.peers?.['Engine']?.values?.['engine.demand'] === holdDemandValues
+            ) {
+              heldMessages.push(message);
+              return;
+            }
+          } catch {
+            // Forward non-JSON frames unchanged.
+          }
+        }
+        client.send(message);
+      });
+    });
+
+    const writes: { url: string; body: Record<string, unknown> }[] = [];
+    page.context().on('request', (request) => {
+      if (request.url().endsWith('/api/write') && request.method() === 'POST') {
+        writes.push({
+          url: request.url(),
+          body: (request.postDataJSON() ?? {}) as Record<string, unknown>,
+        });
+      }
+    });
+
+    await page.goto(server.url);
+    const scenario = page.getByRole('combobox', { name: 'Scenario', exact: true });
+    await expect(scenario.locator('option[value="scenarios/throttle.yaml"]')).toHaveCount(1);
+    await scenario.selectOption('scenarios/throttle.yaml');
+    await page.getByRole('combobox', { name: 'Speed', exact: true }).selectOption('max');
+    await page.getByRole('combobox', { name: 'After scenario', exact: true }).selectOption('pause');
+    await page.getByRole('button', { name: 'Start', exact: true }).click();
+    await expect(page.getByTestId('handover-notice')).toContainText('1000 ms', {
+      timeout: RUN_TIMEOUT,
+    });
+    await expectHandoverPausedSession(page, server.url, server.token);
+    const sessionResp = await page.request.get(new URL('api/session', server.url).href, {
+      headers: { Authorization: `Bearer ${server.token}` },
+    });
+    const runId = ((await sessionResp.json()) as { session: { id: string } }).session.id;
+
+    const [ecu] = await Promise.all([
+      page.context().waitForEvent('page'),
+      page.getByRole('button', { name: 'Open ECU in new tab' }).click(),
+    ]);
+    await ecu.bringToFront();
+    const detachedDemand = ecu.getByRole('spinbutton', { name: 'engine.demand', exact: true });
+    const detachedSlider = ecu.getByRole('slider', { name: 'Adjust engine.demand', exact: true });
+    const detachedStep = ecu.getByRole('button', { name: '1 step', exact: true });
+    const detachedEdit = ecu.getByText('Unsent edit', { exact: false });
+    await expect(detachedStep).toBeEnabled();
+    await detachedDemand.fill('65');
+    await detachedDemand.press('Enter');
+    await expect(detachedEdit).toBeVisible();
+
+    const demand = page.getByRole('spinbutton', { name: 'engine.demand', exact: true });
+    const row = page.locator('app-io-row').filter({ hasText: 'engine.demand' });
+    const unsent = row.getByText('Unsent edit', { exact: false });
+
+    const parentStepWithHeldDetachedValue = async (value: number) => {
+      holdDemandValues = value;
+      await page.bringToFront();
+      await demand.fill(String(value));
+      await demand.press('Enter');
+      await expect(unsent).toBeVisible();
+      const parentAccepted = page.waitForResponse(
+        (response) => response.url().endsWith('/api/write') && response.ok(),
+      );
+      await page.getByRole('button', { name: '1 step', exact: true }).click();
+      expect(await (await parentAccepted).json()).toMatchObject({ all_queued: true });
+      await expect(unsent).toHaveCount(0, { timeout: RUN_TIMEOUT });
+      await expect(detachedEdit).toHaveCount(0, { timeout: RUN_TIMEOUT });
+      await ecu.bringToFront();
+      await expect(detachedDemand).toBeEnabled();
+      await expect.poll(() => heldMessages.length).toBeGreaterThan(0);
+    };
+
+    // 1) Real user: click + select-all, incoming 70 arrives before typing '75', then Enter.
+    await parentStepWithHeldDetachedValue(70);
+    await detachedDemand.click();
+    await ecu.keyboard.press('Control+a');
+    releaseHeldValues();
+    await expect(detachedSlider).toHaveValue('70');
+    await ecu.keyboard.type('75');
+    await detachedDemand.press('Enter');
+    await expect(detachedDemand).toHaveValue('75');
+    await expect(detachedEdit).toContainText('Received: 70');
+
+    // Out-of-range edit and badInput revert cleanly on Escape and blur without overwriting staged 75.
+    await detachedDemand.fill('999');
+    await detachedDemand.press('Enter');
+    await expect(detachedDemand).toHaveValue('999');
+    await detachedDemand.press('Escape');
+    await expect(detachedDemand).toHaveValue('75');
+    await detachedDemand.click();
+    await ecu.keyboard.press('Control+a');
+    await ecu.keyboard.type('--');
+    await detachedDemand.blur();
+    await expect(detachedDemand).toHaveValue('75');
+
+    // 2) Real clipboard Ctrl+V paste when incoming 80 arrives between select-all and paste.
+    await parentStepWithHeldDetachedValue(80);
+    await ecu.evaluate(async () => {
+      await navigator.clipboard.writeText('75');
+      const el = document.querySelector<HTMLInputElement>('input[aria-label="engine.demand"]');
+      (window as unknown as { __pasteEventCount: number }).__pasteEventCount = 0;
+      el?.addEventListener(
+        'paste',
+        () => {
+          (window as unknown as { __pasteEventCount: number }).__pasteEventCount += 1;
+        },
+        { once: true },
+      );
+    });
+    await detachedDemand.click();
+    await ecu.keyboard.press('Control+a');
+    releaseHeldValues();
+    await expect(detachedSlider).toHaveValue('80');
+    await ecu.keyboard.press('Control+v');
+    expect(
+      await ecu.evaluate(
+        () => (window as unknown as { __pasteEventCount: number }).__pasteEventCount,
+      ),
+    ).toBe(1);
+    await detachedDemand.press('Enter');
+    await expect(detachedDemand).toHaveValue('75');
+    await expect(detachedEdit).toContainText('Received: 80');
+
+    // 3) Bare focus + Enter without editing must not stage a stale value when 85 arrives,
+    //    and Playwright fill('75') works even when live values arrive during focus.
+    await detachedDemand.blur();
+    await parentStepWithHeldDetachedValue(85);
+    await detachedDemand.click();
+    releaseHeldValues();
+    await expect(detachedSlider).toHaveValue('85');
+    await detachedDemand.press('Enter');
+    await expect(detachedEdit).toHaveCount(0);
+    await expect(detachedDemand).toHaveValue('85');
+
+    await detachedDemand.blur();
+    await parentStepWithHeldDetachedValue(86);
+    await ecu.exposeFunction('__releaseHeldValues', releaseHeldValues);
+    await detachedDemand.evaluate((el) => {
+      el.addEventListener(
+        'focus',
+        () => {
+          void (
+            window as unknown as { __releaseHeldValues: () => Promise<void> }
+          ).__releaseHeldValues();
+        },
+        { once: true },
+      );
+    });
+    await detachedDemand.fill('75');
+    await detachedDemand.press('Enter');
+    await expect(detachedDemand).toHaveValue('75');
+    await expect(detachedEdit).toContainText('Received: 86');
+
+    // 4) In-range silent corruption guard: incoming 7 arrives while focused; typing '5' must stage
+    //    and send 5 (never 75) once to the right run and ECU, and simulation must reflect 5.
+    await detachedDemand.blur();
+    await parentStepWithHeldDetachedValue(7);
+    await detachedDemand.click();
+    await ecu.keyboard.press('Control+a');
+    releaseHeldValues();
+    await expect(detachedSlider).toHaveValue('7');
+    await ecu.keyboard.type('5');
+    await detachedDemand.press('Enter');
+    await expect(detachedDemand).toHaveValue('5');
+    await expect(detachedEdit).toContainText('Received: 7');
+
+    await expect(ecu.getByText('Sim 1.025 s')).toBeVisible();
+    const writesBefore = writes.length;
+    const detachedAdmission = ecu.waitForResponse(
+      (response) => response.url().endsWith('/api/write') && response.ok(),
+    );
+    await detachedStep.click();
+    expect(await (await detachedAdmission).json()).toMatchObject({ all_queued: true });
+    expect(writes.slice(writesBefore)).toHaveLength(1);
+    expect(writes[writesBefore]!.body).toMatchObject({
+      run_id: runId,
+      writes: { Engine: { 'engine.demand': 5 } },
+    });
+    expect(JSON.stringify(writes)).not.toContain('"engine.demand":65');
+    expect(JSON.stringify(writes.slice(writesBefore))).not.toContain('"engine.demand":75');
+    await expect(detachedEdit).toHaveCount(0, { timeout: RUN_TIMEOUT });
+    await expect(ecu.getByText('Sim 1.025 s')).toHaveCount(0, { timeout: RUN_TIMEOUT });
+    await expect(detachedSlider).toHaveValue('5', { timeout: RUN_TIMEOUT });
+    await expect(detachedDemand).toHaveValue('5', { timeout: RUN_TIMEOUT });
+    await ecu.close();
   });
 });
 
