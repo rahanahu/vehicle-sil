@@ -3240,3 +3240,399 @@ TEST_CASE(run_active_occupants_non_rpc_vs_rpc_reap_unconfirmed_and_runner_gate)
         }
     }
 }
+
+TEST_CASE(run_late_join_dynamic_additions_preserve_prior_slot_metadata)
+{
+    const TempDir dir("vsil_late_join_dynamic_additions_");
+
+    CheckReport check;
+    check.file = "sim.yaml";
+    check.config.emplace();
+    add_helper_slot(check, HelperParticipantSpec{
+                               .name = "Base",
+                               .command = helper_wait_stdin_cmd("base-ready"),
+                               .enabled = true,
+                               .required = true,
+                           });
+
+    WatchHarness h(check, dir.path, /*start_paused=*/true, std::nullopt,
+                   static_cast<int>(scaled_timeout(15s).count()),
+                   static_cast<int>(scaled_timeout(15s).count()));
+    const std::shared_ptr<ActiveOccupantsTable> occupants = h.participants.enable_active_occupants();
+    CHECK(occupants != nullptr);
+
+    auto base = std::make_unique<InProcessEcu>("Base", h.registry.uri, /*wait_for_controller=*/true);
+    h.start_initial_children_and_controller({base.get()}, "dynamic_additions");
+    CHECK(h.controller->wait_until_paused(scaled_timeout(15s)) == std::optional<SimTime>(SimTime{}));
+
+    struct ExpectedSlot
+    {
+        std::string name;
+        control::ConnectionId connection_id = 0;
+        std::string incarnation;
+        bool active = true;
+    };
+
+    const control::ConnectionId base_conn = h.outcome.participants[0].startup_connection_id;
+    const std::string base_inc = std::string(h.participants.active_incarnation(0));
+    CHECK(base_conn != 0);
+    CHECK(!base_inc.empty());
+    std::vector<ExpectedSlot> expected{ExpectedSlot{"Base", base_conn, base_inc, true}};
+
+    const auto verify_all_slots = [&] {
+        CHECK_EQ(h.outcome.participants.size(), expected.size());
+        const auto snap_slots = occupants->snapshot_slots();
+        CHECK_EQ(snap_slots.size(), expected.size());
+        CHECK_EQ(occupants->origins().size(), expected.size() - 1);
+        CHECK_EQ(h.outcome.participants[0].startup_connection_id, base_conn);
+
+        for (std::size_t s = 0; s < expected.size(); ++s)
+        {
+            CHECK(h.participants.find_participant_index(expected[s].name) == std::optional<std::size_t>(s));
+            CHECK(h.outcome.participants[s].name == expected[s].name);
+            CHECK(h.outcome.participants[s].enabled);
+            CHECK(h.participants.is_slot_active(s) == expected[s].active);
+            if (expected[s].active)
+            {
+                CHECK(h.participants.active_incarnation(s) == expected[s].incarnation);
+                CHECK(snap_slots[s].has_value());
+                CHECK(snap_slots[s]->slot == std::optional<std::size_t>(s));
+                CHECK(snap_slots[s]->effective_participant.name == expected[s].name);
+                CHECK(snap_slots[s]->result.ecu.has_value());
+            }
+            else
+            {
+                CHECK(h.participants.active_incarnation(s).empty());
+                CHECK(!snap_slots[s].has_value());
+            }
+        }
+        for (std::size_t a = 0; a < expected.size(); ++a)
+        {
+            for (std::size_t b = a + 1; b < expected.size(); ++b)
+            {
+                CHECK(expected[a].connection_id != expected[b].connection_id);
+                CHECK(expected[a].incarnation != expected[b].incarnation);
+                if (expected[a].active && expected[b].active)
+                {
+                    CHECK(h.participants.active_incarnation(a) != h.participants.active_incarnation(b));
+                }
+            }
+        }
+    };
+
+    verify_all_slots();
+
+    // Declare dynamic ECUs before WatchThreadGuard so any failure unwinds watch_guard (reaping
+    // helper processes) before stopping in-process ECUs while WatchHarness is still alive.
+    std::vector<std::unique_ptr<InProcessEcu>> dyn_ecus;
+    WatchThreadGuard watch_guard(h);
+
+    for (int i = 1; i <= 4; ++i)
+    {
+        const std::string name = "Dyn" + std::to_string(i);
+        const HelperParticipantSpec spec{
+            .name = name,
+            .command = helper_wait_stdin_cmd("dyn" + std::to_string(i) + "-ready"),
+            .enabled = true,
+            .required = true,
+        };
+        ParticipantConfig peer = make_helper_config(spec);
+        peer.base_dir = dir.path;
+        peer.peer_resolved_path = dir.path / (name + ".yaml");
+
+        config::detail::UnregisteredPeerOrigin origin;
+        origin.name = name;
+        origin.resolved_path = process::utf8_from_path(peer.peer_resolved_path);
+        origin.sha256 = "sha256-dyn-" + std::to_string(i);
+        origin.definition = peer;
+
+        PeerStartRequest req;
+        req.participant = name;
+        req.unregistered_origin = std::move(origin);
+        req.effective_participant = std::move(peer);
+        req.result = make_helper_result(spec);
+        req.before_spawn = [] { return PeerStartRevalidation{.ok = true}; };
+
+        auto pending = h.submit_start(std::move(req));
+        CHECK(pending.wait_decision(10s).accepted);
+
+        dyn_ecus.push_back(std::make_unique<InProcessEcu>(name, h.registry.uri, /*wait_for_controller=*/false));
+        dyn_ecus.back()->start_async();
+        dyn_ecus.back()->join_start();
+
+        const PeerStartOutcome started = pending.wait_outcome(15s);
+        CHECK(started.completion == PeerStartCompletion::Started);
+        CHECK(!started.reap_unconfirmed);
+        CHECK(started.connection_id != 0);
+        CHECK(!started.incarnation.empty());
+
+        expected.push_back(ExpectedSlot{name, started.connection_id, started.incarnation, true});
+        verify_all_slots();
+    }
+
+    CHECK_EQ(expected.size(), std::size_t{5});
+
+    // Cross-slot identity check: stopping Base with Dyn1's identity must be rejected.
+    {
+        auto done_p = std::make_shared<std::promise<PeerStopOutcome>>();
+        auto done_f = done_p->get_future();
+        PeerStopRequest wrong_id;
+        wrong_id.participant = "Base";
+        wrong_id.connection_id = expected[1].connection_id;
+        wrong_id.incarnation = expected[1].incarnation;
+        wrong_id.on_complete = [done_p](const PeerStopOutcome& o) { done_p->set_value(o); };
+        CHECK(h.controls.request_peer_stop(std::move(wrong_id)).accepted_for_watch);
+        CHECK(done_f.wait_for(scaled_timeout(10s)) == std::future_status::ready);
+        const PeerStopOutcome rejected = done_f.get();
+        CHECK(rejected.completion == PeerStopCompletion::Rejected);
+        CHECK(rejected.decision.rejection == PeerStopRejection::ConnectionMismatch);
+        verify_all_slots();
+    }
+
+    // Stop initial slot 0 (Base) using its preserved identity; slots 1..4 must remain intact.
+    {
+        const PeerStopOutcome stopped =
+            h.stop_in_process_ecu(base, "Base", expected[0].connection_id, expected[0].incarnation);
+        CHECK(stopped.completion == PeerStopCompletion::Stopped);
+        expected[0].active = false;
+        CHECK(h.outcome.participants[0].ending == Ending::Stopped);
+        CHECK(h.outcome.participants[0].stopped_cooperatively);
+        verify_all_slots();
+    }
+
+    // Stop middle dynamic slot 2 (Dyn2); surviving dynamic slots 1, 3, 4 must remain intact.
+    {
+        const PeerStopOutcome stopped =
+            h.stop_in_process_ecu(dyn_ecus[1], "Dyn2", expected[2].connection_id, expected[2].incarnation);
+        CHECK(stopped.completion == PeerStopCompletion::Stopped);
+        expected[2].active = false;
+        CHECK(h.outcome.participants[2].ending == Ending::Stopped);
+        CHECK(h.outcome.participants[2].stopped_cooperatively);
+        verify_all_slots();
+    }
+
+    finish_operator_stop_with_no_errors(h, watch_guard);
+    for (auto& ecu : dyn_ecus)
+    {
+        if (ecu)
+        {
+            ecu->stop();
+        }
+    }
+    CHECK(occupants->snapshot().empty());
+    check_no_error_findings(h.outcome);
+}
+
+TEST_CASE(run_late_join_handover_before_hello_excludes_delayed_hello_maps)
+{
+    const TempDir dir("vsil_late_join_handover_delayed_hello_");
+    const CheckReport check = make_base_standby_check(/*standby_required=*/false, helper_wait_stdin_cmd("standby"));
+    WatchHarness h(check, dir.path, /*start_paused=*/false, std::nullopt,
+                   static_cast<int>(scaled_timeout(15s).count()),
+                   static_cast<int>(scaled_timeout(15s).count()));
+    auto base = std::make_unique<InProcessEcu>("Base", h.registry.uri, /*wait_for_controller=*/true);
+    h.start_initial_children_and_controller({base.get()}, "handover_delayed_hello");
+    const control::ConnectionId base_conn = h.outcome.participants[0].startup_connection_id;
+    const std::string base_inc = std::string(h.participants.active_incarnation(0));
+    CHECK(base_conn != 0);
+    CHECK(!base_inc.empty());
+    CHECK(!h.participants.is_uncommitted_mid_run_peer(0, base_conn, base_inc));
+
+    WatchThreadGuard watch_guard(h);
+    CHECK(h.stop_in_process_ecu(base, "Base", base_conn, base_inc).completion == PeerStopCompletion::Stopped);
+
+    // Restart previously-stopped enabled slot with a broken variable mapping, then hand over to
+    // global stop BEFORE any new Hello arrives. No prior failed start occurred on slot 0, so
+    // handed_over_start_prior is the sole exclusion state for any post-handover delayed Hello.
+    PeerStartRequest req;
+    req.participant = "Base";
+    ParticipantConfig bad_base = check.config->participants[0];
+    bad_base.command = helper_wait_stdin_cmd("handover-before-hello");
+    bad_base.variables.push_back(control::VariableMapping{
+        .name = "bad_handover_delayed_alias",
+        .from = "nonexistent_var",
+    });
+    req.effective_participant = std::move(bad_base);
+
+    auto pending = h.submit_start(std::move(req));
+    CHECK(pending.wait_decision(10s).accepted);
+
+    // Confirm no new Hello has arrived before triggering handover.
+    {
+        bool saw_prior_only = false;
+        for (const control::PeerInfo& p : h.control.hub().peers())
+        {
+            if (p.participant == "Base")
+            {
+                CHECK_EQ(p.connection_id, base_conn);
+                CHECK(p.incarnation == base_inc);
+                CHECK(p.map_problems.empty());
+                saw_prior_only = true;
+            }
+        }
+        CHECK(saw_prior_only);
+    }
+
+    h.stops.request(stop_source::kStopCommand);
+    h.controls.publish();
+    const PeerStartOutcome out = pending.wait_outcome(15s);
+    CHECK(out.completion == PeerStartCompletion::HandedOver);
+    CHECK(!out.reap_unconfirmed);
+
+    watch_guard.join();
+    CHECK(!h.outcome.participants[0].reap_unconfirmed);
+    CHECK(h.outcome.participants[0].enabled);
+    CHECK(h.outcome.participants[0].variable_map_problems.empty());
+
+    // Simulate a delayed unconfirmed Hello arriving AFTER handover and end_children().
+    control::ConnectionId delayed_conn = 0;
+    std::string delayed_inc;
+    {
+        HeldUnconfirmedPeer delayed_base("Base", h.registry.uri);
+        CHECK(eventually([&] { return delayed_base.comm_ready.load(std::memory_order_acquire); }, 15s));
+        CHECK(eventually([&] {
+            for (const control::PeerInfo& p : h.control.hub().peers())
+            {
+                if (p.participant == "Base" && p.connection_id != base_conn && p.incarnation != base_inc &&
+                    !p.map_problems.empty())
+                {
+                    delayed_conn = p.connection_id;
+                    delayed_inc = p.incarnation;
+                    return true;
+                }
+            }
+            return false;
+        }, 15s));
+        delayed_base.stop();
+    }
+    CHECK(delayed_conn != 0 && delayed_conn != base_conn);
+    CHECK(!delayed_inc.empty() && delayed_inc != base_inc);
+
+    // Must distinguish the prior confirmed connection (NOT excluded) from the delayed unconfirmed
+    // connection (excluded), so a vacuous exclude-everything bug cannot pass.
+    CHECK(!h.participants.is_uncommitted_mid_run_peer(0, base_conn, base_inc));
+    CHECK(h.participants.is_uncommitted_mid_run_peer(0, delayed_conn, delayed_inc));
+    CHECK(h.participants.is_uncommitted_mid_run_peer(0, base_conn, delayed_inc));
+    CHECK(h.participants.is_uncommitted_mid_run_peer(0, delayed_conn, base_inc));
+
+    h.outcome.end.simulation = SimulationEnd::Interrupted;
+    h.outcome.end.interrupted_by = "stop command";
+    h.outcome.end.interrupted_kind = StopKind::Operator;
+
+    h.note_late_maps();
+    CHECK(h.outcome.participants[0].variable_map_problems.empty());
+    check_no_error_findings(h.outcome);
+}
+
+TEST_CASE(run_participants_begin_optional_reap_preserves_first_deadline)
+{
+    const TempDir dir("vsil_optional_reap_deadline_");
+
+    CheckReport check;
+    check.file = "sim.yaml";
+    check.config.emplace();
+    add_helper_slot(check, HelperParticipantSpec{
+                               .name = "OptA",
+                               .command = helper_wait_stdin_cmd("opt-a-ready"),
+                               .enabled = true,
+                               .required = false,
+                           });
+    add_helper_slot(check, HelperParticipantSpec{
+                               .name = "OptB",
+                               .command = helper_wait_stdin_cmd("opt-b-ready"),
+                               .enabled = true,
+                               .required = false,
+                           });
+    add_helper_slot(check, HelperParticipantSpec{
+                               .name = "Standby",
+                               .command = helper_wait_stdin_cmd("standby-never"),
+                               .enabled = false,
+                               .required = false,
+                           });
+
+    RunChoices choices;
+    choices.start_timeout_ms = static_cast<int>(scaled_timeout(15s).count());
+    choices.stop_timeout_ms = static_cast<int>(scaled_timeout(15s).count());
+    RunLimits limits;
+    limits.poll = 20ms;
+    RunPlan plan = plan_run(check, nullptr, dir.path, choices, limits, /*control_server=*/true);
+    plan.autonomous_batch_start = true;
+
+    StopRequests stops;
+    RunControls controls(stops);
+    RunObservers observers;
+    RecordingEvents events;
+    RunContext ctx{plan.config(), plan.check, plan, observers, &events, nullptr, controls, controls.time()};
+    RunOutcome outcome = planned_outcome(plan);
+    RunOutput out(ctx);
+    RunParticipants participants(ctx, out, outcome, dir.path);
+
+    struct EndChildrenGuard
+    {
+        RunParticipants& participants_ref;
+        StopRequests& stops_ref;
+        bool done = false;
+        ~EndChildrenGuard() noexcept
+        {
+            if (done)
+            {
+                return;
+            }
+            try
+            {
+                std::exception_ptr err;
+                participants_ref.end_children(/*ran=*/false, stops_ref.count(), err);
+            }
+            catch (...)
+            {
+            }
+        }
+    } end_guard{participants, stops};
+
+    CHECK(out.open_logs(outcome));
+    CHECK(participants.start_children("silkit://127.0.0.1:8500", RunParticipants::Which::Others));
+    CHECK(participants.is_slot_active(0));
+    CHECK(participants.is_slot_active(1));
+    CHECK(!participants.is_slot_active(2));
+    CHECK(!participants.earliest_optional_reap_deadline().has_value());
+    CHECK(participants.has_other_live_virtual_ecu(0));
+    CHECK(participants.has_other_live_virtual_ecu(1));
+
+    const std::chrono::steady_clock::time_point base_tp = std::chrono::steady_clock::time_point{} + 1000s;
+    const std::chrono::steady_clock::time_point t_earlier = base_tp + 5s;
+    const std::chrono::steady_clock::time_point t_first = base_tp + 10s;
+    const std::chrono::steady_clock::time_point t_later = base_tp + 50s;
+
+    // Only slot 0 (OptA, an existing child) gets a deadline first so nothing can hide it.
+    participants.begin_optional_reap(0, t_first);
+    CHECK(participants.earliest_optional_reap_deadline() == std::optional{t_first});
+    CHECK(participants.has_other_live_virtual_ecu(0));  // OptB remains live
+    CHECK(!participants.has_other_live_virtual_ecu(1)); // OptA is now pending optional reap
+
+    // Calling begin_optional_reap a second time for the same child with a later or earlier
+    // timestamp must preserve the first deadline.
+    participants.begin_optional_reap(0, t_later);
+    CHECK(participants.earliest_optional_reap_deadline() == std::optional{t_first});
+    participants.begin_optional_reap(0, t_earlier);
+    CHECK(participants.earliest_optional_reap_deadline() == std::optional{t_first});
+
+    // A second existing child (OptB) can establish an earlier minimum across active children and
+    // likewise preserves its own first deadline on repeated calls.
+    participants.begin_optional_reap(1, t_earlier);
+    CHECK(participants.earliest_optional_reap_deadline() == std::optional{t_earlier});
+    CHECK(!participants.has_other_live_virtual_ecu(0));
+    participants.begin_optional_reap(1, t_later);
+    CHECK(participants.earliest_optional_reap_deadline() == std::optional{t_earlier});
+
+    // A disabled slot with no child process and an out-of-range slot index must not surface in
+    // earliest_optional_reap_deadline().
+    participants.begin_optional_reap(2, base_tp);
+    CHECK(participants.earliest_optional_reap_deadline() == std::optional{t_earlier});
+    participants.begin_optional_reap(99, base_tp);
+    CHECK(participants.earliest_optional_reap_deadline() == std::optional{t_earlier});
+
+    std::exception_ptr err;
+    participants.end_children(/*ran=*/false, stops.count(), err);
+    end_guard.done = true;
+    CHECK(!err);
+}

@@ -1059,6 +1059,85 @@ test('trailing gap (before_ms: null), multiple gaps, and schema_incompatible gap
   assert.equal(schemaIncompatSeries.gaps[0].kind, 'schema_incompatible');
 });
 
+test('multiple series[].gaps between consecutive samples clamp at the earliest gap without re-extending old hold', () => {
+  const doc = makeV4Timeline({
+    recorded_to_ms: 150,
+    series: [
+      makeSeries(
+        'Engine.speed',
+        'sampled',
+        [
+          [0, 10],
+          [110, 30],
+        ],
+        {
+          last_ms: 150,
+          gaps: [
+            {
+              after_ms: 20,
+              before_ms: 50,
+              kind: 'generation_changed',
+              from_generation: 1,
+              to_generation: 2,
+            },
+            {
+              after_ms: 80,
+              before_ms: 110,
+              kind: 'generation_changed',
+              from_generation: 2,
+              to_generation: 3,
+            },
+          ],
+        },
+      ),
+    ],
+    peer_generations: [
+      {
+        participant: 'Engine',
+        generation: 1,
+        first_step_ms: 0,
+        first_step_origin: 'zero',
+        reconnects: 0,
+      },
+      {
+        participant: 'Engine',
+        generation: 2,
+        first_step_ms: null,
+        first_step_origin: 'unknown',
+        reconnects: 0,
+      },
+      {
+        participant: 'Engine',
+        generation: 3,
+        first_step_ms: 110,
+        first_step_origin: 'unknown',
+        reconnects: 0,
+      },
+    ],
+  });
+
+  const parsed = readTimeline(doc);
+  assert.equal(parsed.error, undefined, parsed.error);
+  const series = buildModel(parsed.timeline).byName.get('Engine.speed').sampled;
+
+  assert.deepEqual(
+    holdSegments(series, 150, null).map((s) => [s.from, s.to, s.v]),
+    [
+      [0, 20, 10],
+      [110, 150, 30],
+    ],
+  );
+  assert.deepEqual(valueAt(series, 0, 150), { value: 10 });
+  assert.deepEqual(valueAt(series, 20, 150), { value: 10 });
+  assert.equal(valueAt(series, 35, 150), null);
+  assert.equal(valueAt(series, 50, 150), null);
+  assert.equal(valueAt(series, 65, 150), null);
+  assert.equal(valueAt(series, 80, 150), null);
+  assert.equal(valueAt(series, 95, 150), null);
+  assert.deepEqual(valueAt(series, 110, 150), { value: 30 });
+  assert.deepEqual(valueAt(series, 130, 150), { value: 30 });
+});
+
 test('diffTimelines detects equal-value restart vs continuous, reconnect vs restart, 0-sample Gen 2, multiple/trailing gaps, and schema_incompatible', () => {
   // 1. Continuous 42 vs equal-value restart 42 -> gap(30, 80) -> 42
   const continuous = makeV4Timeline({
