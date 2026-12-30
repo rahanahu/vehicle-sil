@@ -42,7 +42,7 @@ import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
 
-VERSION = "0.15.0-rc.2"
+VERSION = "0.15.0"
 URL = "https://github.com/rahanahu/vehicle-sil/releases/download/v{version}/{name}"
 RELEASE_PAGE = "https://github.com/rahanahu/vehicle-sil/releases/tag/v{version}"
 ARCHIVES = {  # platform: the archive's name on the release

@@ -52,7 +52,7 @@ GUI に自分のコードを足す道は 3 つあります。サンプルの画�
 | SDK からライブまたは保持済み CAN・J1939 履歴を照会する | `createCanQueryController()`（`@vehicle-sil/gui-client/can`）および `getLowClient(front).queryCanFrames()`・`queryCanJ1939Messages()`（`@vehicle-sil/gui-client/low`）（[gui/client/README.ja.md のレシピ 7](../../gui/client/README.ja.md#7-ライブおよび保持済み-canj1939-履歴の照会createcanquerycontrollergetlowclient)） |
 | 操作の `reason.code`・`caution.code` と `--time-policy` | 「[操作の理由コード・注意コードと `--time-policy`](#操作の理由コード注意コードと---time-policy)」 |
 | 入力・Step・再開で `ManualInputs` を共有（Angular サービス例含む） | `gui/client/README.ja.md` の「[操作画面ごとに入力をまとめる](../../gui/client/README.ja.md#操作画面ごとに入力をまとめる)」と「[Angular](../../gui/client/README.ja.md#angular)」 |
-| `0.15.0-rc.1` から `0.15.0-rc.2` への移行、`sample-provenance-v1`、`view.current_value`、主要独自画面 API | 「[`0.15.0-rc.1` から `0.15.0-rc.2` への移行と主要な独自画面 API](#0150-rc1-から-0150-rc2-への移行と主要な独自画面-api)」 |
+| `0.15.0` への移行、`sample-provenance-v1`、`view.current_value`、主要独自画面 API | 「[`0.15.0` への移行と主要な独自画面 API](#0150-への移行と主要な独自画面-api)」 |
 | v0.12.0 コードから v0.13.0 への移行 | `gui/client/README.ja.md` の「[v0.12.0 からの移行](../../gui/client/README.ja.md#v0120-からの移行)」 |
 
 ### ライブラリを入手する
@@ -72,10 +72,10 @@ GUI に自分のコードを足す道は 3 つあります。サンプルの画�
   - `--out <dir>` で置き場所を、`--version <version>` でバージョンを変えられます（`node gui/client/pack.mjs --help`）。
 - 低水準の公開 API 全一覧は [docs/ja/gui-client-low-level.md](gui-client-low-level.md#公開-api) の「公開 API」にあります。
 
-### `0.15.0-rc.1` から `0.15.0-rc.2` への移行と主要な独自画面 API
+### `0.15.0` への移行と主要な独自画面 API
 
-- **バージョンを揃える（`0.15.0-rc.2`）**: `0.15.0-rc.1` から `0.15.0-rc.2` へ上げるときは、GUI サーバー（`vehicle-sil-gui`）、ランチャー（`vehicle_sil_launch`）、クライアント（`@vehicle-sil/gui-client@0.15.0-rc.2`、または `chunks/` を含む `client/` フォルダ一式）を必ず同じ配布バージョンに揃えて更新してください。
-- **`sample-provenance-v1` 機能要件（プロトコル版は `7` のまま）**: GUI プロトコル版は `7` のままですが、`view.current_value` を使うには `0.15.0-rc.2` のサーバー／ランチャーが通知する `sample-provenance-v1` 機能が必要です（未対応時は古い値から推測せず `view.current_value` が `null` のままになります）。
+- **バージョンを揃える（`0.15.0`）**: `0.15.0` へ上げるとき（`0.14.0` または `0.15.0` プレリリースからの移行を含む）は、GUI サーバー（`vehicle-sil-gui`）、ランチャー（`vehicle_sil_launch`）、クライアント（`@vehicle-sil/gui-client@0.15.0`、または `chunks/` を含む `client/` フォルダ一式）を必ず同じ配布バージョンに揃えて更新してください。
+- **`sample-provenance-v1` 機能要件（プロトコル版は `7` のまま）**: GUI プロトコル版は `7` のままですが、`view.current_value` を使うには `0.15.0` のサーバー／ランチャーが通知する `sample-provenance-v1` 機能が必要です（未対応時は古い値から推測せず `view.current_value` が `null` のままになります）。
 - **現在値・履歴値・入力同期の役割分担**: ライブメーターやゲージは `view.current_value` で直接駆動し（`0`・`false`・確認済み一時停止中の値を保持し、`null` では数値・単位・ゲージバー/針・`aria-valuenow` をクリア）、`view.value` は直近履歴表示専用、`view.display_value` は入力欄同期専用に保ってください。詳しくは `gui/client/README.ja.md` の「[変数 1 つを扱う（`client.variable(ref)`）](../../gui/client/README.ja.md#変数-1-つを扱うclientvariableref)」を参照してください。
 - **主要な独自画面 API への入口**:
   - 一時停止中の保留入力診断と破棄: `manual.pendingTarget(ref)`、`manual.discardPending()`、`manual.queuedFailure.timeOutcome`（`gui/client/README.ja.md` の「[操作画面ごとに入力をまとめる](../../gui/client/README.ja.md#操作画面ごとに入力をまとめる)」）。
@@ -457,7 +457,7 @@ React 19 での `createFront()` + `front.variables()` エイリアスマップ +
 
 ### 画面のテンプレート（`gui_starter`）
 
-[examples/gui_starter](../../examples/gui_starter/) は、コピーして変えて使う、部品でできた画面です。HTML に並べた部品（状態、実行と時間の操作、スライダー、値、ランプ、書き込むボタン、次の実行のシナリオとその結果、時間の軸の要素）と、短い自分のスクリプトと、スタイルシートが入っています。ビルドは要らず、ライブラリのコピーも持ちません（部品とライブラリを `vsil/` から読みます）。ビルド済みツールアーカイブには `tools/current/gui_starter/` として同梱されています。一方、`<vsil-*>` を使わない独自 HTML/CSS の作例 [examples/gui_custom](../../examples/gui_custom/README.ja.md) はビルド済みツールアーカイブには**同梱されていません**。リポジトリのチェックアウトまたは GitHub 上の一致するリリースタグ（例: `v0.15.0-rc.2`）から取得し、`vehicle-sil-gui --web` に渡して使います。
+[examples/gui_starter](../../examples/gui_starter/) は、コピーして変えて使う、部品でできた画面です。HTML に並べた部品（状態、実行と時間の操作、スライダー、値、ランプ、書き込むボタン、次の実行のシナリオとその結果、時間の軸の要素）と、短い自分のスクリプトと、スタイルシートが入っています。ビルドは要らず、ライブラリのコピーも持ちません（部品とライブラリを `vsil/` から読みます）。ビルド済みツールアーカイブには `tools/current/gui_starter/` として同梱されています。一方、`<vsil-*>` を使わない独自 HTML/CSS の作例 [examples/gui_custom](../../examples/gui_custom/README.ja.md) はビルド済みツールアーカイブには**同梱されていません**。リポジトリのチェックアウトまたは GitHub 上の一致するリリースタグ（例: `v0.15.0`）から取得し、`vehicle-sil-gui --web` に渡して使います。
 
 - `examples/ecu_main` の例の ECU に合わせて書いてあります。自分の ECU に使うには、`variable` 属性を書き換えます（やり方はガイドにあります）。
 - `main.js` は、「[自分の画面を作る](#自分の画面を作る)」の「自分のスクリプト」の層です。`view.current_value` で直接駆動するアクセシブルな独自 `role="meter"` ゲージと、`run.target` を固定し `ActionError` を扱う実行中専用の直接書き込みボタンがあります。
