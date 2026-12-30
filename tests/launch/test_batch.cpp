@@ -790,6 +790,39 @@ TEST_CASE(a_test_that_left_runs_out_or_ran_nothing_does_not_just_pass)
                                          "large (the only of each scenario). Run a variant") == 0);
 }
 
+TEST_CASE(scenario_peer_actions_preserve_batch_parameter_and_case_validation)
+{
+    const auto dir = fresh_dir("batch-peer-actions");
+    write(dir / "sim.yaml", kConfig);
+    const std::string steps = "steps:\n  - at_ms: 20\n    stop: Engine\n  - start: Engine\n"
+                              "  - after_ms: 50\n    expect: { Engine.level: ";
+    write(dir / "cycle.yaml", "vehicle_sil_scenario: 2\ncases:\n  one: { params: { target: 0 } }\n" + steps + "\"${target}\" }\n");
+    write(dir / "nocase.yaml", "vehicle_sil_scenario: 2\n" + steps + "0 }\n");
+    write(dir / "plain.yaml", "vehicle_sil_scenario: 2\ncases:\n  one: { params: { x: 1 } }\nsteps:\n  - set: { Engine.level: \"${x}\" }\n");
+
+    const auto usage = [&](const TestOptions& options) {
+        const TestReport r = test_in(dir, "sim.yaml", options);
+        CHECK(r.result() == TestResult::Usage);
+        CHECK(r.runs.empty());
+    };
+    TestOptions options;
+    options.scenarios = {{"cycle.yaml"}};
+    options.request.intent.params = {ParamValue{"targte", "1", false, ParamSource::CommandLine}};
+    usage(options);
+    options.cases = {"one"};
+    usage(options);
+    options.scenarios = {{"plain.yaml"}, {"nocase.yaml"}};
+    usage(options);
+    options.request.intent.params.clear();
+    const TestReport mixed = test_in(dir, "sim.yaml", options);
+    CHECK(mixed.runs.size() == 2 && mixed.runs[0].scenario == "plain.yaml" && mixed.runs[1].scenario == "plain.yaml");
+    options.cases = {"ghost"};
+    options.scenarios = {{"nocase.yaml"}};
+    usage(options);
+    options.scenarios = {{"cycle.yaml"}};
+    usage(options);
+}
+
 TEST_CASE(batch_named_cases_expansion_filtering_rerun_and_formatting)
 {
     const auto dir = fresh_dir("batch-cases");

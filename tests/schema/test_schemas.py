@@ -657,6 +657,22 @@ S = "vehicle_sil_scenario: 2\nsteps:\n"
 SET = "  - set: { Engine.engine.throttle: 50 }\n"
 
 SCENARIO_SAMPLES = [
+    ("ECU variables across restart", S + "  - set: { Engine.engine.throttle: 60 }\n  - stop: Engine\n"
+     "  - after_ms: 3000\n    start: Engine\n  - expect: { Engine.engine.throttle: 20 }\n", "valid"),
+    ("ECU power cycle", S + "  - at_ms: 5000\n    stop: Engine\n  - after_ms: 3000\n    start: Engine\n", "valid"),
+    ("start literal ECU only", S + "  - start: '${ecu}'\n", "invalid"),
+    ("stop literal ECU only", S + "  - stop: '${ecu}'\n", "invalid"),
+    ("start empty name", S + "  - start: ''\n", "invalid"),
+    ("stop blank name", S + "  - stop: '   '\n", "invalid"),
+    ("start control in name", S + '  - start: "A\\tB"\n', "invalid"),
+    ("stop DEL in name", S + '  - stop: "A\\x7fB"\n', "invalid"),
+    ("start must name an ECU", S + "  - start: [Engine]\n", "invalid"),
+    ("start and stop together", S + "  - {start: Engine, stop: Engine}\n", "invalid"),
+    ("stop with at_ms and after_ms", S + "  - {at_ms: 10, after_ms: 10, stop: Engine}\n", "invalid"),
+    ("start with after_steps", S + "  - {after_steps: 1, start: Engine}\n", "invalid"),
+    ("stop with within_ms", S + "  - {within_ms: 100, stop: Engine}\n", "invalid"),
+    ("start inside parallel", S + "  - parallel: { branches: [{ steps: [{ start: Engine }] }] }\n", "invalid"),
+    ("stop inside parallel", S + "  - parallel: { branches: [{ steps: [{ stop: Engine }] }] }\n", "invalid"),
     ("the least", S + SET, "valid"),
     ("JSON", '{"vehicle_sil_scenario": 2, "steps": [{"set": {"Engine.engine.throttle": 50}}]}', "valid"),
     ("every kind of step",

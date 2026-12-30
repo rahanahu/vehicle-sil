@@ -1071,6 +1071,14 @@ void Reader::walk_steps_ast(const YamlNode& steps_node, const StepAstVisitor& vi
                 }
                 paramsNode = &field;
             }
+            else if (fieldKey == "start" || fieldKey == "stop")
+            {
+                // Literal ECU names only: never resolve or count parameters in start/stop targets.
+                if (visitor.on_key_entry)
+                {
+                    visitor.on_key_entry(fieldEntry);
+                }
+            }
             else if (fieldKey == "name" && field.is_string())
             {
                 if (visitor.on_value_node)
