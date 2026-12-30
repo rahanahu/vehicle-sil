@@ -46,7 +46,9 @@ struct ScenarioCheck
 
 /// The catalog of a checked configuration, for read_scenario() (CheckReport::config must be set):
 /// each participant as a scenario can use it, from its entry and what its executable described.
-[[nodiscard]] ScenarioCatalog scenario_catalog(const config::CheckReport& check);
+/// When `lifecycle` is true, initially disabled (standby) participants that were prepared with a
+/// description are exposed as usable with `initially_stopped = true`.
+[[nodiscard]] ScenarioCatalog scenario_catalog(const config::CheckReport& check, bool lifecycle = false);
 
 /// Populates `context.can_networks`, `context.non_can_networks`, and `context.network_codecs`
 /// from `check.config->networks`. `read_config_file` reads a codec path relative to the

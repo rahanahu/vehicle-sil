@@ -182,6 +182,8 @@ steps:
 | `wait_until` | `wait_until: { <変数>: <条件>, ... }` | 条件が成り立つまで待ちます。 |
 | `expect` | `expect: { <変数>: <条件>, ... }` | 手順の時刻に、条件が成り立つことを確認します。 |
 | `expect_can` | `expect_can: { network: <net>, j1939\|raw: { ... }, match: first\|any, expect?: { ... } }` | CAN ネットワークを監視し、`within_ms` の間に一致する J1939 または Raw CAN メッセージ（および任意のデコード済み信号の期待値）を確認します。[CAN・J1939 のアサーション（`codecs`、`expect_can`）](#canj1939-のアサーションcodecsexpect_can)を参照。 |
+| `start` | `start: <ecu>` | 静的シナリオで登録済みの停止中 SIL ECU を起動します（リテラル ECU 名のみ。`check` で検証され、実行はまだ利用できません）。 |
+| `stop` | `stop: <ecu>` | 静的シナリオで稼働中の SIL ECU を停止します（リテラル ECU 名のみ。`check` で検証され、実行はまだ利用できません）。 |
 | `parallel` | `parallel: { branches: [ { steps: [ ... ] }, ... ] }` | 固定長の枝を同じ開始時刻から同時に実行します（[固定時間の並列枝（`parallel`）](#固定時間の並列枝parallel)を参照）。 |
 | `template` | `template: <パス>` | シナリオテンプレートファイル（`vehicle_sil_scenario_template: 2`）の手順を展開します。[手順テンプレート](#手順テンプレートtemplatevehicle_sil_scenario_template)にあります。 |
 

@@ -150,6 +150,10 @@ RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck
     {
         throw std::invalid_argument("plan_run: the check did not pass; call it only with a passing CheckReport");
     }
+    if (scenario != nullptr && scenario->scenario && scenario->scenario->has_peer_actions)
+    {
+        throw std::invalid_argument("plan_run: scenario peer actions (start/stop) execution is not yet available");
+    }
     config::TimingValues values;
     values.stop_at_ms = choices.stop_at_ms;
     values.late_tolerance_ms = choices.late_tolerance_ms;
