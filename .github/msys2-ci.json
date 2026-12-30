@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "schedule_enabled": false,
-  "publish_enabled": false,
+  "publish_enabled": true,
   "ci_source": "cache",
   "lock_branch": "ci-data/msys2-lock",
   "retention_count": 3,
