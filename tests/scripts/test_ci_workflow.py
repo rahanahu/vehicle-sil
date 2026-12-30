@@ -657,7 +657,7 @@ class WorkflowInvariants(unittest.TestCase):
 
     def test_ccache_channels_and_writer(self):
         config = json.loads((ROOT / ".github/ccache-ci.json").read_bytes())
-        self.assertEqual((config["ccache_source"], config["publish_enabled"]), ("cache", True))
+        self.assertEqual((config["ccache_source"], config["publish_enabled"]), ("ghcr", True))
         text = (ROOT / ".github/workflows/ccache-publish.yml").read_text(encoding="utf-8")
         wf = yaml.safe_load(text)
         events = wf.get("on") or wf[True]

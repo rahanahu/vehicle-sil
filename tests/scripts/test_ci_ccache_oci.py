@@ -33,6 +33,7 @@ import ci_ccache_publish as writer
 import ci_msys2
 
 CONFIG = oci.read_config()
+BOOTSTRAP_CONFIG = dict(CONFIG, ccache_source="cache")
 LINUX = "linux-gcc-debug"
 WINDOWS = "windows-mingw-release"
 D1 = "sha256:" + "1" * 64
@@ -58,7 +59,7 @@ def entry(preset=LINUX, number=10):
 
 class Decisions(unittest.TestCase):
     def test_config(self):
-        self.assertEqual(CONFIG, dict(schema=1, ccache_source="cache", publish_enabled=True,
+        self.assertEqual(CONFIG, dict(schema=1, ccache_source="ghcr", publish_enabled=True,
                          publish_epoch=1, registry="ghcr.io/rahanahu/vehicle-sil-ccache-ci",
                          channel_tag="current", retention_count=3))
         with tempfile.TemporaryDirectory() as tmp:
@@ -452,7 +453,7 @@ class Archives(unittest.TestCase):
     @unittest.skipUnless(shutil.which("ccache"), "requires ccache")
     def test_candidate_cli_and_metadata(self):
         config = self.root / "config.json"
-        config.write_text(json.dumps(dict(CONFIG, publish_enabled=True)))
+        config.write_text(json.dumps(dict(CONFIG, ccache_source="cache", publish_enabled=True)))
         output = self.root / "outputs"
         command = [sys.executable, "-S", str(ROOT / "scripts/ci_ccache_oci.py"), "--config", str(config)]
         env = dict(os.environ, GITHUB_OUTPUT=str(output), CCACHE_DIR=str(self.cache),
@@ -698,7 +699,7 @@ class PublisherBoundaries(unittest.TestCase):
             self.assertEqual(calls, [])
             with mock.patch.object(registry, "resolve", side_effect=subprocess.TimeoutExpired("oras", 1)), \
                     self.assertRaises(subprocess.TimeoutExpired):
-                writer.publish(registry, CONFIG, plan, root, mock.Mock())
+                writer.publish(registry, BOOTSTRAP_CONFIG, plan, root, mock.Mock())
             self.assertEqual(calls, [])
             download.side_effect = lambda directory, p, *args: entry(p, 11)
             expected = ["guard", "snapshot"] * 9 + ["guard", "channel", "guard", "tags"]
@@ -1347,7 +1348,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
                 mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
                 mock.patch.object(writer, "download") as download:
             with self.assertRaisesRegex(ValueError, "inconsistent current tag"):
-                writer.publish(reg1, CONFIG, plan, Path(tmp), lambda: None)
+                writer.publish(reg1, BOOTSTRAP_CONFIG, plan, Path(tmp), lambda: None)
             download.assert_not_called()
             self.assertEqual(writes1, [])
 
@@ -1391,7 +1392,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
             root = Path(tmp)
             reg2.channel = lambda digest: oci.load(root / oci.CHANNEL)
             with self.assertRaisesRegex(ValueError, "bootstrap"):
-                writer.publish(reg2, CONFIG, plan, root, lambda: None)
+                writer.publish(reg2, BOOTSTRAP_CONFIG, plan, root, lambda: None)
             self.assertEqual(calls["page1"], 3)
             self.assertEqual(switched, [])
 
@@ -1525,7 +1526,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
             root = Path(tmp)
             reg.channel = lambda digest: oci.load(root / oci.CHANNEL)
             with self.assertRaisesRegex(oci.RegistryTransportError, "incomplete HTTP response"):
-                writer.publish(reg, CONFIG, plan, root, lambda: None)
+                writer.publish(reg, BOOTSTRAP_CONFIG, plan, root, lambda: None)
             self.assertEqual(calls["n"], 3)
             self.assertEqual(switched, [])
 
@@ -1601,7 +1602,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
                         mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
                         mock.patch.object(writer, "download") as download:
                     with self.assertRaisesRegex(ValueError, "contradictory Link header on 404"):
-                        writer.publish(reg, CONFIG, plan, Path(tmp), lambda: None)
+                        writer.publish(reg, BOOTSTRAP_CONFIG, plan, Path(tmp), lambda: None)
                     download.assert_not_called()
                     self.assertEqual(writes, [])
 
@@ -1671,7 +1672,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
                             mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
                             mock.patch.object(writer, "download") as download:
                         with self.assertRaisesRegex(oci.RegistryTransportError, "truncated chunked"):
-                            writer.publish(reg, CONFIG, plan, Path(tmp), lambda: None)
+                            writer.publish(reg, BOOTSTRAP_CONFIG, plan, Path(tmp), lambda: None)
                         download.assert_not_called()
                         self.assertEqual(writes, [])
 
@@ -1712,7 +1713,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
                     root = Path(tmp)
                     reg.channel = lambda digest: oci.load(root / oci.CHANNEL)
                     with self.assertRaisesRegex(oci.RegistryTransportError, "truncated chunked"):
-                        writer.publish(reg, CONFIG, plan, root, lambda: None)
+                        writer.publish(reg, BOOTSTRAP_CONFIG, plan, root, lambda: None)
                     self.assertEqual(calls["n"], 3)
                     self.assertEqual(switched, [])
 
@@ -1741,7 +1742,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
                 mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
                 mock.patch.object(writer, "download") as download:
             with self.assertRaisesRegex(oci.RegistryTransportError, "conflicting Transfer-Encoding and Content-Length"):
-                writer.publish(reg_te, CONFIG, plan, Path(tmp), lambda: None)
+                writer.publish(reg_te, BOOTSTRAP_CONFIG, plan, Path(tmp), lambda: None)
             download.assert_not_called()
             self.assertEqual(writes_te, [])
 
@@ -1833,7 +1834,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
                         mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
                         mock.patch.object(writer, "download") as download:
                     with self.assertRaisesRegex(oci.RegistryTransportError, "malformed chunk extension"):
-                        writer.publish(reg, CONFIG, plan, Path(tmp), lambda: None)
+                        writer.publish(reg, BOOTSTRAP_CONFIG, plan, Path(tmp), lambda: None)
                     download.assert_not_called()
                     self.assertEqual(writes, [])
 
@@ -1886,7 +1887,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
                         mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
                         mock.patch.object(writer, "download") as download:
                     with self.assertRaisesRegex(oci.RegistryTransportError, "invalid (HTTP response|Content-Length header)"):
-                        writer.publish(reg, CONFIG, plan, Path(tmp), lambda: None)
+                        writer.publish(reg, BOOTSTRAP_CONFIG, plan, Path(tmp), lambda: None)
                     download.assert_not_called()
                     self.assertEqual(writes, [])
 
@@ -1922,7 +1923,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
                 mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
                 mock.patch.object(writer, "download") as download:
             with self.assertRaisesRegex(ValueError, "errors in HTTP 200"):
-                writer.publish(reg, CONFIG, plan, Path(tmp), lambda: None)
+                writer.publish(reg, BOOTSTRAP_CONFIG, plan, Path(tmp), lambda: None)
             download.assert_not_called()
             self.assertEqual(pushes, [])
 
@@ -1973,7 +1974,7 @@ class RegistryTagListHTTPS(unittest.TestCase):
             root = Path(tmp)
             reg.channel = lambda digest: oci.load(root / oci.CHANNEL)
             with self.assertRaisesRegex(ValueError, "errors in HTTP 200"):
-                writer.publish(reg, CONFIG, plan, root, lambda: None)
+                writer.publish(reg, BOOTSTRAP_CONFIG, plan, root, lambda: None)
             self.assertEqual(switched, [])
 
     def test_list_tags_honors_https_proxy_env(self):

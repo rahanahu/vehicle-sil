@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "ccache_source": "cache",
+  "ccache_source": "ghcr",
   "publish_enabled": true,
   "publish_epoch": 1,
   "registry": "ghcr.io/rahanahu/vehicle-sil-ccache-ci",
