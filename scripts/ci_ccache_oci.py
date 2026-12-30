@@ -72,7 +72,13 @@ def _parse_json_dict(headers, body):
 _MAX_CHUNK_LINE_BYTES = 8192
 _MAX_TRAILER_LINES = 100
 _MAX_TRAILER_BYTES = 65536
-_HTTP_FIELD_NAME_RE = re.compile(rb"[A-Za-z0-9!#$%&'*+\-.^_`|~]+")
+_TCHAR = rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]"
+_HTTP_FIELD_NAME_RE = re.compile(_TCHAR + rb"+")
+_CHUNK_EXT_RE = re.compile(
+    rb"(?:[ \t]*;[ \t]*" + _TCHAR + rb"+"
+    rb"(?:[ \t]*=[ \t]*(?:" + _TCHAR + rb"+|"
+    rb'"(?:[\t \x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t\x20-\x7e\x80-\xff])*"))?)+'
+)
 _HEX_BYTES_RE = re.compile(rb"[0-9A-Fa-f]+")
 
 
@@ -154,14 +160,16 @@ def _read_chunked_strict(raw_fp, max_bytes):
         line = _read_crlf_line(raw_fp, _MAX_CHUNK_LINE_BYTES, "chunk-size")
         content = line[:-2]
         if b";" in content:
-            size_part, ext_part = content.split(b";", 1)
-            size_part = size_part.rstrip(b" \t")
-            if any((b < 0x20 and b != 0x09) or b == 0x7F for b in ext_part):
-                raise RegistryTransportError("invalid HTTP chunk extension")
+            size_raw, ext_rest = content.split(b";", 1)
+            size_part = size_raw.rstrip(b" \t")
+            if not _HEX_BYTES_RE.fullmatch(size_part):
+                raise RegistryTransportError("invalid HTTP chunk size")
+            if not _CHUNK_EXT_RE.fullmatch(b";" + ext_rest):
+                raise RegistryTransportError("malformed chunk extension")
         else:
             size_part = content
-        if not _HEX_BYTES_RE.fullmatch(size_part):
-            raise RegistryTransportError("invalid HTTP chunk size")
+            if not _HEX_BYTES_RE.fullmatch(size_part):
+                raise RegistryTransportError("invalid HTTP chunk size")
         stripped_hex = size_part.lstrip(b"0") or b"0"
         if len(stripped_hex) > 16:
             raise RegistryTransportError("registry response exceeds size limit")
@@ -190,6 +198,8 @@ def _read_chunked_strict(raw_fp, max_bytes):
         name, value = trailer_content.split(b":", 1)
         if not _HTTP_FIELD_NAME_RE.fullmatch(name):
             raise RegistryTransportError("invalid HTTP trailer field name")
+        if name.lower() == b"link":
+            raise RegistryTransportError("unexpected Link trailer")
         if any((b < 0x20 and b != 0x09) or b == 0x7F for b in value):
             raise RegistryTransportError("invalid HTTP trailer field value")
     return b"".join(chunks)
@@ -244,10 +254,9 @@ def _http_get(opener, url, headers, *, timeout=12, max_bytes=MAX_TAG_PAGE_BYTES)
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
         try:
-            with opener.open(req, timeout=timeout) as resp:
-                status = resp.status
-                resp_headers = resp.headers
-                body = _read_bounded(resp, resp_headers, max_bytes)
+            resp = opener.open(req, timeout=timeout)
+        except ValueError as exc:
+            raise RegistryTransportError(f"invalid HTTP response: {exc}") from exc
         except urllib.error.HTTPError as err:
             try:
                 status = err.code
@@ -255,6 +264,11 @@ def _http_get(opener, url, headers, *, timeout=12, max_bytes=MAX_TAG_PAGE_BYTES)
                 body = _read_bounded(err, resp_headers, max_bytes)
             finally:
                 err.close()
+        else:
+            with resp:
+                status = resp.status
+                resp_headers = resp.headers
+                body = _read_bounded(resp, resp_headers, max_bytes)
     except RegistryTransportError:
         raise
     except (urllib.error.URLError, http.client.HTTPException, OSError) as err:

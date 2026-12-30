@@ -1563,6 +1563,151 @@ class RegistryTagListHTTPS(unittest.TestCase):
             download.assert_not_called()
             self.assertEqual(writes_te, [])
 
+    def test_strict_chunk_ext_link_trailer_and_oversized_content_length_digits(self):
+        body_200 = json.dumps({"name": self.REPO_PATH, "tags": ["t1", "t2"]})
+        body_404 = json.dumps({"errors": [{"code": "NAME_UNKNOWN"}]})
+        head_404_trace = (
+            f'--> Request #2\n> Request URL: "https://ghcr.io/v2/{self.REPO_PATH}/manifests/current"\n'
+            f'> Request method: "HEAD"\n<-- Response #2\n< Response Status: "404 Not Found"\n'
+            f'Error response from registry: failed to resolve digest: ghcr.io/{self.REPO_PATH}:current: not found\n'
+        )
+        plan = dict(action="bootstrap", number=10, epoch=1,
+                    artifacts={p: i for i, p in enumerate(policy.PRESET_SPECS, 1)})
+
+        # Direct unit checks of RFC 9112 §7.1.1 chunk-ext syntax on 5-byte chunks.
+        for valid_line in (
+            b"5;flag",
+            b"5;ext=val",
+            b'5 ; ext = "a \\"b\\";c"',
+            b'5 ; ext = "a \\"quoted\\";b"',
+            b'5;flag;k="v";empty=""',
+        ):
+            with self.subTest(valid_chunk_ext=valid_line):
+                raw = io.BytesIO(valid_line + b"\r\nhello\r\n0\r\n\r\n")
+                self.assertEqual(oci._read_chunked_strict(raw, 1024), b"hello")
+
+        malformed_exts = (
+            ("bare-semicolon", ";"),
+            ("missing-name", ";=v"),
+            ("missing-value", ";ext="),
+            ("unclosed-quote", ';ext="unclosed'),
+            ("escaped-closing-quote", ';ext="bad\\"'),
+            ("unclosed-after-backslash-pair", ';ext="a\\\\'),
+            ("space-in-name", ";a b=1"),
+            ("trailing-garbage", ';ext="ok"junk'),
+            ("trailing-whitespace", ';ext="ok" '),
+            ("del-in-quoted-pair", ';ext="\\\x7f"'),
+        )
+        for label, ext in malformed_exts:
+            with self.subTest(direct_malformed=label):
+                raw = io.BytesIO(f"5{ext}\r\nhello\r\n0\r\n\r\n".encode("latin-1"))
+                with self.assertRaisesRegex(oci.RegistryTransportError, "malformed chunk extension"):
+                    oci._read_chunked_strict(raw, 1024)
+
+        # Valid chunk extensions over HTTPS pass cleanly.
+        for label, ext in (
+            ("flag", ";flag"),
+            ("spaced-quoted", ' ; ext = "a \\"b\\";c"'),
+            ("token-val", ";ext=val"),
+        ):
+            with self.subTest(https_valid_ext=label):
+                wire = f"{len(body_200):x}{ext}\r\n{body_200}\r\n0;done=\"ok\"\r\n\r\n"
+                h, st = self._bearer_handler(
+                    lambda path, hdrs, w=wire: (
+                        200, [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")], w
+                    )
+                )
+                b = self._start_server(h)
+                st["base"] = b
+                self.assertEqual(self._registry(b).list_tags(), ["t1", "t2"])
+
+        # Malformed chunk extensions over HTTPS fail closed with RegistryTransportError and zero writes.
+        for label, ext in malformed_exts:
+            if "\x7f" in ext:
+                continue
+            with self.subTest(https_malformed_ext=label):
+                wire = f"{len(body_404):x}{ext}\r\n{body_404}\r\n0\r\n\r\n"
+                h, st = self._bearer_handler(
+                    lambda path, hdrs, w=wire: (
+                        404, [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")], w
+                    )
+                )
+                b = self._start_server(h)
+                st["base"] = b
+                reg = self._registry(b)
+                with self.assertRaisesRegex(oci.RegistryTransportError, "malformed chunk extension"):
+                    reg.list_tags()
+
+                writes = []
+
+                def fake_run(*args, **kwargs):
+                    if args[0] == "resolve":
+                        raise subprocess.CalledProcessError(1, ["oras", *args], stderr=head_404_trace.encode())
+                    writes.append(args)
+                    raise AssertionError(f"unexpected write: {args}")
+
+                reg.run = fake_run
+                with tempfile.TemporaryDirectory() as tmp, \
+                        mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                        mock.patch.object(writer, "download") as download:
+                    with self.assertRaisesRegex(oci.RegistryTransportError, "malformed chunk extension"):
+                        writer.publish(reg, CONFIG, plan, Path(tmp), lambda: None)
+                    download.assert_not_called()
+                    self.assertEqual(writes, [])
+
+        # Link trailer on chunked 404 or 200 must raise RegistryTransportError (case-insensitive).
+        for status, payload, trailer in (
+            (404, body_404, f'Link: </v2/{self.REPO_PATH}/tags/list?page=2>; rel="next"'),
+            (404, body_404, f'link: </v2/{self.REPO_PATH}/tags/list?page=2>; rel="next"'),
+            (200, body_200, f'LINK: </v2/{self.REPO_PATH}/tags/list?last=t2>; rel="next"'),
+        ):
+            with self.subTest(link_trailer_status=status, trailer=trailer):
+                wire = f"{len(payload):x}\r\n{payload}\r\n0\r\n{trailer}\r\n\r\n"
+                h, st = self._bearer_handler(
+                    lambda path, hdrs, s=status, w=wire: (
+                        s, [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")], w
+                    )
+                )
+                b = self._start_server(h)
+                st["base"] = b
+                with self.assertRaisesRegex(oci.RegistryTransportError, "unexpected Link trailer"):
+                    self._registry(b).list_tags()
+
+        # 4,301-digit Content-Length exceeds Python's int() limit inside opener.open():
+        # must normalize to RegistryTransportError, classify as unavailable (not corrupt), with zero writes.
+        huge_cl = "9" * 4301
+        for status, payload in ((200, body_200), (404, body_404)):
+            with self.subTest(huge_content_length_status=status):
+                h, st = self._bearer_handler(
+                    lambda path, hdrs, s=status, p=payload: (
+                        s, [("Content-Type", "application/json"), ("Content-Length", huge_cl)], p
+                    )
+                )
+                b = self._start_server(h)
+                st["base"] = b
+                reg = self._registry(b)
+                with self.assertRaisesRegex(oci.RegistryTransportError, "invalid HTTP response"):
+                    reg.list_tags()
+
+                writes = []
+
+                def fake_run_cl(*args, **kwargs):
+                    if args[0] == "resolve":
+                        raise subprocess.CalledProcessError(1, ["oras", *args], stderr=head_404_trace.encode())
+                    writes.append(args)
+                    raise AssertionError(f"unexpected write: {args}")
+
+                reg.run = fake_run_cl
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(oci.resolve_channel(reg), dict(channel_json={}, channel_status="unavailable"))
+                with tempfile.TemporaryDirectory() as tmp, \
+                        mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                        mock.patch.object(writer, "download") as download:
+                    with self.assertRaisesRegex(oci.RegistryTransportError, "invalid HTTP response"):
+                        writer.publish(reg, CONFIG, plan, Path(tmp), lambda: None)
+                    download.assert_not_called()
+                    self.assertEqual(writes, [])
+
     def test_bootstrap_zero_writes_on_http_200_denied(self):
         # End-to-end reproducer: HEAD manifests/current returns 404 AND GET /tags/list returns
         # HTTP 200 {"errors":[{"code":"DENIED"}]}. Bootstrap must fail closed with zero oras pushes.
