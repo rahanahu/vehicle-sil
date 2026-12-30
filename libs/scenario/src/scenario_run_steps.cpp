@@ -600,6 +600,17 @@ bool ScenarioEngine::unusable(std::size_t index, SimTime time)
             }
         }
     }
+    for (const auto& c : step.if_conditions)
+    {
+        used.emplace_back(c.variable, false);
+        for (const auto& comp : c.all)
+        {
+            if (comp.rhs_variable)
+            {
+                used.emplace_back(*comp.rhs_variable, false);
+            }
+        }
+    }
     for (const auto& [v, writes] : used)
     {
         if (scenario_.has_peer_actions && variables_[v].peer_disconnected_at_bind)
@@ -641,9 +652,10 @@ bool ScenarioEngine::unusable(std::size_t index, SimTime time)
             }
             else
             {
-                for (std::size_t c = 0; c < step.conditions.size(); ++c)
+                const auto& condList = step.conditions.empty() ? step.if_conditions : step.conditions;
+                for (std::size_t c = 0; c < condList.size(); ++c)
                 {
-                    const ScenarioCondition& cond = step.conditions[c];
+                    const ScenarioCondition& cond = condList[c];
                     const bool usesVar =
                         cond.variable == v ||
                         std::any_of(cond.all.begin(), cond.all.end(),
@@ -851,6 +863,10 @@ void ScenarioEngine::issue_step(std::size_t index, SimTime time, bool update_bas
         {
             to_send_.push_back(std::move(g));
         }
+        if (!step.if_conditions.empty())
+        {
+            pending_conditions_.push_back(PendingCondition{index, time});
+        }
         run_.steps[index].end = time;
         if (update_base)
         {
@@ -883,6 +899,10 @@ void ScenarioEngine::issue_step(std::size_t index, SimTime time, bool update_bas
         for (Write& g : groups)
         {
             to_send_.push_back(std::move(g));
+        }
+        if (!step.if_conditions.empty())
+        {
+            pending_conditions_.push_back(PendingCondition{index, time});
         }
         run_.steps[index].end = time;
         if (update_base)

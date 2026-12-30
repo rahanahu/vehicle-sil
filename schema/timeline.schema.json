@@ -515,6 +515,72 @@
             "type": "string",
             "description": "A ramp or a wave whose expect is not checked in this configuration: why."
           },
+          "condition": {
+            "type": "object",
+            "description": "Structured condition evaluation evidence for a conditional set step (if:), omitted on unconditional steps.",
+            "required": [
+              "matched",
+              "evaluated_at_ms",
+              "reason",
+              "samples"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "matched": {
+                "type": "boolean",
+                "description": "True when the if guard held and the write proceeded; false when the write was skipped or failed closed."
+              },
+              "evaluated_at_ms": {
+                "type": "number",
+                "description": "Virtual time P of the send-window boundary whose strict < P observation decided the step, in milliseconds."
+              },
+              "reason": {
+                "type": "string",
+                "description": "Human-readable evaluation outcome or fail-closed reason."
+              },
+              "samples": {
+                "type": "array",
+                "description": "Observed variable samples strictly before P that informed the decision.",
+                "items": {
+                  "type": "object",
+                  "required": [
+                    "variable",
+                    "value",
+                    "sample_ms",
+                    "generation"
+                  ],
+                  "additionalProperties": false,
+                  "properties": {
+                    "variable": {
+                      "type": "string",
+                      "description": "Variable name (<participant>.<variable>) observed for the if condition."
+                    },
+                    "value": {
+                      "type": ["number", "boolean", "null"],
+                      "description": "Observed variable value strictly before P, or null when unobserved."
+                    },
+                    "sample_ms": {
+                      "type": ["number", "null"],
+                      "description": "Virtual timestamp of the observed sample in milliseconds, or null when unobserved."
+                    },
+                    "generation": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "description": "1-based observed participant generation at boundary P (0 if not yet started)."
+                    },
+                    "availability": {
+                      "type": "string",
+                      "description": "Observed I/O availability state strictly before P when available."
+                    },
+                    "availability_ms": {
+                      "type": ["number", "null"],
+                      "description": "Virtual timestamp of the observed availability snapshot in milliseconds."
+                    }
+                  }
+                }
+              }
+            }
+          },
           "can_evidence": {
             "type": "object",
             "description": "Structured CAN/J1939 assertion evidence for an expect_can step (omitted on other step kinds).",

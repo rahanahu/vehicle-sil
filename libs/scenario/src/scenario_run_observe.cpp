@@ -1063,6 +1063,13 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary, bool inclusive_p)
                         }
                         const bool seq_gap =
                             (prev_seq > 0 && taken.sample->sequence > 0 && taken.sample->sequence > prev_seq + 1);
+                        if (seq_gap && !ps.seq_gap)
+                        {
+                            ps.seq_gap = true;
+                            ps.seq_gap_from = prev_seq;
+                            ps.seq_gap_to = taken.sample->sequence;
+                            ps.seq_gap_at = t;
+                        }
                         ps.last_sample_time = t;
                         if (taken.sample->sequence > 0)
                         {

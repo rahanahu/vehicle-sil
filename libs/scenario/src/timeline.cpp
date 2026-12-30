@@ -93,6 +93,22 @@ TimelineRecord::TimelineRecord(const Scenario& scenario, TimelineLimits limits,
                 }
             }
         }
+        for (const ScenarioCondition& c : step.if_conditions)
+        {
+            reads[c.variable] = true;
+            if (step.skipped.empty() && c.availability.has_value())
+            {
+                avail_watched[c.variable] = true;
+                uses_availability_ = true;
+            }
+            for (const ScenarioComparison& comp : c.all)
+            {
+                if (comp.rhs_variable)
+                {
+                    reads[*comp.rhs_variable] = true;
+                }
+            }
+        }
     }
     // The inputs the scenario ever puts a dither on, by its text: not by what a run got to.
     std::vector<bool> dithered(count, false);

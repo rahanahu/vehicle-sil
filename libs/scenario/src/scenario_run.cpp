@@ -298,6 +298,17 @@ std::vector<bool> scenario_active_participants(const Scenario& scenario)
                 }
             }
         }
+        for (const ScenarioCondition& cond : s.if_conditions)
+        {
+            mark_var(cond.variable);
+            for (const ScenarioComparison& comp : cond.all)
+            {
+                if (comp.rhs_variable)
+                {
+                    mark_var(*comp.rhs_variable);
+                }
+            }
+        }
     }
     return used;
 }
@@ -744,6 +755,7 @@ void ScenarioEngine::bind_variable(std::size_t index, const EnginePeer* peer)
 void ScenarioEngine::bind_peers(const std::vector<EnginePeer>& peers)
 {
     peer_connected_.assign(scenario_.participants.size(), false);
+    peer_generation_.assign(scenario_.participants.size(), 0);
     peer_first_step_.assign(scenario_.participants.size(), std::nullopt);
     sampling_.assign(scenario_.participants.size(), ParticipantSampling{});
     for (std::size_t p = 0; p < scenario_.participants.size(); ++p)
@@ -751,6 +763,10 @@ void ScenarioEngine::bind_peers(const std::vector<EnginePeer>& peers)
         if (p < peers.size())
         {
             peer_connected_[p] = peers[p].connected;
+            if (peers[p].connected)
+            {
+                peer_generation_[p] = 1;
+            }
             if (peers[p].connected || !scenario_.has_peer_actions)
             {
                 peer_first_step_[p] = peers[p].first_step;
@@ -787,6 +803,10 @@ void ScenarioEngine::peer_started(std::string_view name, const EnginePeer& peer)
         if (p < peer_connected_.size())
         {
             peer_connected_[p] = peer.connected;
+        }
+        if (p < peer_generation_.size() && peer.connected)
+        {
+            ++peer_generation_[p];
         }
         const std::optional<SimTime> first_step = peer.connected ? peer.first_step : std::nullopt;
         peer_first_step_[p] = first_step;
@@ -980,6 +1000,7 @@ void ScenarioEngine::begin(const std::vector<EnginePeer>& peers)
         throw std::logic_error("ScenarioEngine::begin() must be called once");
     }
     begun_ = true;
+    before_p_valid_ = false;
     bind_peers(peers);
     run_.status = ScenarioStatus::Incomplete;
     if (scenario_.has_peer_actions)
@@ -1088,6 +1109,10 @@ void ScenarioEngine::begin_at(SimTime p, const std::vector<EnginePeer>& peers,
             }
         }
     }
+    if (scenario_.has_conditional_steps)
+    {
+        snapshot_before_p(p);
+    }
     run_.status = ScenarioStatus::Incomplete;
     if (scenario_.steps.empty())
     {
@@ -1171,6 +1196,13 @@ bool ScenarioEngine::has_write_in_window(SimTime from_exclusive, SimTime to_incl
     const auto in_range = [&](SimTime t) {
         return t > from_exclusive && t <= to_inclusive && (!stop_at_ || t < *stop_at_);
     };
+    for (const PendingCondition& pc : pending_conditions_)
+    {
+        if (in_range(pc.at))
+        {
+            return true;
+        }
+    }
     for (const Write& w : to_send_)
     {
         if (in_range(w.due_at))
@@ -1583,6 +1615,10 @@ bool ScenarioEngine::tick(SimTime p)
     {
         observe(p);
     }
+    if (phase_ == Phase::Running && scenario_.has_conditional_steps)
+    {
+        snapshot_before_p(p);
+    }
     if (phase_ == Phase::Running)
     {
         observe_extra(p);
@@ -1607,6 +1643,50 @@ bool ScenarioEngine::tick(SimTime p)
     }
     close_record();
     return phase_ == Phase::Over;
+}
+
+void ScenarioEngine::snapshot_before_p(SimTime p)
+{
+    before_p_boundary_ = p;
+    before_p_valid_ = true;
+    before_p_vars_.resize(variables_.size());
+    for (std::size_t i = 0; i < variables_.size(); ++i)
+    {
+        const Variable& src = variables_[i];
+        BeforePVariable& dst = before_p_vars_[i];
+        dst.value = src.value;
+        dst.value_time = src.value_time;
+        dst.availability = src.observed_availability;
+        dst.availability_time = src.availability_time;
+        dst.availability_since_time = src.availability_since_time;
+        dst.availability_supported = src.availability_supported;
+        dst.peer_disconnected_at_bind = src.peer_disconnected_at_bind;
+        dst.disconnected_at = src.disconnected_at;
+        dst.problem = src.problem;
+    }
+    before_p_peers_.resize(scenario_.participants.size());
+    for (std::size_t i = 0; i < scenario_.participants.size(); ++i)
+    {
+        BeforePParticipant& dst = before_p_peers_[i];
+        dst.generation = i < peer_generation_.size() ? peer_generation_[i] : 0;
+        if (i < sampling_.size())
+        {
+            const ParticipantSampling& ps = sampling_[i];
+            dst.observed_first_step = ps.observed_first_step;
+            dst.last_sample_time = ps.last_sample_time;
+            dst.last_grid_sample_time = ps.last_grid_sample_time;
+            dst.disconnected_at = ps.disconnected_at;
+            dst.seq_gap = ps.seq_gap;
+            dst.seq_gap_from = ps.seq_gap_from;
+            dst.seq_gap_to = ps.seq_gap_to;
+            dst.seq_gap_at = ps.seq_gap_at;
+        }
+        else
+        {
+            dst = BeforePParticipant{};
+            dst.generation = i < peer_generation_.size() ? peer_generation_[i] : 0;
+        }
+    }
 }
 
 std::optional<ScenarioEngine::SettleRequest> ScenarioEngine::tick_begin(SimTime p, bool allow_can_settle)
@@ -1641,6 +1721,10 @@ std::optional<ScenarioEngine::SettleRequest> ScenarioEngine::tick_begin(SimTime 
     if (phase_ == Phase::Running)
     {
         observe(p, /*final_boundary=*/false, /*inclusive_p=*/false);
+    }
+    if (phase_ == Phase::Running && scenario_.has_conditional_steps)
+    {
+        snapshot_before_p(p);
     }
     if (phase_ == Phase::Running)
     {

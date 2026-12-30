@@ -46,10 +46,10 @@ using YamlMapEntry = config::detail::YamlMapEntry;
 using YamlNodeKind = config::detail::YamlNodeKind;
 
 // kTopKeys and kCaseKeys live in scenario_declaration.hpp (the single authoritative header grammar).
-inline const std::vector<std::string> kStepKeys = {"name",       "at_ms",       "after_ms",   "after_steps", "set",        "ramp",
-                                                   "wave",       "dither",      "wait_until", "timeout_ms",  "expect",     "expect_can",
-                                                   "within_ms",  "hold_for_ms", "undersampled", "template",  "params",     "parallel",
-                                                   "repeat",     "steps",       "start",      "stop"};
+inline const std::vector<std::string> kStepKeys = {"name",       "at_ms",       "after_ms",   "after_steps", "if",         "set",
+                                                   "ramp",       "wave",        "dither",     "wait_until",  "timeout_ms", "expect",
+                                                   "expect_can", "within_ms",   "hold_for_ms", "undersampled", "template",  "params",
+                                                   "parallel",   "repeat",      "steps",      "start",       "stop"};
 inline const std::vector<std::string> kActionKeys = {"set", "ramp", "wave", "dither", "wait_until", "expect", "expect_can", "template", "parallel", "repeat", "start", "stop"};
 inline const std::vector<std::string> kParallelKeys = {"branches"};
 inline const std::vector<std::string> kParallelBranchKeys = {"steps"};
@@ -843,7 +843,8 @@ private:
                                     const std::function<void(const YamlMapEntry&)>& on_key_entry,
                                     const std::function<void(const YamlMapEntry&)>& on_variable_ref_entry,
                                     const std::function<void(const YamlNode&)>& on_value_node);
-    void read_conditions(const YamlNode& node, ScenarioStep& step, StepReadState& state, const std::string& action);
+    void read_conditions(const YamlNode& node, ScenarioStep& step, StepReadState& state, const std::string& action,
+                         std::vector<ScenarioCondition>* target = nullptr);
     bool read_condition_tolerance(const YamlNode& node, double& tolerance_out);
     std::optional<control::Availability> read_condition_availability(const YamlNode& node, const std::string& lhs_text);
     bool check_ordered_numeric_variable(Compare op, const ScenarioVariable& var, const YamlNode* node, std::size_t line);

@@ -486,6 +486,7 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu)
       scenario
       scenario_after_steps
       scenario_repeat
+      scenario_conditional_set
       scenario_parallel
       scenario_disconnect
       scenario_dither

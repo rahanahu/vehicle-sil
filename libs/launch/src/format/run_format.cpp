@@ -585,6 +585,11 @@ std::string detail::scenario_text(const scenario::ScenarioRun& scenario)
         {
             out += where + " can evidence: " + format_can_evidence_text(*step.can_evidence) + "\n";
         }
+        if (step.condition && !step.condition->matched && step.status == scenario::StepStatus::Passed)
+        {
+            out += where + " condition false (boundary " + sim_millis_text(step.condition->evaluated_at) + " ms): " +
+                   step.condition->reason + "\n";
+        }
     }
     return out;
 }
@@ -1047,6 +1052,46 @@ void detail::write_scenario_step_members(vehicle_sil::json::JsonWriter& w, const
     if (step.can_evidence)
     {
         write_can_evidence_json(w, *step.can_evidence);
+    }
+    if (step.condition)
+    {
+        const scenario::StepConditionResult& cond = *step.condition;
+        w.begin_object("condition");
+        w.boolean("matched", cond.matched);
+        time("evaluated_at_ms", cond.evaluated_at);
+        w.string("reason", cond.reason);
+        w.begin_array("samples");
+        for (const scenario::StepConditionSample& s : cond.samples)
+        {
+            w.begin_object();
+            w.string("variable", s.variable);
+            if (!s.value)
+            {
+                w.null("value");
+            }
+            else if (const auto* b = std::get_if<bool>(&*s.value))
+            {
+                w.boolean("value", *b);
+            }
+            else if (const auto* i = std::get_if<std::int64_t>(&*s.value))
+            {
+                w.integer("value", *i);
+            }
+            else
+            {
+                w.real("value", std::get<double>(*s.value));
+            }
+            time("sample_ms", s.sample);
+            w.integer("generation", static_cast<std::int64_t>(s.generation));
+            if (s.availability)
+            {
+                w.string("availability", scenario::availability_name(*s.availability));
+                time("availability_ms", s.availability_at);
+            }
+            w.end_object();
+        }
+        w.end_array();
+        w.end_object();
     }
     if (step.parallel.active())
     {

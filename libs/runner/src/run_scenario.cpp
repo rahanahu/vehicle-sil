@@ -854,6 +854,17 @@ void RunScenario::run_dynamic_job(SimulationController& controller)
                     }
                 }
             }
+            for (const scenario::ScenarioCondition& c : step.if_conditions)
+            {
+                mark_active_var(c.variable);
+                for (const scenario::ScenarioComparison& cmp : c.all)
+                {
+                    if (cmp.rhs_variable)
+                    {
+                        mark_active_var(*cmp.rhs_variable);
+                    }
+                }
+            }
         }
 
         struct PeerGeneration

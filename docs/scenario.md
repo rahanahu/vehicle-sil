@@ -194,6 +194,7 @@ A step has one action and a time. Only `ramp` and `wave` can also have an `expec
 | `at_ms` | Any | The time of the step (virtual time in milliseconds, 0 or more). |
 | `after_ms` | Any | The time of the step, in milliseconds (0 or more) after the end of the previous step. |
 | `after_steps` | `set`, `ramp`, `wave` | The time of the step, as a non-negative integer count of the target ECU's steps (`n × P`, converted to a fixed millisecond delay) after the planned end of the previous step. Mutually exclusive with `at_ms` and `after_ms`. See [Timing](#timing). |
+| `if: { <variable>: <condition>, ... }` | `set` | Optional guard condition evaluated once at step start against the latest required sample strictly before the send-window boundary `P`. Rejected on all other actions (including `template` calls) and at static time `0`. See [Conditional `set` (`if`)](#conditional-set-if). |
 | `params` | `template` | Arguments (`name: value`) passed to the template's declared `parameters`. |
 | `steps` | `repeat` (required) | Non-empty list of relative-time steps repeated by `repeat` (no `at_ms` inside). |
 | `timeout_ms: <ms>` | `wait_until` (required) | If the condition does not hold within this time, the step fails. |
@@ -524,6 +525,28 @@ steps:
 - **Timing rules**: optional outer `at_ms` or `after_ms` on the `repeat` step applies once to the first expanded step of iteration 1 only (combining with that step's own relative delay). Subsequent iterations continue from the end of the previous iteration (or after a wait step's actual completion boundary). Absolute `at_ms` is rejected anywhere inside a `repeat` body (including inside a `template` called from `repeat`).
 - **Shared expansion budget and nesting**: `repeat` and `template` share the nesting depth limit of `16` (`scenario-template-depth`) and the total expansion budget of `10,000` expanded steps (`scenario-template-steps`). Scenarios without `repeat` or `template` are unaffected. Inside a `parallel` branch, `repeat` preserves all existing fixed-time branch restrictions.
 - **Source attribution**: each expanded step preserves its original file, line number, and enclosing template `call_stack`.
+
+### Conditional `set` (`if`)
+
+A `set` step may carry an optional `if: { <variable>: <condition>, ... }` guard using the same condition grammar as `expect`.
+
+```yaml
+vehicle_sil_scenario: 2
+name: conditional throttle guard
+steps:
+  - at_ms: 0
+    set: { Engine.engine.throttle: 50 }
+  - after_ms: 100
+    if: { Engine.engine.speed: { ge: 1700 } }
+    set: { Engine.engine.throttle: 20 }
+  - after_ms: 50
+    ramp: { Engine.engine.throttle: { to: 0, over_ms: 100 } }
+```
+
+- **Scope (`set` only)**: `if` is allowed only on `set` steps (including `set` steps inside a `template`, `repeat`, or `parallel` branch). Attaching `if` to a `template` call step, `repeat`, `parallel`, `ramp`, `wave`, `expect`, `wait_until`, `dither`, `expect_can`, `start`, or `stop` is explicitly rejected by `check`.
+- **Single-evaluation strict-`< P` read boundary**: For a conditional `set` scheduled at virtual time `T` in send window `(P, P + tick]`, the condition is evaluated **once** at step start against the latest required sample **strictly before `P`** (`t < P`) — never re-evaluated at the target ECU's apply cycle, and invariant to sample arrival order or whether unrelated steps settled at `P`. For example, with `tick = 5 ms`, `T = 20 ms`, and `P = 15 ms`, a 0-origin 5 ms ECU contributes its `10 ms` sample.
+- **Fail-closed on missing evidence**: Static virtual time `0 ms` (rejected by `check`), `P = 0 ms`, unobserved variables, stopped or disconnected ECUs, post-restart generations before their first `< P` sample, non-finite values, and missing `every_step` samples or sequence gaps before `P` **never** evaluate as `false` — they fail the step immediately.
+- **True vs. false outcomes and provenance**: When `true`, the existing write and line-placement path runs unchanged. When `false`, no write is sent, no apply record is produced, the input line's base value is left unchanged (so a following `ramp` or `wave` without `from`/`around` continues from the prior base), and the step preserves its planned 0 ms duration. Both `run --json` and `--timeline` record `condition` (`matched`, `evaluated_at_ms`, `reason`, and `samples[]` with `variable`, `value`, `sample_ms`, `generation`).
 
 ## Values that conditions see
 

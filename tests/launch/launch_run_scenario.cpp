@@ -2216,3 +2216,64 @@ void scenario_repeat(const Options& o)
     }
     log("CHECK repeat vs hand-written mid-failure + check rejections -> ok");
 }
+
+void scenario_conditional_set(const Options& o)
+{
+    const fs::path dir = example_copy(o);
+    fs::create_directories(dir / "templates");
+    write_file(dir / "templates/inner_if_set.yaml",
+               "vehicle_sil_scenario_template: 2\n"
+               "steps:\n"
+               "  - after_ms: 50\n"
+               "    if: { Engine.engine.speed: { ge: 1000 } }\n"
+               "    set: { Engine.engine.throttle: 25 }\n");
+
+    // 1. Check rejections: `if:` on template call step (Owner rule), `if:` on expect, `if:` at static time 0.
+    write_file(dir / "bad_template_if.yaml",
+               "vehicle_sil_scenario: 2\nsteps:\n"
+               "  - at_ms: 50\n    if: { Engine.engine.speed: { ge: 0 } }\n    template: templates/inner_if_set.yaml\n");
+    const Captured chkTpl = launch(o, {"check", "simulation.yaml", "--scenario", "bad_template_if.yaml", "--json"}, dir);
+    expect_code(chkTpl, 1, "if on template call rejected");
+    require(contains(chkTpl.standard_output, "if cannot be used on a template call step"),
+            "template if message:\n" + chkTpl.standard_output);
+
+    write_file(dir / "bad_t0_if.yaml",
+               "vehicle_sil_scenario: 2\nsteps:\n"
+               "  - at_ms: 0\n    if: { Engine.engine.speed: { ge: 0 } }\n    set: { Engine.engine.throttle: 10 }\n");
+    const Captured chkT0 = launch(o, {"check", "simulation.yaml", "--scenario", "bad_t0_if.yaml", "--json"}, dir);
+    expect_code(chkT0, 1, "if at time 0 rejected");
+    require(contains(chkT0.standard_output, "scenario-time"), "t0 if code:\n" + chkT0.standard_output);
+
+    // 2. Live ECU run: false conditional set leaves throttle=50 (no write), true conditional set inside template sets throttle=25,
+    //    and both run --json and --timeline record structured `condition` evidence (boundary, sample_ms, generation, matched, reason).
+    write_file(dir / "cond_run.yaml",
+               "vehicle_sil_scenario: 2\n"
+               "name: conditional throttle guard\n"
+               "steps:\n"
+               "  - at_ms: 0\n"
+               "    set: { Engine.engine.throttle: 50 }\n"
+               "  - after_ms: 50\n"
+               "    if: { Engine.engine.speed: { ge: 99999 } }\n"
+               "    set: { Engine.engine.throttle: 10 }\n"
+               "  - after_ms: 50\n"
+               "    expect: { Engine.engine.speed: { ge: 1000 } }\n"
+               "    within_ms: 400\n"
+               "  - template: templates/inner_if_set.yaml\n"
+               "  - after_ms: 50\n"
+               "    expect: { Engine.engine.speed: { ge: 100 } }\n");
+
+    const Captured runRes = launch(
+        o, {"run", "simulation.yaml", "--scenario", "cond_run.yaml", "--timeline", "cond.timeline.json", "--speed", "max", "--json"},
+        dir);
+    expect_code(runRes, 0, "conditional set live run");
+    const std::string j = lf(runRes.standard_output);
+    require(contains(j, "\"matched\": false") && contains(j, "\"matched\": true") &&
+                contains(j, "\"evaluated_at_ms\":") && contains(j, "\"generation\": 1"),
+            "run --json condition evidence:\n" + j);
+    const std::string tl = lf(read_text(dir / "cond.timeline.json"));
+    require(contains(tl, "\"condition\":") && contains(tl, "\"matched\": false") && contains(tl, "\"matched\": true"),
+            "timeline condition evidence missing");
+    // False step at 50 ms must NOT write 10 to Engine.engine.throttle.
+    require(!contains(tl, "[50, 10]"), "false conditional set must not emit write [50, 10]:\n" + tl);
+    log("CHECK conditional set live run + template rejection + timeline evidence -> ok");
+}

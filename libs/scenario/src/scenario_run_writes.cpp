@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -1253,8 +1254,300 @@ bool ScenarioEngine::taken_at_once(std::size_t from)
     return true;
 }
 
+void ScenarioEngine::evaluate_pending_conditions(SimTime from_exclusive, SimTime to_inclusive, bool at_start)
+{
+    if (pending_conditions_.empty())
+    {
+        return;
+    }
+    const auto in_window = [&](SimTime t) {
+        if (stop_at_ && t >= *stop_at_)
+        {
+            return false;
+        }
+        return at_start ? t == SimTime{} : (t > from_exclusive && t <= to_inclusive);
+    };
+    std::vector<PendingCondition> ready;
+    for (auto it = pending_conditions_.begin(); it != pending_conditions_.end();)
+    {
+        if (in_window(it->at))
+        {
+            ready.push_back(*it);
+            it = pending_conditions_.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    if (ready.empty())
+    {
+        return;
+    }
+    std::stable_sort(ready.begin(), ready.end(), [](const PendingCondition& a, const PendingCondition& b) {
+        return a.at != b.at ? a.at < b.at : a.step < b.step;
+    });
+
+    const auto drop_step_writes = [&](std::size_t step_index) {
+        to_send_.erase(std::remove_if(to_send_.begin(), to_send_.end(),
+                                      [step_index](const Write& w) { return w.step == step_index; }),
+                       to_send_.end());
+        open_writes_[step_index] = 0;
+    };
+
+    const bool every_step = (scenario_.samples == ScenarioSamples::EveryStep);
+
+    for (const PendingCondition& pc : ready)
+    {
+        if (phase_ != Phase::Running)
+        {
+            return;
+        }
+        const ScenarioStep& step = scenario_.steps[pc.step];
+        const auto fail_closed = [&](std::string code, std::string message, std::vector<StepConditionSample> samples) {
+            const SimTime eval_at = before_p_valid_ ? before_p_boundary_ : SimTime{};
+            run_.steps[pc.step].condition =
+                std::make_shared<StepConditionResult>(StepConditionResult{false, eval_at, message, std::move(samples)});
+            drop_step_writes(pc.step);
+            independent_failure_established_ = true;
+            fail(pc.step, pc.at, std::move(code), std::move(message), {}, /*allow_tail=*/true,
+                 /*independent_failure=*/true);
+        };
+
+        if (!before_p_valid_ || before_p_boundary_ <= SimTime{})
+        {
+            fail_closed("scenario-failed",
+                        "if condition at " + ms_text(pc.at) + " ms cannot be evaluated: no sample exists strictly before " +
+                            ms_text(before_p_valid_ ? before_p_boundary_ : SimTime{}) + " ms",
+                        {});
+            return;
+        }
+
+        const SimTime boundary = before_p_boundary_;
+        std::vector<std::size_t> ordered_vars;
+        std::vector<bool> needs_value(scenario_.variables.size(), false);
+        std::vector<bool> needs_avail(scenario_.variables.size(), false);
+        const auto add_var = [&](std::size_t v, bool val, bool avail) {
+            if (std::find(ordered_vars.begin(), ordered_vars.end(), v) == ordered_vars.end())
+            {
+                ordered_vars.push_back(v);
+            }
+            if (val)
+            {
+                needs_value[v] = true;
+            }
+            if (avail)
+            {
+                needs_avail[v] = true;
+            }
+        };
+        for (const ScenarioCondition& cond : step.if_conditions)
+        {
+            add_var(cond.variable, !cond.all.empty(), cond.availability.has_value());
+            for (const ScenarioComparison& comp : cond.all)
+            {
+                if (comp.rhs_variable)
+                {
+                    add_var(*comp.rhs_variable, true, false);
+                }
+            }
+        }
+
+        std::vector<StepConditionSample> samples;
+        samples.reserve(ordered_vars.size());
+        for (const std::size_t v : ordered_vars)
+        {
+            const ScenarioVariable& var = scenario_.variables[v];
+            const BeforePVariable& bv = before_p_vars_[v];
+            const BeforePParticipant& bp = before_p_peers_[var.participant];
+            samples.push_back(StepConditionSample{var.text, bv.value, bv.value_time, bp.generation, bv.availability,
+                                                  bv.availability_time});
+        }
+
+        // Fail-closed evidence validation strictly before P (never treat missing/unobserved/stale/stopped as false).
+        for (const std::size_t v : ordered_vars)
+        {
+            const ScenarioVariable& var = scenario_.variables[v];
+            const std::size_t p = var.participant;
+            const std::string& peerName = scenario_.participants[p].name;
+            const BeforePVariable& bv = before_p_vars_[v];
+            const BeforePParticipant& bp = before_p_peers_[p];
+            if (bv.peer_disconnected_at_bind)
+            {
+                fail_closed(scenario_.has_peer_actions ? "scenario-peer" : "scenario-failed",
+                            "if condition cannot read " + var.text + " before " + ms_text(boundary) +
+                                " ms: ECU '" + peerName + "' is stopped or disconnected (generation " +
+                                std::to_string(bp.generation) + ")",
+                            std::move(samples));
+                return;
+            }
+            if (!bv.problem.empty())
+            {
+                fail_closed("scenario-failed",
+                            "if condition cannot read " + var.text + " before " + ms_text(boundary) + " ms: " + bv.problem,
+                            std::move(samples));
+                return;
+            }
+            if (bp.disconnected_at.has_value() || bv.disconnected_at.has_value())
+            {
+                fail_closed("scenario-failed",
+                            "if condition cannot read " + var.text + " before " + ms_text(boundary) +
+                                " ms: participant '" + peerName + "' disconnected (generation " +
+                                std::to_string(bp.generation) + ")",
+                            std::move(samples));
+                return;
+            }
+            if (needs_value[v])
+            {
+                if (every_step)
+                {
+                    if (!bp.observed_first_step.has_value())
+                    {
+                        fail_closed("scenario-first-step-unobserved",
+                                    "if condition cannot verify every_step coverage for participant '" + peerName +
+                                        "' before " + ms_text(boundary) + " ms: first step time has not been observed",
+                                    std::move(samples));
+                        return;
+                    }
+                    const std::int64_t period_ns = scenario_.participants[p].step.count();
+                    const auto expected_ns =
+                        detail::step_at_or_before_ns(to_ns(boundary) - 1, to_ns(*bp.observed_first_step), period_ns);
+                    if (!expected_ns)
+                    {
+                        fail_closed("scenario-failed",
+                                    "if condition cannot evaluate " + var.text + " before " + ms_text(boundary) +
+                                        " ms: no ECU step scheduled strictly before " + ms_text(boundary) +
+                                        " ms (generation " + std::to_string(bp.generation) + ", first step " +
+                                        ms_text(*bp.observed_first_step) + " ms)",
+                                    std::move(samples));
+                        return;
+                    }
+                    if (bp.seq_gap)
+                    {
+                        fail_closed("scenario-missing-sample",
+                                    "if condition missing every_step sample(s) for participant '" + peerName +
+                                        "' before " + ms_text(boundary) + " ms: sequence jumped from " +
+                                        std::to_string(bp.seq_gap_from) + " to " + std::to_string(bp.seq_gap_to),
+                                    std::move(samples));
+                        return;
+                    }
+                    if (!bp.last_grid_sample_time.has_value() || to_ns(*bp.last_grid_sample_time) < *expected_ns)
+                    {
+                        fail_closed("scenario-missing-sample",
+                                    "if condition missing every_step sample for participant '" + peerName + "' at " +
+                                        ms_text(SimTime{SimDuration{*expected_ns}}) + " ms (required strictly before " +
+                                        ms_text(boundary) + " ms, generation " + std::to_string(bp.generation) + ")",
+                                    std::move(samples));
+                        return;
+                    }
+                }
+                if (!bv.value.has_value() || !bv.value_time.has_value())
+                {
+                    fail_closed("scenario-failed",
+                                "if condition has no observed sample for " + var.text + " strictly before " +
+                                    ms_text(boundary) + " ms (generation " + std::to_string(bp.generation) + ")",
+                                std::move(samples));
+                    return;
+                }
+                if (const auto* d = std::get_if<double>(&*bv.value); d != nullptr && !std::isfinite(*d))
+                {
+                    fail_closed("scenario-failed",
+                                "if condition observed non-finite value for " + var.text + " strictly before " +
+                                    ms_text(boundary) + " ms (generation " + std::to_string(bp.generation) + ")",
+                                std::move(samples));
+                    return;
+                }
+            }
+            if (needs_avail[v])
+            {
+                if (!bv.availability_supported)
+                {
+                    fail_closed("scenario-failed",
+                                "if condition cannot check availability of " + var.text +
+                                    ": variable does not report availability",
+                                std::move(samples));
+                    return;
+                }
+                if (!bv.availability.has_value() || !bv.availability_time.has_value())
+                {
+                    fail_closed("scenario-failed",
+                                "if condition has no availability sample for " + var.text + " strictly before " +
+                                    ms_text(boundary) + " ms (generation " + std::to_string(bp.generation) + ")",
+                                std::move(samples));
+                    return;
+                }
+            }
+        }
+
+        // Evaluate all conditions (AND semantics) against strict-< P snapshot.
+        bool matched = true;
+        std::string mismatchReason;
+        for (const ScenarioCondition& cond : step.if_conditions)
+        {
+            const ScenarioVariable& lhsVar = scenario_.variables[cond.variable];
+            const BeforePVariable& lhs = before_p_vars_[cond.variable];
+            if (cond.availability.has_value())
+            {
+                if (*lhs.availability != *cond.availability)
+                {
+                    matched = false;
+                    mismatchReason = lhsVar.text + " availability was " + availability_name(*lhs.availability) +
+                                     " at " + ms_text(*lhs.availability_time) + " ms (expected " +
+                                     availability_name(*cond.availability) + ")";
+                    break;
+                }
+                if (!cond.all.empty() && (!lhs.value_time.has_value() || !lhs.availability_since_time.has_value() ||
+                                          *lhs.value_time < *lhs.availability_since_time))
+                {
+                    fail_closed("scenario-failed",
+                                "if condition has no value sample for " + lhsVar.text + " since availability became " +
+                                    availability_name(*cond.availability) + " before " + ms_text(boundary) + " ms",
+                                std::move(samples));
+                    return;
+                }
+            }
+            for (const ScenarioComparison& comp : cond.all)
+            {
+                const control::Value& rhsVal = comp.rhs_variable ? *before_p_vars_[*comp.rhs_variable].value : comp.value;
+                if (!holds(comp.op, *lhs.value, rhsVal, comp.tolerance))
+                {
+                    matched = false;
+                    mismatchReason = lhsVar.text + " was " + value_text(*lhs.value, &lhsVar) + " at " +
+                                     ms_text(*lhs.value_time) + " ms (expected " + cond.text + ")";
+                    break;
+                }
+            }
+            if (!matched)
+            {
+                break;
+            }
+        }
+
+        if (matched)
+        {
+            run_.steps[pc.step].condition =
+                std::make_shared<StepConditionResult>(StepConditionResult{true, boundary, "condition met", std::move(samples)});
+        }
+        else
+        {
+            run_.steps[pc.step].condition = std::make_shared<StepConditionResult>(
+                StepConditionResult{false, boundary, "condition not met: " + mismatchReason, std::move(samples)});
+            drop_step_writes(pc.step);
+            pending_false_sets_.push_back(PendingFalseSet{pc.step, pc.at});
+        }
+    }
+}
+
 void ScenarioEngine::submit(SimTime from_exclusive, SimTime to_inclusive, bool at_start)
 {
+    if (scenario_.has_conditional_steps)
+    {
+        evaluate_pending_conditions(from_exclusive, to_inclusive, at_start);
+        if (phase_ != Phase::Running)
+        {
+            return;
+        }
+    }
     const auto in_range = [&](SimTime t) { return t > from_exclusive && t <= to_inclusive && (!stop_at_ || t < *stop_at_); };
     // Cannot happen: a write's time is always after the step of the controller that issues it,
     // and tick() is called at every step.
@@ -1712,11 +2005,23 @@ void ScenarioEngine::judge(SimTime p, bool inclusive)
         });
         if (it == sent_.end())
         {
-            return;
+            break;
         }
         const Write write = std::move(*it);
         sent_.erase(it);
         judge_write(write, write.writes.empty() ? std::nullopt : port_.result(write.ticket), p);
+    }
+    while (phase_ == Phase::Running && !pending_false_sets_.empty())
+    {
+        const auto it = std::find_if(pending_false_sets_.begin(), pending_false_sets_.end(),
+                                     [p](const PendingFalseSet& pf) { return pf.at <= p; });
+        if (it == pending_false_sets_.end())
+        {
+            break;
+        }
+        const PendingFalseSet pf = *it;
+        pending_false_sets_.erase(it);
+        pass(pf.step, pf.at, pf.at);
     }
 }
 

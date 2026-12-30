@@ -326,6 +326,9 @@ struct ScenarioStep
     /// Expect, WaitUntil: all of them. Ramp, Wave: the expect beside it (empty without one), which
     /// must be true from the step's time to its end, both included.
     std::vector<ScenarioCondition> conditions{};
+    /// Set: optional `if:` guard conditions evaluated once at step start against samples strictly
+    /// before the controller step P of the send window `(P, P + tick]` containing T.
+    std::vector<ScenarioCondition> if_conditions{};
     /// ExpectCan: validated CAN/J1939 target selector and signal expectations.
     std::optional<ScenarioCanExpect> can_expect{};
     /// Expect with within_ms, WaitUntil (its timeout_ms): true at some sample of this long.
@@ -471,6 +474,8 @@ struct Scenario
     bool has_dither = false;
     /// True when the scenario contains at least one Start or Stop peer lifecycle step.
     bool has_peer_actions = false;
+    /// True when at least one non-skipped step has an `if:` guard condition.
+    bool has_conditional_steps = false;
     /// With has_dither: what "inputs" declares and what each step that runs puts on an input
     /// that has a dither at some time (a declared one, or a dither step's, also none), in the
     /// order of the file (the declared dithers first). Not the writes of the other inputs.

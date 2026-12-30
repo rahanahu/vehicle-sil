@@ -187,6 +187,10 @@
         "after_steps": {
           "$ref": "#/definitions/after_steps"
         },
+        "if": {
+          "$ref": "#/definitions/conditions",
+          "description": "Optional guard condition evaluated once at step start against the latest required sample strictly before the send window boundary P (not allowed at virtual time 0 in static scenarios). When false, no write is issued and the input line base is unchanged; missing or unobserved evidence fails closed."
+        },
         "set": {
           "type": "object",
           "minProperties": 1,
@@ -1806,6 +1810,9 @@
         },
         "after_steps": {
           "$ref": "#/definitions/after_steps"
+        },
+        "if": {
+          "$ref": "#/definitions/step_set/properties/if"
         },
         "set": {
           "$ref": "#/definitions/step_set/properties/set"

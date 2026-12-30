@@ -43,13 +43,14 @@ StepFailure describe_failure(const Scenario& scenario, const ScenarioStep& step,
 {
     StepFailure out;
     out.conditions.reserve(failure.conditions.size());
+    const auto& conds = step.conditions.empty() ? step.if_conditions : step.conditions;
     for (const TimelineFailedCondition& fc : failure.conditions)
     {
-        if (fc.condition >= step.conditions.size())
+        if (fc.condition >= conds.size())
         {
             continue;
         }
-        const ScenarioCondition& cond = step.conditions[fc.condition];
+        const ScenarioCondition& cond = conds[fc.condition];
         StepFailedCondition item;
         item.variable = scenario.variables[cond.variable].text;
         item.expected.reserve(cond.all.size());
@@ -394,9 +395,10 @@ bool ScenarioEngine::is_disconnect_only_failure(const ScenarioStep& step, const 
         return false;
     }
     const bool every_step = (scenario_.samples == ScenarioSamples::EveryStep);
+    const auto& conds = step.conditions.empty() ? step.if_conditions : step.conditions;
     for (const TimelineFailedCondition& fc : failure.conditions)
     {
-        if (fc.condition >= step.conditions.size())
+        if (fc.condition >= conds.size())
         {
             return false;
         }
@@ -408,7 +410,7 @@ bool ScenarioEngine::is_disconnect_only_failure(const ScenarioStep& step, const 
             }
             continue;
         }
-        const ScenarioCondition& cond = step.conditions[fc.condition];
+        const ScenarioCondition& cond = conds[fc.condition];
         const Variable& lhs = variables_[cond.variable];
         if (lhs.disconnected_at.has_value())
         {
