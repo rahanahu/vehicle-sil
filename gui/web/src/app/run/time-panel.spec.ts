@@ -289,6 +289,7 @@ describe('TimePanel: why an operation cannot be used', () => {
         done: false,
         peers: {},
       }),
+      timeOutcome: 'unknown',
     });
     failure.set({ op: 'step', problem });
     await fixture.whenStable();

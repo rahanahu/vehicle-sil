@@ -44,7 +44,17 @@ export interface ManualInputs {
   /** Unsent edits were discarded when the simulation left their pause. Cleared on the next edit or advance. */
   readonly discarded: boolean;
   /** Only after confirmed batch receipt and an unsuccessful Step/Resume. Observe via changes. */
-  readonly queuedFailure: { readonly op: 'step' | 'resume'; readonly error: ActionError } | null;
+  readonly queuedFailure: {
+    readonly op: 'step' | 'resume';
+    readonly error: ActionError;
+    /**
+     * Existing `ActionError.outcome` of this screen's follow-up Step/Resume command itself.
+     * `'refused'` means only that this screen's time command was refused; it does not guarantee
+     * that virtual time stayed unchanged if another screen or scenario advanced.
+     * `'unknown'` means the time command's execution outcome is uncertain.
+     */
+    readonly timeOutcome: ActionError['outcome'];
+  } | null;
   capture(): RunInputPin;
   /** Latest unsent edit in this scope. Continue to read measurements from `front.variable(ref)`. */
   pending(ref: InputRef): WriteValue | null;
@@ -340,11 +350,13 @@ export function ownedManualInputs(front: Front): ManualInputs {
       }
       return null;
     };
-    // Reject an invalid time request before consuming any local edits.
-    const invalidStep = checkStep();
-    if (invalidStep) throw invalidStep;
-    // Consume once. An unsuccessful or missing reply can still mean some ECUs accepted a write.
+    // Reject pre-send invalid time or batch conditions before consuming any local edits.
+    const preSendInvalid = checkBatch();
+    if (preSendInvalid) throw preSendInvalid;
+    // Consume once for dispatch; restore the untouched draft only on a pre-dispatch (0-POST) refusal at the same pause.
     let queued: FrontQueuedOperation | undefined;
+    let writeDispatched = false;
+    let restoreDraft: Draft | null = null;
     discarded = false;
     queuedFailure = null;
     noticePin = null;
@@ -374,14 +386,28 @@ export function ownedManualInputs(front: Front): ManualInputs {
           target,
           undefined,
           true,
+          () => {
+            writeDispatched = true;
+          },
         );
       }
       const invalid = checkScope();
       if (invalid) throw invalid;
       return await command(guardedTimeOptions({ target }, checkScope));
     } catch (cause) {
-      if (!queued) throw cause;
       const err = actionError(cause);
+      if (!queued) {
+        if (
+          batch !== null &&
+          !writeDispatched &&
+          err.outcome === 'refused' &&
+          err.operation === null &&
+          atSamePause(batch)
+        ) {
+          restoreDraft = batch;
+        }
+        throw cause;
+      }
       const { run_id, seq } = queued;
       const operation =
         active(pin) &&
@@ -395,13 +421,20 @@ export function ownedManualInputs(front: Front): ManualInputs {
         operation || { run_id, seq, state: 'queued', done: false, peers: {} },
       );
       if (canShowNotice(pin)) {
-        queuedFailure = { op: name, error };
+        queuedFailure = { op: name, error, timeOutcome: err.outcome };
         noticePin = pin;
       }
       throw error;
     } finally {
       if (!closed()) {
-        state = 'idle';
+        if (restoreDraft && atSamePause(restoreDraft)) {
+          for (const edit of restoreDraft.edits.values()) {
+            edit.targetStatus = evaluatePendingTarget(restoreDraft, edit);
+          }
+          state = restoreDraft;
+        } else {
+          state = 'idle';
+        }
         notify();
       }
     }

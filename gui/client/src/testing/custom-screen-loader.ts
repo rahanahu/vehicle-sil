@@ -34,7 +34,11 @@ export interface CustomScreenModule {
     appliedAtMs: number | null;
     problemCode: string | null;
     problemMessage: string | null;
-    timeFailure: { op: string; error: ActionError } | null;
+    timeFailure: {
+      op: string;
+      error: ActionError;
+      timeOutcome: ActionError['outcome'];
+    } | null;
     advancing: boolean;
     canWrite: boolean;
   };
