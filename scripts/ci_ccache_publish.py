@@ -192,15 +192,16 @@ def require_adopted_windows(batch):
         return
     settings = ci_msys2.read_config()
     source = settings["ci_source"]
-    if source == "ghcr":
+    if source == "lockfile":
         # An adoption may have happened while this CI run was building or queued.
-        registry = oci.Registry(settings, anonymous=True)
-        adopted = registry.channel(registry.resolve(), ci_msys2.inspect_channel)["env_id"]
+        _sha, lock, _hist = ci_msys2.fetch_lock_from_git(branch=settings["lock_branch"])
+        require(lock is not None, "MSYS2 lock branch missing")
+        adopted = lock["env_id"]
     else:
         packages = ci_msys2.config_outputs(settings)
     for identity in windows:
         profile = identity["preset"].removeprefix("windows-mingw-")
-        expected = adopted if source == "ghcr" else packages[profile + "_pkg_hash"]
+        expected = adopted if source == "lockfile" else packages[profile + "_pkg_hash"]
         require(identity["msys2_source"] == source and identity["msys2_env_id_or_pkg_hash"] == expected,
                 "MSYS2 environment no longer adopted")
 

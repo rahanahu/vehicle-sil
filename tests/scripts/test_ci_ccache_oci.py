@@ -41,12 +41,12 @@ SHA = "a" * 40
 NAME = "0/a/" + "b" * 30 + "R"
 
 
-def identity(preset=LINUX, source="ghcr"):
+def identity(preset=LINUX, source="lockfile"):
     result = dict(preset=preset, os="Linux", arch="X64", compiler_hash="1" * 12,
                   ccache_major_minor="4.10", format_epoch=1)
     if policy.PRESET_SPECS[preset][1]:
         result.update(os="Windows", msys2_source=source,
-                      msys2_env_id_or_pkg_hash="b" * (16 if source == "ghcr" else 12))
+                      msys2_env_id_or_pkg_hash="b" * (16 if source == "lockfile" else 12))
     return result
 
 
@@ -126,20 +126,24 @@ class Decisions(unittest.TestCase):
             else:
                 self.assertFalse(any(k.startswith("msys2") for k in snapshot["compat"]))
         with mock.patch.dict(os.environ, CCACHE_PRESET=WINDOWS, RUNNER_OS="Windows", RUNNER_ARCH="X64",
-                             COMPILER_HASH="1" * 12, MSYS2_SOURCE="ghcr", MSYS2_ID="a" * 16, ADOPTED_ID="b" * 16), \
+                             COMPILER_HASH="1" * 12, MSYS2_SOURCE="lockfile", MSYS2_ID="a" * 16, ADOPTED_ID="b" * 16), \
                 mock.patch.object(subprocess, "check_output", return_value="ccache version 4.10"):
             with self.assertRaisesRegex(ValueError, "unadopted"):
                 oci.runner_identity()
 
     def test_writer_rechecks_adoption(self):
-        settings = dict(ci_msys2.read_config(), ci_source="ghcr")
-        with mock.patch.object(ci_msys2, "read_config", return_value=settings), mock.patch.object(oci, "Registry") as reg:
+        settings = dict(ci_msys2.read_config(), ci_source="lockfile")
+        with mock.patch.object(ci_msys2, "read_config", return_value=settings), \
+                mock.patch.object(ci_msys2, "fetch_lock_from_git") as fetch:
             writer.require_adopted_windows({LINUX: entry()})
-            reg.assert_not_called()
-            reg.return_value.channel.return_value = {"env_id": "b" * 16}
+            fetch.assert_not_called()
+            fetch.return_value = (SHA, {"env_id": "b" * 16}, None)
             writer.require_adopted_windows({WINDOWS: entry(WINDOWS)})
-            reg.return_value.channel.return_value = {"env_id": "c" * 16}
+            fetch.return_value = (SHA, {"env_id": "c" * 16}, None)
             with self.assertRaisesRegex(ValueError, "no longer adopted"):
+                writer.require_adopted_windows({WINDOWS: entry(WINDOWS)})
+            fetch.return_value = (None, None, None)
+            with self.assertRaisesRegex(ValueError, "missing"):
                 writer.require_adopted_windows({WINDOWS: entry(WINDOWS)})
 
     def test_channel_preservation_guard_and_rollback(self):
@@ -168,23 +172,24 @@ class Decisions(unittest.TestCase):
         with self.assertRaises(ValueError):
             oci.build_channel_manifest(CONFIG, first, D1, {LINUX: dict(entry(LINUX, 11), publish_epoch=2)})
 
-    def test_restore_failure_and_read_only_seed(self):
+    def test_restore_failure_leaves_empty_cache(self):
         with tempfile.TemporaryDirectory() as tmp, chdir(tmp), redirect_stdout(io.StringIO()):
             dest = Path.cwd() / ".ccache"
             archive_path = Path("bad.zst")
             archive_path.touch()
-            for status, item, seed, corrupt in (
-                ("missing", None, True, False), ("ok", entry(), True, False),
-                ("unknown", None, False, False), ("corrupt", None, False, True),
-                ("ok", entry(WINDOWS), False, True),
-                ("unavailable", entry(WINDOWS), False, False),
+            for status, item, corrupt in (
+                ("missing", None, False), ("ok", entry(), False),
+                ("unknown", None, False), ("corrupt", None, True),
+                ("ok", entry(WINDOWS), True),
+                ("unavailable", entry(WINDOWS), False),
             ):
                 dest.mkdir(exist_ok=True)
                 (dest / "partial").touch()
                 result = oci.restore(archive_path, identity(WINDOWS), status, item, dest)
-                self.assertEqual(result, dict(seed_allowed=seed, ccache_restore_corrupt=corrupt))
+                self.assertEqual(result, dict(ccache_restore_corrupt=corrupt))
                 self.assertEqual(list(dest.iterdir()), [])
-            self.assertFalse(oci.restore(archive_path, identity(WINDOWS, "cache"), "missing", None, dest)["seed_allowed"])
+            self.assertEqual(oci.restore(archive_path, identity(WINDOWS, "cache"), "missing", None, dest),
+                             dict(ccache_restore_corrupt=False))
 
     def test_fetch_failures_are_not_bootstrap(self):
         registry = oci.Registry(CONFIG)

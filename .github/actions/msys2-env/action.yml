@@ -1,11 +1,11 @@
 name: Prepare Windows MSYS2
-description: Restore the legacy cache or a verified, digest-pinned UCRT64 archive
+description: Restore the legacy cache or a verified, repo-lockfile-pinned UCRT64 environment
 inputs:
   profile:
     description: release or control
     required: true
   source:
-    description: cache, ghcr or archive
+    description: cache or lockfile
     required: true
   packages:
     description: Configured package list for the legacy cache
@@ -13,29 +13,14 @@ inputs:
   runner-image-version:
     description: Runner image version for the legacy cache
     default: unknown
-  oci-ref:
-    description: Immutable registry reference for ghcr
+  lockfile-path:
+    description: Path to resolved lock.json for lockfile mode
     default: ''
-  registry-token:
-    description: Optional GHCR read token for authenticated retries
-    default: ''
-  archive-path:
-    description: Local archive for validation
-    default: ''
-  expected-archive-sha256:
-    description: Trusted archive hash
-    default: ''
-  expected-packages-hash:
-    description: Trusted inventory hash
-    default: ''
-  recipe-version:
-    description: Recipe from the adopted manifest or candidate
-    default: ''
-  env-id:
-    description: Combined namespace computed from both archives before the build
-    default: ''
+  cache-restore:
+    description: Restore Actions Cache before cold lockfile installation (set false in weekly verify)
+    default: 'true'
   save-cache:
-    description: Allow legacy environment cache writes on main
+    description: Allow MSYS2 environment cache writes on main
     default: 'false'
   max-cache-bytes:
     description: Maximum measured MSYS2 upload size allowed by the main cache budget
@@ -45,14 +30,17 @@ outputs:
     description: Legacy package key
     value: ${{ steps.config.outputs[format('{0}_pkg_hash', inputs.profile)] }}
   cache-hit:
-    description: Exact legacy cache hit
-    value: ${{ steps.restore.outputs.cache-hit || 'false' }}
+    description: Exact environment cache hit
+    value: ${{ inputs.source == 'lockfile' && (steps.lock-cache-check.outputs.cache_valid || 'false') || (steps.restore.outputs.cache-hit || 'false') }}
   env-id:
-    description: Pair namespace or legacy package key
-    value: ${{ inputs.env-id || steps.config.outputs[format('{0}_pkg_hash', inputs.profile)] }}
+    description: Lockfile pair namespace or legacy package key
+    value: ${{ inputs.source == 'lockfile' && steps.lock-meta.outputs.env_id || steps.config.outputs[format('{0}_pkg_hash', inputs.profile)] }}
   packages-hash:
     description: Verified pacman inventory for pinned environments
     value: ${{ steps.inventory.outputs.packages_hash }}
+  lock-hash:
+    description: Verified profile lock hash for lockfile mode
+    value: ${{ steps.lock-meta.outputs[format('{0}_lock_hash', inputs.profile)] }}
 runs:
   using: composite
   steps:
@@ -62,25 +50,29 @@ runs:
         SOURCE: ${{ inputs.source }}
         PROFILE_NAME: ${{ inputs.profile }}
         PACKAGES: ${{ inputs.packages }}
-        ENV_ID: ${{ inputs.env-id }}
-        RECIPE: ${{ inputs.recipe-version }}
-        ARCHIVE_SHA: ${{ inputs.expected-archive-sha256 }}
-        INVENTORY_SHA: ${{ inputs.expected-packages-hash }}
-        OCI_REF: ${{ inputs.oci-ref }}
+        LOCKFILE_PATH: ${{ inputs.lockfile-path }}
       run: |
         $config = python -S scripts/ci_msys2.py read-config | ConvertFrom-Json
         if ($LASTEXITCODE -or $env:PROFILE_NAME -cnotin 'release','control') { throw 'Invalid MSYS2 profile' }
         if ($env:SOURCE -ceq 'cache') {
           $expected = $config.($env:PROFILE_NAME + '_packages')
           if (($env:PACKAGES.Trim() -split '\s+' -join ' ') -cne $expected) { throw 'Package list differs from config' }
-        } elseif ($env:SOURCE -cin 'archive','ghcr') {
-          if ($env:ENV_ID -cnotmatch '^[a-f0-9]{16}$' -or $env:RECIPE -notmatch '^[1-9][0-9]*$' -or
-              $env:ARCHIVE_SHA -cnotmatch '^[a-f0-9]{64}$' -or $env:INVENTORY_SHA -cnotmatch '^[a-f0-9]{64}$') {
-            throw 'Missing or invalid pinned MSYS2 metadata'
+        } elseif ($env:SOURCE -ceq 'lockfile') {
+          if (-not $env:LOCKFILE_PATH -or -not (Test-Path -LiteralPath $env:LOCKFILE_PATH -PathType Leaf)) {
+            throw "Missing MSYS2 lockfile at '$env:LOCKFILE_PATH'"
           }
-          $pattern = '^' + [regex]::Escape($config.registry) + '@sha256:[a-f0-9]{64}$'
-          if ($env:SOURCE -ceq 'ghcr' -and $env:OCI_REF -cnotmatch $pattern) { throw 'Expected immutable GHCR digest' }
-        } else { throw 'Unknown MSYS2 source' }
+        } else {
+          throw 'Unknown MSYS2 source'
+        }
+    - name: Validate lockfile metadata
+      id: lock-meta
+      if: inputs.source == 'lockfile'
+      shell: pwsh
+      env:
+        LOCKFILE_PATH: ${{ inputs.lockfile-path }}
+      run: |
+        python -S scripts/ci_msys2.py read-lock --lock $env:LOCKFILE_PATH
+        if ($LASTEXITCODE) { throw 'Invalid MSYS2 lockfile' }
     - id: restore
       if: inputs.source == 'cache'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -124,64 +116,68 @@ runs:
       with:
         path: ${{ runner.temp }}\msys64
         key: ${{ steps.restore.outputs.cache-primary-key }}
-    - if: inputs.source == 'ghcr'
-      uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
-    - if: inputs.source == 'ghcr'
-      id: pull
+    - name: Restore locked MSYS2 environment from Actions Cache
+      id: lock-restore
+      if: inputs.source == 'lockfile' && inputs.cache-restore == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}\msys64
+        key: msys64-ucrt64-lock-v1-${{ inputs.profile }}-${{ steps.lock-meta.outputs[format('{0}_lock_hash', inputs.profile)] }}
+    - name: Verify cached locked MSYS2 inventory or discard corrupt cache
+      id: lock-cache-check
+      if: inputs.source == 'lockfile'
       shell: pwsh
       env:
-        OCI_REF: ${{ inputs.oci-ref }}
-        GH_TOKEN: ${{ inputs.registry-token }}
+        CACHE_HIT: ${{ steps.lock-restore.outputs.cache-hit }}
+        PROFILE_NAME: ${{ inputs.profile }}
+        RECIPE: ${{ steps.lock-meta.outputs.recipe_version }}
+        EXPECTED: ${{ steps.lock-meta.outputs[format('{0}_packages_hash', inputs.profile)] }}
       run: |
-        foreach ($attempt in 1..3) {
-          $dest = Join-Path $env:RUNNER_TEMP "pinned-$attempt"
-          if ($attempt -gt 1 -and $env:GH_TOKEN) {
-            $env:GH_TOKEN | oras pull -o $dest --username $env:GITHUB_ACTOR --password-stdin $env:OCI_REF
-          } else {
-            oras pull -o $dest $env:OCI_REF
+        $msysRoot = Join-Path $env:RUNNER_TEMP 'msys64'
+        if ($env:CACHE_HIT -ceq 'true' -and (Test-Path -LiteralPath "$msysRoot\usr\bin\bash.exe" -PathType Leaf)) {
+          $inv = Join-Path $env:RUNNER_TEMP 'cached-installed.txt'
+          $env:MSYSTEM = 'UCRT64'
+          $env:MSYS2_PATH_TYPE = 'minimal'
+          $env:CHERE_INVOKING = '1'
+          & "$msysRoot\usr\bin\bash.exe" -leo pipefail -c 'pacman -Q > "$(cygpath -u "$RUNNER_TEMP")/cached-installed.txt"'
+          if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $inv -PathType Leaf)) {
+            python -S scripts/ci_msys2.py normalize-packages --input $inv --profile $env:PROFILE_NAME `
+              --recipe-version $env:RECIPE --expected-packages-hash $env:EXPECTED
+            if ($LASTEXITCODE -eq 0) {
+              'cache_valid=true' | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+              exit 0
+            }
           }
-          if ($LASTEXITCODE -eq 0) {
-            "path=$dest\msys64.tar.zst" >> $env:GITHUB_OUTPUT
-            exit 0
-          }
-          Start-Sleep -Seconds (2 * $attempt)
+          Write-Host '::warning::Cached MSYS2 inventory did not match lockfile; discarding and rebuilding cold from repo.msys2.org'
+          Remove-Item -LiteralPath $msysRoot -Recurse -Force -ErrorAction SilentlyContinue
+        } elseif (Test-Path -LiteralPath $msysRoot) {
+          Remove-Item -LiteralPath $msysRoot -Recurse -Force -ErrorAction SilentlyContinue
         }
-        throw "Cannot pull $env:OCI_REF. Check GHCR availability and package read permission."
-    - name: Verify before extracting into a clean directory
-      if: inputs.source != 'cache'
-      id: archive
+        'cache_valid=false' | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+    - name: Cold-install pinned MSYS2 lockfile from repo.msys2.org
+      id: lock-install
+      if: inputs.source == 'lockfile' && steps.lock-cache-check.outputs.cache_valid != 'true'
       shell: pwsh
       env:
-        ARCHIVE: ${{ steps.pull.outputs.path || inputs.archive-path }}
-        EXPECTED: ${{ inputs.expected-archive-sha256 }}
+        LOCKFILE_PATH: ${{ inputs.lockfile-path }}
+        PROFILE_NAME: ${{ inputs.profile }}
       run: |
-        if (Test-Path "$env:RUNNER_TEMP\msys64") { throw 'MSYS2 destination already exists' }
         $zstd = (Get-Command zstd.exe -CommandType Application -ErrorAction SilentlyContinue).Source
         if (-not $zstd) {
           $zstd = @("$env:ProgramFiles\Git\usr\bin\zstd.exe", "$env:ProgramFiles\zstd\zstd.exe",
                     'C:\msys64\usr\bin\zstd.exe') |
             Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
-          if (-not $zstd) { throw 'zstd.exe is required to verify and extract MSYS2' }
+          if (-not $zstd) { throw 'zstd.exe is required to extract MSYS2 base tarball' }
           $env:PATH += ';' + (Split-Path $zstd)
         }
-        "zstd_dir=$(Split-Path $zstd)" >> $env:GITHUB_OUTPUT
-        python -S scripts/ci_msys2.py verify-archive --archive $env:ARCHIVE --expected-sha256 $env:EXPECTED
-        if ($LASTEXITCODE) { throw 'Invalid MSYS2 archive' }
-    - name: Extract with the same tar used to prepare the archive
-      if: inputs.source != 'cache'
-      shell: bash
-      env:
-        ZSTD_DIR: ${{ steps.archive.outputs.zstd_dir }}
-        ARCHIVE: ${{ steps.pull.outputs.path || inputs.archive-path }}
-      run: |
-        set -euo pipefail
-        export PATH="$PATH:$(cygpath -u "$ZSTD_DIR")"
-        dest=$(cygpath -u "$RUNNER_TEMP")
-        tar --zstd -xf "$(cygpath -u "$ARCHIVE")" -C "$dest"
-        mkdir -p "$dest/msys64/dev" "$dest/msys64/home" "$dest/msys64/tmp" "$dest/msys64/var/tmp"
+        python -S scripts/ci_msys2.py install-lock --lock $env:LOCKFILE_PATH --profile $env:PROFILE_NAME `
+          --dest (Join-Path $env:RUNNER_TEMP 'msys64')
+        if ($LASTEXITCODE) { throw 'Locked MSYS2 installation failed' }
     - name: Configure restored MSYS2 shell
-      if: inputs.source != 'cache' || steps.restore.outputs.cache-hit == 'true'
+      if: inputs.source == 'lockfile' || steps.restore.outputs.cache-hit == 'true'
       shell: pwsh
+      env:
+        SOURCE: ${{ inputs.source }}
       run: |
         $msysRoot = Join-Path $env:RUNNER_TEMP 'msys64'
         $wrapDir = Join-Path $env:RUNNER_TEMP 'setup-msys2'
@@ -197,16 +193,45 @@ runs:
         Set-Content -Path (Join-Path $wrapDir 'msys2.cmd') -Value ($cmd + "`r`n") -Encoding Ascii -NoNewline
         $wrapDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
         'MSYSTEM=UCRT64' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        if ($env:SOURCE -ceq 'lockfile') {
+          'CCACHE_COMPILERCHECK=content' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        }
     - name: Check restored inventory
       id: inventory
-      if: inputs.source != 'cache'
+      if: inputs.source == 'lockfile'
       shell: msys2 {0}
       env:
         PROFILE_NAME: ${{ inputs.profile }}
-        RECIPE: ${{ inputs.recipe-version }}
-        EXPECTED: ${{ inputs.expected-packages-hash }}
+        RECIPE: ${{ steps.lock-meta.outputs.recipe_version }}
+        EXPECTED: ${{ steps.lock-meta.outputs[format('{0}_packages_hash', inputs.profile)] }}
       run: |
         inventory="$(cygpath -u "$RUNNER_TEMP")/installed.txt"
         pacman -Q > "$inventory"
         python -S scripts/ci_msys2.py normalize-packages --input "$inventory" --profile "$PROFILE_NAME" \
           --recipe-version "$RECIPE" --expected-packages-hash "$EXPECTED"
+    - name: Check locked MSYS2 cache size budget
+      id: lock-size-check
+      if: inputs.source == 'lockfile' && steps.lock-cache-check.outputs.cache_valid != 'true' && inputs.save-cache == 'true' && github.ref == 'refs/heads/main'
+      shell: msys2 {0}
+      env:
+        PROFILE_NAME: ${{ inputs.profile }}
+        MSYS2_MAX_BYTES: ${{ inputs.max-cache-bytes }}
+        MSYS2_DIR: ${{ runner.temp }}\msys64
+      run: |
+        out_path=""
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then out_path=$(cygpath -m "$GITHUB_OUTPUT"); fi
+        summary_path=""
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then summary_path=$(cygpath -m "$GITHUB_STEP_SUMMARY"); fi
+        msys2_dir=$(cygpath -m "$MSYS2_DIR")
+        python -S scripts/ci_cache_policy.py check-dir-budget \
+          --label "msys2-$PROFILE_NAME" \
+          --dir "$msys2_dir" \
+          --max-bytes "${MSYS2_MAX_BYTES:-0}" \
+          --github-output "$out_path" \
+          --step-summary "$summary_path"
+    - name: Save locked MSYS2 environment
+      if: inputs.source == 'lockfile' && steps.lock-cache-check.outputs.cache_valid != 'true' && inputs.save-cache == 'true' && github.ref == 'refs/heads/main' && steps.lock-size-check.outputs.should_save == 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}\msys64
+        key: msys64-ucrt64-lock-v1-${{ inputs.profile }}-${{ steps.lock-meta.outputs[format('{0}_lock_hash', inputs.profile)] }}

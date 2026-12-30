@@ -521,8 +521,8 @@ def validate_compat(identity):
     if windows:
         keys.update(("msys2_source", "msys2_env_id_or_pkg_hash"))
         source = identity["msys2_source"]
-        require(source in ("cache", "ghcr") and matches(
-            r"[0-9a-f]{16}" if source == "ghcr" else r"[0-9a-f]{12}",
+        require(source in ("cache", "lockfile") and matches(
+            r"[0-9a-f]{16}" if source == "lockfile" else r"[0-9a-f]{12}",
             identity["msys2_env_id_or_pkg_hash"]), "invalid Windows environment")
     require(set(identity) == keys and identity["os"] == ("Windows" if windows else "Linux")
             and identity["arch"] in ("X64", "ARM64")
@@ -542,7 +542,7 @@ def runner_identity():
     if identity["os"] == "Windows":
         source = env["MSYS2_SOURCE"]
         actual = env["MSYS2_ID"]
-        if source == "ghcr":
+        if source == "lockfile":
             require(actual == env["ADOPTED_ID"], "unadopted MSYS2 pair")
         identity.update(msys2_source=source, msys2_env_id_or_pkg_hash=actual)
     return validate_compat(identity)
@@ -925,10 +925,9 @@ def restore(archive, identity, status, entry, destination):
         destination.unlink()
     elif destination.exists():
         shutil.rmtree(destination)
-    result = dict(ccache_restore_corrupt=False, seed_allowed=False)
+    result = dict(ccache_restore_corrupt=False)
     try:
         if status in ("ok", "missing") and (entry is None or not check_compat(entry, identity)):
-            result["seed_allowed"] = identity.get("msys2_source") == "ghcr"
             print("::warning::No compatible compiler snapshot")
         elif status in ("unknown", "unavailable"):
             print("::warning::Channel unavailable, building cold")
@@ -987,8 +986,14 @@ def verify_restored(root, presets):
         if PRESET_SPECS[preset][1]:
             settings = ci_msys2.read_config()
             profile = preset.removeprefix("windows-mingw-")
-            require(settings["ci_source"] == "cache", "expected the bootstrap Windows toolchain")
-            os.environ.update(MSYS2_SOURCE="cache", MSYS2_ID=ci_msys2.config_outputs(settings)[profile + "_pkg_hash"])
+            if settings["ci_source"] == "lockfile":
+                _sha, lock, _hist = ci_msys2.fetch_lock_from_git(branch=settings["lock_branch"])
+                require(lock is not None, "missing adopted MSYS2 lockfile")
+                env_id = lock["env_id"]
+                os.environ.update(MSYS2_SOURCE="lockfile", MSYS2_ID=env_id, ADOPTED_ID=env_id)
+            else:
+                require(settings["ci_source"] == "cache", "expected the bootstrap Windows toolchain")
+                os.environ.update(MSYS2_SOURCE="cache", MSYS2_ID=ci_msys2.config_outputs(settings)[profile + "_pkg_hash"])
         require(check_compat(entry, runner_identity()), f"incompatible verification toolchain for {preset}")
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "restored"
