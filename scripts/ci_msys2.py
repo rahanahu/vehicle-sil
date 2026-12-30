@@ -1124,9 +1124,8 @@ def parser():
         rl = commands.add_parser(name, help="validate lock.json (and optional history.json) and emit fields")
         rl.add_argument("--lock", type=Path, required=True)
         rl.add_argument("--history", type=Path)
-        recipe_group = rl.add_mutually_exclusive_group()
-        recipe_group.add_argument("--expected-recipe-version", type=int)
-        recipe_group.add_argument("--allow-historical-recipe", action="store_true")
+        rl.add_argument("--expected-recipe-version", type=int)
+        rl.add_argument("--allow-historical-recipe", action="store_true")
 
     commands.add_parser("resolve-base", help="resolve latest official msys2-base-x86_64 tarball and SHA-256")
 
@@ -1217,10 +1216,14 @@ def execute(args):
         return {"packages_hash": packages_hash}
 
     if cmd in ("read-lock", "validate-lock"):
-        if args.allow_historical_recipe:
-            expected_recipe = None
-        elif args.expected_recipe_version is not None:
+        if args.expected_recipe_version is not None:
+            require(
+                args.allow_historical_recipe or args.expected_recipe_version == c["recipe_version"],
+                "mismatched --expected-recipe-version requires --allow-historical-recipe",
+            )
             expected_recipe = args.expected_recipe_version
+        elif args.allow_historical_recipe:
+            expected_recipe = None
         else:
             expected_recipe = c["recipe_version"]
         lock = validate_lock(load(args.lock), expected_recipe_version=expected_recipe,

@@ -262,16 +262,25 @@ class OfflineLockfileTests(unittest.TestCase):
         self.assertEqual(out["release_cache_key"], f"msys64-ucrt64-lock-v1-release-{lock['profiles']['release']['lock_hash']}")
         self.assertEqual(out["control_cache_key"], f"msys64-ucrt64-lock-v1-control-{lock['profiles']['control']['lock_hash']}")
 
-        # Default read-lock enforces configured recipe_version (2); historical recipe requires explicit opt-in.
+        # Default read-lock/validate-lock enforces configured recipe_version (2); historical recipe requires explicit opt-in.
+        self.cli("read-lock", "--lock", self.root / "lock.json", "--expected-recipe-version", "2")
         self.cli("read-lock", "--lock", self.root / "lock.json", "--expected-recipe-version", "99", fails=True)
         old_recipe_lock = make_lock(1, recipe=1)
         old_path = self.write("old-recipe-lock.json", old_recipe_lock)
         self.cli("read-lock", "--lock", old_path, fails=True)
+        self.cli("read-lock", "--lock", old_path, "--expected-recipe-version", "1", fails=True)
+        self.cli("validate-lock", "--lock", old_path, "--expected-recipe-version", "1", fails=True)
         old_out = self.cli("read-lock", "--lock", old_path, "--allow-historical-recipe")
         self.assertEqual(old_out["recipe_version"], 1)
         self.assertEqual(old_out["env_id"], old_recipe_lock["env_id"])
+        pinned_old = self.cli("read-lock", "--lock", old_path, "--allow-historical-recipe",
+                              "--expected-recipe-version", "1")
+        self.assertEqual(pinned_old["recipe_version"], 1)
+        self.assertEqual(pinned_old["env_id"], old_recipe_lock["env_id"])
+        self.cli("validate-lock", "--lock", old_path, "--allow-historical-recipe",
+                 "--expected-recipe-version", "1")
         self.cli("read-lock", "--lock", old_path, "--allow-historical-recipe",
-                 "--expected-recipe-version", "1", fails=True)
+                 "--expected-recipe-version", "99", fails=True)
 
         # Bad sig_url, bad sha256, bad base URL, missing control profile all fail closed.
         bad_sig = copy.deepcopy(lock)

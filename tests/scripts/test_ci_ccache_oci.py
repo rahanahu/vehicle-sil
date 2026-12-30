@@ -187,7 +187,7 @@ class Decisions(unittest.TestCase):
             settings = dict(ci_msys2.read_config(), ci_source="lockfile")
 
             def fake_check_output(cmd, **kwargs):
-                if cmd == ["g++", "--version"]:
+                if cmd == ["g++.exe", "--version"]:
                     return banner
                 if cmd == ["ccache", "--version"]:
                     return "ccache version 4.10\n"
