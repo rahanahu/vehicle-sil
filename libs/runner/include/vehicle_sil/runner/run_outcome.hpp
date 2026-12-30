@@ -306,6 +306,8 @@ struct OutcomeSetup
 {
     /// The registry or the controller could not be set up (nothing was started): why.
     std::string error{};
+    /// Optional structured finding code for setup errors (empty defaults to "setup").
+    std::string error_code{};
     /// Where the registry of the run listens, as its participants get it (with the port it took
     /// for port 0), or "" if none was started.
     std::string registry_uri{};

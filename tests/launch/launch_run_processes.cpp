@@ -929,19 +929,15 @@ void killed(const Options& o)
                                       "    describe: false\n"
                                       "    required: false\n",
                                       {{"Engine", "pid grandchild " + shown_path(o.helper)}});
-    const IsolatedSocketTmpDir isolated_sockets;
     std::vector<long> pids;
-    const auto result = run_until_running(
-        o, dir,
-        [&](vehicle_sil::process::Process& launcher) {
-            for (const char* file : {"Engine.pid", "logger.pid", "Engine-grandchild.pid"})
-            {
-                pids.push_back(read_pid((dir / file).string(), 60s));
-            }
-            // The launcher alone, as a crash would end it (not its process group or job).
-            kill_one(launcher.id());
-        },
-        {"run", "sim.yaml"}, isolated_sockets.environment());
+    const auto result = run_until_running(o, dir, [&](vehicle_sil::process::Process& launcher) {
+        for (const char* file : {"Engine.pid", "logger.pid", "Engine-grandchild.pid"})
+        {
+            pids.push_back(read_pid((dir / file).string(), 60s));
+        }
+        // The launcher alone, as a crash would end it (not its process group or job).
+        kill_one(launcher.id());
+    });
     require(result.first.has_value(), "the launcher has ended");
     for (const long pid : pids)
     {

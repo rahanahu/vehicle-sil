@@ -45,6 +45,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_launch_tests
     test_connections.cpp
     ${_socketcan_connections_source}
     test_control_metrics.cpp
+    test_derived_launch.cpp
     test_event_stream.cpp
     test_events.cpp
     test_execution_runtime.cpp
@@ -923,4 +924,37 @@ if(TARGET vehicle_sil_launch_test_ecu)
                          TIMEOUT ${_launch_detailed_can_timeout})
     _vehicle_sil_tell_ctest_timeout_factor(launch_detailed_can.${part})
   endforeach()
+endif()
+
+# End-to-end derived variable plugin integration tests (real check_file + run_file + SIL Kit).
+if(TARGET vehicle_sil_launch_test_ecu)
+  add_library(vsil_launch_test_derived_eff SHARED derived_test_plugin.c)
+  target_include_directories(vsil_launch_test_derived_eff PRIVATE ${PROJECT_SOURCE_DIR}/libs/scenario/include)
+  set_target_properties(vsil_launch_test_derived_eff PROPERTIES
+    C_STANDARD 99
+    C_STANDARD_REQUIRED ON
+    DEBUG_POSTFIX "")
+  if(WIN32)
+    set_target_properties(vsil_launch_test_derived_eff PROPERTIES PREFIX "")
+  endif()
+  if(MINGW)
+    target_link_options(vsil_launch_test_derived_eff PRIVATE -static-libgcc)
+  endif()
+
+  add_executable(vehicle_sil_launch_derived_plugins_test launch_derived_plugins_test.cpp)
+  target_link_libraries(vehicle_sil_launch_derived_plugins_test PRIVATE
+                        vehicle_sil::launch vehicle_sil::json vehicle_sil::process)
+  vehicle_sil_target_defaults(vehicle_sil_launch_derived_plugins_test)
+  vehicle_sil_copy_runtime_dlls(vehicle_sil_launch_derived_plugins_test)
+  add_dependencies(vehicle_sil_launch_derived_plugins_test vehicle_sil_launch_test_ecu vsil_launch_test_derived_eff)
+  _vehicle_sil_scaled_ctest_timeout(_launch_derived_plugins_timeout 240)
+  add_test(NAME launch_derived_plugins.e2e
+           COMMAND vehicle_sil_launch_derived_plugins_test
+                   $<TARGET_FILE:vehicle_sil_launch_test_ecu>
+                   ${CMAKE_CURRENT_BINARY_DIR}/derived_plugins_e2e
+                   $<TARGET_FILE:vsil_launch_test_derived_eff>)
+  set_tests_properties(launch_derived_plugins.e2e PROPERTIES
+                       LABELS "integration;launch"
+                       TIMEOUT ${_launch_derived_plugins_timeout})
+  _vehicle_sil_tell_ctest_timeout_factor(launch_derived_plugins.e2e)
 endif()

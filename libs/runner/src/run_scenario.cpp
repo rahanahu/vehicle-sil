@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "run_scenario.hpp"
 
+#include "derived_plugin_host.hpp"
 #include "run_scenario_can.hpp"
 #include "run_scenario_port.hpp"
 #include "time_commands_internal.hpp"
@@ -224,6 +225,24 @@ RunScenario::RunScenario(const RunContext& ctx, RunOutput& out, RunControl& cont
 }
 
 RunScenario::~RunScenario() = default;
+
+bool RunScenario::prepare_derived(RunOutcome& outcome)
+{
+    if (!ctx_.plan.derived_manifest.has_value() || ctx_.plan.derived_manifest->empty())
+    {
+        return true;
+    }
+    auto host = std::make_unique<DerivedPluginHost>();
+    DerivedPluginLoadError err;
+    if (!host->load(*ctx_.plan.derived_manifest, ctx_.plan.allowed_derived_plugins, err))
+    {
+        outcome.setup.error = std::move(err.message);
+        outcome.setup.error_code = std::move(err.code);
+        return false;
+    }
+    derived_host_ = std::move(host);
+    return true;
+}
 
 void RunScenario::note_step(const scenario::ScenarioStepRun& step)
 {
@@ -465,7 +484,32 @@ void RunScenario::begin(control_silkit::HubTransport& transport, const std::func
             }
             else
             {
-                found[i].first_step = std::nullopt;
+                bool matched_derived = false;
+                if (ctx_.plan.derived_manifest.has_value())
+                {
+                    for (const scenario::DerivedParticipantDecl& dp : ctx_.plan.derived_manifest->participants)
+                    {
+                        if (dp.name == name)
+                        {
+                            matched_derived = true;
+                            found[i].connected = true;
+                            found[i].first_step = SimTime{SimDuration{0}};
+                            for (const std::string& ov : dp.outputs)
+                            {
+                                control::VariableInfo vi;
+                                vi.name = ov;
+                                vi.type = control::ValueType::Real;
+                                vi.causality = control::Causality::Output;
+                                found[i].schema.push_back(std::move(vi));
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (!matched_derived)
+                {
+                    found[i].first_step = std::nullopt;
+                }
             }
         }
     }
@@ -527,6 +571,10 @@ void RunScenario::begin(control_silkit::HubTransport& transport, const std::func
                                                         ctx_.plan.stop_at_ms ? std::optional<SimTime>(SimTime{} +
                                                             std::chrono::milliseconds(*ctx_.plan.stop_at_ms)) : std::nullopt,
                                                         ctx_.plan.record_after_fail);
+    if (derived_host_ != nullptr)
+    {
+        engine_->set_derived_evaluator(derived_host_.get());
+    }
     const auto& extra_names = engine_->extra_participants();
     if (!extra_names.empty())
     {
@@ -1513,6 +1561,11 @@ void RunScenario::finish_dynamic(SimulationController& controller, const WatchRe
     {
         thread_.join();
     }
+    if (engine_ != nullptr)
+    {
+        engine_->set_derived_evaluator(nullptr);
+    }
+    derived_host_.reset();
     if (active_job_)
     {
         const std::uint64_t scenario_id = active_job_->id;
@@ -1927,6 +1980,11 @@ void RunScenario::finish(SimulationController& controller, const WatchResult& wa
     {
         thread_.join();
     }
+    if (engine_ != nullptr)
+    {
+        engine_->set_derived_evaluator(nullptr);
+    }
+    derived_host_.reset();
     {
         const std::lock_guard lock(error_mutex_);
         if (!thread_error_.empty())
@@ -2092,6 +2150,11 @@ void RunScenario::end()
     {
         thread_.join();
     }
+    if (engine_ != nullptr)
+    {
+        engine_->set_derived_evaluator(nullptr);
+    }
+    derived_host_.reset();
     samples_.scenario_ends();
     uses_availability_ = false;
     can_recorder_.scenario_ends();

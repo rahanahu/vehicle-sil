@@ -57,12 +57,16 @@ struct ScenarioVariable
     std::optional<double> max{};
 };
 
+struct DerivedManifest;
+
 /// A participant whose variables a scenario uses.
 struct ScenarioParticipant
 {
     std::string name;
     /// Its step (it runs in virtual time: the check refuses one that does not).
     SimDuration step{};
+    /// True when this participant supplies real inputs to a declared derived plugin.
+    bool read_by_derived = false;
 };
 
 /// An ECU variable requested for timeline recording (RunIntent::record / --record), resolved
@@ -656,6 +660,8 @@ struct ScenarioContext
     /// Optional controller virtual-time step C used for post-wait parallel phase analysis (`Q = C`).
     /// When empty (or <= 0), post-wait phase analysis conservatively assumes arbitrary phase (`Q = 1 ns`).
     std::optional<SimDuration> controller_step{};
+    /// Optional validated declarative derived-variable manifest (`--derived <manifest.json>`).
+    const DerivedManifest* derived_manifest = nullptr;
 };
 
 struct ScenarioRead

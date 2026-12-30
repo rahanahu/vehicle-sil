@@ -8,6 +8,7 @@
 #include "vehicle_sil/launch/probe.hpp"
 #include "vehicle_sil/process/child_process.hpp"
 #include "vehicle_sil/process/paths.hpp"
+#include "vehicle_sil/scenario/derived_manifest.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -352,6 +353,14 @@ launch::RunRequest read_request(const cli::Args& args, launch::RequestCommand co
     {
         intent.scenario = args.str("scenario", "");
     }
+    if (!isTest && args.has("derived"))
+    {
+        host.derived_manifest = args.str("derived", "");
+        if (host.derived_manifest.empty())
+        {
+            throw cli::UsageError("--derived needs a manifest file: --derived <file>.json");
+        }
+    }
     if (!isTest && args.has("case")) // test: each of its --case, in build_test_options()
     {
         intent.scenario_case = args.str("case", "");
@@ -416,7 +425,7 @@ ParsedCheck build_check_request(const cli::Args& args, const RequestEnv& env)
             }
         }
         for (const char* opt : {"describe-timeout-ms", "stop-at-ms", "participant-start-timeout-ms",
-                                "participant-stop-timeout-ms", "speed", "scenario", "after-scenario",
+                                "participant-stop-timeout-ms", "speed", "scenario", "derived", "after-scenario",
                                 "record-after-fail-ms", "can-max-bytes", "variant", "time-policy", "request",
                                 "descriptions", "write-descriptions", "compare-commands"})
         {
@@ -567,6 +576,32 @@ ParsedRun build_run_request(const cli::Args& args, const RequestEnv& env)
         {
             throw cli::UsageError("--timeout-ms must be at least 1");
         }
+    }
+    for (const std::string& given : args.all("allow-derived-plugin"))
+    {
+        const std::size_t eq = given.find('=');
+        const std::string plugin_name = eq == std::string::npos ? std::string{} : given.substr(0, eq);
+        const std::string lib_path = eq == std::string::npos ? std::string{} : given.substr(eq + 1);
+        if (eq == std::string::npos || !scenario::is_valid_derived_plugin_name(plugin_name) || lib_path.empty())
+        {
+            throw cli::UsageError("--allow-derived-plugin " + given +
+                                  ": write --allow-derived-plugin <name>=<abs-path> (e.g. --allow-derived-plugin "
+                                  "efficiency_monitor=/abs/path/to/libefficiency_monitor.so)");
+        }
+        if (!process::path_from_utf8(lib_path).is_absolute())
+        {
+            throw cli::UsageError("--allow-derived-plugin " + plugin_name +
+                                  ": library path must be absolute, not '" + lib_path + "'");
+        }
+        for (const launch::AllowedDerivedPlugin& before : host.allowed_derived_plugins)
+        {
+            if (before.name == plugin_name)
+            {
+                throw cli::UsageError("--allow-derived-plugin " + plugin_name +
+                                      " is given twice: authorize each plugin name once");
+            }
+        }
+        host.allowed_derived_plugins.push_back(launch::AllowedDerivedPlugin{plugin_name, lib_path});
     }
 
     read_speed(args, request.intent);

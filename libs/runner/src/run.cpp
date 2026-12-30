@@ -441,6 +441,11 @@ std::shared_ptr<control::Hub> RunnerImpl::prepare()
     {
         return nullptr;
     }
+    if (!scenario_.prepare_derived(outcome_))
+    {
+        discard_timeline();
+        return nullptr;
+    }
     if (plan_.detailed_can && plan_.faults.empty() && !plan_.can_networks.empty())
     {
         std::string can_sim_error;

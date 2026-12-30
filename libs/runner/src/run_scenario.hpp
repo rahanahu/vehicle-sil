@@ -33,6 +33,7 @@
 
 namespace vehicle_sil::runner::detail {
 
+class DerivedPluginHost;
 class RunScenarioCanBridge;
 class ScenarioHubPort;
 
@@ -79,6 +80,11 @@ public:
     /// `step`: the step of the launcher's controller. Main thread, in the setup (no controller
     /// thread yet).
     void prepare(std::chrono::milliseconds step) { step_ = step; }
+
+    /// Loads and validates explicitly authorized derived variable plugins (when `--derived` is
+    /// active) before starting the registry or any participant. Sets `outcome.setup` and returns
+    /// false on authorization, load, or ABI failure (rolling back any partially loaded plugins).
+    [[nodiscard]] bool prepare_derived(RunOutcome& outcome);
 
     /// In the start window (its thread): who is there, then the writes for 0. `cancelled` ends
     /// the wait of a write while the window lasts. A scenario that judges with every step
@@ -244,6 +250,7 @@ private:
     std::unique_ptr<RunScenarioCanBridge> can_bridge_; ///< touched as engine_ is (window/scenario/main)
     std::optional<SimTime> dynamic_origin_{};          ///< active dynamic scenario origin (worker/main)
     std::optional<SimTime> dynamic_tp_seeded_to_{};    ///< exclusive upper bound already seeded into can_bridge_
+    std::unique_ptr<DerivedPluginHost> derived_host_;  ///< outlives engine_; destroyed in reverse load order
     std::unique_ptr<scenario::ScenarioEngine> engine_; ///< the window's thread, then the scenario's, then main
     /// begin() found these and made no engine (the scenario does not begin). Touched as engine_ is.
     std::vector<ScenarioNotObserved> not_observed_;

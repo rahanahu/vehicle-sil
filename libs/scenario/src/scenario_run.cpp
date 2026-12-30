@@ -13,6 +13,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -564,6 +565,9 @@ ScenarioEngine::ScenarioEngine(const Scenario& scenario, SimDuration tick, Scena
     }
     run_ = scenario_not_run(scenario);
     peer_connected_.assign(scenario.participants.size(), false);
+    peer_schemas_.assign(scenario.participants.size(), {});
+    peer_generation_.assign(scenario.participants.size(), 1);
+    peer_stopped_.assign(scenario.participants.size(), false);
     peer_first_step_.assign(scenario.participants.size(), SimTime{});
     sampling_.resize(scenario.participants.size());
     variables_.resize(scenario.variables.size());
@@ -756,6 +760,7 @@ void ScenarioEngine::bind_peers(const std::vector<EnginePeer>& peers)
 {
     peer_connected_.assign(scenario_.participants.size(), false);
     peer_generation_.assign(scenario_.participants.size(), 0);
+    peer_stopped_.assign(scenario_.participants.size(), false);
     peer_first_step_.assign(scenario_.participants.size(), std::nullopt);
     sampling_.assign(scenario_.participants.size(), ParticipantSampling{});
     for (std::size_t p = 0; p < scenario_.participants.size(); ++p)
@@ -766,6 +771,11 @@ void ScenarioEngine::bind_peers(const std::vector<EnginePeer>& peers)
             if (peers[p].connected)
             {
                 peer_generation_[p] = 1;
+            }
+            peer_schemas_[p] = peers[p].schema;
+            if (derived_evaluator_ != nullptr)
+            {
+                resolve_internal_inputs_for_peer(p);
             }
             if (peers[p].connected || !scenario_.has_peer_actions)
             {
@@ -803,6 +813,27 @@ void ScenarioEngine::peer_started(std::string_view name, const EnginePeer& peer)
         if (p < peer_connected_.size())
         {
             peer_connected_[p] = peer.connected;
+            if (p < peer_schemas_.size())
+            {
+                peer_schemas_[p] = peer.schema;
+            }
+            if (p < peer_stopped_.size() && peer_stopped_[p])
+            {
+                peer_stopped_[p] = false;
+            }
+            if (derived_evaluator_ != nullptr)
+            {
+                for (InternalInputVar& ii : internal_inputs_)
+                {
+                    if (ii.participant == p)
+                    {
+                        ii.value.reset();
+                        ii.value_time.reset();
+                        ii.seq = 0;
+                    }
+                }
+                resolve_internal_inputs_for_peer(p);
+            }
         }
         if (p < peer_generation_.size() && peer.connected)
         {
@@ -908,6 +939,22 @@ void ScenarioEngine::retire_peer(std::string_view name)
         {
             peer_connected_[p] = false;
         }
+        if (p < peer_stopped_.size())
+        {
+            peer_stopped_[p] = true;
+        }
+        if (derived_evaluator_ != nullptr)
+        {
+            for (InternalInputVar& ii : internal_inputs_)
+            {
+                if (ii.participant == p)
+                {
+                    ii.value.reset();
+                    ii.value_time.reset();
+                    ii.seq = 0;
+                }
+            }
+        }
         if (p < settled_participants_at_p_.size())
         {
             settled_participants_at_p_[p] = false;
@@ -974,6 +1021,10 @@ void ScenarioEngine::retire_peer(std::string_view name)
                 record_->ecu_stopped(ev.timeline_index, now_, stop_requested_at);
             }
         }
+    }
+    if (derived_evaluator_ != nullptr && phase_ == Phase::Running)
+    {
+        evaluate_derived(now_, now_);
     }
 }
 
@@ -1282,11 +1333,35 @@ ScenarioEngine::SettleRequest ScenarioEngine::collect_settle_request(SimTime p) 
         {
             return;
         }
+        if (derived_evaluator_ != nullptr && is_derived_participant(participant))
+        {
+            for (const std::size_t sp : derived_source_participants_)
+            {
+                if (sp < peer_stopped_.size() && !peer_stopped_[sp] &&
+                    (sp >= settled_participants_at_p_.size() || !settled_participants_at_p_[sp]) &&
+                    (sp >= unsettleable_participants_at_p_.size() || !unsettleable_participants_at_p_[sp]) &&
+                    std::find(req.participants.begin(), req.participants.end(), sp) == req.participants.end())
+                {
+                    req.participants.push_back(sp);
+                }
+            }
+            return;
+        }
         if (std::find(req.participants.begin(), req.participants.end(), participant) == req.participants.end())
         {
             req.participants.push_back(participant);
         }
     };
+    if (derived_evaluator_ != nullptr)
+    {
+        for (const std::size_t sp : derived_source_participants_)
+        {
+            if (sp < peer_stopped_.size() && !peer_stopped_[sp])
+            {
+                add_participant(sp);
+            }
+        }
+    }
     for (const Watch& w : watches_)
     {
         if (w.step >= run_.steps.size())
@@ -1451,6 +1526,21 @@ bool ScenarioEngine::watch_participants_settled(const Watch& watch) const noexce
         return true;
     }
     const auto is_settled = [&](std::size_t participant) noexcept {
+        if (derived_evaluator_ != nullptr && is_derived_participant(participant))
+        {
+            for (const std::size_t sp : derived_source_participants_)
+            {
+                if (sp < peer_stopped_.size() && peer_stopped_[sp])
+                {
+                    continue;
+                }
+                if (sp < settled_participants_at_p_.size() && !settled_participants_at_p_[sp])
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
         return participant >= settled_participants_at_p_.size() || settled_participants_at_p_[participant];
     };
     const ScenarioStep& step = scenario_.steps[watch.step];
@@ -1474,6 +1564,32 @@ bool ScenarioEngine::watch_participants_settled(const Watch& watch) const noexce
 std::vector<bool> ScenarioEngine::consumable_participants_at(SimTime p) const
 {
     std::vector<bool> can = settled_participants_at_p_;
+    if (derived_evaluator_ != nullptr && !derived_participant_indices_.empty())
+    {
+        bool all_src = true;
+        for (const std::size_t sp : derived_source_participants_)
+        {
+            if (sp < peer_stopped_.size() && peer_stopped_[sp])
+            {
+                continue;
+            }
+            if (sp < can.size() && !can[sp])
+            {
+                all_src = false;
+                break;
+            }
+        }
+        if (all_src)
+        {
+            for (const std::size_t dp : derived_participant_indices_)
+            {
+                if (dp < can.size())
+                {
+                    can[dp] = true;
+                }
+            }
+        }
+    }
     if (can.size() < scenario_.participants.size())
     {
         can.resize(scenario_.participants.size(), false);
@@ -1560,7 +1676,8 @@ void ScenarioEngine::settle_and_check_passed(SimTime p)
     {
         settle_at(p);
     }
-    if (phase_ == Phase::Running && (end_ms_ || max_parallel_join_ || scenario_.has_peer_actions) &&
+    if (phase_ == Phase::Running && (derived_evaluator_ == nullptr || settled_at_now_) &&
+        (end_ms_ || max_parallel_join_ || scenario_.has_peer_actions) &&
         writes_drained() &&
         (!end_ms_ || (p >= *end_ms_ && sent_.empty())) &&
         (!max_parallel_join_ || p >= *max_parallel_join_) &&
@@ -1735,7 +1852,8 @@ std::optional<ScenarioEngine::SettleRequest> ScenarioEngine::tick_begin(SimTime 
         issue(p + tick_);
     }
     settle_and_check_passed(p);
-    if (phase_ == Phase::Running && has_write_in_window(p, p + tick_))
+    if (phase_ == Phase::Running &&
+        (has_write_in_window(p, p + tick_) || (derived_evaluator_ != nullptr && !settled_at_now_)))
     {
         SettleRequest req = collect_settle_request(p);
         if (req.needed())
@@ -1900,6 +2018,353 @@ void ScenarioEngine::settle_peer_failure()
             fail(next_, now_, "scenario-peer",
                  result.reason.empty() ? std::string("peer action failed") : result.reason, {},
                  /*allow_tail=*/false, /*independent_failure=*/true);
+        }
+    }
+}
+
+bool ScenarioEngine::is_derived_participant(std::size_t p) const noexcept
+{
+    return std::find(derived_participant_indices_.begin(), derived_participant_indices_.end(), p) !=
+           derived_participant_indices_.end();
+}
+
+void ScenarioEngine::resolve_internal_inputs_for_peer(std::size_t p)
+{
+    if (p >= peer_schemas_.size())
+    {
+        return;
+    }
+    const auto& schema = peer_schemas_[p];
+    for (InternalInputVar& ii : internal_inputs_)
+    {
+        if (ii.participant != p)
+        {
+            continue;
+        }
+        ii.schema_index.reset();
+        for (std::size_t si = 0; si < schema.size(); ++si)
+        {
+            if (schema[si].name == ii.var_name)
+            {
+                ii.schema_index = si;
+                break;
+            }
+        }
+    }
+}
+
+void ScenarioEngine::set_derived_evaluator(DerivedEvaluator* evaluator)
+{
+    derived_evaluator_ = evaluator;
+    derived_participant_indices_.clear();
+    derived_source_participants_.clear();
+    internal_inputs_.clear();
+    derived_last_var_keys_.clear();
+    if (evaluator == nullptr)
+    {
+        return;
+    }
+    for (const std::string& dname : evaluator->derived_participant_names())
+    {
+        for (std::size_t p = 0; p < scenario_.participants.size(); ++p)
+        {
+            if (scenario_.participants[p].name == dname)
+            {
+                if (!is_derived_participant(p))
+                {
+                    derived_participant_indices_.push_back(p);
+                }
+                break;
+            }
+        }
+    }
+    for (const std::string& pname : evaluator->watched_participants())
+    {
+        for (std::size_t p = 0; p < scenario_.participants.size(); ++p)
+        {
+            if (scenario_.participants[p].name == pname)
+            {
+                if (std::find(derived_source_participants_.begin(), derived_source_participants_.end(), p) ==
+                    derived_source_participants_.end())
+                {
+                    derived_source_participants_.push_back(p);
+                }
+                if (p < participants_read_.size())
+                {
+                    participants_read_[p] = true;
+                }
+                any_read_ = true;
+            }
+        }
+    }
+    for (const std::string& full : evaluator->watched_variables())
+    {
+        const auto dot = full.find('.');
+        if (dot == std::string::npos)
+        {
+            continue;
+        }
+        const std::string pfx = full.substr(0, dot);
+        const std::string vname = full.substr(dot + 1);
+        for (std::size_t p = 0; p < scenario_.participants.size(); ++p)
+        {
+            if (scenario_.participants[p].name == pfx)
+            {
+                InternalInputVar ii;
+                ii.participant = p;
+                ii.var_name = vname;
+                ii.full_name = full;
+                internal_inputs_.push_back(std::move(ii));
+                break;
+            }
+        }
+    }
+    for (std::size_t p = 0; p < scenario_.participants.size(); ++p)
+    {
+        resolve_internal_inputs_for_peer(p);
+    }
+    derived_last_var_keys_.assign(evaluator->watched_variables().size(), {0, 0, -1, 0});
+}
+
+void ScenarioEngine::fail_derived(SimTime at, std::string code, std::string message)
+{
+    if (phase_ != Phase::Running)
+    {
+        return;
+    }
+    run_.code = std::move(code);
+    run_.message = std::move(message);
+    run_.failed_at = at;
+    run_.over_at = at;
+    finish(ScenarioStatus::Failed);
+    close_record();
+}
+
+void ScenarioEngine::evaluate_derived(SimTime t, SimTime p)
+{
+    if (derived_evaluator_ == nullptr || phase_ != Phase::Running)
+    {
+        return;
+    }
+    const auto& wvars = derived_evaluator_->watched_variables();
+    std::vector<DerivedInputSample> payload;
+    payload.reserve(wvars.size());
+    bool any_change = false;
+    const auto to_finite_double = [](const control::Value& cv) -> std::optional<double> {
+        if (const auto* d = std::get_if<double>(&cv))
+        {
+            return std::isfinite(*d) ? std::optional<double>(*d) : std::nullopt;
+        }
+        if (const auto* i = std::get_if<std::int64_t>(&cv))
+        {
+            return static_cast<double>(*i);
+        }
+        if (const auto* b = std::get_if<bool>(&cv))
+        {
+            return *b ? 1.0 : 0.0;
+        }
+        return std::nullopt;
+    };
+    for (std::size_t wi = 0; wi < wvars.size(); ++wi)
+    {
+        const std::string& full = wvars[wi];
+        DerivedInputSample rs;
+        rs.name = full;
+        bool matched = false;
+        for (const InternalInputVar& ii : internal_inputs_)
+        {
+            if (ii.full_name == full)
+            {
+                const std::size_t pidx = ii.participant;
+                rs.gen = pidx < peer_generation_.size() ? peer_generation_[pidx] : 1;
+                const bool conn = pidx < peer_connected_.size() ? peer_connected_[pidx] : false;
+                const bool stp = pidx < peer_stopped_.size() ? peer_stopped_[pidx] : false;
+                rs.seq = ii.seq;
+                rs.value = ii.value;
+                if (ii.value_time.has_value())
+                {
+                    rs.sample_ns = to_ns(*ii.value_time);
+                }
+                rs.flags = static_cast<std::uint8_t>((conn ? 1u : 0u) | (stp ? 2u : 0u) | (rs.value.has_value() ? 4u : 0u));
+                matched = true;
+                break;
+            }
+        }
+        if (!matched)
+        {
+            for (std::size_t v = 0; v < scenario_.variables.size(); ++v)
+            {
+                if (scenario_.variables[v].text == full)
+                {
+                    const std::size_t pidx = scenario_.variables[v].participant;
+                    rs.gen = pidx < peer_generation_.size() ? peer_generation_[pidx] : 1;
+                    const bool conn = pidx < peer_connected_.size() ? peer_connected_[pidx] : false;
+                    const bool stp = pidx < peer_stopped_.size() ? peer_stopped_[pidx] : false;
+                    rs.seq = pidx < sampling_.size() ? sampling_[pidx].last_sequence : 0;
+                    if (variables_[v].value.has_value() && variables_[v].value_time.has_value())
+                    {
+                        rs.value = to_finite_double(*variables_[v].value);
+                        if (rs.value.has_value())
+                        {
+                            rs.sample_ns = to_ns(*variables_[v].value_time);
+                        }
+                    }
+                    rs.flags = static_cast<std::uint8_t>((conn ? 1u : 0u) | (stp ? 2u : 0u) | (rs.value.has_value() ? 4u : 0u));
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        const auto cur_key = std::tuple<std::uint64_t, std::uint64_t, std::int64_t, std::uint8_t>{
+            rs.gen, rs.seq, rs.sample_ns.value_or(-1), rs.flags};
+        if (wi < derived_last_var_keys_.size() && cur_key != derived_last_var_keys_[wi])
+        {
+            any_change = true;
+            derived_last_var_keys_[wi] = cur_key;
+        }
+        payload.push_back(std::move(rs));
+    }
+    if (!any_change)
+    {
+        return;
+    }
+
+    std::vector<DerivedOutputValue> outs;
+    const DerivedEvalResult res = derived_evaluator_->evaluate(to_ns(t), to_ns(p), payload, outs);
+    if (res.status != DerivedEvalStatus::Ok)
+    {
+        fail_derived(t, res.code.empty() ? std::string("derived-error") : res.code,
+                     res.plugin_id + ": " + res.reason + (res.detail.empty() ? "" : " (" + res.detail + ")"));
+        return;
+    }
+
+    std::vector<std::size_t> stepped_dps;
+    std::vector<std::size_t> invalid_dps;
+    for (const DerivedOutputValue& dv : outs)
+    {
+        std::optional<std::size_t> dp_opt;
+        for (const std::size_t cand : derived_participant_indices_)
+        {
+            if (scenario_.participants[cand].name == dv.participant)
+            {
+                dp_opt = cand;
+                break;
+            }
+        }
+        if (!dp_opt.has_value())
+        {
+            continue;
+        }
+        const std::size_t dp = *dp_opt;
+        if (dv.state == DerivedOutputState::Held)
+        {
+            continue;
+        }
+        if (dv.state == DerivedOutputState::NewSample && dv.value.has_value())
+        {
+            if (std::find(stepped_dps.begin(), stepped_dps.end(), dp) == stepped_dps.end())
+            {
+                stepped_dps.push_back(dp);
+            }
+            for (std::size_t v = 0; v < scenario_.variables.size(); ++v)
+            {
+                if (scenario_.variables[v].participant == dp && scenario_.variables[v].name == dv.name)
+                {
+                    variables_[v].disconnected_at.reset();
+                    variables_[v].problem.clear();
+                    variables_[v].value = control::Value{*dv.value};
+                    variables_[v].value_time = t;
+                    if (record_ != nullptr)
+                    {
+                        record_->sampled(v, t, control::Value{*dv.value});
+                    }
+                }
+            }
+            for (const ExtraVariable& ev : extra_variables_)
+            {
+                if (ev.scenario_participant == dp && ev.name == dv.name && record_ != nullptr)
+                {
+                    record_->sampled(ev.timeline_index, t, control::Value{*dv.value});
+                }
+            }
+        }
+        else // DerivedOutputState::Invalid
+        {
+            if (std::find(invalid_dps.begin(), invalid_dps.end(), dp) == invalid_dps.end())
+            {
+                invalid_dps.push_back(dp);
+            }
+            for (std::size_t v = 0; v < scenario_.variables.size(); ++v)
+            {
+                if (scenario_.variables[v].participant == dp && scenario_.variables[v].name == dv.name)
+                {
+                    variables_[v].value.reset();
+                    variables_[v].value_time.reset();
+                    variables_[v].disconnected_at = t;
+                }
+            }
+        }
+    }
+
+    // Reset phase tracking only for derived participants that emitted no NewSample at `t`.
+    for (const std::size_t dp : invalid_dps)
+    {
+        if (std::find(stepped_dps.begin(), stepped_dps.end(), dp) == stepped_dps.end() && dp < sampling_.size())
+        {
+            sampling_[dp].observed_first_step.reset();
+            sampling_[dp].last_sample_time.reset();
+            sampling_[dp].last_grid_sample_time.reset();
+        }
+    }
+
+    const std::int64_t t_ns = to_ns(t);
+    for (const std::size_t dp : stepped_dps)
+    {
+        if (dp < sampling_.size())
+        {
+            if (!sampling_[dp].observed_first_step)
+            {
+                sampling_[dp].observed_first_step = t;
+            }
+            sampling_[dp].last_sample_time = t;
+            const std::int64_t p_ns = scenario_.participants[dp].step.count();
+            const auto f_ns = observed_first_step_ns(dp);
+            if (f_ns && p_ns > 0 && ((t_ns - *f_ns) % p_ns == 0))
+            {
+                sampling_[dp].last_grid_sample_time = t;
+            }
+            ++sampling_[dp].last_sequence;
+        }
+        const std::int64_t period_ns = scenario_.participants[dp].step.count();
+        const auto first_ns = observed_first_step_ns(dp);
+        for (Watch& w : watches_)
+        {
+            if (w.step >= run_.steps.size())
+            {
+                continue;
+            }
+            for (WatchParticipantState& wp : w.participants)
+            {
+                if (wp.participant != dp)
+                {
+                    continue;
+                }
+                if (t == w.from)
+                {
+                    wp.has_sample_at_from = true;
+                }
+                const bool in_window =
+                    wp.segment_from
+                        ? (t >= *wp.segment_from && (!w.until || t <= *w.until))
+                        : (w.beside ? (t >= w.from && (!w.until || t <= *w.until))
+                                    : (t > w.from && (!w.until || t <= *w.until)));
+                if (first_ns && period_ns > 0 && in_window &&
+                    ((t_ns - *first_ns) % period_ns == 0) && wp.last_counted_time != t)
+                {
+                    ++wp.grid_samples_in_window;
+                    wp.last_counted_time = t;
+                }
+            }
         }
     }
 }

@@ -131,6 +131,15 @@ struct ControlHost
     std::string gui_operator{};
 };
 
+/// Explicit CLI authorization mapping one declared derived plugin name to an absolute shared library path.
+struct AllowedDerivedPlugin
+{
+    std::string name{};
+    std::string path{};
+
+    friend bool operator==(const AllowedDerivedPlugin&, const AllowedDerivedPlugin&) = default;
+};
+
 /// What the caller that starts the launcher decides: where things are and how long they may take.
 struct RunHost
 {
@@ -172,6 +181,12 @@ struct RunHost
     /// run/serve/test --external-registry: loopback `silkit://<host>:<port>` of a user-started
     /// external registry (e.g. official sil-kit-registry with --dashboard-uri); empty: in-process.
     std::string external_registry_uri{};
+    /// check/run --derived: declarative derived-variable plugin manifest JSON (schema/derived.schema.json);
+    /// empty: none. Never read from a request file.
+    std::string derived_manifest{};
+    /// run --allow-derived-plugin: explicit CLI authorizations `<name>=<abs-path>` for native
+    /// shared-library plugins declared in `derived_manifest`. Never accepted by `check` or request files.
+    std::vector<AllowedDerivedPlugin> allowed_derived_plugins{};
 };
 
 struct RunRequest

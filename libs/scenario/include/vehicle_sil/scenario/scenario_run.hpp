@@ -21,6 +21,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -305,6 +306,66 @@ struct EnginePeer
 /// record marks it, TimelineRecord::failed()): a written point is what was sent. An ECU applies
 /// the writes of one command one after the other and stops at the one it rejects, so a failed
 /// set of several variables may have applied the first of them (failed_write()).
+/// Outcome of evaluating derived variable plugins at one sample/disconnect event.
+enum class DerivedEvalStatus
+{
+    Ok,
+    Error,
+};
+
+/// Tri-state output produced by a derived variable plugin instance.
+enum class DerivedOutputState
+{
+    NewSample,
+    Held,
+    Invalid,
+};
+
+/// One real ECU input sample passed from ScenarioEngine into DerivedEvaluator.
+struct DerivedInputSample
+{
+    std::string name{};
+    std::optional<double> value{};
+    std::optional<std::int64_t> sample_ns{};
+    std::uint64_t seq = 0;
+    std::uint64_t gen = 1;
+    std::uint8_t flags = 0; // bit0=connected, bit1=stopped, bit2=valid
+};
+
+/// One derived variable output returned by DerivedEvaluator to ScenarioEngine.
+struct DerivedOutputValue
+{
+    std::string participant{};
+    std::string name{};
+    DerivedOutputState state = DerivedOutputState::Invalid;
+    std::optional<double> value{};
+};
+
+/// Result of one DerivedEvaluator::evaluate() call.
+struct DerivedEvalResult
+{
+    DerivedEvalStatus status = DerivedEvalStatus::Ok;
+    std::string code{};
+    std::string plugin_id{};
+    std::string reason{};
+    std::string detail{};
+};
+
+/// Pure host interface through which ScenarioEngine evaluates stateful derived variable plugins
+/// without depending on dynamic library loading or process/OS APIs.
+class DerivedEvaluator
+{
+public:
+    virtual ~DerivedEvaluator() = default;
+    [[nodiscard]] virtual const std::vector<std::string>& derived_participant_names() const = 0;
+    [[nodiscard]] virtual const std::vector<std::string>& watched_participants() const = 0;
+    [[nodiscard]] virtual const std::vector<std::string>& watched_variables() const = 0;
+    [[nodiscard]] virtual DerivedEvalResult evaluate(std::int64_t at_ns,
+                                                     std::int64_t tick_ns,
+                                                     const std::vector<DerivedInputSample>& inputs,
+                                                     std::vector<DerivedOutputValue>& outputs) = 0;
+};
+
 class ScenarioEngine
 {
 public:
@@ -397,6 +458,12 @@ public:
     void superseded();
 
     [[nodiscard]] bool over() const noexcept { return phase_ == Phase::Over; }
+    /// Attaches an optional derived-variable evaluator (must outlive the engine, or be detached
+    /// via `set_derived_evaluator(nullptr)` before destruction). Pass null when unused.
+    void set_derived_evaluator(DerivedEvaluator* evaluator);
+    /// Fails the scenario closed with a derived-plugin error if still running.
+    void fail_derived(SimTime at, std::string code, std::string message);
+
     /// True while the engine is recording post-failure tail samples after a normal assertion or
     /// wait-timeout failure (no writes, dithers, motions, or steps execute).
     [[nodiscard]] bool in_failing_tail() const noexcept { return phase_ == Phase::FailingTail; }
@@ -730,8 +797,29 @@ private:
     std::vector<bool> participants_read_; ///< participants whose samples scenario conditions or motions read
     bool any_read_ = false;          ///< true if any scenario participant is read by conditions or sample-based motions
     bool uses_availability_ = false; ///< true if any non-skipped scenario condition checks availability
+    struct InternalInputVar
+    {
+        std::size_t participant = 0;
+        std::string var_name{};
+        std::string full_name{};
+        std::optional<std::size_t> schema_index{};
+        std::optional<double> value{};
+        std::optional<SimTime> value_time{};
+        std::uint64_t seq = 0;
+    };
+
     std::vector<bool> peer_connected_; ///< per participant: currently connected in this generation
+    std::vector<std::vector<control::VariableInfo>> peer_schemas_;
     std::vector<std::uint64_t> peer_generation_; ///< per participant: 1-based incarnation counter (0 if standby/unstarted)
+    std::vector<bool> peer_stopped_; ///< per participant: currently stopped
+    DerivedEvaluator* derived_evaluator_ = nullptr;
+    std::vector<std::size_t> derived_participant_indices_{};
+    std::vector<std::size_t> derived_source_participants_{};
+    std::vector<InternalInputVar> internal_inputs_{};
+    std::vector<std::tuple<std::uint64_t, std::uint64_t, std::int64_t, std::uint8_t>> derived_last_var_keys_{};
+    [[nodiscard]] bool is_derived_participant(std::size_t p) const noexcept;
+    void resolve_internal_inputs_for_peer(std::size_t p);
+    void evaluate_derived(SimTime t, SimTime p);
     std::vector<std::optional<SimTime>> peer_first_step_; ///< per participant: observed first step (nullopt if unobserved)
     std::vector<ParticipantSampling> sampling_;           ///< per participant: accepted sample/sequence tracking
     bool before_p_valid_ = false;

@@ -7,6 +7,7 @@
 #pragma once
 
 #include "vehicle_sil/config/check.hpp"
+#include "vehicle_sil/scenario/derived_manifest.hpp"
 #include "vehicle_sil/scenario/scenario_check.hpp"
 
 #include <filesystem>
@@ -56,6 +57,8 @@ struct Checked : config::CheckReport
 {
     /// --scenario: the scenario file that was read and checked.
     std::optional<scenario::ScenarioCheck> scenario{};
+    /// --derived: validated declarative derived-variable manifest (zero dynamic loading during check).
+    std::optional<scenario::DerivedManifest> derived_manifest{};
     /// --scenario-only: standalone scenario validation without a simulation configuration.
     bool scenario_only = false;
     /// --scenario-only: true when the scenario file/stdin bytes were read (false -> unreadable / exit 3).

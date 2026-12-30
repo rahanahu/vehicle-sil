@@ -537,6 +537,10 @@ void ScenarioEngine::issue(std::optional<SimTime> window_end, bool observing)
                 if (step.kind == StepKind::Stop)
                 {
                     retire_peer(step.ecu);
+                    if (phase_ != Phase::Running)
+                    {
+                        return;
+                    }
                 }
                 ++next_;
                 // Completion is observed on this tick; end at the next writable tick boundary.

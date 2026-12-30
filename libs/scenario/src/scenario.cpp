@@ -2,6 +2,7 @@
 #include "vehicle_sil/scenario/scenario.hpp"
 
 #include "scenario_reader.hpp"
+#include "vehicle_sil/scenario/derived_manifest.hpp"
 #include "vehicle_sil/config/detail/yaml_reader.hpp"
 
 #include <algorithm>
@@ -3396,6 +3397,13 @@ std::vector<bool> participants_read(const Scenario& scenario)
             put[motion.variable] = true;
         }
     }
+    for (std::size_t i = 0; i < scenario.participants.size(); ++i)
+    {
+        if (scenario.participants[i].read_by_derived)
+        {
+            out[i] = true;
+        }
+    }
     return out;
 }
 
@@ -3410,6 +3418,42 @@ ScenarioRead read_scenario(std::string_view text, const ScenarioCatalog& catalog
         return out;
     }
     Reader(*doc, catalog, context, out, reader::ReaderMode::Bound).read();
+    if (out.scenario.has_value() && context.derived_manifest != nullptr)
+    {
+        const auto ensure_participant = [&](const std::string& name, bool mark_read_by_derived) {
+            for (ScenarioParticipant& sp : out.scenario->participants)
+            {
+                if (sp.name == name)
+                {
+                    if (mark_read_by_derived)
+                    {
+                        sp.read_by_derived = true;
+                    }
+                    return;
+                }
+            }
+            for (const CatalogParticipant& cp : catalog)
+            {
+                if (cp.name == name)
+                {
+                    ScenarioParticipant added;
+                    added.name = cp.name;
+                    added.step = cp.step;
+                    added.read_by_derived = mark_read_by_derived;
+                    out.scenario->participants.push_back(std::move(added));
+                    return;
+                }
+            }
+        };
+        for (const DerivedParticipantDecl& dp : context.derived_manifest->participants)
+        {
+            ensure_participant(dp.name, /*mark_read_by_derived=*/false);
+        }
+        for (const std::string& src_name : context.derived_manifest->source_participants)
+        {
+            ensure_participant(src_name, /*mark_read_by_derived=*/true);
+        }
+    }
     return out;
 }
 

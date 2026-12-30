@@ -1,0 +1,25 @@
+{
+  "$schema": "../../schema/derived.schema.json",
+  "vehicle_sil_derived": 1,
+  "plugins": [
+    {
+      "id": "eff_fast",
+      "plugin": "efficiency_monitor",
+      "participant": "Derived",
+      "step_ms": 1,
+      "trigger": "PressureEcu.probe.echo",
+      "inputs": [
+        "PressureEcu.probe.echo",
+        "CurrentEcu.probe.echo"
+      ],
+      "outputs": [
+        "eff.ratio",
+        "eff.consec_fault"
+      ],
+      "config": {
+        "ratio_min": 0.4,
+        "ratio_max": 0.6
+      }
+    }
+  ]
+}
