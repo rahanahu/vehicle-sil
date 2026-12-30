@@ -23,7 +23,23 @@
 | 合否を決める値と、知らない値の読み方 | [結果を決める値](#結果を決める値) |
 | `--control` と一緒に使う | [実行中に変数を見る（`--control`）](#実行中に変数を見る--control) |
 | 使えない引数、できないこと | [一緒に使えない引数と制限](#一緒に使えない引数と制限) |
-| ランチャーがどの機能を持つか | [ランチャーの機能の名前（`features`）](#ランチャーの機能の名前features) |
+| ランチャーがどの機能を持つかと、手元のバイナリの確認方法 | [ランチャーの機能の名前（`features`）](#ランチャーの機能の名前features) |
+
+### どの機能を使えばよいか
+
+初めてシナリオを書く場合は、実行できる例・`check` / `run` の出力・失敗の読み方を順にたどれる [シナリオでテストを書く](howto/scenario-tests.md) から始めてください。目的に合う機能へ直接移動するには、次の表を使います。
+
+| 目的 | 使う機能 | 参照先 |
+|---|---|---|
+| 実行できる例で基礎から順に学ぶ | ステップバイステップガイド | [シナリオでテストを書く](howto/scenario-tests.md) |
+| 信号の設定、ランプ・波形入力、条件待ち、出力の確認 | `set`、`ramp`、`wave`、`dither`、`wait_until`、`expect`（`within_ms`、`hold_for_ms`） | [ファイルの形式](#ファイルの形式)、[値の見え方](#値の見え方) |
+| 相対時間の入力・確認サイクルを固定回数繰り返す | `repeat` | [手順の反復（`repeat`）](#手順の反復repeat) |
+| ECU の電源断・プロセス再起動（初期状態・新世代）をテストする | `stop`、`start` | [ECU の個別起動と停止（`start`、`stop`）](#ecu-の個別起動と停止startstop) |
+| ECU プロセスと状態を保ったままバス通信だけを遮断する | `ecu.connected`、`ecu.bus.<net>.*`、または `faults` | [ECU をバスから切断する](#ecu-をバスから切断する) |
+| Raw CAN・J1939 フレームやデコード済み信号を直接確認する | `codecs`、`expect_can` | [CAN・J1939 のアサーション（`codecs`、`expect_can`）](#canj1939-のアサーションcodecsexpect_can) |
+| 機種・パラメーター・ケース・テンプレートでシナリオを使い回す | `params`、`cases`、`template`、`only`、`absent: true` | [機種とパラメーター](#機種とパラメーター) |
+| 実行時の値に応じた分岐、適応ループ、独自計算を行う | Python Control SDK（`vehicle_sil_control`） | [信号を外から操作する](howto/operate-signals.md) |
+| インストール済み `vehicle_sil_launch` が対応する構文とフラグを確認する | `version --json`、`check --help`、`check --scenario-only` | [対象バイナリの対応機能を確認する](#対象バイナリの対応機能を確認する) |
 
 シナリオは、決まった手順で ECU の変数に値を設定し、結果を確認するファイルです。`vehicle_sil_launch run <設定ファイル> --scenario <シナリオ>` は、シミュレーションを起動し、シナリオを最後まで進めて止め、終了コードで合否を返します。そのまま自動テストになります。
 
@@ -1867,6 +1883,22 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
 | `record-after-fail` | `--record-after-fail-ms <ms>` / `"record_after_fail_ms"` による `--timeline` への失敗後受動テール記録 | `--record-after-fail-ms` は引数のエラー、`"record_after_fail_ms"` は知らないキーのエラーです。 |
 | `dynamic-scenarios` | `--allow-scenarios` / `"allow_scenarios"`、自由実行中の標準入力 `run_scenario`、`scenario_start` / `scenario_result` イベント、および `result.scenarios[]` | `--allow-scenarios` は引数のエラー、`"allow_scenarios"` は知らないキーのエラー、`run_scenario` は知らないコマンドになります。 |
 | `faults` | `simulation.yaml`・シナリオ・要求ファイルの最上位 `faults`、`vehicle_sil_can_bus_simulator` の Run 単位自動管理、`timeline.json` の `faults[]`、および Events v4 の `"fault"` イベント | `faults` は知らないキーのエラーです。 |
+| `check-scenario-only` | `simulation.yaml` なしでシナリオ単体の構文を確認する `check --scenario-only`（`--text-from-stdin` 併用可） | `--scenario-only` は引数のエラーです。 |
+
+### 対象バイナリの対応機能を確認する
+
+すべての構文追加が `version --json` の `features` 配列に新しい名前を足すわけではありません。たとえば `repeat` は `v0.16.0-rc.1` より後に追加されましたが、`features` の一覧自体は変わっていません。インストール済みの `vehicle_sil_launch` に対して `v0.16.0-rc.1` 以降の構文や任意オプションを使う前に、次の事前確認を行ってください。
+
+1. `vehicle_sil_launch version --json` で `vehicle_sil` と `features[]` を確認する（`check-scenario-only`、`faults`、`scenario-availability`、`scenario-templates`、`scenario-cases` などの有無）。
+2. `vehicle_sil_launch check --help` で、そのバイナリが受け付ける CLI オプションを確認する。
+3. `simulation.yaml` なしで新しい YAML キーワードを直接プローブする。
+
+```sh
+printf 'vehicle_sil_scenario: 2\nsteps:\n  - repeat: 2\n    steps:\n      - set: { A.x: 1 }\n' \
+  | vehicle_sil_launch check --scenario-only --text-from-stdin probe.yaml
+```
+
+終了コード `0` なら対象バイナリは `repeat` に対応しています。`unknown-key` で終了コード `1` になる場合は `v0.16.0-rc.1` など `repeat` 導入前のバイナリなので、手順を明示的に展開するか `template:` を使ってください。
 
 `features` の名前の全部は、[simulation-events.md](simulation-events.md) にあります。
 

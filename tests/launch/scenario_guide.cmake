@@ -227,4 +227,52 @@ expect_same("examples/ecu_main/scenarios/engine_disconnect.yaml (without comment
             "examples/ecu_main/scenarios/engine_disconnect.yaml")
 launch(0 run simulation.yaml --scenario scenarios/engine_disconnect.yaml)
 output_has("scenario guide: run simulation.yaml --scenario scenarios/engine_disconnect.yaml, the result")
+
+# Stopping and restarting an ECU, plus stopped-ECU access failure contrast.
+without_comments(text "${ECU_MAIN_SOURCE}/scenarios/engine_restart.yaml")
+expect_same("examples/ecu_main/scenarios/engine_restart.yaml (without comments)" "${text}"
+            "examples/ecu_main/scenarios/engine_restart.yaml")
+launch(0 check simulation.yaml --scenario scenarios/engine_restart.yaml)
+output_has("scenario guide: check simulation.yaml --scenario scenarios/engine_restart.yaml, the end")
+launch(0 run simulation.yaml --scenario scenarios/engine_restart.yaml)
+string(FIND "${output}" "scenario scenarios/engine_restart.yaml (engine stop and restart): passed, 8 of 8 steps passed" restart_passed)
+string(FIND "${output}" "not counted: restarted" restart_traffic)
+if(restart_passed EQUAL -1 OR restart_traffic EQUAL -1)
+  message(FATAL_ERROR "engine_restart.yaml run output missing expected restart summary:\n${output}")
+endif()
+block_after(stopped_access "scenario guide: stopped_access.yaml")
+file(WRITE "${WORK}/stopped_access.yaml" "${stopped_access}")
+launch(1 check simulation.yaml --scenario stopped_access.yaml)
+output_has("scenario guide: check simulation.yaml --scenario stopped_access.yaml, the end")
+
+# Repeating a cycle of steps, plus failure contrast inside repeat.
+without_comments(text "${ECU_MAIN_SOURCE}/scenarios/throttle_repeat.yaml")
+expect_same("examples/ecu_main/scenarios/throttle_repeat.yaml (without comments)" "${text}"
+            "examples/ecu_main/scenarios/throttle_repeat.yaml")
+launch(0 check simulation.yaml --scenario scenarios/throttle_repeat.yaml)
+launch(0 run simulation.yaml --scenario scenarios/throttle_repeat.yaml)
+output_has("scenario guide: run simulation.yaml --scenario scenarios/throttle_repeat.yaml, the result")
+read_lf(text "${WORK}/scenarios/throttle_repeat.yaml")
+string(REPLACE "within_ms: 200" "within_ms: 80" repeat_fail "${text}")
+file(WRITE "${WORK}/repeat_fail.yaml" "${repeat_fail}")
+launch(1 run simulation.yaml --scenario repeat_fail.yaml)
+output_from_run_is("scenario guide: run simulation.yaml --scenario repeat_fail.yaml, from the line run:")
+
+# Wait timeout vs hold_for_ms failure contrast, and skipped steps in a variant.
+block_after(wait_timeout "scenario guide: wait_timeout.yaml")
+file(WRITE "${WORK}/wait_timeout.yaml" "${wait_timeout}")
+launch(1 run simulation.yaml --scenario wait_timeout.yaml)
+output_has("scenario guide: run simulation.yaml --scenario wait_timeout.yaml, the error")
+
+block_after(hold_fail "scenario guide: hold_fail.yaml")
+file(WRITE "${WORK}/hold_fail.yaml" "${hold_fail}")
+launch(1 run simulation.yaml --scenario hold_fail.yaml)
+output_has("scenario guide: run simulation.yaml --scenario hold_fail.yaml, the result")
+output_has("scenario guide: run simulation.yaml --scenario hold_fail.yaml, the error")
+
+block_after(optional_dashboard "scenario guide: optional_dashboard.yaml")
+file(WRITE "${WORK}/optional_dashboard.yaml" "${optional_dashboard}")
+launch(0 run simulation.variants.yaml --variant engine_only --scenario optional_dashboard.yaml)
+output_has("scenario guide: run simulation.variants.yaml --variant engine_only --scenario optional_dashboard.yaml, the result")
+
 message(STATUS "the scenario guide: the files, the outputs and the exit codes are the guide's")

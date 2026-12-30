@@ -28,7 +28,7 @@ Some things differ in other environments:
 |---|---|
 | You built another preset | Replace `linux-gcc-control` in the 2 lines above with the name of that preset. Scenarios also work in a build without the Control API. |
 | Windows | Run the same commands in the MSYS2 UCRT64 shell. For how to build, see [build.md](../build.md). |
-| Template project | Run the commands in the directory that contains `simulation.yaml`. Add the tools' `bin` directory to `PATH` as in step 1 of [Create your first ECU](first-ecu.md#step-1-build-and-run-the-template). `scenarios/` contains only `throttle_step.yaml`, so create `engine_disconnect.yaml` from the block in this guide. |
+| Template project | Run the commands in the directory that contains `simulation.yaml`. Add the tools' `bin` directory to `PATH` as in step 1 of [Create your first ECU](first-ecu.md#step-1-build-and-run-the-template). `scenarios/` contains only `throttle_step.yaml`, so create `engine_disconnect.yaml`, `engine_restart.yaml`, and `throttle_repeat.yaml` from the blocks in this guide. |
 
 ## Overview
 
@@ -43,7 +43,7 @@ Some things differ in other environments:
 | 7 | Run all scenarios in a directory at once | A table with the result of each run (variant and scenario) |
 | 8 | Run in CI | An exit code and JSON |
 
-Do Steps 1–8 in order. [examples/scenario_tests](../../examples/scenario_tests) contains the finished files of Steps 3–6. Read the sections that follow, "Disconnect an ECU from the bus" and "Pitfalls", when you need them.
+Do Steps 1–8 in order. [examples/scenario_tests](../../examples/scenario_tests) contains the finished files of Steps 3–6. Read the sections that follow — "Disconnect an ECU from the bus", "Stop and restart an ECU", "Repeat a cycle of steps", "Wait, hold, missing values, and skipped steps", and "Pitfalls" — when you need them.
 
 ## Step 1: Run the bundled scenario
 
@@ -755,6 +755,351 @@ The code of the Dashboard ECU does the detection; the scenario only reads its ou
 
 See "Test an ECU" in [j1939-guide.md](../j1939-guide.md#test-an-ecu) and [examples/fault_injection/main.cpp](../../examples/fault_injection/main.cpp).
 
+## Stop and restart an ECU
+
+Use `stop` and `start` when you want to test an ECU power cycle or process restart rather than a cable disconnect. Choose between process lifecycle (`stop`/`start`) and bus cuts (`ecu.connected`, `ecu.bus.<net>.*`, `faults:`) by what the real ECU does:
+
+| Mechanism | Process & internal state | Access while inactive | Typical use |
+|---|---|---|---|
+| `stop` / `start` | Stops the ECU process and starts a new generation with fresh initial state (e.g., `Engine.engine.throttle` returns to `20`, `Engine.engine.speed` to `1200`). | Any direct read or write of the stopped ECU's variables is rejected (`[scenario-peer]`). | Power-cycle, reboot, and fresh-start recovery tests. |
+| `ecu.connected: false` / `ecu.bus.<net>.*: false` / `faults:` | Keeps the ECU process running with its existing internal state and Control link; only bus traffic stops. | The ECU keeps reporting its own variables; assert a receiver's loss signal (`engine_lost: true`). | Bus unplug, harness fault, or one-way RX/TX drop tests. |
+
+Here is [examples/ecu_main/scenarios/engine_restart.yaml](../../examples/ecu_main/scenarios/engine_restart.yaml) without its comments. It sets throttle to 60 %, confirms steady speed, stops `Engine`, checks that `Dashboard` detects the loss, restarts `Engine` as a new generation, verifies its fresh default state (`throttle: 20`, `speed: 1200`), and applies a new throttle to confirm recovery.
+
+<!-- examples/ecu_main/scenarios/engine_restart.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: engine stop and restart
+steps:
+  - at_ms: 100
+    set: { Engine.engine.throttle: 60 }
+  - at_ms: 1000
+    expect:
+      Engine.engine.speed: 2000
+      Dashboard.dashboard.engine_speed: 2000
+      Dashboard.dashboard.engine_lost: false
+  - at_ms: 5000
+    stop: Engine
+  - expect: { Dashboard.dashboard.engine_lost: true }
+    within_ms: 1200
+  - after_ms: 3000
+    start: Engine
+  - expect: { Engine.engine.throttle: 20, Engine.engine.speed: 1200 }
+    within_ms: 1400
+  - after_ms: 50
+    set: { Engine.engine.throttle: 80 }
+  - after_ms: 700
+    expect:
+      Engine.engine.speed: 2400
+      Dashboard.dashboard.engine_lost: false
+      Dashboard.dashboard.engine_speed: 2400
+```
+
+Check and run it:
+
+```sh
+vehicle_sil_launch check simulation.yaml --scenario scenarios/engine_restart.yaml
+vehicle_sil_launch run simulation.yaml --scenario scenarios/engine_restart.yaml
+```
+
+### Verify the stop and restart
+
+`check` confirms all 8 steps statically with exit code 0:
+
+<!-- scenario guide: check simulation.yaml --scenario scenarios/engine_restart.yaml, the end -->
+```text
+scenario scenarios/engine_restart.yaml (engine stop and restart): 8 steps
+
+passed: 0 errors, 0 warnings, 0 notes
+```
+
+`run` exits with code 0. Because process exit and restart involve live OS lifecycle transitions, `stop`/`start` scenarios are outside strict cross-run virtual-time determinism — the exact `at` timestamps from `stop` onward vary slightly between runs, while the step order, fresh-state check (`throttle eq 20; speed eq 1200`), `passed, 8 of 8 steps passed`, and `not counted: restarted` in the traffic table stay consistent:
+
+```text
+scenario scenarios/engine_restart.yaml (engine stop and restart): passed, 8 of 8 steps passed
+
+line  step                                                                                                                    result  at
+9     set Engine.engine.throttle = 60                                                                                         ok      100 ms
+11    expect Engine.engine.speed eq 2000; Dashboard.dashboard.engine_speed eq 2000; Dashboard.dashboard.engine_lost eq false  ok      1000 ms
+16    stop Engine                                                                                                             ok      7625 ms
+18    expect Dashboard.dashboard.engine_lost eq true (within 1200 ms)                                                         ok      7630 ms
+20    start Engine                                                                                                            ok      13455 ms
+22    expect Engine.engine.throttle eq 20; Engine.engine.speed eq 1200 (within 1400 ms)                                       ok      13460 ms
+24    set Engine.engine.throttle = 80                                                                                         ok      13520 ms
+26    expect Engine.engine.speed eq 2400; Dashboard.dashboard.engine_lost eq false; Dashboard.dashboard.engine_speed eq 2400  ok      14220 ms
+```
+
+Key rules for `stop` and `start`:
+
+- Both `stop` and `start` take a literal ECU name (no `${param}` substitution) and behave as wait steps, so steps after them must use `after_ms` (or omit the time key), never `at_ms`.
+- After `start`, conditions evaluate strictly against samples from the new generation — pre-stop cached values and `dither` overlays are cleared.
+- See "Starting and stopping an ECU (`start`, `stop`)" in [scenario.md](../scenario.md#starting-and-stopping-an-ecu-start-stop) for standby ECUs (`enabled: false`) and scope limits.
+
+### Failure contrast: accessing a stopped ECU
+
+Between `stop: Engine` and `start: Engine`, you cannot read or write any `Engine.*` variable. Try checking `stopped_access.yaml`:
+
+<!-- scenario guide: stopped_access.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: stopped access
+steps:
+  - at_ms: 100
+    stop: Engine
+  - expect: { Engine.engine.speed: 0 }
+    within_ms: 200
+  - after_ms: 100
+    start: Engine
+```
+
+```sh
+vehicle_sil_launch check simulation.yaml --scenario stopped_access.yaml
+```
+
+`check` rejects it immediately (exit code 1) without starting the simulation:
+
+<!-- scenario guide: check simulation.yaml --scenario stopped_access.yaml, the end -->
+```text
+error: stopped_access.yaml:6: cannot access Engine.engine.speed while its ECU is stopped [scenario-peer]
+
+failed: 1 error, 0 warnings, 0 notes
+```
+
+To fix it, observe a running peer such as `Dashboard.dashboard.engine_lost: true` while `Engine` is stopped, and read or write `Engine.*` only after `start: Engine`.
+
+## Repeat a cycle of steps
+
+Use `repeat` to run the same relative-time sequence of steps a fixed number of times without duplicating YAML blocks. `repeat` is pre-expanded at load time, so its virtual timestamps, verdicts, and failure behavior are identical to writing the steps out by hand.
+
+> [!NOTE]
+> `repeat` was added after `v0.16.0-rc.1`. If you are running an older binary, probe support first as described in [Notes](#notes).
+
+Here is [examples/ecu_main/scenarios/throttle_repeat.yaml](../../examples/ecu_main/scenarios/throttle_repeat.yaml) without its comments. It pulses `Engine.engine.throttle` to 50 % and back to 0 % three times, waiting for speed to rise and checking that it drops back each cycle.
+
+<!-- examples/ecu_main/scenarios/throttle_repeat.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: throttle repeat
+steps:
+  - name: throttle pulse cycle
+    at_ms: 0
+    repeat: 3
+    steps:
+      - set: { Engine.engine.throttle: 50 }
+      - wait_until: { Engine.engine.speed: { ge: 1700 } }
+        timeout_ms: 500
+      - set: { Engine.engine.throttle: 0 }
+      - expect: { Engine.engine.speed: { le: 1000 } }
+        within_ms: 200
+```
+
+Check and run it:
+
+```sh
+vehicle_sil_launch check simulation.yaml --scenario scenarios/throttle_repeat.yaml
+vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_repeat.yaml
+```
+
+### Verify the repeated cycles
+
+`check` reports `12 steps` (3 cycles × 4 steps) with exit code 0, and `run` exits with code 0:
+
+<!-- scenario guide: run simulation.yaml --scenario scenarios/throttle_repeat.yaml, the result -->
+```text
+scenario scenarios/throttle_repeat.yaml (throttle repeat): passed, 12 of 12 steps passed
+
+line  step                                                     result  at
+11    set Engine.engine.throttle = 50                          ok      0 ms
+12    wait_until Engine.engine.speed ge 1700 (timeout 500 ms)  ok      330 ms
+14    set Engine.engine.throttle = 0                           ok      340 ms
+15    expect Engine.engine.speed le 1000 (within 200 ms)       ok      470 ms
+11    set Engine.engine.throttle = 50                          ok      480 ms
+12    wait_until Engine.engine.speed ge 1700 (timeout 500 ms)  ok      610 ms
+14    set Engine.engine.throttle = 0                           ok      620 ms
+15    expect Engine.engine.speed le 1000 (within 200 ms)       ok      750 ms
+11    set Engine.engine.throttle = 50                          ok      760 ms
+12    wait_until Engine.engine.speed ge 1700 (timeout 500 ms)  ok      890 ms
+14    set Engine.engine.throttle = 0                           ok      900 ms
+15    expect Engine.engine.speed le 1000 (within 200 ms)       ok      1030 ms
+```
+
+Key rules for `repeat`:
+
+- **Relative timing only inside `repeat`**: absolute `at_ms` is rejected anywhere inside `repeat` (`[scenario-time]`). Put an optional `at_ms` or `after_ms` on the outer `repeat` step (applied once before cycle 1), and use `after_ms`, `after_steps`, or omitted timing (`after_ms: 0`) inside `steps:`.
+- **Fixed positive count and budget**: `repeat` must be an integer `>= 1` (or `"${param}"` resolving to one). `repeat` and `template` share a maximum nesting depth of 16 and a maximum of 10,000 expanded steps. See "Repeating steps (`repeat`)" in [scenario.md](../scenario.md#repeating-steps-repeat).
+
+### Failure contrast: a step inside `repeat` fails
+
+When an expanded step inside `repeat` fails, the scenario stops at that exact expanded step and marks every remaining cycle `not run`. Tighten `within_ms: 200` to `within_ms: 80` and run the copy:
+
+```sh
+sed 's/within_ms: 200/within_ms: 80/' scenarios/throttle_repeat.yaml > repeat_fail.yaml
+vehicle_sil_launch run simulation.yaml --scenario repeat_fail.yaml
+```
+
+The exit code is 1, and from `run:` on, the output is:
+
+<!-- scenario guide: run simulation.yaml --scenario repeat_fail.yaml, from the line run: -->
+```text
+run: the simulation ran until the scenario was over (425 ms) and ended
+
+scenario repeat_fail.yaml (throttle repeat): FAILED, 3 of 12 steps passed
+
+line  step                                                     result   at
+11    set Engine.engine.throttle = 50                          ok       0 ms
+12    wait_until Engine.engine.speed ge 1700 (timeout 500 ms)  ok       330 ms
+14    set Engine.engine.throttle = 0                           ok       340 ms
+15    expect Engine.engine.speed le 1000 (within 80 ms)        FAILED   420 ms
+11    set Engine.engine.throttle = 50                          not run  -
+12    wait_until Engine.engine.speed ge 1700 (timeout 500 ms)  not run  -
+14    set Engine.engine.throttle = 0                           not run  -
+15    expect Engine.engine.speed le 1000 (within 80 ms)        not run  -
+11    set Engine.engine.throttle = 50                          not run  -
+12    wait_until Engine.engine.speed ge 1700 (timeout 500 ms)  not run  -
+14    set Engine.engine.throttle = 0                           not run  -
+15    expect Engine.engine.speed le 1000 (within 80 ms)        not run  -
+
+participant  required  ended
+Engine       yes       exit code 0
+Dashboard    yes       exit code 0
+
+traffic: J1939_CAN: 1 participant sent, 1 received (2 counted) (steps before 425 ms)
+
+network    participant  sent  received
+J1939_CAN  Engine          6         0
+J1939_CAN  Dashboard       0         6
+
+error: repeat_fail.yaml:15: expect Engine.engine.speed le 1000 (within 80 ms): not true at any time within 80 ms (from 340 ms to 420 ms): at the end Engine.engine.speed le 1000, but it was 1250 (its sample of 420 ms) [scenario-failed]
+
+failed: 1 error, 0 warnings, 0 notes
+```
+
+Reading the failure: row 4 (`line 15` in cycle 1) failed at `420 ms` because speed was still `1250` rpm (`its sample of 420 ms`) instead of `le 1000`; cycles 2 and 3 (the remaining 8 expanded steps) stayed `not run`.
+
+## Wait, hold, missing values, and skipped steps
+
+### Choosing `wait_until`, `within_ms`, and `hold_for_ms`
+
+| Form | What it checks | When it decides | Failure code |
+|---|---|---|---|
+| `wait_until` + `timeout_ms` | Waits for a precondition to become true at least once in `[T, T + timeout_ms]`. | Advances on the first matching sample; fails at `T + timeout_ms` if unmet. | `[scenario-timeout]` |
+| `expect` + `within_ms` | Checks that a response becomes true at least once in `[T, T + within_ms]`. | Passes on the first matching sample; fails at `T + within_ms` if unmet. | `[scenario-failed]` |
+| `expect` + `hold_for_ms` | Checks that a condition holds on **every** sample in closed `[T, T + hold_for_ms]`. | Fails immediately on the first sample that breaks the condition; passes at `T + hold_for_ms`. | `[scenario-failed]` |
+| Bare `expect` (no window) | Checks the single sample at virtual time `T`. | Decides at `T`. | `[scenario-failed]` |
+
+Compare a `wait_until` timeout with a `hold_for_ms` violation. First, `wait_timeout.yaml` gives `wait_until` only `200 ms` when `Engine` needs `330 ms`:
+
+<!-- scenario guide: wait_timeout.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: wait timeout
+steps:
+  - set: { Engine.engine.throttle: 50 }
+  - wait_until: { Engine.engine.speed: { ge: 1700 } }
+    timeout_ms: 200
+  - expect: { Engine.engine.speed: { near: 1800, tolerance: 50 } }
+    hold_for_ms: 100
+```
+
+```sh
+vehicle_sil_launch run simulation.yaml --scenario wait_timeout.yaml
+```
+
+The exit code is 1, and the finding reports `[scenario-timeout]` at `200 ms`:
+
+<!-- scenario guide: run simulation.yaml --scenario wait_timeout.yaml, the error -->
+```text
+error: wait_timeout.yaml:5: wait_until Engine.engine.speed ge 1700 (timeout 200 ms): timed out at 200 ms (200 ms after 0 ms): Engine.engine.speed ge 1700, but it was 1050 (its sample of 200 ms) [scenario-timeout]
+```
+
+Next, `hold_fail.yaml` starts `hold_for_ms: 100` for `near: 1800, tolerance: 10` right after `wait_until: ge 1700` without letting the speed settle first:
+
+<!-- scenario guide: hold_fail.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: hold failure
+steps:
+  - set: { Engine.engine.throttle: 50 }
+  - wait_until: { Engine.engine.speed: { ge: 1700 } }
+    timeout_ms: 500
+  - expect: { Engine.engine.speed: { near: 1800, tolerance: 10 } }
+    hold_for_ms: 100
+```
+
+```sh
+vehicle_sil_launch run simulation.yaml --scenario hold_fail.yaml
+```
+
+Unlike `within_ms` (which waits until the deadline), `hold_for_ms` fails immediately at `340 ms` — the first sample inside `[340 ms, 440 ms]` where speed is `1750` instead of `1790..1810`:
+
+<!-- scenario guide: run simulation.yaml --scenario hold_fail.yaml, the result -->
+```text
+scenario hold_fail.yaml (hold failure): FAILED, 2 of 3 steps passed
+
+line  step                                                              result  at
+4     set Engine.engine.throttle = 50                                   ok      0 ms
+5     wait_until Engine.engine.speed ge 1700 (timeout 500 ms)           ok      330 ms
+7     expect Engine.engine.speed near 1800 (tolerance 10) (for 100 ms)  FAILED  340 ms
+```
+
+<!-- scenario guide: run simulation.yaml --scenario hold_fail.yaml, the error -->
+```text
+error: hold_fail.yaml:7: expect Engine.engine.speed near 1800 (tolerance 10) (for 100 ms): not true for 100 ms (from 340 ms to 440 ms): at 340 ms Engine.engine.speed near 1800 (tolerance 10), but it was 1750 (its sample of 340 ms) [scenario-failed]
+```
+
+### Missing, unobserved, disconnected, and stopped values
+
+Missing or unavailable data is **never** treated as passing a condition:
+
+| Situation | What happens | Finding code |
+|---|---|---|
+| No sample has arrived yet for the variable | Every condition (including `ne`) evaluates to false (`it had no value yet`). | `[scenario-failed]` or `[scenario-timeout]` |
+| A watched ECU drops or skips per-step samples (`samples: every_step`) | The scenario does not silently pass: it is refused before starting or ends `incomplete`. | `[scenario-not-observed]`, `[scenario-missing-sample]`, or `[scenario-first-step-unobserved]` |
+| A Control peer disconnects (`PeerDisconnected`) | Cached pre-disconnect values are invalidated (`participant '<name>' disconnected at <t> ms`); checks never pass on stale values. | `[scenario-failed]` or `[scenario-timeout]` |
+| An ECU is stopped via `stop: <ECU>` | Direct reads/writes on that ECU are rejected until `start: <ECU>`. | `[scenario-peer]` |
+
+See "Values that conditions see" in [scenario.md](../scenario.md#values-that-conditions-see) and "Disconnected Control peers (`PeerDisconnected`)" in [scenario.md](../scenario.md#disconnected-control-peers-peerdisconnected).
+
+### Skipped steps (`absent: true` and variant-disabled ECUs)
+
+A step is `skipped` **only** when the configuration explicitly marks a variable `absent: true` in its variable map or disables that ECU in the selected variant (`enabled: false` in `variants`). It is never triggered by missing runtime samples or a stopped ECU.
+
+Using `simulation.variants.yaml` from Step 6, run `optional_dashboard.yaml` under `--variant engine_only` (where `Dashboard` is disabled):
+
+<!-- scenario guide: optional_dashboard.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: optional dashboard
+steps:
+  - set: { Engine.engine.throttle: 50 }
+  - wait_until: { Engine.engine.speed: { ge: 1700 } }
+    timeout_ms: 500
+  - expect: { Dashboard.dashboard.engine_speed: { ge: 1700 } }
+    within_ms: 200
+  - expect: { Engine.engine.speed: { near: 1800, tolerance: 50 } }
+    hold_for_ms: 100
+```
+
+```sh
+vehicle_sil_launch run simulation.variants.yaml --variant engine_only --scenario optional_dashboard.yaml
+```
+
+The exit code is 0. `check` logs a `[scenario-step-skipped]` note, and the result table shows `3 of 4 steps passed, 1 skipped` with the reason right below the table:
+
+<!-- scenario guide: run simulation.variants.yaml --variant engine_only --scenario optional_dashboard.yaml, the result -->
+```text
+scenario optional_dashboard.yaml (optional dashboard): passed, 3 of 4 steps passed, 1 skipped
+
+line  step                                                              result   at
+4     set Engine.engine.throttle = 50                                   ok       0 ms
+5     wait_until Engine.engine.speed ge 1700 (timeout 500 ms)           ok       330 ms
+7     expect Dashboard.dashboard.engine_speed (within 200 ms)           skipped  -
+9     expect Engine.engine.speed near 1800 (tolerance 50) (for 100 ms)  ok       450 ms
+line 7 skipped: participant 'Dashboard' is not in the variant engine_only (enabled: false in that variant)
+```
+
+If one step mixes a present variable and an absent variable, `check` warns with `[scenario-mixed-absent]` (failing under `--strict`). If every checking step in a scenario is skipped, `check` warns with `[scenario-nothing-checked]`. See "Skipping steps that use an absent variable" in [scenario.md](../scenario.md#skipping-steps-that-use-an-absent-variable).
+
 ## Replay to an end time and hand over to manual control
 
 When you want a scenario to keep running after its last `set` or check — for example, a scenario recorded from an interactive run so that downstream ECUs like `Dashboard` finish reacting to the final `Engine.engine.throttle` write — set `end_ms` at the top level instead of adding dummy `set` or always-true `expect` steps:
@@ -827,6 +1172,16 @@ If you use a different version of `vehicle_sil_launch`, the `features` in the ou
 | `scenario-points-file` | `points` from a CSV file |
 | `scenario-end-ms` | Top-level `end_ms` |
 | `scenario-handover` | `"after_scenario": "pause"` manual handover |
+| `check-scenario-only` | `check --scenario-only` standalone syntax probe without `simulation.yaml` |
+
+Some newer YAML keys — such as `repeat`, added after `v0.16.0-rc.1` — do not add a separate `features` entry in `version --json`. To confirm what an installed binary accepts before using newer syntax or CLI options, check `vehicle_sil_launch check --help` and probe the keyword directly with `check --scenario-only`:
+
+```sh
+printf 'vehicle_sil_scenario: 2\nsteps:\n  - repeat: 2\n    steps:\n      - set: { A.x: 1 }\n' \
+  | vehicle_sil_launch check --scenario-only --text-from-stdin probe.yaml
+```
+
+Exit code `0` confirms `repeat` is supported; exit code `1` with `unknown-key` means the binary predates `repeat`. See "Launcher feature names (`features`)" in [scenario.md](../scenario.md#launcher-feature-names-features).
 
 ### Rerunning failures, continuous runs, and reading comparisons
 
