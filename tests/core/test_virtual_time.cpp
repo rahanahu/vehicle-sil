@@ -851,8 +851,8 @@ TEST_CASE(participant_runtime_says_how_long_the_name_was_refused)
     }
     CHECK(std::chrono::steady_clock::now() - began >= 100ms);
     CHECK(message.find("A participant with the same name 'Twice' already exists") != std::string::npos);
-    CHECK(message.find("(the registry refused the name \"Twice\" for 100 ms: another participant of this simulation "
-                       "uses it, or the registry has not yet seen the end of an earlier participant with this name; ") !=
+    CHECK(message.find("(the registry refused the name \"Twice\", name retry budget 100 ms: another participant "
+                       "of this simulation uses it, or the registry has not yet seen the end of an earlier participant with this name; ") !=
           std::string::npos);
     // Without waiting: refused at once; a negative wait is a mistake.
     options.name_in_use_wait = 0ms;

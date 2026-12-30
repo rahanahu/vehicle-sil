@@ -4499,30 +4499,32 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
 
         runner::StopRequests stops;
         runner::RunControls controls(stops, /*start_paused=*/true);
-        std::shared_ptr<control::Hub> hub;
-        std::mutex hub_mu;
-        std::condition_variable hub_cv;
+        std::string output;
+        runner::RunObservers obs;
+        obs.write_line = [&](std::string_view line) { output.append(line).push_back('\n'); };
+        controls.set_phase(runner::Phase::Checking);
+        controls.set_time_lock(config::TimeLock{});
+        runner::detail::Runner runner_abc(std::move(plan), std::move(obs), nullptr, controls);
+        const auto hub = runner_abc.prepare();
+        require(hub != nullptr, "Runner::prepare returned null");
 
         long pidA = 0;
         long pidB = 0;
         long pidC = 0;
         std::atomic<bool> run_ended{false};
         TestThread driver([&] {
-            // Deterministically ensure optional B exits before required A joins SIL Kit, even under TSan.
             const InvocationRecord recB = tracker_abc.wait_for_spawn("B", 1, &run_ended);
             pidB = recB.pid;
+
+            // Only A waits for B to exit. C can be joining SIL Kit as B leaves.
             wait_pid_exited_or_zombie(pidB);
             write_file_atomic(sub / "a_connect.go", "go\n");
 
             wait_for_paused_running_at_zero(controls);
-            std::shared_ptr<control::Hub> h;
-            {
-                std::unique_lock lock(hub_mu);
-                require(hub_cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr; }), "hub missing");
-                h = hub;
-            }
-            const auto lvA = wait_for_live_first_sample(*h, "A");
-            static_cast<void>(wait_for_live_first_sample(*h, "C"));
+            const auto lvA = wait_for_live_first_sample(*hub, "A");
+            const auto lvC = wait_for_live_first_sample(*hub, "C");
+            require(lvC.snapshot->sequence == 1 && to_ns(lvC.snapshot->time) == 0,
+                    "expected C's first sample at step 0");
             pidA = read_pid_file(sub / "A.pid");
             pidC = read_pid_file(sub / "C.pid");
 
@@ -4534,6 +4536,12 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
             require(controls.phase() == runner::Phase::Running,
                     "3-peer Run closed while optional C was still active");
 
+            const auto after_stop = hub->latest_of({"C"});
+            require(!after_stop.empty() && after_stop.front().connected &&
+                        after_stop.front().connection_id == lvC.connection_id &&
+                        after_stop.front().incarnation == lvC.incarnation,
+                    "C did not stay connected through A's individual stop");
+
             // Trigger C abnormal exit 7 WITHOUT global Stop: Run must close automatically!
             write_file_atomic(sub / "c.die7", "die\n");
         }, [&] {
@@ -4542,36 +4550,23 @@ void individual_initial_start_post_running_optional_and_scenario_exits(const fs:
             controls.publish();
         });
 
-        runner::RunObservers obs;
-        obs.write_line = [](std::string_view) {};
-        obs.before_start = [&](const std::shared_ptr<control::Hub>& h) {
-            {
-                const std::lock_guard lock(hub_mu);
-                hub = h;
-            }
-            hub_cv.notify_all();
-        };
-
-        controls.set_phase(runner::Phase::Checking);
-        controls.set_time_lock(config::TimeLock{});
-        runner::detail::Runner runner_abc(std::move(plan), std::move(obs), nullptr, controls);
-        require(runner_abc.prepare() != nullptr, "Runner::prepare returned null");
         RunReport rep;
         rep.check = std::move(checked);
         rep.run = runner_abc.run({});
         rep.findings = runner::assess_run(*rep.run);
         controls.set_phase(runner::Phase::Ended);
         run_ended.store(true, std::memory_order_release);
-        hub_cv.notify_all();
-        driver.join(format_run_text(rep));
+        const std::string text = output + format_run_text(rep);
+        driver.join(text);
         wait_pid_gone(pidB);
         wait_pid_gone(pidC);
 
-        const std::string text = format_run_text(rep);
         require(rep.run.has_value() && rep.run->end.simulation == runner::SimulationEnd::Ended,
                 "3-peer pre-start optional B + C exit 7 must close automatically as Ended:\n" + text);
         require(rep.run->participants.at(1).ending == runner::Ending::ExitedBeforeStart &&
-                    rep.run->participants.at(2).ending == runner::Ending::Exited,
+                    rep.run->participants.at(1).exit == process::ExitStatus{7} &&
+                    rep.run->participants.at(2).ending == runner::Ending::Exited &&
+                    rep.run->participants.at(2).exit == process::ExitStatus{7},
                 "3-peer unexpected participant endings:\n" + text);
         require(rep.ok() && rep.exit_code() == 0 && rep.errors() == 0 && rep.warnings() >= 1,
                 "3-peer pre-start optional B + C exit 7 expected warning-only exit 0:\n" + text);
