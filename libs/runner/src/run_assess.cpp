@@ -962,6 +962,18 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
         }
         if (scenario.status == scenario::ScenarioStatus::Incomplete)
         {
+            // A missing observation (scenario-first-step-unobserved / scenario-missing-sample)
+            // ends a watch as incomplete without deciding it. Attribute the cause to that watch
+            // even if another parallel branch reached a later step.
+            const auto observation = std::ranges::find_if(scenario.steps, [](const scenario::ScenarioStepRun& step) {
+                return step.status == scenario::StepStatus::Unfinished && !step.code.empty();
+            });
+            if (observation != scenario.steps.end())
+            {
+                add_scenario(observation->code, observation->message, observation->line, config::Severity::Error,
+                             observation->file, &observation->call_stack);
+                return;
+            }
             const auto reached = std::find_if(scenario.steps.rbegin(), scenario.steps.rend(), [](const scenario::ScenarioStepRun& step) {
                 return step.status != scenario::StepStatus::NotRun && step.status != scenario::StepStatus::Skipped;
             });

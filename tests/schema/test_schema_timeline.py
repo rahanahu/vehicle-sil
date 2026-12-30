@@ -474,6 +474,34 @@ class TimelineSchema(unittest.TestCase):
         self.assertNotEqual(problems(TIMELINE, manual_bad_sc), [])
         # What a later version may add is no mistake: keys, and values of the open lists.
         additions = {
+            "intentional stop trailing gap on sampled and written series": lambda d: (
+                d.update(vehicle_sil_timeline=4),
+                d["series"][0].update(
+                    gaps=[
+                        {
+                            "after_ms": 30,
+                            "before_ms": None,
+                            "kind": "ecu_stopped",
+                            "from_generation": 1,
+                            "to_generation": None,
+                        }
+                    ]
+                ),
+            ),
+            "incomplete scenario with scenario-first-step-unobserved on scenario and unfinished step": lambda d: (
+                d["scenario"].update(
+                    status="incomplete",
+                    over_at_ms=None,
+                    code="scenario-first-step-unobserved",
+                    message="Engine first step was not observed",
+                ),
+                d["steps"][0].update(
+                    status="unfinished",
+                    code="scenario-first-step-unobserved",
+                    message="Engine first step was not observed",
+                    failure=None,
+                ),
+            ),
             "format version 4 with peer_generations, series gaps, and event generations": lambda d: (
                 d.update(
                     vehicle_sil_timeline=4,

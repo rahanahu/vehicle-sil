@@ -413,12 +413,17 @@ export function keptValue(
     pointState(series, naf) !== 'not-applied'
   )
     return null;
+  if (isBlockedBySeriesGaps(series.gaps, series.t[naf - 1], series.t[naf])) return null;
   let to = Math.max(end ?? series.t[n - 1], series.t[n - 1]);
   for (let i = naf + 1; i < n; i++) {
     if (pointState(series, i) !== 'not-applied') {
       to = series.t[i];
       break;
     }
+  }
+  if (Array.isArray(series.gaps) && series.gaps.length > 0) {
+    to = clampEndToSeriesGaps(series.gaps, series.t[naf - 1], to).to;
+    if (to < series.t[naf]) return null;
   }
   return { from: series.t[naf], to, v: series.v[naf - 1] };
 }
@@ -602,14 +607,21 @@ export function valueAt(
   const state = pointState(series, lo);
   if (state === 'not-known') return { value: series.v[lo], state };
   if (state === 'not-applied') {
-    // The ECU has the value before not_applied_from only while every point since was not applied.
+    // The ECU has the value before not_applied_from only while every point since was not applied
+    // and no unobserved gap separates the pre-failure point from the rejected write or query time.
     const naf = series.notAppliedFrom as number;
     let known = true;
     for (let i = naf; i <= lo && known; i++) known = pointState(series, i) === 'not-applied';
     let kept: ValueAtResult['kept'] = null;
     if (known && naf === 0) kept = { value: undefined };
-    else if (known && series.beforeApplied === true) kept = { value: series.v[naf - 1] };
-    else if (known) kept = { lastSent: series.v[naf - 1] };
+    else if (
+      known &&
+      !isBlockedBySeriesGaps(series.gaps, series.t[naf - 1], series.t[naf]) &&
+      !isBlockedBySeriesGaps(series.gaps, series.t[naf - 1], tVal)
+    ) {
+      if (series.beforeApplied === true) kept = { value: series.v[naf - 1] };
+      else kept = { lastSent: series.v[naf - 1] };
+    }
     return { value: series.v[lo], state, kept };
   }
   return { value: series.v[lo] };

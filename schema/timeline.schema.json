@@ -140,14 +140,14 @@
             "string",
             "null"
           ],
-          "description": "Finding code for a scenario-level failure when status is \"failed\" and no step has status \"failed\" (omitted otherwise)."
+          "description": "Finding code for a scenario-level failure without a failed step, or an incomplete scenario with a missing observation (omitted otherwise)."
         },
         "message": {
           "type": [
             "string",
             "null"
           ],
-          "description": "Human-readable failure message for a scenario-level failure when status is \"failed\" and no step has status \"failed\" (omitted otherwise)."
+          "description": "Human-readable message for the scenario-level finding when present (omitted otherwise)."
         },
         "failed_file": {
           "type": [
@@ -459,7 +459,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "\"set\", \"ramp\", \"wave\", \"dither\", \"expect\", \"expect_can\" or \"wait_until\"."
+            "description": "\"set\", \"ramp\", \"wave\", \"dither\", \"expect\", \"expect_can\", \"start\", \"stop\" or \"wait_until\"."
           },
           "name": {
             "type": [
@@ -502,14 +502,14 @@
               "string",
               "null"
             ],
-            "description": "failed, skipped: the code of its finding."
+            "description": "Finding code for a failed or skipped step, or an unfinished step with a missing observation."
           },
           "message": {
             "type": [
               "string",
               "null"
             ],
-            "description": "failed, skipped: why, for people."
+            "description": "Explanation of the step finding, when present."
           },
           "expect_skipped": {
             "type": "string",
@@ -1174,7 +1174,7 @@
           },
           "gaps": {
             "type": "array",
-            "description": "Authoritative unobserved/missing value intervals for this series (for example due to disconnect, participant generation restart, or schema incompatibility), distinct from capacity eviction in limits.dropped; omitted when empty.",
+            "description": "Authoritative unobserved/missing value intervals for this sampled or written series (for example due to confirmed intentional stop, disconnect, participant generation restart, or schema incompatibility), distinct from capacity eviction in limits.dropped; omitted when empty.",
             "items": {
               "type": "object",
               "required": [
@@ -1188,7 +1188,7 @@
                 "after_ms": {
                   "type": "number",
                   "minimum": 0,
-                  "description": "Virtual time in milliseconds of the last real sample strictly before the unobserved gap."
+                  "description": "Virtual time in milliseconds of the last real sample strictly before the gap, or of the stop submission ending the prior command hold on a written series."
                 },
                 "before_ms": {
                   "type": [
@@ -1196,12 +1196,12 @@
                     "null"
                   ],
                   "minimum": 0,
-                  "description": "Virtual time in milliseconds of the first real sample after the unobserved gap; null for a trailing unobserved interval after after_ms."
+                  "description": "Virtual time in milliseconds of the first real sample after the gap, or of the next command on a written series; null for a trailing gap after after_ms."
                 },
                 "kind": {
                   "type": "string",
                   "minLength": 1,
-                  "description": "Factual reason for the unobserved interval (for example \"disconnected\", \"generation_changed\", or \"schema_incompatible\"; open enum)."
+                  "description": "Factual reason for the gap (open enum). \"ecu_stopped\" denotes a confirmed intentional stop; other reasons include \"disconnected\", \"generation_changed\", and \"schema_incompatible\"."
                 },
                 "from_generation": {
                   "type": "integer",
