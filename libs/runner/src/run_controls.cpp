@@ -230,11 +230,6 @@ void detail::RunControlsAccess::open_peer_op_intake(RunControls& controls)
     });
 }
 
-void detail::RunControlsAccess::open_peer_stop_intake(RunControls& controls)
-{
-    open_peer_op_intake(controls);
-}
-
 detail::DroppedPeerOp detail::RunControlsAccess::close_peer_op_intake(RunControls& controls)
 {
     detail::DroppedPeerOp dropped;
@@ -258,11 +253,6 @@ detail::DroppedPeerOp detail::RunControlsAccess::close_peer_op_intake(RunControl
         }
     });
     return dropped;
-}
-
-std::optional<PeerStopRequest> detail::RunControlsAccess::close_peer_stop_intake(RunControls& controls)
-{
-    return close_peer_op_intake(controls).stop;
 }
 
 bool detail::RunControlsAccess::has_pending_peer_stop(const RunControls& controls) noexcept
@@ -314,11 +304,6 @@ void detail::RunControlsAccess::finish_peer_op(RunControls& controls)
         controls.peer_op_busy_ = false;
         controls.peer_op_busy_atomic_.store(false, std::memory_order_release);
     });
-}
-
-void detail::RunControlsAccess::finish_peer_stop(RunControls& controls)
-{
-    finish_peer_op(controls);
 }
 
 void detail::notify_peer_stop_rejected(PeerStopRequest&& req, PeerStopRejection code, std::string detail)

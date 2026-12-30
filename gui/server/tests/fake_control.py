@@ -197,6 +197,7 @@ class FakeControl:
         self.write_error: tuple[object, str] | None = None  # (StatusCode, details) raised before seq on Write
         self.hold_sent: set[str] = set()  # peers whose writes stay SENT until release_sent()
         self.wait_queued_error: tuple[object, str] | None = None  # (StatusCode, details) raised on WaitOperation
+        self.on_wait_queued_blocked = None  # optional callable(seq) called when WAIT_FOR_QUEUED waits on SENT
         self.delivered_targets: list[tuple[int, str, str, int]] = []  # (seq, peer, incarnation, connection_id)
         self.calls: list[str] = []
         self.server = None
@@ -726,6 +727,7 @@ class FakeControl:
         grpc, pb = self.grpc, self.pb
         want_done = request.until != pb.WAIT_FOR_QUEUED
         deadline = time.monotonic() + max(0.0, request.timeout_ms / 1000.0)
+        notified_wait_queued = False
         with self.changed:
             while True:
                 if self.wait_queued_error is not None:
@@ -744,6 +746,11 @@ class FakeControl:
                 now = time.monotonic()
                 if now >= deadline:
                     context.abort(grpc.StatusCode.DEADLINE_EXCEEDED, "WaitOperation timed out")
+                if not want_done and not notified_wait_queued:
+                    notified_wait_queued = True
+                    callback = self.on_wait_queued_blocked
+                    if callback is not None:
+                        callback(request.seq)
                 self.changed.wait(min(0.02, deadline - now))
 
     def _watch(self, request, context):

@@ -580,7 +580,7 @@ export interface RunHandle {
   startPeer(peer: string, options?: PeerStartOptions): Promise<PeerStartResult>;
   /**
    * Stops one running participant inside this pinned run (`POST api/runs/{run_id}/peers/stop`), pinned to
-   * `{ incarnation, connection_id }` (captured once at call time unless supplied explicitly in `options.target`).
+   * `{ incarnation, connection_id }` (captured once at call time unless supplied explicitly in `options.peerTarget`).
    * Never rebinds to a newer generation or auto-retries.
    */
   stopPeer(peer: string, options?: PeerStopOptions): Promise<PeerStopResult>;

@@ -172,21 +172,15 @@ default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src
 画面を作っている間は、自分の開発サーバー（Vite など。保存すると画面が更新される）で画面を配信し、API（`api/` と `ws`）だけを GUI サーバーへ転送します。GUI サーバーは `--dev-origin` で、開発サーバーからのリクエスト（開発サーバーの `Host` と `Origin`）も受け付けます。開発サーバーは `127.0.0.1` で待ち受けさせます（`--dev-origin` は `http://127.0.0.1:<port>` の形だけです）。
 
 ```js
-// vite.config.js（'@vehicle-sil/gui-client/vite' の `vehicleSilViteProxy()` を使うこともできます）
-const gui = 'http://127.0.0.1:8765'; // GUI サーバーの --port
+// vite.config.js — /api、/ws（ws: true）、/vsil、/timeline、/panels、/can-exports を転送
+import { vehicleSilViteProxy } from '@vehicle-sil/gui-client/vite';
+
 export default {
   server: {
     host: '127.0.0.1',
     port: 5173,
     strictPort: true,
-    proxy: {
-      '/api/': { target: gui },
-      '/vsil/': { target: gui }, // only for a screen that loads the library and the parts from the server
-      '/timeline/': { target: gui },
-      '/panels/': { target: gui },
-      '/can-exports/': { target: gui },
-      '^/ws$': { target: gui, ws: true },
-    },
+    proxy: vehicleSilViteProxy('http://127.0.0.1:8765'), // GUI サーバーの --port
   },
 };
 ```
@@ -244,6 +238,7 @@ headers: {
 - 変数の時系列のグラフには、`{ history: 600 }` で作ります。`history()` が点（`sampleMs`、`value`）を古い順に返すので、好きな描画のコードで描きます。点はライブラリが持ちます。上限は [docs/ja/gui-client-low-level.md](gui-client-low-level.md#履歴) の「履歴」にあります。走っている間の値をグラフにする部品はありません。`<vsil-timeline>` が見せるのは、実行の後の、シナリオの値です。
 - コンポーネントが多い画面では、`{ visible: false }` で作って `setVisible()` を呼ぶと、見えているコンポーネントだけが値を受信します。
 - 部品 `<vsil-value>`、`<vsil-slider>`、`<vsil-number>`、`<vsil-select>`、`<vsil-switch>`、`<vsil-write>` が、よく使うコンポーネントをまかない、この API の上に作ってあります（動く見本は `gui/client/src/elements/variable-parts.ts`）。部品にない独自コンポーネント（ライブグラフや複数変数を扱う部品など）には `bind` を使います。サンプルの画面のコンポーネント（Angular）も、この API を signal に変換して使っています（「[コンポーネントを追加する](gui-screens.md#コンポーネントを追加する)」）。
+- 高水準 `Front` の画面で連続スライダー（`<input type="range">`）を扱うときは、1 操作画面につき 1 つの `front.createManualInputs()` と組み合わせた `front.variable(ref).bindRange(input, { manual })` を推奨します。ドラッグ中の `min`/`max`/`step`/`value` 上書きを防ぎ、操作中の Run/peer 世代を固定し、末尾 `change` での二重送信を避けられます。
 
 ### 部品のスタイリングと書き込みイベントの購読
 
@@ -324,7 +319,7 @@ vsil-switch button {
 | リポジトリ | `build/gui-timeline/vehicle-sil-timeline.js` と `.d.ts`（`npm --prefix gui/web run bundle:timeline` で生成）。最小のページは `build/gui-timeline/example.html` |
 
 - **既存のローカルタイムラインファイルを開く**: `vehicle-sil-gui` が起動中であれば（`--web` 配信時も含む）、ブラウザで `http://127.0.0.1:<port>/timeline/` を直接開き、**ファイルを開く**（またはドラッグ＆ドロップ、**基準と比較…**）で保存済みの `.timeline.json` をトークンなしで閲覧できます。
-- GUI サーバーの実行: `src` は、`/` とセッションの要約のトップレベル `timeline_url`（ライブラリでは `front.timeline_url` / `session.timelineUrl`）で、`await front.timeline()` で JSON を直接取得することもできます。スクリプトなしなら、要素を `<vsil-timeline>`（クライアントライブラリの部品。`examples/gui_starter/index.html` のとおり）の中に置きます。部品が認証付きクライアント（`client.timeline()`）でタイムライン JSON を取得して内部の `<vehicle-sil-timeline>` の `data`（と `hidden`）に設定し、`client.timeline_url` が `null` になると進行中の取得を中断して `data = null` で解放します。`<vehicle-sil-timeline>` が未定義のときは `data-timeline="missing-element"` を付けて 1 回だけコンソール警告を出します（定義されると `shown` へ自動更新）。ほかの属性は自分で決められます。
+- GUI サーバーの実行: `src` は、`/` とセッションの要約のトップレベル `timeline_url`（ライブラリでは `front.timeline_url` / `session.timelineUrl`）で、`await front.timeline()` で JSON を直接取得することもできます。手動実行で変数の `series[]` を残すには `record: [...]` の指定が必須です（`record_can: true` 単独では CAN フレームのみ記録され `series: []` になります）。スクリプトなしなら、要素を `<vsil-timeline>`（クライアントライブラリの部品。`examples/gui_starter/index.html` のとおり）の中に置きます。部品が認証付きクライアント（`client.timeline()`）でタイムライン JSON を取得して内部の `<vehicle-sil-timeline>` の `data`（と `hidden`）に設定し、`client.timeline_url` が `null` になると進行中の取得を中断して `data = null` で解放します。`<vehicle-sil-timeline>` が未定義のときは `data-timeline="missing-element"` を付けて 1 回だけコンソール警告を出します（定義されると `shown` へ自動更新）。ほかの属性は自分で決められます。
 - トークン: 要素は、プロパティの `token`、なければ GUI の画面がタブに持つトークン（ライブラリの `takeToken` がそこに置きます）を、`Authorization: Bearer` で送ります。トークンがないとサーバーは 401 を返し、要素がそう言います。
 - `src` は、ページと同じサーバー（同じ出どころ）を指す必要があります。要素は転送をたどりません（トークンとヘッダーを別のアドレスへ送らないため）。転送されたときは、そう言います。ほかの所のファイルは、自分で取得して `data` に渡します。
 - 要素は、インラインのスタイルを許さない CSP（`style-src 'self'`。GUI サーバーのものはこれより緩い）の下でも動きます。CSS は `<style>` の要素ではなく、組み立てたスタイルシート（constructable stylesheet）で入れます。
@@ -566,7 +561,7 @@ function readObserved(row: SweepCaseResult, required: readonly string[]) {
 
 - **保持入力・モーメンタリ操作**: GUI サーバーは、ブラウザのタブが閉じたり WebSocket が切れたりしたときに変数の値を自動で戻しません（`POST api/write` は `/ws` とは独立したステートレス HTTP であり、サーバー側の自動リセットは別タブやスクリプトの設定値を上書きしたり、無通知切断の後に遅れて発火したりするためです）。用途に合わせて次の 2 つを使い分けます。
   1. **押している間だけ効く GUI 操作（ホールドボタン・ペダル）**: `@vehicle-sil/gui-client/ui` の `createMomentary()` と `bindMomentary()` を使ってください（[gui/client/README.ja.md](../../gui/client/README.ja.md#6-モーメンタリ-ui-ボタンtrue---falseと-paused--running-状態の扱い) のレシピ 6）。`enqueue()` による書き込み直列化、ポインターキャプチャ付きマルチソース管理、`blur` / `visibilitychange` / `running -> paused` / `pagehide`（`{ keepalive: true }`）での解放、およびオフライン解放や不明な `on` 後に自動補償解放を行わず `state.release_unconfirmed: true` で明示する処理を自動で行います。ハンドラを自前で書く場合は `pagehide` に `{ keepalive: true }` を渡します（`front.variable(ref).enqueue/write` と `getLowClient(front).variables.enqueue/write` の両方で指定可能）。これによりページ離脱時も `Authorization` と `Origin` を付けたまま `fetch()` が完了できます（認証有効時の `navigator.sendBeacon` は 401 で失敗し、開発プロキシを迂回したクロスオリジン `fetch` は 403 になります）。限界として、再接続しないままの回線断やブラウザのクラッシュでは最後に書いた値が残ります。クラッシュまで防ぐには ECU 側のウォッチドッグ（ハートビート変数）が必要ですが、対象 ECU の変更が要る点、仮想時間ウォッチドッグに対するブラウザの実時間送信は `x1` 付近に限られる点（`x4`/`max` では誤検知、`x0.1` では遅延）、定期書き込みが操作履歴上限（サーバー 256 件・クライアント 64 件）と記録上限（`MAX_WRITES = 2000`）を圧迫する点、複数タブ時は操作中のタブだけ送る配慮が要る点に注意してください。
-  2. **仮想時間で長さを決める決定的なパルス（一時停止中）**: 高レベルの `front.variable(ref).enqueue(value, { atMs, late })`（複数変数の同時書き込みには `@vehicle-sil/gui-client/low` の `getLowClient(front).variables.enqueue(...)`）を使います。一時停止中に `atMs: T` と `atMs: T + holdMs` の両エッジを `await enqueue(...)` してから `front.time.runUntil(...)` または `front.time.step(...)` で時間を進め（2 つ目のエッジを入れる ECU のステップの始まりまでは進めます。[gui/client/README.md](../../gui/client/README.ja.md#3-一時停止中の決定論的書き込みenqueue---step--rununtil---applied) のレシピ 3）、最後にそれぞれの `queued.applied()` を `await` します。`enqueue()` が ECU キュー到達（`WAIT_FOR_QUEUED`）まで待ち、仮想時間連動ウォッチドッグは健全かつ一時停止・保持中はタイマーを停止する（有限の `timeoutMs` で `Infinity` は不可。一時停止中の実時間上限が必要なら `signal: AbortSignal.timeout(ms)` を渡す）ため、`sleep()` なしで決定論的に完了し、キュー投入後にブラウザが切断してもパルスが完走します。走行中（`x1`/`x4`/`max`）のボタンには使わないでください。`front.clock.sim_ms` は WebSocket のバッチ間隔（`batchMs`、既定 100 ms）と RTT 分だけ遅れるため、`late: 'reject'` では落ち、`late: 'apply'` では 2 回の書き込みが同じステップの先頭に潰れて幅 0 ms になります。
+  2. **仮想時間で長さを決める決定的なパルス（一時停止中）**: 高レベルの `front.variable(ref).enqueue(value, { atMs, late })`（複数変数の同時書き込みには `@vehicle-sil/gui-client/low` の `getLowClient(front).variables.enqueue(...)`）を使います。一時停止中に `atMs: T` と `atMs: T + holdMs` の両エッジを `await enqueue(...)` してから `front.time.runUntil(...)` または `front.time.step(...)` で時間を進め（2 つ目のエッジを入れる ECU のステップの始まりまでは進めます。[gui/client/README.md](../../gui/client/README.ja.md#3-一時停止中の決定論的書き込みenqueue---step--rununtil---applied) のレシピ 3）、最後にそれぞれの `queued.applied()` を `await` します。高レベルの `applied()`（および `write()`）は、静止した一時停止中に `{ allowPausedWait: true }` が無いと即座に `'run-paused'` で拒否し、`{ allowPausedWait: true }` を付けても実時間の `timeoutMs`（既定 10 秒）と WebSocket 切断（`'disconnected'`、outcome `'unknown'`）で打ち切られます。時間を進めてから `applied()` を待つか、別主体が時間を進める場合だけ `{ allowPausedWait: true }` を渡してください。`enqueue()` が ECU キュー到達（`WAIT_FOR_QUEUED`）まで待つため、`sleep()` なしで決定論的に完了し、キュー投入後にブラウザが切断してもパルスが完走します。健全かつ一時停止・保持中にタイマーを停止する仮想時間連動ウォッチドッグ（有限の `timeoutMs` で `Infinity` は不可。一時停止中の実時間上限が必要なら `signal: AbortSignal.timeout(ms)` を渡す）は、低レベルの `getLowClient(front).variables` のみです。走行中（`x1`/`x4`/`max`）のボタンには使わないでください。`front.clock.sim_ms` は WebSocket のバッチ間隔（`batchMs`、既定 100 ms）と RTT 分だけ遅れるため、`late: 'reject'` では落ち、`late: 'apply'` では 2 回の書き込みが同じステップの先頭に潰れて幅 0 ms になります。
 - **切断復帰**: GUI サーバーは 30 秒ごとに WebSocket の `heartbeat` を送ります（クライアント側から ping を送る必要はなく、無通知切断の検知には実時間で最大約 30 秒かかります）。再接続中（ソケットが開いてから `hello` と `synced` が届くまでの間を含む）は `session.ready` が `false`、`status.link` が `online` 以外、`bind` の `block` が `'disconnected'` のままになります。`hello` と `synced` が届くと、`session.ready` を `true` にする（`status.link` が `'online'` になる）前に変数状態が更新されるため、再接続に反応するコードは直ちに現在の実行の変数を参照できます。同じ実行中のシミュレーションへ再接続したときは、セッション同期（`session.ready` / `can_write`）で書き込みが直ちに可能になる一方、キャッシュされた変数の値は再接続後最初の `values` サンプルが届くまで `stale`（`why: 'connection'`）のままになります（すでに終了した実行は `ended` になります）。
 - **バス観測（`ecu.connected` と `Spy`）**: ECU の `ecu.connected` を `false` にすると、その participant だけがステップを続けたままバスから切り離されますが、ほかの ECU が実際にバスへ流している内容は分かりません。GUI で実際のバストラフィックを監視するには、`Spy` participant（`Spy::watch<M>()`。[j1939-guide.md](j1939-guide.md)）を追加します。出力変数（`count`、`last_ms`、`period_ms`、`size`、`invalid`、`spy.missed`、`stale`、`.state`）が自動でダッシュボードに載ります。なお GUI はすべての生フレームをストリーム配信するのではなく最新値をポーリングする仕組みです（「[ライブポーリングと決定論的記録の使い分け](gui.md#ライブポーリングと決定論的記録の使い分け)」）。
 

@@ -158,7 +158,7 @@ void check_start_boundary(bool deadline)
     RunNotes notes(ctx, participants);
     RunScenario scenario(ctx, output, control, samples, can_recorder);
     RunRecorder recorder(ctx, control, samples, can_recorder);
-    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
     vehicle_sil::unit::InProcessRegistry registry;
     SimulationControllerOptions options;
     options.registry_uri = registry.uri;
@@ -927,7 +927,7 @@ TEST_CASE(run_watch_wakes_immediately_on_non_signal_stop_for_plain_and_scenario_
             RunNotes notes(ctx, participants);
             RunScenario scenario(ctx, output, control, samples, can_recorder);
             RunRecorder recorder(ctx, control, samples, can_recorder);
-            RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+            RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
             RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim, outcome);
 
             vehicle_sil::unit::InProcessRegistry registry;
@@ -1722,7 +1722,7 @@ TEST_CASE(live_can_streams_across_after_scenario_pause_handover_and_reports_no_c
         RunNotes notes(ctx, participants);
         RunScenario scenario(ctx, output, control, samples, can_recorder);
         RunRecorder recorder(ctx, control, samples, can_recorder);
-        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
         RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim, outcome);
 
         vehicle_sil::unit::InProcessRegistry registry;
@@ -1817,7 +1817,7 @@ TEST_CASE(live_can_streams_across_after_scenario_pause_handover_and_reports_no_c
         RunNotes notes(ctx, participants);
         RunScenario scenario(ctx, output, control, samples, can_recorder);
         RunRecorder recorder(ctx, control, samples, can_recorder);
-        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
         RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim, outcome);
 
         vehicle_sil::unit::InProcessRegistry registry;
@@ -2257,7 +2257,7 @@ TEST_CASE(start_catalog_run_start_window_publishes_once_before_hold_and_handles_
         RunNotes notes(ctx, participants);
         RunScenario scenario(ctx, output, control, samples, can_recorder);
         RunRecorder recorder(ctx, control, samples, can_recorder);
-        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
 
         auto sub = control.hub().subscribe({.values = false, .events = false, .operations = false, .start_catalog = true});
         CHECK(sub->poll(0, 0ms).empty());
@@ -2347,7 +2347,7 @@ TEST_CASE(start_catalog_run_start_window_publishes_once_before_hold_and_handles_
         RunNotes notes(ctx, participants);
         RunScenario scenario(ctx, output, control, samples, can_recorder);
         RunRecorder recorder(ctx, control, samples, can_recorder);
-        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
 
         vehicle_sil::unit::InProcessRegistry registry;
         SimulationControllerOptions ctrlOpts;
@@ -2419,7 +2419,7 @@ TEST_CASE(start_catalog_run_start_window_publishes_once_before_hold_and_handles_
         RunNotes notes(ctx, participants);
         RunScenario scenario(ctx, output, control, samples, can_recorder);
         RunRecorder recorder(ctx, control, samples, can_recorder);
-        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
 
         vehicle_sil::unit::InProcessRegistry registry;
         SimulationControllerOptions ctrlOpts;
@@ -2539,7 +2539,7 @@ TEST_CASE(start_catalog_before_start_error_with_start_paused_never_holds_or_publ
     RunNotes notes(ctx, participants);
     RunScenario scenario(ctx, output, control, samples, can_recorder);
     RunRecorder recorder(ctx, control, samples, can_recorder);
-    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
 
     auto sub = control.hub().subscribe({.values = false, .events = false, .operations = false, .start_catalog = true});
 
@@ -3630,7 +3630,7 @@ TEST_CASE(optional_exit_watch_paused_stop_prestart_reap_and_dynamic_scenario_ser
             20s));
         const control::ConnectionId connA = control.hub().latest_of({"A"}).front().connection_id;
         controls.set_phase(Phase::Running);
-        RunControlsAccess::open_peer_stop_intake(controls);
+        RunControlsAccess::open_peer_op_intake(controls);
 
         std::future<RunWatch::Watched> watch_future =
             std::async(std::launch::async, [&] { return watch.watch(controller); });
@@ -3856,7 +3856,7 @@ TEST_CASE(optional_exit_watch_paused_stop_prestart_reap_and_dynamic_scenario_ser
             20s));
         const control::ConnectionId connA = control.hub().latest_of({"A"}).front().connection_id;
         controls.set_phase(Phase::Running);
-        RunControlsAccess::open_peer_stop_intake(controls);
+        RunControlsAccess::open_peer_op_intake(controls);
 
         std::future<RunWatch::Watched> watch_future =
             std::async(std::launch::async, [&] { return watch.watch(controller); });
@@ -4018,7 +4018,7 @@ TEST_CASE(optional_exit_watch_paused_stop_prestart_reap_and_dynamic_scenario_ser
         vehicle_sil::unit::start_together(controller, {&peerA, &*peerB}, scaled_timeout(30s));
         CHECK(controller.wait_until_paused(scaled_timeout(20s)) == std::optional(SimTime{}));
         controls.set_phase(Phase::Running);
-        RunControlsAccess::open_peer_stop_intake(controls);
+        RunControlsAccess::open_peer_op_intake(controls);
 
         // Optional B leaves SIL Kit while its OS process stays alive past stop_timeout_ms -> reap fails!
         peerB->stop("leave silkit");

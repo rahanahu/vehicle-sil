@@ -25,10 +25,6 @@ void RunSamples::add_participant(std::string name)
     {
         scenario_generations_.resize(names_.size() + 1, 0);
     }
-    if (!recorder_.empty())
-    {
-        recorder_.resize(names_.size() + 1);
-    }
     kept_.emplace_back();
     names_.push_back(std::move(name));
 }
@@ -142,10 +138,6 @@ void RunSamples::tap(control::Hub& hub, SimDuration step, Now now, bool tap_even
                  !armed_->incarnation.empty() && armed_->incarnation == incarnation)
         {
             armed_->events.samples.emplace_back(i, sample);
-        }
-        if (!recorder_.empty() && !recorder_[i].empty() && recorder_[i] == incarnation)
-        {
-            recorder_queue_.emplace_back(i, sample);
         }
         if (generation_phase_ != GenerationRecordingPhase::Inactive &&
             sample && !kept.rec_closed_at_end && kept.rec_generation > 0 && kept.rec_incarnation == incarnation)
@@ -774,14 +766,6 @@ void RunSamples::scenario_ends()
     disconnect_queue_.clear();
 }
 
-void RunSamples::recording_begins(std::vector<std::string> incarnations)
-{
-    const std::lock_guard lock(mutex_);
-    incarnations.resize(names_.size());
-    recorder_ = std::move(incarnations);
-    recorder_queue_.clear();
-}
-
 void RunSamples::recording_generations_begins()
 {
     const std::lock_guard lock(mutex_);
@@ -849,8 +833,6 @@ void RunSamples::recording_generations_begins()
 void RunSamples::recording_ends()
 {
     const std::lock_guard lock(mutex_);
-    recorder_.clear();
-    recorder_queue_.clear();
     stop_generation_recording_locked();
 }
 
@@ -942,23 +924,6 @@ RunSamples::ScenarioEvents RunSamples::take_scenario_events()
     taken.availability.swap(availability_queue_);
     taken.disconnects.swap(disconnect_queue_);
     taken.first_steps.swap(first_step_queue_);
-    return taken;
-}
-
-std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> RunSamples::take_recorded()
-{
-    std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> taken;
-    const std::lock_guard lock(mutex_);
-    taken.swap(recorder_queue_);
-    return taken;
-}
-
-std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> RunSamples::take_recorded_and_end()
-{
-    std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> taken;
-    const std::lock_guard lock(mutex_);
-    taken.swap(recorder_queue_);
-    recorder_.clear();
     return taken;
 }
 

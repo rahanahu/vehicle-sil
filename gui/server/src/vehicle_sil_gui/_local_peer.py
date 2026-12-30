@@ -10,14 +10,13 @@ import math
 import secrets
 from typing import TYPE_CHECKING, Any
 
-from vehicle_sil_control.grpc_helpers import RUN_METADATA
 from vehicle_sil_control.protocol import validate_peer_name
 from vehicle_sil_control.yaml_contract import YamlContractError, parse_yaml
 
-from .config_service import ConfigService, ConfigVersion, _canonical_inputs_path
+from .config_service import ConfigService, ConfigVersion, canonical_inputs_path
 from .control import GrpcSource
 from .refusal import Refused
-from .runtime import ServeRunHandle, _serve_features
+from .runtime_handle import ServeRunHandle
 from .source import PeerControlError, StartPeerResult
 from .contracts.requests import PeerAttachRequest, PeerDefinitionsRequest, PeerPrepareRequest, PeerStartRequest
 
@@ -27,22 +26,13 @@ if TYPE_CHECKING:
 
 def _check_source(run: Run, source: GrpcSource, ping: Any) -> None:
     run_id = run.handle.run_id
-    if (run.variables.source is not source or run.variables.closed or source._closed or not run_id
+    if (run.variables.source is not source or run.variables.closed or source.is_closed or not run_id
             or getattr(ping, "run", None) != run_id):
         raise Refused(409, "run-changed", "the selected control run changed", {"mutated": False})
-    if not run.token or source._metadata != (
-        ("authorization", f"Bearer {run.token}"), (RUN_METADATA, run_id),
-    ):
+    if not source.matches_operator_credentials(run.token, run_id):
         raise Refused(403, "not-authorized", "the GUI credentials do not match this run", {"mutated": False})
 
-    features = getattr(ping, "features", ())
-    request_type = getattr(source._pb, "StartPeerRequest", None)
-    if ("peer-control-v1" not in features or "local-peer-start-v1" not in features
-            or not callable(getattr(source._stub, "StartPeer", None))
-            or "local-peer-prepare-v1" not in features
-            or not callable(getattr(source._stub, "PreparePeer", None))
-            or not hasattr(source._pb, "PreparePeerRequest")
-            or not hasattr(request_type, "LocalDefinition")):
+    if not source.supports_local_peer_control(ping):
         raise Refused(409, "launcher-unsupported", "local peer start is not supported", {"mutated": False})
 
 
@@ -66,30 +56,31 @@ def build_local_peer_start(
     server authenticates the designated Operator on each Start, including restarts.
     """
     _check_source(run, source, ping)
-    request_type = source._pb.StartPeerRequest
     if not selection_id:
         raise Refused(409, "selection-stale", "prepare the selected peer again", {"mutated": False})
     if (approved is None or approved.relative != file or approved.sha256 != sha256
             or not approved.resolved_path.is_absolute()):
         raise Refused(409, "peer-version-mismatch", "confirm the selected peer file and version", {"mutated": False})
 
-    # Leave the registered name empty so a server ignoring the new field cannot
-    # accidentally start a vehicle participant of the same name.
-    request = request_type(initial_inputs=initial_inputs, timeout_ms=timeout_ms)
-    local = request.local_definition
-    local.resolved_path = _canonical_inputs_path(approved.resolved_path)
-    local.sha256 = approved.sha256
-    local.selection_id = selection_id
     try:
-        local.peer = validate_peer_name(peer)
+        validated_peer = validate_peer_name(peer)
         if not assignments:
             raise ValueError("select a CAN bus for the peer")
-        for port, bus in assignments.items():
-            local.assignments.add(executable_port=validate_peer_name(port, "port"),
-                                  simulation_bus=validate_peer_name(bus, "bus"))
+        validated_assignments = {
+            validate_peer_name(port, "port"): validate_peer_name(bus, "bus")
+            for port, bus in assignments.items()
+        }
     except (TypeError, ValueError) as exc:
         raise Refused(400, "invalid-field", str(exc), {"mutated": False}) from None
-    return request
+    return source.build_local_peer_start_request(
+        resolved_path=canonical_inputs_path(approved.resolved_path),
+        sha256=approved.sha256,
+        selection_id=selection_id,
+        peer=validated_peer,
+        assignments=validated_assignments,
+        initial_inputs=initial_inputs,
+        timeout_ms=timeout_ms,
+    )
 
 
 @dataclass(frozen=True)
@@ -114,17 +105,14 @@ async def _probe(resolve, run: Run, source: GrpcSource, instance: str, session_i
     handle = run.handle
     run_id = handle.run_id
     if (not isinstance(source, GrpcSource) or not isinstance(handle, ServeRunHandle)
-            or "gui-operator-v1" not in _serve_features(handle._resident)):
+            or not handle.supports_feature("gui-operator-v1")):
         raise Refused(409, "launcher-unsupported", "the launcher cannot designate a GUI Operator", {"mutated": False})
 
-    loop = asyncio.get_running_loop()
-    ping = await source._unary_raw_peer(
-        source._stub.Ping, source._pb.PingRequest(), deadline - loop.time(), op="start", mutating_rpc=False,
-    )
+    ping = await source.ping_peer_control(deadline, op="start")
     current, active = resolve(session_id, instance, "start_peer")
     if (current is not run or active is not source or current.session is not session or session.id != session_id
             or current.handle is not handle or handle.run_id != run_id or not handle.can_send()
-            or "gui-operator-v1" not in _serve_features(handle._resident)):
+            or not handle.supports_feature("gui-operator-v1")):
         raise Refused(409, "run-changed", "the selected control run changed", {"mutated": False})
     _check_source(run, source, ping)
     return ping
@@ -144,7 +132,7 @@ async def start_local_peer(
 ) -> StartPeerResult:
     """Probe the selected Run on every attempt and dispatch once under the original deadline."""
     selected = dict(selection.assignments)
-    inputs = source._peer_inputs(initial_inputs)
+    inputs = source.encode_peer_inputs(initial_inputs)
     ping = await _probe(resolve, run, source, instance, session_id, deadline)
     loop = asyncio.get_running_loop()
     remaining = deadline - loop.time()
@@ -155,11 +143,11 @@ async def start_local_peer(
         selection_id=selection.selection_id, assignments=selected, initial_inputs=inputs, timeout_ms=min(2**31 - 1, math.ceil(remaining * 1000)),
     )
     _require_connected(selection.is_disconnected)
-    return await source._send_peer_start(request, deadline)
+    return await source.send_local_peer_start(request, deadline)
 
 
 def _origin(version: ConfigVersion) -> str:
-    return _canonical_inputs_path(version.resolved_path)
+    return canonical_inputs_path(version.resolved_path)
 
 
 def _receipt(version: ConfigVersion) -> str:
@@ -172,7 +160,7 @@ def _candidates(configs: ConfigService, saved_origins: set[str]) -> list[ConfigV
     files, _ = configs.root.list()
     versions = []
     for entry in files:
-        version = configs._read_version_sync(entry["path"])
+        version = configs.read_version_sync(entry["path"])
         if version is None or _origin(version) in saved_origins:
             continue
         inside = version.resolved_path.relative_to(configs.root.root)
@@ -257,12 +245,13 @@ class LocalPeers:
                 await _probe(resolve, run, source, req.instance, run_id, deadline)
                 if self.listed.get(req.definition_id) != entry or saved != (_origin(version) in self.saved):
                     raise _stale()
-                request = source._pb.PreparePeerRequest(resolved_path=_origin(version),
-                                                        sha256=version.sha256, saved=saved)
                 _require_connected(is_disconnected)
-                reply = await source._unary_raw_peer(source._stub.PreparePeer, request,
-                                                      deadline - asyncio.get_running_loop().time(),
-                                                      op="start", mutating_rpc=False)
+                reply = await source.prepare_local_peer(
+                    resolved_path=_origin(version),
+                    sha256=version.sha256,
+                    saved=saved,
+                    deadline=deadline,
+                )
                 current()
                 ports = {p.executable_port: list(p.candidate_buses) for p in reply.ports}
                 if (not reply.selection_id or not reply.peer or not ports or len(ports) != len(reply.ports)

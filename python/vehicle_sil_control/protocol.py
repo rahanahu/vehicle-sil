@@ -114,6 +114,34 @@ def validate_peer_name(value: Any, name: str = "peer") -> str:
     return _validate_single_line_utf8_name(value, name)
 
 
+def validate_initial_input_scalar(
+    value: Any,
+    *,
+    key: str,
+    name: str = "initial_inputs",
+) -> Union[bool, int, float]:
+    """Validate and normalize one `initial_inputs` scalar (`bool`, signed 64-bit `int`, or finite `float`)."""
+    if isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, int):
+        exact_int = value if type(value) is int else int.__int__(value)
+        if exact_int < INT64_MIN or exact_int > INT64_MAX:
+            raise ValueError(
+                f"{name} value for {key!r} must be in signed 64-bit range [{INT64_MIN}, {INT64_MAX}], "
+                f"got {exact_int}"
+            )
+        return exact_int
+    if isinstance(value, float):
+        exact_float = value if type(value) is float else float.__float__(value)
+        if not math.isfinite(exact_float):
+            raise ValueError(f"{name} value for {key!r} must be finite, got {exact_float!r}")
+        return exact_float
+    raise TypeError(
+        f"{name} value for {key!r} must be a bool, int, or finite float, "
+        f"got {type(value).__name__}"
+    )
+
+
 def validate_initial_inputs(
     values: Any,
     name: str = "initial_inputs",
@@ -130,26 +158,7 @@ def validate_initial_inputs(
         key = _validate_single_line_utf8_name(raw_key, f"{name} key")
         if key in out:
             raise ValueError(f"{name} contains duplicate key {key!r} after string normalization")
-        if isinstance(raw_value, bool):
-            out[key] = bool(raw_value)
-        elif isinstance(raw_value, int):
-            exact_int = raw_value if type(raw_value) is int else int.__int__(raw_value)
-            if exact_int < INT64_MIN or exact_int > INT64_MAX:
-                raise ValueError(
-                    f"{name} value for {key!r} must be in signed 64-bit range [{INT64_MIN}, {INT64_MAX}], "
-                    f"got {exact_int}"
-                )
-            out[key] = exact_int
-        elif isinstance(raw_value, float):
-            exact_float = raw_value if type(raw_value) is float else float.__float__(raw_value)
-            if not math.isfinite(exact_float):
-                raise ValueError(f"{name} value for {key!r} must be finite, got {exact_float!r}")
-            out[key] = exact_float
-        else:
-            raise TypeError(
-                f"{name} value for {key!r} must be a bool, int, or finite float, "
-                f"got {type(raw_value).__name__}"
-            )
+        out[key] = validate_initial_input_scalar(raw_value, key=key, name=name)
     return out
 
 

@@ -1043,7 +1043,6 @@ def test_can_rest_endpoints_route_live_hook_sidecar_and_fallbacks(tmp_path: Path
                 frames=[[5.0, 0, 0x101, 0, 2, "0102"], [15.0, 0, 0x102, 0, 2, "0304"]],
                 seqs=[11, 12],
             )
-            await asyncio.sleep(0.05)
 
             st_s, body_s = await g.client.get(f"api/runs/{rid1}/can/summary")
             assert st_s == 200, body_s
@@ -1180,7 +1179,6 @@ def test_can_rest_endpoints_route_live_hook_sidecar_and_fallbacks(tmp_path: Path
             run1.emit("can_status", run=rid1, state="ended", networks=["CAN_A"])
             run1.emit("result", run=rid1, result={"result": "passed", "ok": True, "findings": []})
             await run1.finish()
-            await asyncio.sleep(0.05)
 
             # Start & finish run 2 with INLINE JSON can_frames (no .canlog) so run 1 is no longer the current session
             st2, r2 = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
@@ -1215,7 +1213,6 @@ def test_can_rest_endpoints_route_live_hook_sidecar_and_fallbacks(tmp_path: Path
             run2.emit("run_start", run=rid2, id=2)
             run2.emit("result", run=rid2, result={"result": "passed", "ok": True, "findings": []})
             await run2.finish()
-            await asyncio.sleep(0.05)
 
             # Query run 1 -> served from .canlog sidecar!
             st_c1, sum1 = await g.client.get(f"api/runs/{rid1}/can/summary")
@@ -1344,7 +1341,6 @@ def test_challenger_regressions_b3_b4_b5_b7_b9_od1_and_empty_direction(tmp_path:
             run1.emit("run_start", run=rid1, id=1)
             run1.emit("result", run=rid1, result={"result": "passed", "ok": True, "findings": []})
             await run1.finish()
-            await asyncio.sleep(0.05)
 
             # Non-blocking: empty ?direction= rejected with 400 invalid-field
             st_dir, body_dir = await g.client.get(f"api/runs/{rid1}/can/frames?direction=")
@@ -1393,7 +1389,6 @@ def test_challenger_regressions_b3_b4_b5_b7_b9_od1_and_empty_direction(tmp_path:
             run2.emit("run_start", run=rid2, id=2)
             run2.emit("result", run=rid2, result={"result": "passed", "ok": True, "findings": []})
             await run2.finish()
-            await asyncio.sleep(0.05)
 
             for sub in ("summary", "frames", "buckets"):
                 st_cor, body_cor = await g.client.get(f"api/runs/{rid2}/can/{sub}")
@@ -1602,7 +1597,6 @@ def test_can_trace_query_early_stops_and_ws_can_frames_avoids_spurious_tick_wake
                 frames=[[float(i), 0, 0x100, 0, 1, "AA"] for i in range(1, 7)],
                 seqs=[1, 2, 3, 4, 5, 6],
             )
-            await asyncio.sleep(0.02)
 
             from vehicle_sil_gui.can_trace import CanWatch
 
@@ -2157,7 +2151,6 @@ def test_gui_rest_canlog_replay_scan_limited_empty_hops_and_budgets(tmp_path: Pa
             run.emit("can_status", run=rid, state="ended", networks=["CAN_A"])
             run.emit("result", run=rid, result={"result": "passed", "ok": True, "findings": []})
             await run.finish()
-            await asyncio.sleep(0.05)
 
             # 1. Strict REST 1-request budget validation remains enforced (limit 0..2000, scan_limit_chunks 1..256).
             for bad_qs in ("limit=2001", "scan_limit_chunks=0", "scan_limit_chunks=257"):
@@ -2428,7 +2421,6 @@ def test_can_j1939_rest_wave5_bam_rts_cross_bus_and_detail(tmp_path: Path) -> No
             run.emit("can_status", run=rid, state="ended", networks=["CAN1", "CAN2"])
             run.emit("result", run=rid, result={"result": "passed", "ok": True, "findings": []})
             await run.finish()
-            await asyncio.sleep(0.05)
 
             # 1. Exact original PGN query for Wave-5 20B BAM across chunk boundary + cross-bus same-SA
             st, bam_res = await g.client.get(f"api/runs/{rid}/can/j1939/messages?pgn=0xFECA")
@@ -2621,7 +2613,6 @@ def test_can_j1939_rest_routing_live_unsupported_inline_and_run_pinning(tmp_path
             await run_a.started.wait()
             run_a.emit("run_start", run=rid_a, id=1)
             run_a.emit("can_status", run=rid_a, state="recording", networks=["CAN_A"], max_bytes=65536)
-            await asyncio.sleep(0.02)
 
             st_unsup, body_unsup = await g.client.get(f"api/runs/{rid_a}/can/j1939/messages")
             assert st_unsup == 400 and body_unsup["error"]["code"] == "unsupported"
@@ -2664,7 +2655,6 @@ def test_can_j1939_rest_routing_live_unsupported_inline_and_run_pinning(tmp_path
             )
             run_a.emit("result", run=rid_a, result={"result": "passed", "ok": True, "findings": []})
             await run_a.finish()
-            await asyncio.sleep(0.02)
 
             st2, r2 = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
             assert st2 == 200
@@ -2750,7 +2740,6 @@ def test_can_j1939_rest_transient_grpc_and_teardown_return_503_not_unsupported()
             await run.started.wait()
             run.emit("run_start", run=rid, id=1)
             run.emit("can_status", run=rid, state="recording", networks=["CAN0"], max_bytes=65536)
-            await asyncio.sleep(0.02)
 
             src = _FlakyJ1939Source()
             assert g.server.runs.current is not None
@@ -2885,7 +2874,6 @@ def test_can_id_prefix_query_params_store_and_http_endpoints() -> None:
                     [30.0, 0, 0x456, 0, 2, "0102"],
                 ],
             )
-            await asyncio.sleep(0.03)
 
             st_f, body_f = await g.client.get(f"api/runs/{rid}/can/frames?can_id_prefix=123")
             assert st_f == 200
@@ -3013,7 +3001,6 @@ def test_can_queries_inline_decode_summary_across_live_replay_inline_and_close_r
                 ],
                 seqs=[1, 2],
             )
-            await asyncio.sleep(0.05)
 
             # Invalid ?decode= values -> 400 invalid-field across frames, latest, j1939/messages
             for bad_ep in (
@@ -3116,7 +3103,6 @@ def test_can_queries_inline_decode_summary_across_live_replay_inline_and_close_r
             run1.emit("can_status", run=rid1, state="ended", networks=["CAN_A"])
             run1.emit("result", run=rid1, result={"result": "passed", "ok": True, "findings": []})
             await run1.finish()
-            await asyncio.sleep(0.05)
 
             # 3. Run 2 with Inline Timeline JSON fallback (no .canlog)
             st2, r2 = await g.client.post("api/run", {"file": "simulation.yaml", "record_can": True})
@@ -3143,7 +3129,6 @@ def test_can_queries_inline_decode_summary_across_live_replay_inline_and_close_r
             run2.emit("run_start", run=rid2, id=2)
             run2.emit("result", run=rid2, result={"result": "passed", "ok": True, "findings": []})
             await run2.finish()
-            await asyncio.sleep(0.05)
 
             # Replay .canlog ?decode=summary
             st_rf, fr_rep = await g.client.get(f"api/runs/{rid1}/can/frames?decode=summary")

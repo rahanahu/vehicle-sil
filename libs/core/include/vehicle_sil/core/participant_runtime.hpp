@@ -596,8 +596,13 @@ private:
 
     [[nodiscard]] std::optional<SilKit::Services::Orchestration::ParticipantState> final_state() const;
     void set_final_state(SilKit::Services::Orchestration::ParticipantState state); // the first one stays
-    [[nodiscard]] PeerStopAcceptResult commit_individual_stop_acceptance(
-        const std::string& target, const std::vector<std::string>& preferred_order,
+    /// Caller must hold `peers_mutex_`.
+    [[nodiscard]] std::optional<std::string> first_finished_required_peer_locked(
+        const std::vector<std::string>& preferred_order) const;
+    /// Single commitment point under `(control_mutex_, peers_mutex_)` (caller checks
+    /// `lifecycle_->State()` outside any external lock when required).
+    [[nodiscard]] PeerStopAcceptResult commit_peer_obligation_change(
+        const std::string& target, bool must_stay_running, const std::vector<std::string>& preferred_order,
         const std::function<bool()>& global_stop_pending);
 
     ParticipantRuntimeOptions options_;
