@@ -91,7 +91,7 @@ test('vehicle-free direct selection, two screens, Run stop and exact stop-all', 
     const rejected = second.waitForResponse((r) => r.url().endsWith('/api/direct/stop-all'));
     await second.getByTestId('direct-stop-all').click();
     expect((await rejected).status()).toBe(409);
-    await expect(panel(second)).toContainText('HTTP 409');
+    await expect(panel(second)).toContainText('拒否 · selection-stale');
     await second.unroute('**/api/direct');
     await expect(panel(second)).toContainText('D3 · Diag');
     // A lost reply must not be retried. Run stop proceeds independently.
@@ -139,6 +139,169 @@ test('vehicle-free direct selection, two screens, Run stop and exact stop-all', 
     await press(stopButton(page));
     await expect(result(page, alive)).toContainText('操作で停止');
   } finally {
+    await second.close();
+    await server.stop();
+    unlinkSync(join(root, file));
+  }
+});
+
+test('SDK on-demand direct diagnostics without Run, zero polling, survives Run stop, and stale refusal', async ({
+  page,
+  context,
+}) => {
+  test.setTimeout(scaled(150000));
+  const launcher = resolve(process.env['VEHICLE_SIL_GUI_LAUNCHER']!);
+  const root = process.env['VEHICLE_SIL_GUI_E2E_ROOT']!;
+  const build = resolve(launcher, '../../..');
+  const suffix = process.platform === 'win32' ? '.exe' : '';
+  const sil = join(build, 'examples/diagnostic/vehicle_sil_diagnostic' + suffix);
+  const direct = join(build, 'tests/vector_xl/vehicle_sil_diagnostic_xl_on_fake' + suffix);
+  const bridge = join(build, 'tests/vector_xl/vehicle_sil_vector_xl_bridge_on_fake' + suffix);
+  test.skip(
+    ![sil, direct, bridge].every((p) => existsSync(p)),
+    'needs the built diagnostic and Fake XL pair',
+  );
+  const file = 'direct-sdk-' + randomUUID() + '.yaml';
+  writeFileSync(
+    join(root, file),
+    'vehicle_sil_peer: 1\nname: Diag\ncommand: [' + JSON.stringify(sil) + ']\n',
+  );
+  const server = await launchGuiServer({
+    root,
+    launcher,
+    port: 0,
+    args: ['--direct-xl', file, sil, direct, bridge],
+    env: { VEHICLE_SIL_FAKE_DEVICE_SCOPE: randomUUID() },
+  });
+  const base = new URL('/', server.url).href;
+  const second = await context.newPage();
+  let statusGets = 0;
+  let stopPosts = 0;
+  const countReq = (req: { method(): string; url(): string }) => {
+    const pathname = new URL(req.url()).pathname;
+    if (req.method() === 'GET' && pathname.endsWith('/api/direct')) statusGets++;
+    if (req.method() === 'POST' && pathname.endsWith('/api/direct/stop-all')) stopPosts++;
+  };
+  page.on('request', countReq);
+  try {
+    await page.goto(server.url);
+    await second.goto(server.url);
+
+    // 1) Open -> prepare -> start -> zero polling while open -> survive normal Run stop -> stopAll -> re-acquire
+    const phase1 = await page.evaluate(
+      async ({ base, token }) => {
+        const [{ connect }, { createDirectDiagnostics }] = await Promise.all([
+          import(`${base}vsil/vehicle-sil-gui-client.mjs`),
+          import(`${base}vsil/vehicle-sil-gui-ui.mjs`),
+        ]);
+        const front = await connect({ baseUrl: base, token });
+        const ctrl = createDirectDiagnostics(front);
+        try {
+          const opened = await ctrl.setOpen(true);
+          const candidate = opened.candidates[0];
+          const prep = await ctrl.prepare(candidate);
+          const ch = prep.preparation.channels.find((c: { label: string }) =>
+            c.label.includes('virtual:1'),
+          );
+          if (!ch) throw new Error('virtual:1 channel not found');
+          const started = await ctrl.start(ch.id, { version: prep.preparation.version });
+          const runBefore = front.status.get().run;
+
+          // Wait 2.2s while open to prove zero background polling timers
+          await new Promise((r) => setTimeout(r, 2200));
+
+          // Start & stop a normal SIL Run; direct target must remain running
+          const run = await front.run.start({}, { file: 'forever.yaml', waitUntil: 'ready' });
+          await run.stop();
+          await run.done();
+          const afterRunStop = await ctrl.refresh();
+          const survived = afterRunStop.targets.some(
+            (t: { target: string; state: string }) =>
+              t.target === started.target && t.state === 'running',
+          );
+
+          // Stop exact target and verify release completion
+          const stopped = await ctrl.stopAll();
+          const afterStop = ctrl.get();
+
+          // Re-acquire the same channel cleanly after release
+          const prep2 = await ctrl.prepare(candidate);
+          const ch2 = prep2.preparation.channels.find((c: { label: string }) =>
+            c.label.includes('virtual:1'),
+          );
+          if (!ch2 || ch2.busy) throw new Error('virtual:1 not re-acquirable after release');
+          const started2 = await ctrl.start(ch2.id, { version: prep2.preparation.version });
+
+          return {
+            runBefore,
+            firstTarget: started.target,
+            survived,
+            allDirectReleased: stopped.allDirectReleased,
+            targetsAfterStop: afterStop.targets.length,
+            secondTarget: started2.target,
+            stalePlan: ctrl.get().stopPlan,
+          };
+        } finally {
+          ctrl.close();
+          front.close();
+        }
+      },
+      { base, token: server.token },
+    );
+
+    expect(phase1.runBefore).toBe('none');
+    expect(phase1.firstTarget).toBe('D1');
+    expect(phase1.survived).toBe(true);
+    expect(phase1.allDirectReleased).toBe(true);
+    expect(phase1.targetsAfterStop).toBe(0);
+    expect(phase1.secondTarget).toBe('D2');
+    // Strictly on-demand GET /api/direct: open (1) + start D1 (1) + manual refresh (1) + stopAll (1) + start D2 (1) = 5
+    expect(statusGets).toBe(5);
+    expect(stopPosts).toBe(1);
+
+    // 2) Second screen stops D2 behind page's back; stale stop from page receives 409 selection-stale with 0 retry
+    const secondStopped = await second.evaluate(
+      async ({ base, token }) => {
+        const [{ connect }, { createDirectDiagnostics }] = await Promise.all([
+          import(`${base}vsil/vehicle-sil-gui-client.mjs`),
+          import(`${base}vsil/vehicle-sil-gui-ui.mjs`),
+        ]);
+        const front = await connect({ baseUrl: base, token });
+        const ctrl = createDirectDiagnostics(front);
+        try {
+          await ctrl.setOpen(true);
+          const out = await ctrl.stopAll();
+          return out.allDirectReleased;
+        } finally {
+          ctrl.close();
+          front.close();
+        }
+      },
+      { base, token: server.token },
+    );
+    expect(secondStopped).toBe(true);
+
+    const stopPostsBeforeStale = stopPosts;
+    const staleResult = await page.evaluate(
+      async ({ base, token, plan }) => {
+        const { connect } = await import(`${base}vsil/vehicle-sil-gui-client.mjs`);
+        const front = await connect({ baseUrl: base, token });
+        try {
+          await front.direct.stopAll({ instance: plan.instance, targets: plan.targets });
+          return { refused: false, code: null };
+        } catch (err: unknown) {
+          const e = err as { code?: string; outcome?: string };
+          return { refused: e.outcome === 'refused', code: e.code ?? null };
+        } finally {
+          front.close();
+        }
+      },
+      { base, token: server.token, plan: phase1.stalePlan },
+    );
+    expect(staleResult).toEqual({ refused: true, code: 'selection-stale' });
+    expect(stopPosts - stopPostsBeforeStale).toBe(1);
+  } finally {
+    page.off('request', countReq);
     await second.close();
     await server.stop();
     unlinkSync(join(root, file));

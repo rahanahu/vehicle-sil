@@ -236,6 +236,31 @@ export type {
 } from './server-dashboard';
 
 export {
+  readDirectList,
+  readDirectPreparation,
+  readDirectStarted,
+  readDirectStatus,
+  readDirectStopResponse,
+} from './server-direct';
+export type {
+  DirectCandidate,
+  DirectChannel,
+  DirectList,
+  DirectPreparation,
+  DirectRequestOptions,
+  DirectSelection,
+  DirectStarted,
+  DirectStatus,
+  DirectStopReleaseStatus,
+  DirectStopRequest,
+  DirectStopRequestStatus,
+  DirectStopResponse,
+  DirectStopResult,
+  DirectTarget,
+  DirectTargetState,
+} from './server-direct';
+
+export {
   readCanDropCounts,
   readCanMonitorMeta,
   readCanMonitorSummary,

@@ -695,6 +695,38 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient 
               throw actionError(error);
             }),
     },
+    direct: {
+      candidates: (reqOptions) =>
+        closed
+          ? Promise.reject(closedRefusal('listing direct diagnostic candidates'))
+          : low.directCandidates(reqOptions).catch((error: unknown) => {
+              throw actionError(error);
+            }),
+      status: (reqOptions) =>
+        closed
+          ? Promise.reject(closedRefusal('checking direct diagnostic status'))
+          : low.directStatus(reqOptions).catch((error: unknown) => {
+              throw actionError(error);
+            }),
+      prepare: (selection, reqOptions) =>
+        closed
+          ? Promise.reject(closedRefusal('preparing a direct diagnostic'))
+          : low.prepareDirect(selection, reqOptions).catch((error: unknown) => {
+              throw actionError(error);
+            }),
+      start: (selection, reqOptions) =>
+        closed
+          ? Promise.reject(closedRefusal('starting a direct diagnostic'))
+          : low.startDirect(selection, reqOptions).catch((error: unknown) => {
+              throw actionError(error);
+            }),
+      stopAll: (request, reqOptions) =>
+        closed
+          ? Promise.reject(closedRefusal('stopping direct diagnostics'))
+          : low.stopAllDirect(request, reqOptions).catch((error: unknown) => {
+              throw actionError(error);
+            }),
+    },
     createManualInputs: () => {
       if (closed) throw closedRefusal('creating manual inputs');
       return ownedManualInputs(front);

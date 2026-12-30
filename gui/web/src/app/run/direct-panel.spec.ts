@@ -1,8 +1,55 @@
 import { TestBed } from '@angular/core/testing';
-import { DirectDiagnostics } from '../core/session/direct-diagnostics';
+import { ActionError } from '@vehicle-sil/gui-client';
+import { DirectDiagnostics, failure } from '../core/session/direct-diagnostics';
+import { GUI_CLIENT, GUI_FRONT } from '../core/session/gui-client';
 import { RunInputLifetime } from '../core/session/run-input-lifetime';
 import { DirectPanel } from './direct-panel';
 import { RunSession } from './run-session';
+
+describe('DirectDiagnostics service', () => {
+  it('delegates direct operations to Front.direct and formats stop outcomes', async () => {
+    const direct = {
+      candidates: vi.fn(async () => ({
+        instance: 'inst-1',
+        candidates: [{ id: 'c1', label: 'Diag', version: 'v1' }],
+      })),
+      status: vi.fn(async () => ({ instance: 'inst-1', targets: [] })),
+      prepare: vi.fn(async () => ({ version: 'p1', peer: 'Diag', channels: [] })),
+      start: vi.fn(async () => ({ instance: 'inst-1', target: 'D1' })),
+      stopAll: vi.fn(async () => ({
+        instance: 'inst-1',
+        results: [
+          { target: 'D1', request: 'sent', release: 'released', reason: null },
+          { target: 'D2', request: 'failed', release: 'remaining', reason: 'timeout' },
+        ],
+      })),
+    };
+    const runStop = vi.fn(async () => undefined);
+    TestBed.configureTestingModule({
+      providers: [
+        DirectDiagnostics,
+        { provide: GUI_FRONT, useValue: { direct, run: { stop: runStop } } },
+        { provide: GUI_CLIENT, useValue: { session: { currentInstance: () => 'inst-1' } } },
+      ],
+    });
+    const svc = TestBed.inject(DirectDiagnostics);
+    expect(svc.instance()).toBe('inst-1');
+    await expect(svc.candidates()).resolves.toMatchObject({ instance: 'inst-1' });
+    await svc.prepare('inst-1', { id: 'c1', label: 'Diag', version: 'v1' });
+    expect(direct.prepare).toHaveBeenCalledWith({ instance: 'inst-1', id: 'c1', version: 'v1' });
+    await svc.start('inst-1', 'p1', 'ch-1');
+    expect(direct.start).toHaveBeenCalledWith({ instance: 'inst-1', version: 'p1', id: 'ch-1' });
+    await expect(svc.stopDirect('inst-1', ['D1', 'D2'])).resolves.toBe(
+      'D1 · sent · 回収済み / D2 · 停止失敗 · 未回収 · timeout',
+    );
+    expect(failure(new ActionError('selection-stale', 'stale', 'refused'))).toBe(
+      '拒否 · selection-stale',
+    );
+    expect(failure(new ActionError('unconfirmed-batch', 'mismatch', 'unknown'))).toContain(
+      '送達不明',
+    );
+  });
+});
 
 describe('DirectPanel', () => {
   const api = {

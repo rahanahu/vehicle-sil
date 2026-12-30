@@ -22,6 +22,14 @@ import type {
   ConfigList,
   ConfigText,
   DashboardResponse,
+  DirectList,
+  DirectPreparation,
+  DirectRequestOptions,
+  DirectSelection,
+  DirectStarted,
+  DirectStatus,
+  DirectStopRequest,
+  DirectStopResponse,
   SavedConfig,
   Finding,
   Open,
@@ -229,6 +237,24 @@ export interface FrontCanMonitor {
   ready(options?: CanMonitorReadyOptions): Promise<CanMonitorResponse>;
   /** Disconnects the active standalone external CAN monitor (`POST api/can-monitor/stop`). */
   stop(): Promise<CanMonitorResponse>;
+}
+
+/**
+ * Standalone Direct Vector XL diagnostics operations exposed on `front.direct`.
+ * Server-scoped (`DirectXlOwner` + `DirectCatalog`) and independent of SIL Runs.
+ * Never auto-retries mutating calls; failures do not write to `front.status.problem`.
+ */
+export interface FrontDirect {
+  /** Lists administrator-approved direct diagnostic candidates without launching any tool (`GET api/direct/candidates`). */
+  candidates(options?: DirectRequestOptions): Promise<DirectList>;
+  /** Returns all outstanding direct diagnostic targets including starting, stopping, and unreleased (`GET api/direct`). */
+  status(options?: DirectRequestOptions): Promise<DirectStatus>;
+  /** Runs live discovery for one approved candidate and returns a one-shot channel list (`POST api/direct/prepare`). */
+  prepare(selection: DirectSelection, options?: DirectRequestOptions): Promise<DirectPreparation>;
+  /** Consumes a prepared channel selection once and starts the direct diagnostic executable (`POST api/direct/start`). */
+  start(selection: DirectSelection, options?: DirectRequestOptions): Promise<DirectStarted>;
+  /** Stops the exact displayed direct diagnostic targets on `instance` (`POST api/direct/stop-all`). */
+  stopAll(request: DirectStopRequest, options?: DirectRequestOptions): Promise<DirectStopResponse>;
 }
 
 /** What a screen shows as the state (discrete values only; the time is in `clock`). */
@@ -1425,6 +1451,8 @@ export interface Front {
   readonly can: FrontCan;
   /** Standalone external CAN monitor controls (`status()` / `start()` / `ready()` / `stop()`). */
   readonly canMonitor: FrontCanMonitor;
+  /** Standalone Direct Vector XL diagnostics (`candidates()` / `status()` / `prepare()` / `start()` / `stopAll()`). */
+  readonly direct: FrontDirect;
   /** Creates a screen-scoped manual input coordinator sharing this `Front`. Rejects if this `Front` is closed. */
   createManualInputs(): ManualInputs;
   /** Creates a launch draft coordinator sharing this `Front`. Rejects if this `Front` is closed. */
