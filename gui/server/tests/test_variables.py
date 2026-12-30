@@ -3690,3 +3690,267 @@ def test_old_server_bound_write_refused_before_send_and_new_server_partial_rejec
         asyncio.run(run_new())
     finally:
         new_srv.stop()
+
+
+def test_ending_on_lost_blocks_stray_watch_reconnect_during_final_read_and_close(control_env: dict) -> None:
+    """After on_lost() on an ending or closing run, stray Watch reconnect callbacks (on_peers / on_synced)
+    arriving while _ensure_final_read() or close() is in flight must not arm _schema_timer or emit a duplicate
+    variables(state='ready', connected=False) frame before variables(state='ended'), while legitimate mid-run
+    reconnects with a new peer generation remain observable."""
+    import fake_control
+    from vehicle_sil_gui.source import (
+        PeerInfo, SnapshotInfo, StartCatalogInfo, StartCatalogRow, TimeInfo,
+    )
+    from vehicle_sil_gui.variables import Variables
+
+    def make_peers(*, connected: bool = True, inc: str = "1", conn_base: int = 1) -> list[PeerInfo]:
+        return [
+            PeerInfo(
+                "Engine", inc, connected,
+                [{"name": "ecu.connected", "type": "bool", "role": "input", "builtin": True, "availability": "active"},
+                 {"name": "engine.demand", "type": "real", "role": "input", "availability": "unknown"}],
+                virtual_time=True, connection_id=conn_base, has_agent=True,
+            ),
+            PeerInfo(
+                "Dashboard", inc, connected,
+                [{"name": "ecu.connected", "type": "bool", "role": "input", "builtin": True, "availability": "active"},
+                 {"name": "dashboard.speed", "type": "integer", "role": "output", "availability": "unknown"}],
+                virtual_time=True, connection_id=conn_base + 1, has_agent=True,
+            ),
+        ]
+
+    class _GatedFinalReadSource:
+        def __init__(self) -> None:
+            self.entered_snap = asyncio.Event()
+            self.release_snap = asyncio.Event()
+            self.closed = False
+
+        def start(self, sink) -> None:
+            self.sink = sink
+
+        async def read_peers(self, timeout_s: float) -> list[PeerInfo]:
+            return make_peers(connected=False)
+
+        async def read_snapshot(self, peers: list[str], timeout_s: float, *, settle: bool = True) -> SnapshotInfo:
+            self.entered_snap.set()
+            await self.release_snap.wait()
+            return SnapshotInfo(
+                time=TimeInfo(200_000_000, False, False, True, holding=False, time_epoch=3),
+                samples={},
+                consistent=False,
+                settled=False,
+                peer_incarnation={"Engine": "1", "Dashboard": "1"},
+                peer_connected={"Engine": False, "Dashboard": False},
+                peer_virtual_time={"Engine": True, "Dashboard": True},
+            )
+
+        async def read_operation(self, seq: int, timeout_s: float):
+            return None
+
+        async def write(self, writes, at_ns, late, timeout_s: float, *, targets=None) -> int:
+            raise AssertionError("unexpected write")
+
+        async def wait_operation(self, seq: int, until: str, timeout_s: float):
+            return None
+
+        async def close(self) -> None:
+            self.closed = True
+
+    def prime_ready(v: Variables) -> None:
+        with v.batch():
+            v.on_peers(make_peers(connected=True), [])
+            v.on_initial_catalog(StartCatalogInfo((StartCatalogRow("Engine", 1, ""), StartCatalogRow("Dashboard", 2, ""))))
+            v.on_time(TimeInfo(0, True, False, False, holding=True, time_epoch=0))
+            v.on_synced()
+
+    async def scenario() -> None:
+        # Case A: on_time(ended=True) starts _ensure_final_read(); on_lost(ending=True) arrives while
+        # snapshot is in flight, followed by stray reconnect on_peers(connected=False) + on_synced().
+        emitted_a: list[dict] = []
+        ending_a = [False]
+        src_a = _GatedFinalReadSource()
+        va = Variables("run-a", emitted_a.extend, ending=lambda: ending_a[0])
+        va.set_final_read_peers_hint(3)
+        va.connect(src_a)
+        prime_ready(va)
+        assert [m["variables"]["state"] for m in emitted_a if m["type"] == "variables"] == ["ready"]
+
+        ending_a[0] = True
+        va.on_time(TimeInfo(200_000_000, False, False, True, holding=False, time_epoch=3))
+        await asyncio.wait_for(src_a.entered_snap.wait(), timeout=scaled(5.0))
+        va.on_lost("the control server ended the connection", False)
+        assert va._lost_at_end is True
+        # Stray Watch reconnect callbacks must be ignored once ending on_lost has been latched.
+        va.on_peers(make_peers(connected=False), [])
+        va.on_synced()
+        assert va._schema_timer is None
+
+        src_a.release_snap.set()
+        assert va._last_read is not None
+        await va._last_read
+        await va.close()
+        vars_a = [m["variables"] for m in emitted_a if m["type"] == "variables"]
+        assert [x["state"] for x in vars_a] == ["ready", "ended"], vars_a
+        assert all(p["connected"] is False for p in vars_a[-1]["peers"])
+
+        # Case B (inverted order): close() enters _closing=True BEFORE on_lost() arrives, then stray
+        # reconnect callbacks arrive while close() awaits _ensure_final_read().
+        # When ending_flag=False, keep time.ended=False so on_lost() exercises the non-ending `_closing` branch.
+        for ending_flag in (True, False):
+            emitted_b: list[dict] = []
+            src_b = _GatedFinalReadSource()
+            vb = Variables(f"run-b-{ending_flag}", emitted_b.extend, ending=lambda f=ending_flag: f)
+            vb.set_final_read_peers_hint(3)
+            vb.connect(src_b)
+            prime_ready(vb)
+
+            if ending_flag:
+                vb.on_time(TimeInfo(200_000_000, False, False, True, holding=False, time_epoch=3))
+            else:
+                vb.read_last()
+                assert vb.time is not None and vb.time.ended is False
+                assert vb._ending() is False
+            await asyncio.wait_for(src_b.entered_snap.wait(), timeout=scaled(5.0))
+            close_task = asyncio.create_task(vb.close())
+            await asyncio.sleep(0)
+            assert vb._closing is True
+            vb.on_lost("the control server ended the connection", False)
+            vb.on_peers(make_peers(connected=False), [])
+            vb.on_synced()
+            assert vb._schema_timer is None
+
+            src_b.release_snap.set()
+            await close_task
+            vars_b = [m["variables"] for m in emitted_b if m["type"] == "variables"]
+            assert [x["state"] for x in vars_b] == ["ready", "ended"], (ending_flag, vars_b)
+
+        # Case E: unary read_peers() discovery inside _ensure_final_read() still merges missing peers
+        # even if Watch on_lost() arrives before _ensure_final_read() runs (read_last, close, and 0-peer READY),
+        # without emitting a duplicate second `ended` frame.
+        from vehicle_sil_gui.source import ListSample
+
+        class _DiscoverySource:
+            def __init__(self, all_peers: list[PeerInfo]) -> None:
+                self._all_peers = all_peers
+                self.read_peers_calls = 0
+                self.snapshot_peers: list[list[str]] = []
+
+            def start(self, sink) -> None:
+                self.sink = sink
+
+            async def read_peers(self, timeout_s: float) -> list[PeerInfo]:
+                self.read_peers_calls += 1
+                return list(self._all_peers)
+
+            async def read_snapshot(self, peers: list[str], timeout_s: float, *, settle: bool = True) -> SnapshotInfo:
+                self.snapshot_peers.append(list(peers))
+                return SnapshotInfo(
+                    time=TimeInfo(200_000_000, False, False, True, holding=False, time_epoch=3),
+                    samples={
+                        p.name: ListSample(p.incarnation, 200_000_000, 5, [True, 777], origin=p.connection_id)
+                        for p in self._all_peers
+                        if p.name in peers
+                    },
+                    consistent=False,
+                    settled=False,
+                    peer_incarnation={p.name: p.incarnation for p in self._all_peers if p.name in peers},
+                    peer_connected={p.name: False for p in self._all_peers if p.name in peers},
+                    peer_virtual_time={p.name: True for p in self._all_peers if p.name in peers},
+                )
+
+            async def read_operation(self, seq: int, timeout_s: float):
+                return None
+
+            async def write(self, writes, at_ns, late, timeout_s: float, *, targets=None) -> int:
+                raise AssertionError("unexpected write")
+
+            async def wait_operation(self, seq: int, until: str, timeout_s: float):
+                return None
+
+            async def close(self) -> None:
+                pass
+
+        eng, dash = make_peers(connected=True)
+        for path_name in ("read_last", "close", "zero_peer"):
+            emitted_e: list[dict] = []
+            flushed_e: list[list[str]] = []
+            src_e = _DiscoverySource([eng, dash])
+            ve = Variables(
+                f"run-e-{path_name}",
+                emitted_e.extend,
+                ending=lambda: True,
+                on_before_end=lambda vv, f=flushed_e: f.append(sorted(vv.peers)),
+            )
+            if path_name != "zero_peer":
+                ve.set_final_read_peers_hint(2)
+            ve.connect(src_e)
+            with ve.batch():
+                if path_name != "zero_peer":
+                    ve.on_peers([eng], [])
+                    ve.on_initial_catalog(StartCatalogInfo((StartCatalogRow("Engine", 1, ""),)))
+                else:
+                    ve.on_initial_catalog(StartCatalogInfo(()))
+                ve.on_time(TimeInfo(0, True, False, False, holding=True, time_epoch=0))
+                ve.on_synced()
+
+            if path_name == "close":
+                ct = asyncio.create_task(ve.close())
+                asyncio.get_running_loop().call_soon(ve.on_lost, "the control server ended the connection", False)
+                await ct
+            else:
+                ve.read_last()
+                ve.on_lost("the control server ended the connection", False)
+                assert ve._last_read is not None
+                await ve._last_read
+                await ve.close()
+
+            assert src_e.read_peers_calls == 1, path_name
+            assert sorted(ve.peers) == ["Dashboard", "Engine"], path_name
+            assert sorted(src_e.snapshot_peers[-1]) == ["Dashboard", "Engine"], path_name
+            assert ve.final_snapshot is not None
+            assert sorted(ve.final_snapshot.samples) == ["Dashboard", "Engine"], path_name
+            assert flushed_e == [["Dashboard", "Engine"]], path_name
+            vars_e = [m["variables"] for m in emitted_e if m["type"] == "variables"]
+            assert [x["state"] for x in vars_e] == ["ready", "ready", "ended"], (path_name, vars_e)
+            assert all(p["connected"] is False for p in vars_e[-1]["peers"]), (path_name, vars_e[-1])
+
+        # Case C: legitimate mid-run disconnect (ending=False) followed by a new peer generation
+        # still publishes connecting -> ready (new generation) -> ended.
+        emitted_c: list[dict] = []
+        ending_c = [False]
+        src_c = _GatedFinalReadSource()
+        src_c.release_snap.set()
+        vc = Variables("run-c", emitted_c.extend, ending=lambda: ending_c[0])
+        vc.connect(src_c)
+        prime_ready(vc)
+
+        vc.on_lost("UNAVAILABLE: transient", False)
+        with vc.batch():
+            vc.on_peers(make_peers(connected=True, inc="2", conn_base=3), [])
+            vc.on_synced()
+        ending_c[0] = True
+        vc.on_time(TimeInfo(200_000_000, False, False, True, holding=False, time_epoch=3))
+        vc.on_lost("the control server ended the connection", False)
+        await vc.close()
+        vars_c = [m["variables"] for m in emitted_c if m["type"] == "variables"]
+        assert [x["state"] for x in vars_c] == ["ready", "connecting", "ready", "ended"], vars_c
+        assert [(p["name"], p["incarnation"], p["connection_id"]) for p in vars_c[2]["peers"]] == [
+            ("Engine", "2", 3),
+            ("Dashboard", "2", 4),
+        ]
+
+    asyncio.run(scenario())
+
+    # Case D: FakeControl._watch() started after stopped=True returns empty immediately instead of
+    # emitting a stale initial peer dump.
+    srv = fake_control.FakeControl({"Engine": fake_control.variables("Engine")})
+    with srv.changed:
+        srv.stopped = True
+
+    class _Ctx:
+        def is_active(self) -> bool:
+            return True
+
+    req = srv.pb.WatchRequest(values=False, events=False, operations=True, time=True, availability=True)
+    assert list(srv._watch(req, _Ctx())) == []
+

@@ -757,6 +757,8 @@ class FakeControl:
         pb = self.pb
         self.requests.append(request)
         with self.changed:
+            if self.stopped:
+                return
             seen = self.version
             catalog_sent_version = 0
             first = [pb.Update(peer=self._peer(name)) for name in self.peers]

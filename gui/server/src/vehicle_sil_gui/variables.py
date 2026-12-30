@@ -250,6 +250,7 @@ class Variables:
         self._finalized = False
         self._last_read_ended = False
         self._lost_at_end = False
+        self._ending_lost = False
         self._end_flushed = False
 
     # ------------------------------------------------------------ the state
@@ -263,12 +264,13 @@ class Variables:
         if self._schema_timer is not None and not self._closed:
             self._tell_schema()
 
-    def _source_inactive(self) -> bool:
+    def _source_inactive(self, *, allow_ending_lost: bool = False) -> bool:
         """True once variables reached a terminal/fatal state or a previously attached source failed to start."""
         return (
             self._closed
             or self.state in (ENDED, FAILED)
             or self._fatal_reason is not None
+            or (self._ending_lost and not allow_ending_lost)
             or (self._had_source and self.source is None)
         )
 
@@ -605,8 +607,11 @@ class Variables:
             self._fail_initial("protocol", None, reason)
 
     def on_peers(self, peers: list[PeerInfo], removed: list[str]) -> None:
+        self._apply_peers(peers, removed, allow_ending_lost=False)
+
+    def _apply_peers(self, peers: list[PeerInfo], removed: list[str], *, allow_ending_lost: bool) -> None:
         with self.batch():
-            if self._source_inactive():
+            if self._source_inactive(allow_ending_lost=allow_ending_lost):
                 return
             self._per_call = None  # other peers or variables: what fits one answer is found again
             for name in removed:
@@ -1600,7 +1605,7 @@ class Variables:
                 if not stale:
                     missing = [p for p in known if p.name not in self.peers]
                     if missing:
-                        self.on_peers(missing, [])
+                        self._apply_peers(missing, [], allow_ending_lost=True)
             if not self._closed and self.source is source and self.state == READY:
                 if self._schema_timer is not None:
                     self._tell_schema()
@@ -1949,6 +1954,8 @@ class Variables:
         self._fail_initial("ended", None, self._lost or self._fatal_reason or "the run has ended")
         if self.was_ready:
             if self._batch_depth > 0:
+                for peer in self.peers.values():
+                    peer.connected = False
                 self._set_state(ENDED, None, tell=False)
                 self._batch_flush_before_end = True
                 self._batch_schema_now = True
@@ -1957,6 +1964,8 @@ class Variables:
                     self._tell_schema()
                 elif self._availability_timer is not None:
                     self._tell_availability()
+                for peer in self.peers.values():
+                    peer.connected = False
                 self._set_state(ENDED, None, tell=False)
                 self._flush_before_end()
                 self._tell_schema()
@@ -1975,7 +1984,7 @@ class Variables:
             self._reconcile_pending_peers = None
             self._cancel_reconcile_rpc()
             self._since_lost = set()
-            ending = (self.time is not None and self.time.ended) or self._ending()
+            ending = (self.time is not None and self.time.ended) or self._ending() or self._closing
             for peer in self.peers.values():
                 peer.connected = False
             if ending:
@@ -2012,6 +2021,7 @@ class Variables:
                 self._set_state(FAILED, self._fatal_reason)
                 return
             if ending:
+                self._ending_lost = True
                 if not self.was_ready and self._lost is None:
                     self._lost = self._clean(reason)
                 if self._closing:
@@ -2024,8 +2034,6 @@ class Variables:
                 self._set_state(FAILED, reason)
             else:
                 self._lost = self._clean(reason)
-                if self._closing:
-                    return
                 self._set_state(CONNECTING, reason + ": connecting again")
 
     # ------------------------------------------------------------ the end of the run
