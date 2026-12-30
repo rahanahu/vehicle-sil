@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vehicle-sil.local/schema/derived.schema.json",
+  "title": "vehicle-sil derived variable plugin manifest",
+  "description": "Declarative manifest for trusted native shared-library derived variable plugins passed via vehicle_sil_launch check/run --derived <manifest.json>. Contains no library paths or runtime authorizations (pass --allow-derived-plugin <name>=<abs-path> to run).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "vehicle_sil_derived",
+    "plugins"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional JSON Schema URI for editor validation."
+    },
+    "vehicle_sil_derived": {
+      "const": 1,
+      "description": "Manifest format version (must be 1)."
+    },
+    "plugins": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "description": "Plugin instances that compute read-only Real derived variables from real ECU samples.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "plugin",
+          "participant",
+          "step_ms",
+          "trigger",
+          "inputs",
+          "outputs"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "description": "Optional unique instance alias (defaults to 'plugin'). Set distinct ids when instantiating the same plugin multiple times."
+          },
+          "plugin": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "description": "ABI plugin name that must match VsilDerivedPluginV1::name and --allow-derived-plugin <name>=<abs-path>."
+          },
+          "participant": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^\\s./\\\\]+$",
+            "description": "Virtual read-only participant name exposed to scenarios and --record (must not collide with a simulation participant)."
+          },
+          "step_ms": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 86400000,
+            "description": "Nominal output cadence in virtual milliseconds."
+          },
+          "trigger": {
+            "type": "string",
+            "pattern": "^[^\\s./\\\\]+\\.[^\\s/\\\\]+$",
+            "description": "Real ECU trigger variable '<participant>.<variable>' (must appear in 'inputs')."
+          },
+          "inputs": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 128,
+            "uniqueItems": true,
+            "description": "Real ECU variables '<participant>.<variable>' passed to step() in this order.",
+            "items": {
+              "type": "string",
+              "pattern": "^[^\\s./\\\\]+\\.[^\\s/\\\\]+$"
+            }
+          },
+          "outputs": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 128,
+            "uniqueItems": true,
+            "description": "Read-only Real variable names exposed under 'participant' in step() output order.",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^\\s./\\\\][^\\s/\\\\]*$"
+            }
+          },
+          "config": {
+            "type": "object",
+            "description": "Optional JSON object passed canonically to create()."
+          }
+        }
+      }
+    }
+  }
+}

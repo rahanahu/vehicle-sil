@@ -9,6 +9,7 @@ endif()
 
 add_library(vehicle_sil_scenario STATIC
   src/can_log.cpp
+  src/derived_manifest.cpp
   src/scenario.cpp
   src/scenario_can.cpp
   src/scenario_can_codecs.cpp
@@ -44,8 +45,8 @@ target_link_libraries(vehicle_sil_scenario PUBLIC vehicle_sil::config)
 target_link_libraries(vehicle_sil_scenario PUBLIC vehicle_sil::control)
 # The simulation time (sim_time.hpp); no SIL Kit.
 target_link_libraries(vehicle_sil_scenario PUBLIC vehicle_sil::sim_base)
-# The shapes of the wave steps (scenario_shapes.cpp); header only.
-target_link_libraries(vehicle_sil_scenario PRIVATE vehicle_sil::signal)
+# The shapes of the wave steps (scenario_shapes.cpp) and strict JSON parsing (derived_manifest.cpp); header only.
+target_link_libraries(vehicle_sil_scenario PRIVATE vehicle_sil::signal vehicle_sil::json)
 # The YAML/JSON parser that SIL Kit builds from its ThirdParty directory (rapidyaml, MIT); the
 # reader (vehicle_sil/config/detail/yaml_reader.hpp) includes it.
 target_link_libraries(vehicle_sil_scenario PRIVATE rapidyaml)

@@ -814,6 +814,7 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary, bool inclusive_p)
         // 1. Variable samples/disconnects or variable watch boundaries at timestamp t.
         if (next < batch.size() && batch[next].time == t)
         {
+            bool derived_event_at_t = false;
             for (; next < batch.size() && batch[next].time == t; ++next)
             {
                 const TakenEvent& taken = batch[next];
@@ -931,6 +932,22 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary, bool inclusive_p)
                             }
                         }
                     }
+                    if (taken.participant < peer_connected_.size())
+                    {
+                        peer_connected_[taken.participant] = false;
+                    }
+                    if (derived_evaluator_ != nullptr)
+                    {
+                        for (InternalInputVar& ii : internal_inputs_)
+                        {
+                            if (ii.participant == taken.participant)
+                            {
+                                ii.value.reset();
+                                ii.value_time.reset();
+                                ii.seq = 0;
+                            }
+                        }
+                    }
                     for (std::size_t v = 0; v < variables_.size(); ++v)
                     {
                         Variable& variable = variables_[v];
@@ -958,6 +975,7 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary, bool inclusive_p)
                             }
                         }
                     }
+                    derived_event_at_t = true;
                     continue;
                 }
                 if (taken.kind == EventKind::Availability)
@@ -1003,6 +1021,18 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary, bool inclusive_p)
                     {
                         const bool reconnected = ps.disconnected_at.has_value();
                         ps.disconnected_at.reset();
+                        if (taken.participant < peer_connected_.size() &&
+                            (taken.participant >= peer_stopped_.size() || !peer_stopped_[taken.participant]))
+                        {
+                            if (reconnected || !peer_connected_[taken.participant])
+                            {
+                                peer_connected_[taken.participant] = true;
+                                if (taken.participant < peer_generation_.size())
+                                {
+                                    ++peer_generation_[taken.participant];
+                                }
+                            }
+                        }
                         const std::optional<SimTime> prev_time = ps.last_sample_time;
                         const std::uint64_t prev_seq = ps.last_sequence;
                         if ((!ps.observed_first_step.has_value() || reconnected) && taken.sample->sequence == 1 &&
@@ -1159,6 +1189,39 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary, bool inclusive_p)
                         }
                     }
                 }
+                if (derived_evaluator_ != nullptr)
+                {
+                    for (InternalInputVar& ii : internal_inputs_)
+                    {
+                        if (ii.participant == taken.participant && ii.schema_index &&
+                            *ii.schema_index < taken.sample->values.size())
+                        {
+                            const control::Value& val = taken.sample->values[*ii.schema_index];
+                            if (const auto* d = std::get_if<double>(&val))
+                            {
+                                ii.value = std::isfinite(*d) ? std::optional<double>(*d) : std::nullopt;
+                            }
+                            else if (const auto* iv = std::get_if<std::int64_t>(&val))
+                            {
+                                ii.value = static_cast<double>(*iv);
+                            }
+                            else if (const auto* b = std::get_if<bool>(&val))
+                            {
+                                ii.value = *b ? 1.0 : 0.0;
+                            }
+                            if (ii.value.has_value())
+                            {
+                                ii.value_time = t;
+                                ii.seq = taken.sample->sequence;
+                            }
+                            else
+                            {
+                                ii.value_time.reset();
+                                ii.seq = 0;
+                            }
+                        }
+                    }
+                }
                 if (record_ != nullptr)
                 {
                     for (const ExtraVariable& ev : extra_variables_)
@@ -1169,6 +1232,15 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary, bool inclusive_p)
                             record_->sampled(ev.timeline_index, t, taken.sample->values[*ev.index]);
                         }
                     }
+                }
+                derived_event_at_t = true;
+            }
+            if (derived_evaluator_ != nullptr && derived_event_at_t && phase_ == Phase::Running)
+            {
+                evaluate_derived(t, p);
+                if (phase_ != Phase::Running)
+                {
+                    return;
                 }
             }
             // Index loop: a watch that becomes true issues the steps after it (new watches).

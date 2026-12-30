@@ -120,6 +120,10 @@ runner::RunChoices run_choices(const RunRequest& request)
         choices.intent_faults_file = request.origin.file;
     }
     choices.detailed_can = request.intent.detailed_can;
+    for (const AllowedDerivedPlugin& entry : request.host.allowed_derived_plugins)
+    {
+        choices.allowed_derived_plugins.push_back(runner::AllowedDerivedPlugin{entry.name, entry.path});
+    }
     return choices;
 }
 
@@ -614,7 +618,10 @@ void execute_planned_run(runner::RunPlan plan,
         // of the check and of the run.
         const bool lifecycle_catalog =
             runner.plan().scenario() != nullptr && runner.plan().scenario()->has_peer_actions;
-        const scenario::ScenarioCatalog catalog = scenario::scenario_catalog(report.check, lifecycle_catalog);
+        const scenario::DerivedManifest* const derived_ptr =
+            report.check.derived_manifest ? &*report.check.derived_manifest : nullptr;
+        const scenario::ScenarioCatalog catalog =
+            scenario::scenario_catalog(report.check, lifecycle_catalog, derived_ptr);
         TimelineInput input;
         input.file = report.check.file;
         input.variant = runner.plan().config().variant;
@@ -791,6 +798,7 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
     runner::RunChoices choices = run_choices(request);
     choices.live_can = request.intent.record_can && lent.events != nullptr;
     choices.recorded_variables = report.check.recorded_variables;
+    choices.derived_manifest = report.check.derived_manifest;
     const bool has_faults =
         !report.check.config->faults.empty() ||
         (report.check.scenario && report.check.scenario->scenario && !report.check.scenario->scenario->faults.empty()) ||

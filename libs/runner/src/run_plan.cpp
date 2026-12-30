@@ -217,6 +217,17 @@ RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck
     {
         throw std::invalid_argument("plan_run: allow_scenarios cannot be combined with a static scenario");
     }
+    if (choices.derived_manifest.has_value())
+    {
+        if (scenario == nullptr || !scenario->scenario)
+        {
+            throw std::invalid_argument("plan_run: derived_manifest requires a static scenario");
+        }
+        if (choices.allow_scenarios)
+        {
+            throw std::invalid_argument("plan_run: derived_manifest cannot be combined with allow_scenarios");
+        }
+    }
     if (choices.samples.is_explicit())
     {
         if (scenario != nullptr && scenario->scenario)
@@ -339,6 +350,8 @@ RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck
         plan.can_bus_simulator_executable = choices.can_bus_simulator_executable;
     }
     plan.detailed_can = choices.detailed_can;
+    plan.derived_manifest = choices.derived_manifest;
+    plan.allowed_derived_plugins = choices.allowed_derived_plugins;
     if (plan.detailed_can && !plan.faults.empty())
     {
         throw std::invalid_argument("plan_run: detailed_can cannot be combined with selective CAN fault rules");
@@ -596,6 +609,8 @@ RunPlan plan_individual_initial_run(IndividualInitialStartInput input, const Run
     plan.holds_before_start = choices.start_paused && control_server;
     plan.autonomous_batch_start = true;
     plan.detailed_can = choices.detailed_can;
+    plan.derived_manifest = choices.derived_manifest;
+    plan.allowed_derived_plugins = choices.allowed_derived_plugins;
     plan.initial_working_directory = std::move(input.working_directory);
     plan.initial_mapped_variables = std::move(input.mapped_variables);
     plan.initial_inputs = std::move(input.initial_inputs);

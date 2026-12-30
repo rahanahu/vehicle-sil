@@ -60,6 +60,8 @@ constexpr const char* kTopLevelHelp =
     "  --request <file>                    Load run settings from JSON (schema/run-request.schema.json); CLI overrides it\n" \
     "\n"                                                                                                              \
     "  --scenario <file>                   Run scenario YAML/JSON and exit with its verdict\n"                        \
+    "  --derived <file>                    Load declarative derived-variable manifest JSON (requires --scenario)\n"      \
+    "  --allow-derived-plugin <n>=<path>   Authorize native derived plugin <n> at absolute library <path> (repeatable)\n" \
     "  --case <name>                       Select a named case from the scenario\n"                                   \
     "  --param <name>=<value>              Override scenario parameter ${<name>} (repeatable)\n"                      \
     "  --after-scenario stop|pause         On scenario pass: stop (default) or pause for manual control\n"            \
@@ -127,6 +129,7 @@ constexpr const char* kCheckHelp =
     "  --scenario-only[=true|false]        Check <file> as a standalone scenario without simulation.yaml (supports --text-from-stdin, --case, --param)\n"
     "  --variant <name>                    Select a variant defined in <file>\n"
     "  --scenario <file>                   Also check scenario <file> against participant variables\n"
+    "  --derived <file>                    Also check declarative derived-variable manifest JSON (requires --scenario; loads no library)\n"
     "  --case <name>                       Select a named case from the scenario's cases: (requires --scenario or --scenario-only)\n"
     "  --param <name>=<value>              Override scenario parameter ${<name>} (requires --scenario or --scenario-only; repeatable)\n"
     "  --after-scenario stop|pause         Validate post-scenario behavior: stop (default) or pause\n"
@@ -468,7 +471,7 @@ CommandSpec command_spec(Subcommand subcommand)
 {
     static constexpr std::string_view kCheckValues[] = {
         "describe-timeout-ms", "stop-at-ms", "participant-start-timeout-ms", "participant-stop-timeout-ms",
-        "speed", "scenario", "case", "after-scenario", "record-after-fail-ms", "can-max-bytes", "variant", "time-policy",
+        "speed", "scenario", "derived", "case", "after-scenario", "record-after-fail-ms", "can-max-bytes", "variant", "time-policy",
         "request", "descriptions", "write-descriptions", "compare-commands"};
     static constexpr std::string_view kCheckFlags[] = {
         "json", "strict", "text-from-stdin", "file-only", "scenario-only", "record-events", "record-can",
@@ -478,14 +481,14 @@ CommandSpec command_spec(Subcommand subcommand)
 
     static constexpr std::string_view kRunValues[] = {
         "describe-timeout-ms", "log-dir", "timeout-ms", "stop-at-ms",
-        "participant-start-timeout-ms", "participant-stop-timeout-ms", "speed", "scenario",
+        "participant-start-timeout-ms", "participant-stop-timeout-ms", "speed", "scenario", "derived",
         "case", "after-scenario", "record-after-fail-ms", "can-max-bytes", "control", "control-credentials",
         "control-tls-cert", "control-tls-key", "control-audit-log", "variant", "timeline",
         "control-metrics", "external-registry", "time-policy", "request"};
     static constexpr std::string_view kRunFlags[] = {
         "json", "strict", "stdin-commands", "start-paused", "record-events", "record-can", "allow-scenarios"};
     static constexpr std::string_view kRunRepeatable[] = {
-        "disable", "enable", "manual", "record", "param", "connect"};
+        "disable", "enable", "manual", "record", "param", "connect", "allow-derived-plugin"};
 
     static constexpr std::string_view kServeValues[] = {
         "describe-timeout-ms", "log-dir", "timeout-ms",
@@ -834,6 +837,13 @@ std::optional<std::string> test_run_only_option_error(std::string_view option_na
     {
         return "test does not accept --connect: use --request <file> for shared real-bus connections, "
                "or run one simulation with vehicle_sil_launch run --connect <network>=<target>";
+    }
+    if (option_name == "derived" || option_name == "allow-derived-plugin")
+    {
+        return "test does not accept --" + std::string(option_name) +
+               ": derived variable plugins are supported with single static scenario runs only; "
+               "run one scenario with vehicle_sil_launch run --scenario <file> --derived <manifest.json> "
+               "--allow-derived-plugin <name>=<abs-path>";
     }
     return std::nullopt;
 }

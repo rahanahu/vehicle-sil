@@ -10,6 +10,7 @@
 #include "vehicle_sil/config/config.hpp"
 #include "vehicle_sil/control/variable_map.hpp"
 #include "vehicle_sil/runner/run_outcome.hpp"
+#include "vehicle_sil/scenario/derived_manifest.hpp"
 #include "vehicle_sil/scenario/scenario.hpp"
 #include "vehicle_sil/scenario/scenario_check.hpp"
 #include "vehicle_sil/config/time_plan.hpp"
@@ -49,6 +50,15 @@ struct RunLimits
     /// Extra margin above start_timeout_ms + stop_timeout_ms given to ecu_main's --start-timeout-ms
     /// when the run does not hold before the first step.
     std::chrono::milliseconds ecu_start_margin{10000};
+};
+
+/// Explicit CLI authorization mapping one declared derived plugin name to an absolute shared library path.
+struct AllowedDerivedPlugin
+{
+    std::string name{};
+    std::string path{};
+
+    friend bool operator==(const AllowedDerivedPlugin&, const AllowedDerivedPlugin&) = default;
 };
 
 /// Free-run every-step sampling selection passed to plan_run() (RunIntent::samples).
@@ -122,6 +132,10 @@ struct RunChoices
     /// Opt-in in-process detailed CAN bus simulation (arbitration & transmission time via CanBusSimulator).
     /// Mutually exclusive with selective CAN `faults`.
     bool detailed_can = false;
+    /// Optional validated declarative derived-variable manifest (`--derived <manifest.json>`).
+    std::optional<scenario::DerivedManifest> derived_manifest{};
+    /// Explicit CLI authorizations (`--allow-derived-plugin <name>=<abs-path>`).
+    std::vector<AllowedDerivedPlugin> allowed_derived_plugins{};
 };
 
 /// What the plan knows of one participant of the run beside its entry in the configuration: what
@@ -213,6 +227,10 @@ struct RunPlan
     std::filesystem::path can_bus_simulator_executable{};
     /// Opt-in in-process detailed CAN bus simulation (RunChoices::detailed_can).
     bool detailed_can = false;
+    /// Optional validated declarative derived-variable manifest (RunChoices::derived_manifest).
+    std::optional<scenario::DerivedManifest> derived_manifest{};
+    /// Explicit CLI authorizations (RunChoices::allowed_derived_plugins).
+    std::vector<AllowedDerivedPlugin> allowed_derived_plugins{};
 
     /// True only for a managed single-peer initial Run created by plan_individual_initial_run().
     bool individual_initial_start = false;

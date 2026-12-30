@@ -176,7 +176,8 @@ std::string missing_dot_variable_hint(const ScenarioCatalog& catalog, std::strin
 
 } // namespace detail
 
-ScenarioCatalog scenario_catalog(const config::CheckReport& check, bool lifecycle)
+ScenarioCatalog scenario_catalog(const config::CheckReport& check, bool lifecycle,
+                                 const DerivedManifest* derived)
 {
     ScenarioCatalog out;
     if (!check.config)
@@ -261,6 +262,30 @@ ScenarioCatalog scenario_catalog(const config::CheckReport& check, bool lifecycl
             }
         }
         out.push_back(std::move(c));
+    }
+    if (derived != nullptr)
+    {
+        for (const DerivedParticipantDecl& dp : derived->participants)
+        {
+            const bool clash = std::any_of(out.begin(), out.end(),
+                                           [&](const CatalogParticipant& existing) { return existing.name == dp.name; });
+            if (clash)
+            {
+                continue;
+            }
+            CatalogParticipant dc;
+            dc.name = dp.name;
+            dc.step = std::chrono::milliseconds(dp.step_ms);
+            for (const std::string& vname : dp.outputs)
+            {
+                control::VariableInfo vi;
+                vi.name = vname;
+                vi.type = control::ValueType::Real;
+                vi.causality = control::Causality::Output;
+                dc.variables.push_back(std::move(vi));
+            }
+            out.push_back(std::move(dc));
+        }
     }
     return out;
 }

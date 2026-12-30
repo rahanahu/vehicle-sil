@@ -430,7 +430,9 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
     };
     if (!outcome.setup.error.empty())
     {
-        add(config::Severity::Error, "setup", "cannot set up the simulation: " + outcome.setup.error, nullptr);
+        add(config::Severity::Error,
+            outcome.setup.error_code.empty() ? std::string("setup") : outcome.setup.error_code,
+            "cannot set up the simulation: " + outcome.setup.error, nullptr);
     }
     for (const config::Finding& f : outcome.start.pre_spawn_findings)
     {

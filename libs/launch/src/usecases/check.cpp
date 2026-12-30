@@ -809,7 +809,8 @@ config::Finding peer_action_error(std::string message, const PeerActionSource& s
     Checked& report, const RunIntent& intent, const std::string& named, bool params_for_many,
     const config::RequestOrigin& origin, const std::filesystem::path& config_dir, bool& network_codecs_checked,
     const std::function<bool(std::size_t, const PeerActionSource&, const std::string&)>& prepare_start,
-    std::set<std::size_t>& rejected_slots, bool& prepared_any_standby)
+    std::set<std::size_t>& rejected_slots, bool& prepared_any_standby,
+    const scenario::DerivedManifest* derived = nullptr)
 {
     network_codecs_checked = false;
     scenario::ScenarioCheck check;
@@ -856,7 +857,8 @@ config::Finding peer_action_error(std::string message, const PeerActionSource& s
         {
             context.controller_step = std::chrono::milliseconds(report.run_timing->time_step_ms);
         }
-        scenario::ScenarioRead read = scenario::read_scenario(text, scenario::scenario_catalog(report), context);
+        context.derived_manifest = derived;
+        scenario::ScenarioRead read = scenario::read_scenario(text, scenario::scenario_catalog(report, false, derived), context);
         if (read.usage_errors.empty() && !read.peer_actions.empty())
         {
             bool prepared = false;
@@ -910,7 +912,7 @@ config::Finding peer_action_error(std::string message, const PeerActionSource& s
             if (prepared)
             {
                 prepared_any_standby = true;
-                read = scenario::read_scenario(text, scenario::scenario_catalog(report, /*lifecycle=*/true), context);
+                read = scenario::read_scenario(text, scenario::scenario_catalog(report, /*lifecycle=*/true, derived), context);
             }
         }
         network_codecs_checked = read.network_codecs_checked;
@@ -1606,6 +1608,33 @@ Checked detail::check_file_with_starts(const RunRequest& request, const CheckOpt
         }
         return true;
     };
+    std::optional<scenario::DerivedManifest> parsed_derived;
+    if (!host.derived_manifest.empty())
+    {
+        std::string derived_text;
+        const std::string problem =
+            read_request_file_text(process::path_from_utf8(host.derived_manifest), derived_text);
+        if (!problem.empty())
+        {
+            config::Finding f{config::Severity::Error, "file", problem, 0, "", ""};
+            f.file = host.derived_manifest;
+            report.findings.push_back(std::move(f));
+        }
+        else
+        {
+            scenario::DerivedManifestRead derived_read =
+                scenario::read_derived_manifest(derived_text, host.derived_manifest);
+            for (config::Finding& f : derived_read.findings)
+            {
+                report.findings.push_back(std::move(f));
+            }
+            if (derived_read.manifest.has_value())
+            {
+                parsed_derived = std::move(derived_read.manifest);
+            }
+        }
+    }
+    const scenario::DerivedManifest* const derived_ptr = parsed_derived ? &*parsed_derived : nullptr;
     if (intent.scenario && !intent.scenario->empty())
     {
         // A request file's scenario is beside the configuration, as the file's own paths are.
@@ -1616,7 +1645,7 @@ Checked detail::check_file_with_starts(const RunRequest& request, const CheckOpt
         }
         if (auto wrong = check_scenario_file(report, intent, named, options.params_for_many, request.origin,
                                              path.parent_path(), network_codecs_checked, prepare_start, rejected_slots,
-                                             prepared_any_standby);
+                                             prepared_any_standby, derived_ptr);
             !wrong.empty())
         {
             save_descriptions();
@@ -1676,13 +1705,30 @@ Checked detail::check_file_with_starts(const RunRequest& request, const CheckOpt
             }
         }
     }
+    const bool lifecycle_catalog =
+        prepared_any_standby ||
+        (report.scenario && report.scenario->scenario && report.scenario->scenario->has_peer_actions);
+    if (parsed_derived.has_value())
+    {
+        const scenario::ScenarioCatalog base_catalog = scenario::scenario_catalog(report, lifecycle_catalog);
+        std::vector<config::Finding> derived_findings =
+            scenario::validate_derived_manifest(*parsed_derived, base_catalog);
+        const bool derived_ok = derived_findings.empty();
+        for (config::Finding& f : derived_findings)
+        {
+            report.findings.push_back(std::move(f));
+        }
+        if (derived_ok)
+        {
+            report.derived_manifest = std::move(parsed_derived);
+        }
+    }
     if (!intent.record.empty())
     {
-        const bool lifecycle_catalog =
-            prepared_any_standby ||
-            (report.scenario && report.scenario->scenario && report.scenario->scenario->has_peer_actions);
-        scenario::RecordedVariablesCheck recorded =
-            scenario::check_recorded_variables(intent.record, scenario::scenario_catalog(report, lifecycle_catalog));
+        const scenario::DerivedManifest* const valid_derived =
+            report.derived_manifest ? &*report.derived_manifest : derived_ptr;
+        scenario::RecordedVariablesCheck recorded = scenario::check_recorded_variables(
+            intent.record, scenario::scenario_catalog(report, lifecycle_catalog, valid_derived));
         report.recorded_variables = std::move(recorded.variables);
         for (config::Finding& finding : recorded.findings)
         {

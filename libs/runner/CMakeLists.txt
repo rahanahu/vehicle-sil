@@ -11,6 +11,7 @@ endif()
 add_library(vehicle_sil_runner STATIC
   src/can_monitor_session.cpp
   src/control_rules.cpp
+  src/derived_plugin_host.cpp
   src/host_addresses.cpp
   src/run.cpp
   src/run_assess.cpp
@@ -53,10 +54,13 @@ target_link_libraries(vehicle_sil_runner PRIVATE vehicle_sil::ecu)
 # public headers keep them behind RunnerImpl (runner/detail/runner.hpp).
 target_link_libraries(vehicle_sil_runner PRIVATE vehicle_sil::core vehicle_sil::control_silkit vehicle_sil::can vehicle_sil::can_netsim vehicle_sil::can_log_j1939)
 # The scenario's ticks and writes record into the profiling trace (docs/internals/trace.md).
-target_link_libraries(vehicle_sil_runner PRIVATE vehicle_sil::trace rapidyaml)
-# This computer's addresses (host_addresses.cpp): GetAdaptersAddresses on Windows.
+target_link_libraries(vehicle_sil_runner PRIVATE vehicle_sil::trace vehicle_sil::json rapidyaml)
+# This computer's addresses (host_addresses.cpp): GetAdaptersAddresses on Windows;
+# dynamic library loading (derived_plugin_host.cpp): CMAKE_DL_LIBS on POSIX.
 if(WIN32)
   target_link_libraries(vehicle_sil_runner PRIVATE iphlpapi ws2_32)
+else()
+  target_link_libraries(vehicle_sil_runner PRIVATE ${CMAKE_DL_LIBS})
 endif()
 # Tests only (VEHICLE_SIL_FAULT_INJECTION): public, so that every file that includes run_connection.hpp
 # sees the same fault_close_delay().

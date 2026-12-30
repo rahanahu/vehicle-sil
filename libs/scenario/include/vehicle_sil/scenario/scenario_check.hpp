@@ -7,6 +7,7 @@
 #pragma once
 
 #include "vehicle_sil/config/check.hpp"
+#include "vehicle_sil/scenario/derived_manifest.hpp"
 #include "vehicle_sil/scenario/scenario.hpp"
 
 #include <cstddef>
@@ -48,7 +49,10 @@ struct ScenarioCheck
 /// each participant as a scenario can use it, from its entry and what its executable described.
 /// When `lifecycle` is true, initially disabled (standby) participants that were prepared with a
 /// description are exposed as usable with `initially_stopped = true`.
-[[nodiscard]] ScenarioCatalog scenario_catalog(const config::CheckReport& check, bool lifecycle = false);
+/// When `derived` is non-null, appends each declared virtual derived participant with its read-only
+/// Real output variables (declarative only: never loads any shared library).
+[[nodiscard]] ScenarioCatalog scenario_catalog(const config::CheckReport& check, bool lifecycle = false,
+                                               const DerivedManifest* derived = nullptr);
 
 /// Populates `context.can_networks`, `context.non_can_networks`, and `context.network_codecs`
 /// from `check.config->networks`. `read_config_file` reads a codec path relative to the

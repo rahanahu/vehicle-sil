@@ -22,6 +22,34 @@ bool has(const std::vector<std::string>& names, const std::string& name)
     return std::find(names.begin(), names.end(), name) != names.end();
 }
 
+bool valid_derived_plugin_name(std::string_view name) noexcept
+{
+    if (name.empty() || name.size() > 128 || name == "." || name == "..")
+    {
+        return false;
+    }
+    for (const unsigned char c : name)
+    {
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' ||
+                        c == '-' || c == '.';
+        if (!ok)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_absolute_utf8_path(std::string_view utf8)
+{
+    if (utf8.empty())
+    {
+        return false;
+    }
+    const std::u8string_view u8(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size());
+    return std::filesystem::path(u8).is_absolute();
+}
+
 /// Adds the names of `more` (the file's list `key`) that are not in `names` yet and not in
 /// `against` or `against2`, and notes each in `from_file` as "<key> <name>".
 bool add_names(std::vector<std::string>& names, const std::vector<std::string>& more, const std::vector<std::string>& against,
@@ -322,6 +350,62 @@ std::vector<config::Finding> validate_request(const RunRequest& request, Request
             {
                 out.push_back(usage(after + " \"pause\" needs --stdin-commands or --control: without commands nothing "
                                             "could resume or step the paused simulation"));
+            }
+        }
+    }
+    if (!host.derived_manifest.empty())
+    {
+        if (command == RequestCommand::Test)
+        {
+            out.push_back(usage("test does not accept --derived: run one static scenario with "
+                                "vehicle_sil_launch run --scenario <file> --derived <manifest.json>"));
+        }
+        else if (!intent.scenario)
+        {
+            out.push_back(usage("--derived requires --scenario <file>: derived variable plugins are evaluated with "
+                                "a static scenario"));
+        }
+        else if (intent.allow_scenarios)
+        {
+            out.push_back(usage("--derived cannot be used with --allow-scenarios: derived variable plugins are "
+                                "supported with static scenarios only"));
+        }
+    }
+    if (!host.allowed_derived_plugins.empty())
+    {
+        if (command != RequestCommand::Run)
+        {
+            out.push_back(usage("--allow-derived-plugin is for run only: check validates the declarative manifest "
+                                "without loading any shared library"));
+        }
+        else if (host.derived_manifest.empty())
+        {
+            out.push_back(usage("--allow-derived-plugin requires --derived <manifest.json>"));
+        }
+        else
+        {
+            std::vector<std::string> seen;
+            for (const AllowedDerivedPlugin& entry : host.allowed_derived_plugins)
+            {
+                if (!valid_derived_plugin_name(entry.name))
+                {
+                    out.push_back(usage("--allow-derived-plugin has invalid plugin name '" + entry.name +
+                                        "': write --allow-derived-plugin <name>=<abs-path>"));
+                    break;
+                }
+                if (!is_absolute_utf8_path(entry.path))
+                {
+                    out.push_back(usage("--allow-derived-plugin " + entry.name +
+                                        ": library path must be absolute, not '" + entry.path + "'"));
+                    break;
+                }
+                if (has(seen, entry.name))
+                {
+                    out.push_back(usage("--allow-derived-plugin " + entry.name +
+                                        " is given twice: authorize each plugin name once"));
+                    break;
+                }
+                seen.push_back(entry.name);
             }
         }
     }
