@@ -39,6 +39,7 @@
 #include <cerrno>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <csignal>
 #include <fcntl.h>
 #include <sys/wait.h>
@@ -310,6 +311,75 @@ std::pair<std::optional<vehicle_sil::process::ExitStatus>, std::string> run_unti
     return {status, out};
 }
 
+/// Owns a short per-test temporary directory for POSIX SIL Kit local-domain sockets
+/// (`vsil-*.silkit` and per-run `vsil-*` child socket directories) so tests that forcibly kill
+/// the launcher itself leave zero sockets or subdirectories behind in the caller's TMPDIR or /tmp
+/// without touching any pre-existing files outside this test-owned directory.
+class IsolatedSocketTmpDir
+{
+public:
+    IsolatedSocketTmpDir()
+    {
+#ifndef _WIN32
+        // Reserve room for "/vsil-t-XXXXXX" (14) + per-run "/vsil-XXXXXX" (12) +
+        // "/vsil-<16hex>.silkit" (29) so both the launcher's own socket and its child
+        // RunSocketDir fit within sockaddr_un::sun_path without silently falling back to /tmp.
+        constexpr std::size_t kSuffixReserve = 14 + 12 + 29;
+        constexpr std::size_t kMaxSunPath = sizeof(sockaddr_un::sun_path) - 1;
+
+        std::string base;
+        std::error_code ec;
+        const fs::path temp = fs::temp_directory_path(ec);
+        if (!ec && !temp.empty() && temp.is_absolute() && fs::is_directory(temp, ec) && !ec)
+        {
+            std::string candidate = temp.native();
+            while (candidate.size() > 1 && candidate.back() == '/')
+            {
+                candidate.pop_back();
+            }
+            if (::access(candidate.c_str(), W_OK | X_OK) == 0 && candidate.size() + kSuffixReserve <= kMaxSunPath)
+            {
+                base = std::move(candidate);
+            }
+        }
+        if (base.empty())
+        {
+            base = "/tmp";
+        }
+
+        std::string tmpl = (base.back() == '/' ? base : base + "/") + "vsil-t-XXXXXX";
+        require(::mkdtemp(tmpl.data()) != nullptr, "mkdtemp for isolated socket TMPDIR failed");
+        path_ = fs::path(tmpl);
+#endif
+    }
+
+    ~IsolatedSocketTmpDir() noexcept
+    {
+#ifndef _WIN32
+        if (!path_.empty())
+        {
+            std::error_code ignored;
+            fs::remove_all(path_, ignored);
+        }
+#endif
+    }
+
+    IsolatedSocketTmpDir(const IsolatedSocketTmpDir&) = delete;
+    IsolatedSocketTmpDir& operator=(const IsolatedSocketTmpDir&) = delete;
+
+    [[nodiscard]] std::vector<std::pair<std::string, std::string>> environment() const
+    {
+#ifdef _WIN32
+        return {};
+#else
+        return {{"TMPDIR", path_.native()}, {"VEHICLE_SIL_SOCKET_DIR", path_.native()}};
+#endif
+    }
+
+private:
+    fs::path path_;
+};
+
 /// vehicle_sil_launch run with a pipe as its standard input and its events read as they come.
 class Live
 {
@@ -320,21 +390,25 @@ public:
     };
 
     /// `detached` (Windows): without a console, through the helper's --run-detached.
-    Live(const Options& o, const fs::path& dir, const std::vector<std::string>& args, bool detached = false) :
-      Live(o, dir, args, detached, false)
+    Live(const Options& o, const fs::path& dir, const std::vector<std::string>& args, bool detached = false,
+         const std::vector<std::pair<std::string, std::string>>& environment = {}) :
+      Live(o, dir, args, detached, false, environment)
     {
     }
 
-    Live(Raw, const Options& o, const fs::path& dir, const std::vector<std::string>& args) :
-      Live(o, dir, args, false, true)
+    Live(Raw, const Options& o, const fs::path& dir, const std::vector<std::string>& args,
+         const std::vector<std::pair<std::string, std::string>>& environment = {}) :
+      Live(o, dir, args, false, true, environment)
     {
     }
 
 private:
-    Live(const Options& o, const fs::path& dir, const std::vector<std::string>& args, bool detached, bool raw)
+    Live(const Options& o, const fs::path& dir, const std::vector<std::string>& args, bool detached, bool raw,
+         const std::vector<std::pair<std::string, std::string>>& environment)
     {
         vehicle_sil::process::ProcessOptions options;
         options.working_directory = dir;
+        options.environment = environment;
         options.input = true;
         // An event is one line, however long (the result of a run with many variables or steps).
         options.max_line = std::size_t{1} << 20;
