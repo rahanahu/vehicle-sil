@@ -259,10 +259,10 @@ void write_failure(JsonWriter& w, const scenario::Scenario& scenario, const scen
     w.begin_array("conditions");
     if (failure)
     {
+        const auto& conds = step.conditions.empty() ? step.if_conditions : step.conditions;
         for (const scenario::TimelineFailedCondition& c : failure->conditions)
         {
-            const scenario::ScenarioCondition* cond =
-                c.condition < step.conditions.size() ? &step.conditions[c.condition] : nullptr;
+            const scenario::ScenarioCondition* cond = c.condition < conds.size() ? &conds[c.condition] : nullptr;
             w.begin_object();
             w.integer("condition", static_cast<std::int64_t>(c.condition));
             w.string("variable", cond != nullptr ? scenario.variables[cond->variable].text : std::string{});
@@ -314,13 +314,14 @@ void write_failure(JsonWriter& w, const scenario::Scenario& scenario, const scen
     }
     else if (run.failure)
     {
+        const auto& conds = step.conditions.empty() ? step.if_conditions : step.conditions;
         for (std::size_t idx = 0; idx < run.failure->conditions.size(); ++idx)
         {
             const scenario::StepFailedCondition& c = run.failure->conditions[idx];
             std::size_t cond_idx = idx;
-            for (std::size_t k = 0; k < step.conditions.size(); ++k)
+            for (std::size_t k = 0; k < conds.size(); ++k)
             {
-                if (scenario.variables[step.conditions[k].variable].text == c.variable)
+                if (scenario.variables[conds[k].variable].text == c.variable)
                 {
                     cond_idx = k;
                     break;

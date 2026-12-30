@@ -194,6 +194,7 @@ steps:
 | `at_ms` | どれでも | 手順の時刻です（仮想時間、ミリ秒、0 以上）。 |
 | `after_ms` | どれでも | 手順の時刻を、前の手順が終わった時刻からのミリ秒（0 以上）で書きます。 |
 | `after_steps` | `set`、`ramp`、`wave` | 手順の時刻を、前の手順の予定終了時刻からの対象 ECU ステップ数（0 以上の整数、`n × P` の固定ミリ秒遅延へ変換）で書きます。`at_ms`・`after_ms` と同時指定できません（[時刻](#時刻)）。 |
+| `if: { <変数>: <条件>, ... }` | `set` | 手順開始時に送信窓 `(P, P + tick]` の境界 `P` 未満の最新必要標本で 1 回だけ判定するガード条件です。`template` 呼び出しを含む他の全動作および静的時刻 `0` では拒否されます（[条件付き `set`（`if`）](#条件付き-setif)）。 |
 | `params` | `template` | テンプレートが宣言した `parameters` へ渡す引数（`名前: 値`）です。 |
 | `steps` | `repeat`（必須） | `repeat` で繰り返す空でない相対時間の手順リストです（内部に `at_ms` は書けません）。 |
 | `timeout_ms: <ms>` | `wait_until`（必須） | この間に条件が成り立たなければ、失敗です。 |
@@ -524,6 +525,28 @@ steps:
 - **時刻の規則**: 外側の `repeat` 手順自身に付けた `at_ms` または `after_ms` は、1 回目の先頭展開手順にだけ 1 度適用されます（その手順自身の相対遅延と合算）。2 回目以降は前回の終わり（待機手順の後は実際の完了境界）から続きます。`repeat` 本文内（`repeat` から呼んだ `template` の中を含む）の絶対 `at_ms` は拒否されます。
 - **展開予算と入れ子**: `repeat` と `template` は、入れ子深さ上限 `16`（`scenario-template-depth`）と展開総手順数上限 `10,000`（`scenario-template-steps`）の予算を共有します。`repeat` も `template` も使わない既存シナリオには新しい上限を課しません。`parallel` の枝内では固定時間枝の既存制約をそのまま適用します。
 - **発生元の保持**: 展開後の各手順は元のファイル名・行番号・テンプレート呼び出し元（`call_stack`）を保持します。
+
+### 条件付き `set`（`if`）
+
+`set` 手順には、`expect` と同じ条件構文で任意のガード条件 `if: { <変数>: <条件>, ... }` を付けられます。
+
+```yaml
+vehicle_sil_scenario: 2
+name: conditional throttle guard
+steps:
+  - at_ms: 0
+    set: { Engine.engine.throttle: 50 }
+  - after_ms: 100
+    if: { Engine.engine.speed: { ge: 1700 } }
+    set: { Engine.engine.throttle: 20 }
+  - after_ms: 50
+    ramp: { Engine.engine.throttle: { to: 0, over_ms: 100 } }
+```
+
+- **適用範囲（`set` 限定）**: `if` は `set` 手順（`template`・`repeat`・`parallel` 枝内の個別 `set` 手順を含む）にのみ書けます。`template` 呼び出し手順自体をはじめ、`repeat`・`parallel`・`ramp`・`wave`・`expect`・`wait_until`・`dither`・`expect_can`・`start`・`stop` への `if` 付与は `check` で明示拒否されます。
+- **1 回判定と `P` 未満の読取境界**: 予定時刻 `T` を含む送信窓 `(P, P + tick]` の手順開始時に、通常観測で確定した **`P` 未満（`t < P`）の最新必要標本**で **1 回だけ** 判定します。送信先 ECU の適用周期で再判定せず、標本到着順や無関係な他手順による `P` での整定有無にも左右されません（例: `tick = 5 ms`、`T = 20 ms`、`P = 15 ms`、0 起点 5 ms 周期 ECU なら `10 ms` の実標本）。
+- **根拠不足は fail-closed**: 静的時刻 `0 ms`（`check` でも拒否）、`P = 0 ms`、未観測、ECU 停止／切断、再起動後の新世代で `< P` 初回実標本未到達、非有限値、`every_step` の欠測やシーケンス飛躍はいずれも偽へ変換せず、即座に手順失敗とします。
+- **真・偽の動作と証跡記録**: 真なら既存の書き込み・入力ライン更新経路をそのまま実行します。偽なら書き込みを発行せず、入力ラインの基準値も変えないため、直後の `from` なし `ramp` 等は直前の基準値を引き継ぎ、予定長（0 ms）を維持します。`run --json` と `--timeline` に `condition`（`matched`・`evaluated_at_ms`・`reason`・各変数の `sample_ms` / `value` / `generation`）を記録します。
 
 ## 値の見え方
 

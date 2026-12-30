@@ -125,6 +125,7 @@ static int run_case(int argc, char** argv)
             {"scenario", scenario},
             {"scenario_after_steps", scenario_after_steps},
             {"scenario_repeat", scenario_repeat},
+            {"scenario_conditional_set", scenario_conditional_set},
             {"scenario_parallel", scenario_parallel},
             {"scenario_disconnect", scenario_disconnect},
             {"scenario_each_write", scenario_each_write},

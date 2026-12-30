@@ -105,7 +105,15 @@ void Reader::check_wide_set_inheritance()
                 continue;
             }
             const auto* n = std::get_if<std::int64_t>(&w.value);
-            wide_set[w.variable] = (n != nullptr && !detail::in_waveform_int_range(*n));
+            const bool is_wide = (n != nullptr && !detail::in_waveform_int_range(*n));
+            if (step.if_conditions.empty())
+            {
+                wide_set[w.variable] = is_wide;
+            }
+            else if (is_wide)
+            {
+                wide_set[w.variable] = true;
+            }
         }
         for (const ScenarioMotion& m : step.motions)
         {

@@ -533,8 +533,10 @@ std::optional<control::Availability> Reader::read_condition_availability(const Y
     return std::nullopt;
 }
 
-void Reader::read_conditions(const YamlNode& node, ScenarioStep& step, StepReadState& state, const std::string& action)
+void Reader::read_conditions(const YamlNode& node, ScenarioStep& step, StepReadState& state, const std::string& action,
+                             std::vector<ScenarioCondition>* target)
 {
+    std::vector<ScenarioCondition>& dest = target != nullptr ? *target : step.conditions;
     if (!node.is_mapping() || node.mapping_entries.empty())
     {
         error_at("value", node,
@@ -749,7 +751,7 @@ void Reader::read_conditions(const YamlNode& node, ScenarioStep& step, StepReadS
                 state.condition_formatted_absent.insert(absName);
             }
             condition.text = condition_text(scenario_.variables[*v], condition, rhsTexts);
-            step.conditions.push_back(std::move(condition));
+            dest.push_back(std::move(condition));
         }
         else
         {

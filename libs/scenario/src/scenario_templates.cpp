@@ -1267,7 +1267,7 @@ void Reader::walk_steps_ast(const YamlNode& steps_node, const StepAstVisitor& vi
                     }
                 }
             }
-            else if ((fieldKey == "expect" || fieldKey == "wait_until") && field.is_mapping())
+            else if ((fieldKey == "expect" || fieldKey == "wait_until" || fieldKey == "if") && field.is_mapping())
             {
                 if (visitor.on_key_entry)
                 {

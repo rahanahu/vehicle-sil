@@ -324,6 +324,19 @@ void Reader::read()
                         }
                     }
                 }
+                for (const ScenarioCondition& condition : step.if_conditions)
+                {
+                    const std::size_t cond_line = condition.line > 0 ? condition.line : step.line;
+                    check_stopped(condition.variable, step.file, cond_line, step.call_stack, &reported_in_step);
+                    for (const ScenarioComparison& comparison : condition.all)
+                    {
+                        if (comparison.rhs_variable)
+                        {
+                            check_stopped(*comparison.rhs_variable, step.file, cond_line, step.call_stack,
+                                          &reported_in_step);
+                        }
+                    }
+                }
             }
         }
         if (scenario_.end_ms && *scenario_.end_ms < timeline_.min_end_ms)
@@ -1496,6 +1509,14 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
         scopes_.caller_template_params_incomplete = true;
     }
     only_with("steps", isRepeat, "repeat");
+    if (isTemplate && nodes.count("if") > 0)
+    {
+        error_at("value", *nodes.at("if"),
+                 "if cannot be used on a template call step: apply if only to individual set steps inside the template");
+        nodes.erase("if");
+        scopes_.caller_template_params_incomplete = true;
+    }
+    only_with("if", !isTemplate && !isParallel && !isRepeat && step.kind == StepKind::Set, "set");
     bool undersampledOk = false;
     if (nodes.count("undersampled") > 0)
     {
@@ -1937,7 +1958,20 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
         }
         break;
     }
-    case StepKind::Set: read_set(*nodes.at("set"), step, state, time); break;
+    case StepKind::Set:
+        read_set(*nodes.at("set"), step, state, time);
+        if (nodes.count("if") > 0)
+        {
+            const YamlNode& ifNode = *nodes.at("if");
+            if (!context_.dynamic && time && *time == 0)
+            {
+                error_at("scenario-time", ifNode,
+                         "if cannot be used at virtual time 0 ms: no earlier ECU sample exists before time 0; move "
+                         "the conditional set to a later time (at_ms or after_ms > 0)");
+            }
+            read_conditions(ifNode, step, state, "if", &step.if_conditions);
+        }
+        break;
     case StepKind::Ramp: length = read_ramp(*nodes.at("ramp"), step, state, time); break;
     case StepKind::Wave: length = read_wave(*nodes.at("wave"), step, state, time, undersampledOk); break;
     case StepKind::Dither: read_dither(*nodes.at("dither"), step, state, undersampledOk); break;
@@ -2025,6 +2059,10 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
         {
             timeline_.skipped_checks.push_back(CheckRef{step.file, line});
         }
+    }
+    else if (!step.if_conditions.empty())
+    {
+        scenario_.has_conditional_steps = true;
     }
     if (parallel_.active)
     {
@@ -2875,6 +2913,7 @@ void Reader::skip(ScenarioStep& step, const StepReadState& state)
     step.motions.clear();
     step.overlays.clear();
     step.conditions.clear();
+    step.if_conditions.clear();
     ++out_.skipped;
     report_skip(step, state,
                 "the step is skipped (" + step.text + "): " + step.skipped +
@@ -3186,6 +3225,18 @@ std::string Reader::step_text(const ScenarioStep& step, const StepReadState& sta
     {
         out += sep() + c.text;
     }
+    if (!step.if_conditions.empty())
+    {
+        out += " if ";
+        for (std::size_t i = 0; i < step.if_conditions.size(); ++i)
+        {
+            if (i > 0)
+            {
+                out += ", ";
+            }
+            out += step.if_conditions[i].text;
+        }
+    }
     if (step.kind == StepKind::WaitUntil && step.within_ms)
     {
         out += " (timeout " + std::to_string(*step.within_ms) + " ms)";
@@ -3273,6 +3324,13 @@ bool Scenario::uses_availability() const noexcept
                 return true;
             }
         }
+        for (const ScenarioCondition& condition : step.if_conditions)
+        {
+            if (condition.availability.has_value())
+            {
+                return true;
+            }
+        }
     }
     return false;
 }
@@ -3308,6 +3366,17 @@ std::vector<bool> participants_read(const Scenario& scenario)
                 }
             }
         }
+        for (const ScenarioCondition& condition : step.if_conditions)
+        {
+            reads(condition.variable);
+            for (const ScenarioComparison& comparison : condition.all)
+            {
+                if (comparison.rhs_variable)
+                {
+                    reads(*comparison.rhs_variable);
+                }
+            }
+        }
         for (const ScenarioMotion& motion : step.motions)
         {
             if (!motion.base && motion.shape && motion.shape->uses_base() && !put[motion.variable])
@@ -3315,9 +3384,12 @@ std::vector<bool> participants_read(const Scenario& scenario)
                 reads(motion.variable);
             }
         }
-        for (const ScenarioWrite& write : step.writes)
+        if (step.if_conditions.empty())
         {
-            put[write.variable] = true;
+            for (const ScenarioWrite& write : step.writes)
+            {
+                put[write.variable] = true;
+            }
         }
         for (const ScenarioMotion& motion : step.motions)
         {

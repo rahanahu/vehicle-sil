@@ -168,6 +168,7 @@ inline void finalize_open_steps(ScenarioRun& run) noexcept
             {
                 step.start.reset();
                 step.end.reset();
+                step.condition.reset();
             }
         }
     }

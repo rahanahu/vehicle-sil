@@ -14,6 +14,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_scenario_tests
     test_scenario_availability.cpp
     test_scenario_can.cpp
     test_scenario_cases_inspect.cpp
+    test_scenario_conditional_set.cpp
     test_scenario_conditions.cpp
     test_scenario_core.cpp
     test_scenario_cycle_observation.cpp

@@ -432,6 +432,39 @@ private:
         std::optional<SimTime> last_grid_sample_time{}; ///< last accepted on-grid ValueSample time
         std::uint64_t last_sequence = 0;                ///< last accepted non-zero Snapshot::sequence (0 = none/synthetic)
         std::optional<SimTime> disconnected_at{};       ///< last disconnect time until a sample at t > disconnected_at arrives
+        bool seq_gap = false;                           ///< true if a sequence jump was observed in the current generation
+        std::uint64_t seq_gap_from = 0;
+        std::uint64_t seq_gap_to = 0;
+        std::optional<SimTime> seq_gap_at{};
+    };
+    struct PendingCondition
+    {
+        std::size_t step = 0;
+        SimTime at{};
+    };
+    struct BeforePVariable
+    {
+        std::optional<control::Value> value{};
+        std::optional<SimTime> value_time{};
+        std::optional<control::Availability> availability{};
+        std::optional<SimTime> availability_time{};
+        std::optional<SimTime> availability_since_time{};
+        bool availability_supported = false;
+        bool peer_disconnected_at_bind = false;
+        std::optional<SimTime> disconnected_at{};
+        std::string problem{};
+    };
+    struct BeforePParticipant
+    {
+        std::optional<SimTime> observed_first_step{};
+        std::optional<SimTime> last_sample_time{};
+        std::optional<SimTime> last_grid_sample_time{};
+        std::uint64_t generation = 0;
+        std::optional<SimTime> disconnected_at{};
+        bool seq_gap = false;
+        std::uint64_t seq_gap_from = 0;
+        std::uint64_t seq_gap_to = 0;
+        std::optional<SimTime> seq_gap_at{};
     };
     struct WatchParticipantState
     {
@@ -517,7 +550,25 @@ private:
     void bind_variable(std::size_t index, const EnginePeer* peer);
     void retire_peer(std::string_view name);
     [[nodiscard]] bool grid_enabled(std::size_t variable) const;
-    [[nodiscard]] bool writes_drained() const noexcept { return !scenario_.has_peer_actions || sent_.empty(); }
+    [[nodiscard]] bool writes_drained() const noexcept
+    {
+        return !scenario_.has_peer_actions || sent_.empty();
+    }
+    void snapshot_before_p(SimTime p);
+    struct ConditionEvalOutcome
+    {
+        enum class Kind
+        {
+            Matched,
+            NotMatched,
+            FailClosed,
+        };
+        Kind kind = Kind::NotMatched;
+        std::string fail_code{};
+        std::string fail_message{};
+        std::shared_ptr<const StepConditionResult> result{};
+    };
+    [[nodiscard]] ConditionEvalOutcome evaluate_step_condition(std::size_t step_index, SimTime at) const;
     void settle_peer_failure();
     void issue(std::optional<SimTime> window_end = std::nullopt, bool observing = false);
     void issue_step(std::size_t index, SimTime time, bool update_base = true);
@@ -680,8 +731,14 @@ private:
     bool any_read_ = false;          ///< true if any scenario participant is read by conditions or sample-based motions
     bool uses_availability_ = false; ///< true if any non-skipped scenario condition checks availability
     std::vector<bool> peer_connected_; ///< per participant: currently connected in this generation
+    std::vector<std::uint64_t> peer_generation_; ///< per participant: 1-based incarnation counter (0 if standby/unstarted)
     std::vector<std::optional<SimTime>> peer_first_step_; ///< per participant: observed first step (nullopt if unobserved)
     std::vector<ParticipantSampling> sampling_;           ///< per participant: accepted sample/sequence tracking
+    bool before_p_valid_ = false;
+    SimTime before_p_boundary_{};
+    std::vector<BeforePVariable> before_p_vars_;
+    std::vector<BeforePParticipant> before_p_peers_;
+    std::deque<PendingCondition> pending_conditions_;
     std::vector<Variable> variables_;
     std::vector<std::deque<std::shared_ptr<const control::Snapshot>>> samples_; ///< per participant, not looked at yet
     std::vector<std::deque<std::shared_ptr<const control::AvailabilitySnapshot>>> availabilities_; ///< per participant

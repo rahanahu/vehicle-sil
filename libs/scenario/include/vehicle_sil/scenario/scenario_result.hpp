@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -114,6 +115,26 @@ struct CanEvidence
     std::vector<CanSignalEvidence> signals{};
 };
 
+/// One observed variable reading that informed a conditional step's `if:` decision.
+struct StepConditionSample
+{
+    std::string variable{};
+    std::optional<control::Value> value{};
+    std::optional<SimTime> sample{};
+    std::uint64_t generation = 0; ///< 1-based observed participant generation (0 if unknown)
+    std::optional<control::Availability> availability{};
+    std::optional<SimTime> availability_at{};
+};
+
+/// Structured evaluation evidence recorded for a conditional `set` step (`if:`).
+struct StepConditionResult
+{
+    bool matched = false;       ///< true: condition held & write proceeded; false: not met (or failed closed)
+    SimTime evaluated_at{};     ///< controller boundary P whose strict `< P` observation decided the step
+    std::string reason{};       ///< concise human-readable outcome / reason
+    std::vector<StepConditionSample> samples{}; ///< observed LHS/RHS readings with sample time, value, generation
+};
+
 /// What became of one step.
 struct ScenarioStepRun
 {
@@ -154,6 +175,8 @@ struct ScenarioStepRun
     std::optional<StepFailure> failure{};
     /// ExpectCan: structured CAN/J1939 evaluation evidence (populated for both Passed and Failed steps).
     std::optional<CanEvidence> can_evidence{};
+    /// Conditional Set (`if:`): structured condition evaluation evidence (boundary P, samples, generation, outcome, reason).
+    std::shared_ptr<const StepConditionResult> condition{};
 };
 
 enum class ScenarioStatus

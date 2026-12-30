@@ -27,13 +27,13 @@ namespace {
 /// step's own line is sufficient.
 std::size_t failed_line_for(const ScenarioStep& def, const TimelineFailure& failure)
 {
-    if (!failure.conditions.empty() && detail::has_distinct_lines(def.conditions))
+    const auto& conds = def.conditions.empty() ? def.if_conditions : def.conditions;
+    if (!failure.conditions.empty() && detail::has_distinct_lines(conds))
     {
         const std::size_t condIdx = failure.conditions.front().condition;
-        if (condIdx < def.conditions.size() && def.conditions[condIdx].line > 0 &&
-            def.conditions[condIdx].line != def.line)
+        if (condIdx < conds.size() && conds[condIdx].line > 0 && conds[condIdx].line != def.line)
         {
-            return def.conditions[condIdx].line;
+            return conds[condIdx].line;
         }
     }
     else if (failure.write && *failure.write < failure.writes.size())
@@ -600,6 +600,17 @@ bool ScenarioEngine::unusable(std::size_t index, SimTime time)
             }
         }
     }
+    for (const auto& c : step.if_conditions)
+    {
+        used.emplace_back(c.variable, false);
+        for (const auto& comp : c.all)
+        {
+            if (comp.rhs_variable)
+            {
+                used.emplace_back(*comp.rhs_variable, false);
+            }
+        }
+    }
     for (const auto& [v, writes] : used)
     {
         if (scenario_.has_peer_actions && variables_[v].peer_disconnected_at_bind)
@@ -641,9 +652,10 @@ bool ScenarioEngine::unusable(std::size_t index, SimTime time)
             }
             else
             {
-                for (std::size_t c = 0; c < step.conditions.size(); ++c)
+                const auto& condList = step.conditions.empty() ? step.if_conditions : step.conditions;
+                for (std::size_t c = 0; c < condList.size(); ++c)
                 {
-                    const ScenarioCondition& cond = step.conditions[c];
+                    const ScenarioCondition& cond = condList[c];
                     const bool usesVar =
                         cond.variable == v ||
                         std::any_of(cond.all.begin(), cond.all.end(),
@@ -850,6 +862,10 @@ void ScenarioEngine::issue_step(std::size_t index, SimTime time, bool update_bas
         for (Write& g : groups)
         {
             to_send_.push_back(std::move(g));
+        }
+        if (!step.if_conditions.empty())
+        {
+            pending_conditions_.push_back(PendingCondition{index, time});
         }
         run_.steps[index].end = time;
         if (update_base)
@@ -1140,6 +1156,7 @@ void ScenarioEngine::finish(ScenarioStatus status)
 {
     phase_ = Phase::Over;
     run_.status = status;
+    pending_conditions_.clear();
     detail::finalize_open_steps(run_);
     detail::finalize_parallel_groups(run_, scenario_, std::max(now_, origin_), lines_->deferred_skipped_steps);
     if (record_ != nullptr && !record_closed_)

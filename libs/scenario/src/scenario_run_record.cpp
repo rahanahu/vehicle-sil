@@ -39,6 +39,7 @@ void ScenarioEngine::begin_failing_tail(SimTime at)
     detail::finalize_parallel_groups(run_, scenario_, std::max(now_, origin_), lines_->deferred_skipped_steps);
     // Suppress all further scenario writes, motions, dithers, and condition evaluations.
     to_send_.clear();
+    pending_conditions_.clear();
     motions_.clear();
     lines_->placed.clear();
     lines_->active_motions.clear();
