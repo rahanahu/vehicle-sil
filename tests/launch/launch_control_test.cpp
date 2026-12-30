@@ -9100,6 +9100,7 @@ void coordinated_prior_fault_preserved_before_operator_stop(const fs::path& ecu,
         bool entered_barrier = false;
         bool release_barrier = false;
         bool entered_running = false;
+        bool run_done = false;
 
         runner::StopRequests stops;
         runner::RunControls controls(stops, /*start_paused=*/false);
@@ -9139,7 +9140,8 @@ void coordinated_prior_fault_preserved_before_operator_stop(const fs::path& ecu,
             {
                 {
                     std::unique_lock lock(mu);
-                    require(cv.wait_for(lock, scaled_timeout(30s), [&] { return entered_barrier; }),
+                    require(cv.wait_for(lock, scaled_timeout(30s), [&] { return entered_barrier || run_done; }) &&
+                                entered_barrier,
                             tag + ": never reached simulation running barrier");
                 }
                 // Wait until A has actually failed and left the simulation while the main thread
@@ -9189,6 +9191,12 @@ void coordinated_prior_fault_preserved_before_operator_stop(const fs::path& ecu,
         lent.controls = &controls;
         runner::RunLimits limits;
         const launch::RunReport report = launch::run_file(asked, watching, lent, limits);
+        {
+            const std::lock_guard lock(mu);
+            run_done = true;
+            release_barrier = true;
+        }
+        cv.notify_all();
         driver.join();
         require(driver_error.empty(), tag + " driver failed: " + driver_error);
         require(entered_running, tag + ": simulation never reached running");
@@ -9231,6 +9239,7 @@ void coordinated_prior_fault_preserved_before_operator_stop(const fs::path& ecu,
         std::mutex mu;
         std::condition_variable cv;
         bool running = false;
+        bool run_done = false;
         runner::StopRequests stops;
         runner::RunControls controls(stops, /*start_paused=*/false);
         runner::RunObservers watching;
@@ -9249,7 +9258,7 @@ void coordinated_prior_fault_preserved_before_operator_stop(const fs::path& ecu,
             {
                 {
                     std::unique_lock lock(mu);
-                    require(cv.wait_for(lock, scaled_timeout(30s), [&] { return running; }),
+                    require(cv.wait_for(lock, scaled_timeout(30s), [&] { return running || run_done; }) && running,
                             tag + ": never reached simulation running");
                 }
                 const auto stop_res = controls.time().apply(
@@ -9271,6 +9280,11 @@ void coordinated_prior_fault_preserved_before_operator_stop(const fs::path& ecu,
         lent.controls = &controls;
         runner::RunLimits limits;
         const launch::RunReport report = launch::run_file(asked, watching, lent, limits);
+        {
+            const std::lock_guard lock(mu);
+            run_done = true;
+        }
+        cv.notify_all();
         driver.join();
         require(driver_error.empty(), tag + " driver failed: " + driver_error);
         require(report.run.has_value(), tag + ": missing run outcome");

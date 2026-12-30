@@ -562,7 +562,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
             }
             if (scenario_.refused())
             {
-                if (watch.failed() || observe_left())
+                if (observe_left())
                 {
                     return false;
                 }

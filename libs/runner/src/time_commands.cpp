@@ -273,7 +273,8 @@ namespace {
 /// Decides `command` of `source` for where `s` stands, writes its event and does it (apply()
 /// says what that is). Under the mutex of `s`; the caller tells on_change after it.
 template <typename S>
-Command decide_and_do(S& s, const Command& command, std::string_view source, const std::function<void()>& accepted)
+Command decide_and_do(S& s, const Command& command, std::string_view source, const std::function<void()>& accepted,
+                      bool* notify_stop = nullptr)
 {
     Command out = command;
     out.pending = false;
@@ -346,6 +347,10 @@ Command decide_and_do(S& s, const Command& command, std::string_view source, con
     if (is_accepted_stop)
     {
         s.stop_requested.store(true, std::memory_order_release);
+        if (notify_stop != nullptr)
+        {
+            *notify_stop = true;
+        }
     }
     if (s.on_command)
     {
@@ -498,7 +503,7 @@ Command TimeCommands::apply(const Command& command, std::string_view source, con
         struct Tell
         {
             State& s;
-            ~Tell()
+            ~Tell() noexcept(false)
             {
                 if (std::uncaught_exceptions() == 0)
                 {
@@ -552,24 +557,7 @@ Command TimeCommands::apply(const Command& command, std::string_view source, con
             out.pending = true;
             return out;
         }
-        struct RecordStopNotify
-        {
-            const State& s;
-            bool is_stop;
-            bool& notify;
-            ~RecordStopNotify() noexcept
-            {
-                if (is_stop && s.stop_requested.load(std::memory_order_relaxed))
-                {
-                    notify = true;
-                }
-            }
-        } const record_stop_notify{s, command.name == "stop", stop_notify.notify};
-        out = decide_and_do(s, command, source, accepted);
-        if (out.accepted && command.name == "stop")
-        {
-            stop_notify.notify = true;
-        }
+        out = decide_and_do(s, command, source, accepted, &stop_notify.notify);
     }
     return out;
 }
@@ -966,11 +954,24 @@ TimeCommands::Hold TimeCommands::hold_before_start(const std::function<bool()>& 
     struct EndHold
     {
         State& s;
-        ~EndHold()
+        ~EndHold() noexcept(false)
         {
             const std::lock_guard lock(s.mutex);
             s.holding = false;
-            tell(s);
+            if (std::uncaught_exceptions() == 0)
+            {
+                tell(s);
+            }
+            else
+            {
+                try
+                {
+                    tell(s);
+                }
+                catch (...)
+                {
+                }
+            }
         }
     } const end{s};
     if (on_hold)
