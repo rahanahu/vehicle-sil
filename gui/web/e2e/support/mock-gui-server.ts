@@ -485,9 +485,18 @@ export class MockGuiServer {
   broadcastValues(): void {
     if (this.runId === null || this.runState === 'none') return;
     const paused = this.runState === 'paused';
-    const peersPayload: Record<string, { sample_ms: number; values: Record<string, unknown> }> = {};
+    const peersPayload: Record<
+      string,
+      { sample_ms: number; sample_connection_id: number; values: Record<string, unknown> }
+    > = {};
     for (const [peer, vars] of Object.entries(this.values)) {
-      peersPayload[peer] = { sample_ms: this.simMs, values: { ...vars } };
+      const peerDef = this.peers.find((p) => p.name === peer);
+      const sampleConnId = peerDef ? (peerDef.connectionId ?? (peerDef.connected ? 1 : 0)) : 1;
+      peersPayload[peer] = {
+        sample_ms: this.simMs,
+        sample_connection_id: sampleConnId,
+        values: { ...vars },
+      };
     }
     for (const [ws, watchIds] of this.activeWatches) {
       if (ws.readyState !== 1) continue;
@@ -512,6 +521,7 @@ export class MockGuiServer {
     this.sendSeq(ws, {
       type: 'hello',
       vehicle_sil_gui: 7,
+      features: ['sample-provenance-v1'],
       version: '0.13.0',
       instance: this.instance,
       runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },
@@ -736,6 +746,7 @@ export class MockGuiServer {
     if (path === '/api/app' && req.method === 'GET') {
       this.sendJson(res, 200, {
         vehicle_sil_gui: 7,
+        features: ['sample-provenance-v1'],
         version: '0.13.0',
         instance: this.instance,
         root: '/mock',
