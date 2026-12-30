@@ -1354,6 +1354,10 @@ void ScenarioEngine::submit(SimTime from_exclusive, SimTime to_inclusive, bool a
     const std::int64_t to_ns_limit = to_ns(to_inclusive);
     for (const std::size_t v : lines_->dithered)
     {
+        if (!grid_enabled(v))
+        {
+            continue;
+        }
         const auto first_step_ns = variable_first_step_ns(v);
         if (!first_step_ns)
         {
@@ -1443,7 +1447,7 @@ void ScenarioEngine::submit(SimTime from_exclusive, SimTime to_inclusive, bool a
             for (const std::size_t v : lines_->dithered)
             {
                 const detail::Line& line = lines_->lines[v];
-                if (!line.overlay() || stepWrites[v] || !is_on_variable_step(t, v))
+                if (!grid_enabled(v) || !line.overlay() || stepWrites[v] || !is_on_variable_step(t, v))
                 {
                     continue;
                 }

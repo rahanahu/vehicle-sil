@@ -49,6 +49,7 @@ void ScenarioEngine::begin_failing_tail(SimTime at)
     watches_.clear();
     can_watches_.clear();
     can_observations_.clear();
+    stopping_ = {};
     base_.reset();
     active_group_.reset();
 }

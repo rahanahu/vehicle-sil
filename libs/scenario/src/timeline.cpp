@@ -419,6 +419,14 @@ void TimelineRecord::dither(Line line)
     }
 }
 
+void TimelineRecord::clear_waiting_dither(std::size_t variable)
+{
+    if (!closed_ && variable < waiting_dither_.size())
+    {
+        waiting_dither_[variable].reset();
+    }
+}
+
 void TimelineRecord::watch(std::size_t step, Watch watch)
 {
     if (!closed_ && step < watches_.size())
