@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "ccache_source": "cache",
-  "publish_enabled": false,
+  "publish_enabled": true,
   "publish_epoch": 1,
   "registry": "ghcr.io/rahanahu/vehicle-sil-ccache-ci",
   "channel_tag": "current",
