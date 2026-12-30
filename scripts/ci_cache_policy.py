@@ -127,6 +127,9 @@ MSYS2_VARIANT_ORDER: tuple[str, ...] = ("release", "control")
 MSYS2_DEFAULT_SLOT_BYTES = 390_000_000
 MSYS2_HARD_CAP_BYTES = 800_000_000
 _MSYS2_KEY_RE = re.compile(r"^msys64-ucrt64-v\d+-(?P<imgver>.+)-(?P<pkg_hash>[0-9a-fA-F]{12})$")
+_MSYS2_LOCK_KEY_RE = re.compile(
+    r"^msys64-ucrt64-lock-v\d+-(?P<profile>release|control)-(?P<lock_hash>[0-9a-fA-F]{64})$"
+)
 
 NON_CCACHE_RESERVES = ci_msys2.NON_CCACHE_RESERVES
 
@@ -169,7 +172,6 @@ class BudgetPlan:
     current_used_bytes: int = 0
     remaining_budget_bytes: int = 0
     dynamic_reserve_bytes: int = 0
-    weekly_seed_reserve_bytes: int = 0
     missing_non_ccache: tuple[str, ...] = ()
     skipped_exact_hit: tuple[str, ...] = ()
 
@@ -243,6 +245,34 @@ def parse_msys2_pkg_hashes(raw: str) -> dict[str, str]:
         parsed[variant] = pkg_hash
     if set(parsed) != set(MSYS2_VARIANT_ORDER):
         raise argparse.ArgumentTypeError("must provide both release=<hash> and control=<hash>")
+    return parsed
+
+
+def parse_msys2_lock_hashes(raw: str) -> dict[str, str] | None:
+    """Parse `release=<hex64>,control=<hex64>` into a validated dict, or None when empty."""
+    if not raw or not raw.strip():
+        return None
+    parsed: dict[str, str] = {}
+    empty_values = 0
+    for item in raw.split(","):
+        part = item.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise argparse.ArgumentTypeError(f"expected variant=hash, got {part!r}")
+        variant, lock_hash = (s.strip().lower() for s in part.split("=", 1))
+        if variant not in MSYS2_VARIANT_ORDER:
+            raise argparse.ArgumentTypeError(f"invalid MSYS2 lock hash variant: {part!r}")
+        if not lock_hash:
+            empty_values += 1
+            continue
+        if not re.fullmatch(r"[0-9a-f]{64}", lock_hash):
+            raise argparse.ArgumentTypeError(f"invalid MSYS2 lock hash spec: {part!r}")
+        parsed[variant] = lock_hash
+    if not parsed and empty_values == len(MSYS2_VARIANT_ORDER):
+        return None
+    if set(parsed) != set(MSYS2_VARIANT_ORDER):
+        raise argparse.ArgumentTypeError("must provide both release=<hex64> and control=<hex64>")
     return parsed
 
 
@@ -723,6 +753,7 @@ def _msys2_before_unsaved_ccache(run_number: int) -> bool:
 def _inspect_msys2_slots(
     main_caches: list[dict[str, Any]],
     msys2_pkg_hashes: dict[str, str],
+    msys2_lock_hashes: dict[str, str] | None = None,
 ) -> tuple[list[tuple[int, str, int]], list[tuple[int, str, int]]]:
     """Inspect `msys2-release` and `msys2-control` on `refs/heads/main`.
 
@@ -730,17 +761,37 @@ def _inspect_msys2_slots(
     Missing or image-diverged variants are prioritized before unsaved ccache (Tier 1a); synced
     variants are reserved before Tier 2 ccache (Tier 1.5) so ccache churn can never starve MSYS2 recovery.
     """
+    if msys2_lock_hashes:
+        urgent: list[tuple[int, str, int]] = []
+        synced: list[tuple[int, str, int]] = []
+        for idx, variant in enumerate(MSYS2_VARIANT_ORDER):
+            slot_name = f"msys2-{variant}"
+            target_lock = msys2_lock_hashes[variant].lower()
+            matches: list[tuple[float, int]] = []
+            for entry in main_caches:
+                m = _MSYS2_LOCK_KEY_RE.match(str(entry["key"]))
+                if m and m.group("profile") == variant and m.group("lock_hash").lower() == target_lock:
+                    ts = parse_iso_timestamp(str(entry["created_at"])) or 0.0
+                    matches.append((ts, int(entry["size_in_bytes"])))
+            if not matches:
+                urgent.append((idx, slot_name, MSYS2_DEFAULT_SLOT_BYTES))
+            else:
+                _ts, existing_size = max(matches, key=lambda item: item[0])
+                slot_bytes = max(MSYS2_DEFAULT_SLOT_BYTES, min(MSYS2_HARD_CAP_BYTES, existing_size))
+                synced.append((idx, slot_name, slot_bytes))
+        return urgent, synced
+
     per_variant: dict[str, tuple[str, float, int] | None] = {}
     for variant in MSYS2_VARIANT_ORDER:
         target_hash = msys2_pkg_hashes[variant].lower()
-        matches: list[tuple[float, str, int]] = []
+        matches_legacy: list[tuple[float, str, int]] = []
         for entry in main_caches:
             m = _MSYS2_KEY_RE.match(str(entry["key"]))
             if m and m.group("pkg_hash").lower() == target_hash:
                 ts = parse_iso_timestamp(str(entry["created_at"])) or 0.0
-                matches.append((ts, m.group("imgver"), int(entry["size_in_bytes"])))
-        if matches:
-            newest_ts, newest_img, newest_size = max(matches, key=lambda item: item[0])
+                matches_legacy.append((ts, m.group("imgver"), int(entry["size_in_bytes"])))
+        if matches_legacy:
+            newest_ts, newest_img, newest_size = max(matches_legacy, key=lambda item: item[0])
             per_variant[variant] = (newest_img, newest_ts, newest_size)
         else:
             per_variant[variant] = None
@@ -781,8 +832,8 @@ def compute_budget_plan(
     cpp_hash: str = "",
     run_number: int = 0,
     msys2_pkg_hashes: dict[str, str] | None = None,
+    msys2_lock_hashes: dict[str, str] | None = None,
     msys2_env_id: str = "",
-    weekly_seed_reserve_bytes: int = 0,
     ccache_source: str = "cache",
     budget_bytes: int = DEFAULT_BUDGET_BYTES,
     safety_margin_bytes: int = DEFAULT_SAFETY_MARGIN_BYTES,
@@ -849,9 +900,9 @@ def compute_budget_plan(
     pkg_hashes = dict(MSYS2_DEFAULT_PKG_HASHES) if msys2_pkg_hashes is None else msys2_pkg_hashes
 
     dynamic_reserve, missing_non_ccache = ci_msys2.dynamic_cache_reserve(caches)
-    remaining_budget = budget_bytes - max_observed - dynamic_reserve - safety_margin_bytes - weekly_seed_reserve_bytes
-    # All old entries still count toward usage. Only the adopted pair can be restored.
-    msys2_urgent, msys2_synced = ([], []) if msys2_env_id else _inspect_msys2_slots(main_caches, pkg_hashes)
+    remaining_budget = budget_bytes - max_observed - dynamic_reserve - safety_margin_bytes
+    # Both legacy cache mode and lockfile mode cache MSYS2 roots in Actions Cache.
+    msys2_urgent, msys2_synced = _inspect_msys2_slots(main_caches, pkg_hashes, msys2_lock_hashes)
 
     # ccache candidates:
     #   tier1_ccache: (sort_key, preset, min_required_bytes, hard_cap_bytes)
@@ -891,7 +942,6 @@ def compute_budget_plan(
             current_used_bytes=max_observed,
             remaining_budget_bytes=remaining_budget,
             dynamic_reserve_bytes=dynamic_reserve,
-            weekly_seed_reserve_bytes=weekly_seed_reserve_bytes,
             missing_non_ccache=missing_non_ccache,
             skipped_exact_hit=tuple(exact_hit_presets),
         )
@@ -1010,7 +1060,6 @@ def compute_budget_plan(
         current_used_bytes=max_observed,
         remaining_budget_bytes=remaining_budget,
         dynamic_reserve_bytes=dynamic_reserve,
-        weekly_seed_reserve_bytes=weekly_seed_reserve_bytes,
         missing_non_ccache=missing_non_ccache,
         skipped_exact_hit=tuple(exact_hit_presets),
     )
@@ -1026,6 +1075,7 @@ def plan_budget(
     cpp_hash: str = "",
     run_number: int = 0,
     msys2_pkg_hashes: dict[str, str] | None = None,
+    msys2_lock_hashes: dict[str, str] | None = None,
     msys2_config: Path = ci_msys2.CONFIG,
     ccache_config: Path | None = None,
     msys2_env_id: str = "",
@@ -1063,10 +1113,16 @@ def plan_budget(
         config = ci_msys2.read_config(msys2_config)
     except (OSError, ValueError, KeyError, TypeError):
         return BudgetPlan(reason="invalid-msys2-config")
-    if config["ci_source"] == "ghcr":
+    if config["ci_source"] == "lockfile":
         if not re.fullmatch(r"[a-f0-9]{16}", msys2_env_id):
             return BudgetPlan(reason="missing-msys2-env-id")
-    elif msys2_env_id:
+        if (
+            not msys2_lock_hashes
+            or set(msys2_lock_hashes) != set(MSYS2_VARIANT_ORDER)
+            or not all(re.fullmatch(r"[0-9a-f]{64}", v.lower()) for v in msys2_lock_hashes.values())
+        ):
+            return BudgetPlan(reason="missing-msys2-lock-hashes")
+    elif msys2_env_id or msys2_lock_hashes:
         return BudgetPlan(reason="unexpected-msys2-env-id")
 
     caches, caches_status = fetch_all_caches(api_base=api_base, repo=repo, token=token, timeout_seconds=timeout_seconds, http_get=http_get)
@@ -1077,21 +1133,8 @@ def plan_budget(
     if usage is None:
         return BudgetPlan(reason=usage_status)
 
-    # Do not query a workflow which may not even be registered during initial rollout.
-    weekly_seed_reserve = 0
-    if config["publish_enabled"]:
-        # Both run lists may lag. Leave room for the entire measured pair even on zero results.
-        weekly_seed_reserve = config["weekly_seed_cap_bytes"]
-        budget_bytes = min(budget_bytes, config["cache_limit_bytes"])
-        safety_margin_bytes = max(safety_margin_bytes, config["cache_headroom_bytes"])
-        runs_url = f"{api_base.rstrip('/')}/repos/{repo}/actions/workflows/msys2-weekly.yml/runs"
-        for state in ci_msys2.ACTIVE_STATES:
-            try:
-                status, payload = http_get(f"{runs_url}?branch=main&status={state}&per_page=1", token, timeout_seconds)
-            except Exception:
-                return BudgetPlan(reason="weekly-api-error")
-            if status != 200 or not ci_msys2.runs_idle(payload):
-                return BudgetPlan(reason="weekly-busy-or-unknown")
+    budget_bytes = min(budget_bytes, config["cache_limit_bytes"])
+    safety_margin_bytes = max(safety_margin_bytes, config["cache_headroom_bytes"])
 
     return compute_budget_plan(
         caches=caches,
@@ -1101,8 +1144,8 @@ def plan_budget(
         cpp_hash=cpp_hash,
         run_number=run_number,
         msys2_pkg_hashes=msys2_pkg_hashes,
+        msys2_lock_hashes=msys2_lock_hashes,
         msys2_env_id=msys2_env_id,
-        weekly_seed_reserve_bytes=weekly_seed_reserve,
         ccache_source=ccache_source,
         budget_bytes=budget_bytes,
         safety_margin_bytes=safety_margin_bytes,
@@ -1279,6 +1322,7 @@ def _cmd_plan_budget(args: argparse.Namespace) -> int:
         cpp_hash=args.cpp_hash,
         run_number=args.run_number,
         msys2_pkg_hashes=args.msys2_pkg_hashes,
+        msys2_lock_hashes=args.msys2_lock_hashes,
         msys2_config=args.msys2_config,
         ccache_config=args.ccache_config,
         msys2_env_id=args.msys2_env_id,
@@ -1308,7 +1352,6 @@ def _cmd_plan_budget(args: argparse.Namespace) -> int:
             "current_used_bytes": plan.current_used_bytes,
             "remaining_budget_bytes": plan.remaining_budget_bytes,
             "dynamic_reserve_bytes": plan.dynamic_reserve_bytes,
-            "weekly_seed_reserve_bytes": plan.weekly_seed_reserve_bytes,
             "allowed_count": len(plan.allow_map),
         },
     )
@@ -1327,7 +1370,6 @@ def _cmd_plan_budget(args: argparse.Namespace) -> int:
             f"- Decision: `{plan.reason}` (used `{_format_mb(plan.current_used_bytes)}`, "
             f"remaining `{_format_mb(plan.remaining_budget_bytes, allow_negative=True)}`, "
             f"dynamic reserve `{_format_mb(plan.dynamic_reserve_bytes)}`, "
-            f"weekly seed reserve `{_format_mb(plan.weekly_seed_reserve_bytes)}`, "
             f"exact-hit Tier 3 `{len(plan.skipped_exact_hit)}`)\n"
             f"- Allowed ccache ({len(plan.allow_map)}): `{allow_json}`\n"
             f"- Allowed MSYS2: `release={msys2_rel}` (`{plan.msys2_max_release}` B), "
@@ -1456,13 +1498,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_plan.add_argument("--run-number", type=int, default=_env_int("GITHUB_RUN_NUMBER", 0), help="Actions run number")
     p_plan.add_argument("--ccache-config", type=Path, help="Optional compiler cache source settings")
-    p_plan.add_argument("--msys2-config", type=Path, default=ci_msys2.CONFIG, help="MSYS2 channel settings")
-    p_plan.add_argument("--msys2-env-id", default="", help="Adopted GHCR pair ID, empty in legacy cache mode")
+    p_plan.add_argument("--msys2-config", type=Path, default=ci_msys2.CONFIG, help="MSYS2 lockfile settings")
+    p_plan.add_argument("--msys2-env-id", default="", help="Adopted lockfile pair ID, empty in legacy cache mode")
     p_plan.add_argument(
         "--msys2-pkg-hashes",
         type=parse_msys2_pkg_hashes,
         default=dict(MSYS2_DEFAULT_PKG_HASHES),
         help="MSYS2 package hashes as release=<hex12>,control=<hex12>",
+    )
+    p_plan.add_argument(
+        "--msys2-lock-hashes",
+        type=parse_msys2_lock_hashes,
+        default=None,
+        help="MSYS2 lockfile hashes as release=<hex64>,control=<hex64>",
     )
     p_plan.add_argument("--token-env", default="GITHUB_TOKEN", help="Env var holding read-only GitHub token")
     p_plan.add_argument("--api-base", default="https://api.github.com", help="GitHub REST API base URL")

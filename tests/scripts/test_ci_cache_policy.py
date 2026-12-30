@@ -1043,7 +1043,6 @@ class PlanBudgetTests(unittest.TestCase):
                 + sum(plan.allow_map.values())
                 + sum(plan.msys2_allow_map.values())
                 + plan.dynamic_reserve_bytes
-                + plan.weekly_seed_reserve_bytes
                 + policy.DEFAULT_SAFETY_MARGIN_BYTES,
                 policy.DEFAULT_BUDGET_BYTES,
             )
@@ -1737,33 +1736,34 @@ class PlanBudgetTests(unittest.TestCase):
             self.assertEqual((dec_res.should_save, dec_res.reason), (False, "size-cap-exceeded"))
             self.assertEqual((dec_full.should_save, dec_full.reason), (True, "miss-threshold"))
 
-    def test_pruned_min_req_with_weekly_seed_reserve_stays_within_10gb(self) -> None:
+    def test_lockfile_mode_keeps_msys2_slots_active_within_10gb(self) -> None:
         main_21, total_8190 = self._live_main_21_caches_8190mb()
         settings = policy.ci_msys2.read_config()
-        self.assertEqual(settings["weekly_seed_cap_bytes"], 300_000_000)
-        idle = {"total_count": 0, "workflow_runs": []}
+        rel_lock = "1" * 64
+        ctrl_lock = "2" * 64
+        lock_hashes = {"release": rel_lock, "control": ctrl_lock}
+        env_id = "a" * 16
 
         def _make_http(rows: list[dict[str, object]], used: int):
             listing = {"total_count": len(rows), "actions_caches": rows}
             usage = {"active_caches_count": len(rows), "active_caches_size_in_bytes": used}
 
             def fake_http(url: str, _token: str, _timeout: float) -> tuple[int, object]:
+                self.assertNotIn("/workflows/msys2-weekly.yml/", url)
                 if "/actions/caches?" in url:
                     return 200, listing
                 if url.endswith("/actions/cache/usage"):
                     return 200, usage
-                return 200, idle
+                raise AssertionError(f"unexpected API URL: {url}")
 
             return fake_http
 
         def _assert_unified_cap(plan: policy.BudgetPlan, expected_dynamic: int) -> None:
-            self.assertEqual(plan.weekly_seed_reserve_bytes, 300_000_000)
             self.assertEqual(plan.dynamic_reserve_bytes, expected_dynamic)
             projected = (
                 plan.current_used_bytes
                 + sum(plan.allow_map.values())
                 + sum(plan.msys2_allow_map.values())
-                + plan.weekly_seed_reserve_bytes
                 + plan.dynamic_reserve_bytes
                 + policy.DEFAULT_SAFETY_MARGIN_BYTES
             )
@@ -1771,85 +1771,22 @@ class PlanBudgetTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "msys2-ci.json"
-            config.write_text(json.dumps({**settings, "publish_enabled": True, "ci_source": "cache"}), encoding="utf-8")
+            config.write_text(json.dumps({**settings, "publish_enabled": True, "ci_source": "lockfile"}), encoding="utf-8")
 
-            # 1. Steady-state 8,190,256,915 B with publish_enabled=True (300 MB weekly reserve),
-            # both with all non-ccache entries present and with setup-uv missing (+250 MB dynamic reserve).
-            for missing_setup_uv, exp_dyn in ((False, 0), (True, 250_000_000)):
-                rows = [dict(c) for c in main_21]
-                if missing_setup_uv:
-                    for entry in rows:
-                        if str(entry["key"]).startswith("setup-uv-"):
-                            entry["ref"] = "refs/pull/42/merge"
-                http = _make_http(rows, total_8190)
-                seen_presets: set[str] = set()
-                for run_num in range(1, 31):
-                    p = policy.plan_budget(
-                        repo="owner/repo",
-                        ref="refs/heads/main",
-                        event="push",
-                        sha=MAIN_SHA,
-                        token="test",
-                        cpp_hash="weeklycoord00001",
-                        run_number=run_num,
-                        msys2_config=config,
-                        remote_main_sha=MAIN_SHA,
-                        now_epoch=NOW_EPOCH,
-                        http_get=http,
-                    )
-                    self.assertEqual(p.reason, "ok")
-                    _assert_unified_cap(p, exp_dyn)
-                    seen_presets.update(p.allow_map.keys())
-                if missing_setup_uv:
-                    self.assertEqual(seen_presets, {"windows-mingw-release", "windows-mingw-control"})
-                else:
-                    self.assertIn("linux-gcc-control", seen_presets)
-                    self.assertEqual(seen_presets, set(policy.PRESET_ORDER))
-
-            # 2. Exact Windows ±1 B boundary with publish_enabled=True (300 MB weekly + 200 MB margin = 500 MB):
-            # 9,400,000,001 B -> remaining 99,999,999 B (denied); 9,400,000,000 B -> 100,000,000 B (admitted).
-            for rem, exp_reason in ((99_999_999, "budget-too-small"), (100_000_000, "ok")):
-                target_used = policy.DEFAULT_BUDGET_BYTES - policy.DEFAULT_SAFETY_MARGIN_BYTES - 300_000_000 - rem
-                rows = [dict(c) for c in main_21] + [
-                    _cache_entry(6200, "pr-weekly-pad", target_used - total_8190, ref="refs/pull/992/merge")
-                ]
-                p = policy.plan_budget(
-                    repo="owner/repo",
-                    ref="refs/heads/main",
-                    event="push",
-                    sha=MAIN_SHA,
-                    token="test",
-                    cpp_hash="weeklybound00001",
-                    run_number=5,
-                    msys2_config=config,
-                    remote_main_sha=MAIN_SHA,
-                    now_epoch=NOW_EPOCH,
-                    http_get=_make_http(rows, target_used),
-                )
-                self.assertEqual(p.remaining_budget_bytes, rem)
-                self.assertEqual(p.reason, exp_reason)
-                _assert_unified_cap(p, 0)
-                if rem == 99_999_999:
-                    self.assertEqual((p.allow_map, p.msys2_allow_map), ({}, {}))
-                else:
-                    self.assertEqual(len(p.allow_map), 1)
-                    self.assertTrue(all(k.startswith("windows-") for k in p.allow_map))
-
-            # 3. GHCR mode (ci_source="ghcr", publish_enabled=True) at 9,136,935,974 B with adopted
-            # Windows v2 entries: remaining = 363,064,026 B, all 9 presets rotate within 10 GB.
-            env_id = "a" * 16
-            config.write_text(json.dumps({**settings, "publish_enabled": True, "ci_source": "ghcr"}), encoding="utf-8")
-            ghcr_rows = [dict(c) for c in main_21]
-            for entry in ghcr_rows:
+            # 1. Existing lockfile MSYS2 caches + adopted Windows v2 ccache entries rotate within 10 GB.
+            lock_rows = [dict(c) for c in main_21]
+            for entry in lock_rows:
                 key = str(entry["key"])
+                if key.startswith("msys64-ucrt64-v1-") and key.endswith(policy.MSYS2_DEFAULT_PKG_HASHES["release"]):
+                    entry["key"] = f"msys64-ucrt64-lock-v1-release-{rel_lock}"
+                elif key.startswith("msys64-ucrt64-v1-") and key.endswith(policy.MSYS2_DEFAULT_PKG_HASHES["control"]):
+                    entry["key"] = f"msys64-ucrt64-lock-v1-control-{ctrl_lock}"
                 for win_preset in ("windows-mingw-release", "windows-mingw-control"):
                     if key.startswith(f"ccache-{win_preset}-"):
                         entry["key"] = f"ccache-msys2-v2-{win_preset}-{env_id}-gcc-oldhash000000000"
-            ghcr_rows.append(
-                _cache_entry(6201, "pr-ghcr-pad", 9_136_935_974 - total_8190, ref="refs/pull/993/merge")
-            )
-            ghcr_http = _make_http(ghcr_rows, 9_136_935_974)
-            seen_ghcr: set[str] = set()
+            http = _make_http(lock_rows, total_8190)
+            seen_presets: set[str] = set()
+            seen_msys2: set[str] = set()
             for run_num in range(1, 31):
                 p = policy.plan_budget(
                     repo="owner/repo",
@@ -1857,56 +1794,43 @@ class PlanBudgetTests(unittest.TestCase):
                     event="push",
                     sha=MAIN_SHA,
                     token="test",
-                    cpp_hash="weeklyghcr000001",
+                    cpp_hash="lockmode00000001",
                     run_number=run_num,
                     msys2_config=config,
                     msys2_env_id=env_id,
+                    msys2_lock_hashes=lock_hashes,
                     remote_main_sha=MAIN_SHA,
                     now_epoch=NOW_EPOCH,
-                    http_get=ghcr_http,
+                    http_get=http,
                 )
                 self.assertEqual(p.reason, "ok")
-                self.assertEqual(p.msys2_allow_map, {})
-                self.assertEqual(p.remaining_budget_bytes, 363_064_026)
                 _assert_unified_cap(p, 0)
-                seen_ghcr.update(p.allow_map.keys())
-            self.assertEqual(seen_ghcr, set(policy.PRESET_ORDER))
+                seen_presets.update(p.allow_map.keys())
+                seen_msys2.update(p.msys2_allow_map.keys())
+            self.assertEqual(seen_presets, set(policy.PRESET_ORDER))
+            self.assertEqual(seen_msys2, {"msys2-release", "msys2-control"})
 
-            # 4. Tight-budget S1 (9,199,534,802 B -> remaining 300.5 MB) and S2 (9,253,238,953 B ->
-            # remaining 246.8 MB) with publish_enabled=True (300 MB weekly reserve, ci_source="cache"):
-            # neither tight-budget pairing nor Tier 3 reserve ever breaches decimal 10 GB.
-            config.write_text(json.dumps({**settings, "publish_enabled": True, "ci_source": "cache"}), encoding="utf-8")
-            for label, target_used, exact_wins in (
-                ("s1-weekly", 9_199_534_802, {"windows-mingw-control"}),
-                ("s2-weekly", 9_253_238_953, {"windows-mingw-release", "windows-mingw-control"}),
-            ):
-                weekly_hash = "weeklytight00001"
-                tight_rows = [dict(c) for c in main_21]
-                for entry in tight_rows:
-                    for win_preset in exact_wins:
-                        if str(entry["key"]).startswith(f"ccache-{win_preset}-"):
-                            entry["key"] = f"ccache-{win_preset}-comp1234-{weekly_hash}"
-                tight_rows.append(
-                    _cache_entry(6202, "pr-weekly-tight-pad", target_used - total_8190, ref="refs/pull/994/merge")
-                )
-                tight_http = _make_http(tight_rows, target_used)
-                for run_num in range(1, 25):
-                    p = policy.plan_budget(
-                        repo="owner/repo",
-                        ref="refs/heads/main",
-                        event="push",
-                        sha=MAIN_SHA,
-                        token="test",
-                        cpp_hash=weekly_hash,
-                        run_number=run_num,
-                        msys2_config=config,
-                        remote_main_sha=MAIN_SHA,
-                        now_epoch=NOW_EPOCH,
-                        http_get=tight_http,
-                    )
-                    self.assertEqual(p.reason, "ok", label)
-                    self.assertEqual(p.msys2_allow_map, {}, label)
-                    _assert_unified_cap(p, 0)
+            # 2. New lock_hash (missing in Actions Cache) gets urgent Tier 1a MSYS2 grants immediately.
+            new_hashes = {"release": "3" * 64, "control": "4" * 64}
+            p_urgent = policy.plan_budget(
+                repo="owner/repo",
+                ref="refs/heads/main",
+                event="push",
+                sha=MAIN_SHA,
+                token="test",
+                cpp_hash="lockmode00000002",
+                run_number=1,
+                msys2_config=config,
+                msys2_env_id=env_id,
+                msys2_lock_hashes=new_hashes,
+                remote_main_sha=MAIN_SHA,
+                now_epoch=NOW_EPOCH,
+                http_get=http,
+            )
+            self.assertEqual(p_urgent.reason, "ok")
+            self.assertTrue(p_urgent.msys2_allow_release)
+            self.assertTrue(p_urgent.msys2_allow_control)
+            _assert_unified_cap(p_urgent, 0)
 
     def test_sha256_tier2_ordering_avoids_stride_aliasing_for_strides_1_7_9_18(self) -> None:
         # Under 8.184 GB steady state (remaining 1.616 GB, 836 MB after 2 x 390 MB MSYS2 reserves),
@@ -2136,62 +2060,8 @@ class PlanBudgetTests(unittest.TestCase):
         self.assertTrue(any("page=2" in u for u in requested_urls))
         self.assertFalse(any("/actions/workflows/" in u for u in requested_urls))
 
-    def test_both_run_lists_can_lag_without_double_allocating_seed_capacity(self) -> None:
-        idle = {"total_count": 0, "workflow_runs": []}
-        observed = dict.fromkeys(policy.ci_msys2.ACTIVE_STATES, idle)
-        used = 8_700_000_000
-        settings = policy.ci_msys2.read_config()
-        with tempfile.TemporaryDirectory() as tmp:
-            config = Path(tmp) / "settings.json"
-            for missing in (False, True):
-                rows = _make_non_ccache_main_entries()
-                if missing:
-                    rows.pop()
-                rows.append(_cache_entry(1, "ccache-linux-gcc-static-old", 20_000_000))
-                rows.append(_cache_entry(2, "other", used - sum(int(row["size_in_bytes"]) for row in rows)))
-                listing = {"total_count": len(rows), "actions_caches": rows}
-                usage = {"active_caches_count": len(rows), "active_caches_size_in_bytes": used}
-
-                def get(url, token, timeout):
-                    if "/actions/caches?" in url:
-                        return 200, listing
-                    if url.endswith("/actions/cache/usage"):
-                        return 200, usage
-                    return 200, idle
-
-                for enabled, cap in ((False, 300_000_000), (True, 300_000_000), (True, 250_000_000)):
-                    current = {**settings, "publish_enabled": enabled, "weekly_seed_cap_bytes": cap}
-                    config.write_text(json.dumps(current), encoding="utf-8")
-                    main = policy.plan_budget(
-                        repo="owner/repo", ref="refs/heads/main", event="push", sha=MAIN_SHA,
-                        token="test", remote_main_sha=MAIN_SHA, now_epoch=NOW_EPOCH,
-                        http_get=get, msys2_config=config,
-                    )
-                    grants = sum(main.allow_map.values()) + sum(main.msys2_allow_map.values())
-                    self.assertGreater(grants, 0)
-                    self.assertEqual(main.weekly_seed_reserve_bytes, cap if enabled else 0)
-                    self.assertEqual(main.dynamic_reserve_bytes, 250_000_000 if missing else 0)
-                    if not enabled:
-                        unchanged = policy.compute_budget_plan(caches=rows, usage_bytes=used,
-                                                               usage_count=len(rows), now_epoch=NOW_EPOCH)
-                        self.assertEqual(main, unchanged)
-                        if not missing:
-                            self.assertEqual(grants, 1_100_000_000)
-                        continue
-                    for candidate in (116_300_000, cap, cap + 1, 350_000_000):
-                        weekly = policy.ci_msys2.check_cache_budget(listing, usage, candidate, current, **observed)
-                        self.assertEqual(weekly["allow_seed"], candidate <= cap)
-                        if weekly["allow_seed"]:
-                            total = used + grants + main.dynamic_reserve_bytes + candidate
-                            self.assertLessEqual(total + 200_000_000, 10_000_000_000)
-                            if not missing and candidate == cap:
-                                self.assertEqual(total, 9_800_000_000)
-
-    def test_weekly_coordination_only_when_enabled_and_never_cancels(self) -> None:
-        states = ("queued", "in_progress", "waiting", "requested", "pending")
-        idle = (200, {"total_count": 0, "workflow_runs": []})
-        urls = []
-        responses = {}
+    def test_lockfile_config_validation_and_zero_weekly_api_polling(self) -> None:
+        urls: list[str] = []
 
         def fake_http(url, token, timeout):
             urls.append(url)
@@ -2199,15 +2069,12 @@ class PlanBudgetTests(unittest.TestCase):
                 return 200, {"total_count": 0, "actions_caches": []}
             if url.endswith("/actions/cache/usage"):
                 return 200, {"active_caches_size_in_bytes": 0, "active_caches_count": 0}
-            state = url.split("&status=")[1].split("&")[0]
-            result = responses.get(state, idle)
-            if isinstance(result, Exception):
-                raise result
-            return result
+            raise AssertionError(f"unexpected URL: {url}")
 
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "settings.json"
             settings = json.loads((ROOT / ".github/msys2-ci.json").read_bytes())
+
             def plan(**options):
                 urls.clear()
                 return policy.plan_budget(
@@ -2220,38 +2087,28 @@ class PlanBudgetTests(unittest.TestCase):
             config.write_text(json.dumps({**settings, "publish_enabled": False}), encoding="utf-8")
             self.assertTrue(plan().allow_map)
             self.assertFalse(any("/workflows/" in url for url in urls))
+            self.assertEqual(plan(msys2_env_id="a" * 16).reason, "unexpected-msys2-env-id")
 
+            # Even with publish_enabled=True, never polls msys2-weekly.yml runs.
             config.write_text(json.dumps({**settings, "publish_enabled": True}), encoding="utf-8")
             self.assertTrue(plan().allow_map)
-            endpoint = "https://api.github.com/repos/owner/repo/actions/workflows/msys2-weekly.yml/runs"
-            self.assertCountEqual([u for u in urls if "/workflows/" in u],
-                                  [f"{endpoint}?branch=main&status={state}&per_page=1" for state in states])
-            for state in states:
-                for response in ((200, {"total_count": 1, "workflow_runs": [{"status": state}]}),
-                                 (403, {}), (404, {}), (503, {}), TimeoutError(), (200, {}),
-                                 (200, {"total_count": False, "workflow_runs": []}),
-                                 (200, {"total_count": 0, "workflow_runs": [{"status": state}]})):
-                    with self.subTest(state=state, response=response):
-                        responses[state] = response
-                        blocked = plan()
-                        self.assertEqual((blocked.allow_map, blocked.msys2_allow_map), ({}, {}))
-                        self.assertFalse(any("cancel" in u for u in urls))
-                    responses.clear()
+            self.assertFalse(any("/workflows/" in u for u in urls))
 
-            config.write_text(json.dumps({**settings, "ci_source": "ghcr"}), encoding="utf-8")
+            config.write_text(json.dumps({**settings, "ci_source": "lockfile"}), encoding="utf-8")
             self.assertEqual(plan().reason, "missing-msys2-env-id")
-            adopted = plan(msys2_env_id="b" * 16)
+            self.assertEqual(plan(msys2_env_id="b" * 16).reason, "missing-msys2-lock-hashes")
+            adopted = plan(msys2_env_id="b" * 16, msys2_lock_hashes={"release": "1" * 64, "control": "2" * 64})
             self.assertTrue(adopted.allow_map)
-            self.assertEqual(adopted.msys2_allow_map, {})
+            self.assertEqual(len(adopted.msys2_allow_map), 2)
+            self.assertFalse(any("/workflows/" in u for u in urls))
 
-    def test_ghcr_removes_only_normal_compiler_grants(self):
+    def test_ghcr_ccache_removes_only_normal_compiler_grants(self):
         def fake_http(url, *_):
             if "/actions/caches?" in url:
                 return 200, {"total_count": 0, "actions_caches": []}
             if url.endswith("/actions/cache/usage"):
                 return 200, {"active_caches_size_in_bytes": 0, "active_caches_count": 0}
-            self.assertIn("/workflows/msys2-weekly.yml/", url)
-            return 200, {"total_count": 0, "workflow_runs": []}
+            raise AssertionError(f"unexpected URL: {url}")
 
         with tempfile.TemporaryDirectory() as tmp:
             compiler = Path(tmp) / "compiler.json"
@@ -2281,14 +2138,13 @@ class PlanBudgetTests(unittest.TestCase):
                 self.assertEqual(actual.msys2_allow_map, legacy.msys2_allow_map)
                 self.assertEqual(len(actual.msys2_allow_map), 2)
                 self.assertEqual(actual.dynamic_reserve_bytes, legacy.dynamic_reserve_bytes)
-                self.assertEqual(actual.weekly_seed_reserve_bytes, 300_000_000)
-                self.assertEqual(actual.remaining_budget_bytes + actual.dynamic_reserve_bytes
-                                 + actual.weekly_seed_reserve_bytes, 9_800_000_000)
+                self.assertEqual(actual.remaining_budget_bytes + actual.dynamic_reserve_bytes, 9_800_000_000)
 
     def test_only_adopted_windows_namespace_contributes_to_age_and_exact_hit(self) -> None:
         preset = "windows-mingw-release"
         cpp_hash = "d" * 16
         env_id = "a" * 16
+        lock_hashes = {"release": "1" * 64, "control": "2" * 64}
         caches = [
             _cache_entry(1, f"ccache-{preset}-legacy-{cpp_hash}", 100, age_days=1),
             _cache_entry(2, f"ccache-msys2-v2-{preset}-{'b' * 16}-gcc-{cpp_hash}", 200, age_days=2),
@@ -2296,11 +2152,11 @@ class PlanBudgetTests(unittest.TestCase):
             _cache_entry(4, f"ccache-linux-gcc-debug-gcc-{cpp_hash}", 400, age_days=4),
         ]
         plan = policy.compute_budget_plan(caches=caches, usage_bytes=1000, usage_count=4, now_epoch=NOW_EPOCH,
-                                          cpp_hash=cpp_hash, msys2_env_id=env_id)
+                                          cpp_hash=cpp_hash, msys2_env_id=env_id, msys2_lock_hashes=lock_hashes)
         self.assertEqual(plan.current_used_bytes, 1000)
         self.assertEqual(plan.cache_ages_days[preset], 3)
         self.assertEqual(plan.skipped_exact_hit, ("linux-gcc-debug",))
-        self.assertFalse(plan.msys2_allow_map)
+        self.assertEqual(set(plan.msys2_allow_map), {"msys2-release", "msys2-control"})
 
     def test_pagination_drift_duplicate_id_usage_count_and_malformed_payloads(self) -> None:
         items_100 = [_cache_entry(i, f"k-{i}", 1_000_000) for i in range(1, 101)]

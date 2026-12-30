@@ -545,8 +545,6 @@ class WorkflowInvariants(unittest.TestCase):
     )
     def test_cpp_hash_paths_exist_and_produce_hex_digest(self):
         step = next(s for s in JOBS["changes"]["steps"] if s.get("id") == "cpp-hash")
-        weekly = next(s for s in MSYS2_WEEKLY["jobs"]["compare"]["steps"] if s.get("id") == "cpp-hash")
-        self.assertEqual(weekly["run"], step["run"])
         self.assertNotIn("HEAD:.github/workflows/ci.yml", step["run"])
         self.assertIn("cpp-build-input-v1", step["run"])
         paths = re.findall(r"HEAD:([^\s\\)|]+)", step["run"])
@@ -634,7 +632,7 @@ class WorkflowInvariants(unittest.TestCase):
             git("commit", "-q", "-am", "ci: touch workflow")
             self.assertEqual(eval_hash(repo), base_hash)
 
-            (repo / ".github/msys2-ci.json").write_text('{"ci_source":"ghcr"}\n', encoding="utf-8")
+            (repo / ".github/msys2-ci.json").write_text('{"ci_source":"lockfile"}\n', encoding="utf-8")
             git("commit", "-q", "-am", "ci: switch Windows toolchain source")
             self.assertEqual(eval_hash(repo), base_hash)
 
@@ -681,7 +679,7 @@ class WorkflowInvariants(unittest.TestCase):
         self.assertEqual(verify["strategy"]["matrix"]["os"], ["ubuntu-24.04", "windows-2025"])
         self.assertIn("inputs.action == 'verify-restore'", verify["if"])
         commands = [step["run"] for step in verify["steps"] if "run" in step]
-        self.assertEqual(sum("ci_ccache_oci.py verify-restore" in c for c in commands), 2)
+        self.assertEqual(sum("ci_ccache_oci.py verify-restore" in c for c in commands), 4)
         verify_fetch = next(s for s in verify["steps"] if s.get("name") == "Fetch real private snapshots for this OS")
         self.assertNotIn("python3 -S scripts/ci_ccache_oci.py fetch-verification", verify_fetch["run"])
         self.assertIn('if [ "${RUNNER_OS:-}" = "Windows" ]; then py=python; fi', verify_fetch["run"])
@@ -694,7 +692,15 @@ class WorkflowInvariants(unittest.TestCase):
         verify_linux = next(s for s in verify["steps"] if s.get("name") == "Check first compile and one edited unit on Linux")
         self.assertIn("ccache zstd", verify_linux["run"])
         verify_msys2 = next(s for s in verify["steps"] if str(s.get("uses", "")).startswith("msys2/setup-msys2@"))
+        self.assertIn("steps.msys2-config.outputs.ci_source == 'cache'", verify_msys2["if"])
         self.assertIn("mingw-w64-ucrt-x86_64-zstd", verify_msys2["with"]["install"].split())
+        lock_env_steps = [s for s in verify["steps"] if s.get("uses") == MSYS2_ACTION]
+        self.assertEqual([s["with"]["profile"] for s in lock_env_steps], ["release", "control"])
+        for s in lock_env_steps:
+            self.assertIn("steps.msys2-config.outputs.ci_source == 'lockfile'", s["if"])
+            self.assertEqual(s["with"]["source"], "lockfile")
+            self.assertEqual(s["with"]["cache-restore"], "false")
+            self.assertEqual(s["with"]["save-cache"], "false")
         self.assertNotIn("continue-on-error", json.dumps(verify))
         inputs = events["workflow_dispatch"]["inputs"]
         self.assertIn("source_run_id", inputs)
@@ -707,7 +713,10 @@ class WorkflowInvariants(unittest.TestCase):
             self.assertFalse(checkout["persist-credentials"])
             for step in job["steps"]:
                 if "uses" in step:
-                    self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
+                    if step["uses"].startswith("./"):
+                        self.assertEqual(step["uses"], MSYS2_ACTION)
+                    else:
+                        self.assertRegex(step["uses"], r"@[0-9a-f]{40}$")
                 lint.append(step)
         changes = JOBS["changes"]["steps"]
         self.assertEqual(JOBS["changes"]["outputs"]["ccache_publish_epoch"],
@@ -739,7 +748,7 @@ class WorkflowInvariants(unittest.TestCase):
             for check in ("success()", "github.event_name == 'push'", "github.ref == 'refs/heads/main'",
                           "github.repository == 'rahanahu/vehicle-sil'", "github.run_attempt == '1'",
                           "ctest_filter == ''", "ccache_publish_enabled == 'true'",
-                          "ccache_restore_corrupt != 'true'", "env.SEED_FAILED != 'true'"):
+                          "ccache_restore_corrupt != 'true'"):
                 self.assertIn(check, ids["ccache-decision"]["if"])
             self.assertIn("should_upload == 'true'", ids["ccache-pack"]["if"])
             upload = next(s for s in steps if s.get("name", "").startswith("Upload compiler snapshot"))
@@ -752,18 +761,10 @@ class WorkflowInvariants(unittest.TestCase):
             self.assertEqual(upload["with"]["name"], "ccache-candidate-${{ env.CCACHE_PRESET }}")
             self.assertEqual(upload["with"]["retention-days"], 1)
             self.assertEqual(upload["with"]["compression-level"], 0)
-            if job.startswith("windows"):
-                seed = ids["weekly-seed"]
-                self.assertTrue(seed["uses"].startswith("actions/cache/restore@"))
-                self.assertEqual(seed["with"], ids["ccache-restore"]["with"])
-                for check in ("ccache_source == 'ghcr'", "msys2_source == 'ghcr'",
-                              "steps.msys2.outputs.env-id == needs.changes.outputs.msys2_env_id",
-                              "seed_allowed == 'true'"):
-                    self.assertIn(check, seed["if"])
-            else:
-                self.assertNotIn("weekly-seed", ids)
+            self.assertNotIn("weekly-seed", ids)
+            self.assertNotIn("weekly-seed-clean", ids)
             lint.extend(s for s in steps if s.get("id", "").startswith("ccache-") or
-                        "identity for snapshots" in s.get("name", "") or "weekly seed" in s.get("name", ""))
+                        "identity for snapshots" in s.get("name", ""))
         for step in lint:
             if "run" in step:
                 self.assertNotIn("${{", step["run"])
@@ -878,7 +879,13 @@ class WorkflowInvariants(unittest.TestCase):
                          "release=${{ steps.msys2-config.outputs.release_pkg_hash }},"
                          "control=${{ steps.msys2-config.outputs.control_pkg_hash }}")
         self.assertIn('--msys2-env-id "$MSYS2_ENV_ID"', budget_step["run"])
-        self.assertEqual(budget_step["env"]["MSYS2_ENV_ID"], "${{ steps.msys2-channel.outputs.env_id }}")
+        self.assertEqual(budget_step["env"]["MSYS2_ENV_ID"], "${{ steps.msys2-lock.outputs.env_id }}")
+        self.assertIn('--msys2-lock-hashes "$MSYS2_LOCK_HASHES"', budget_step["run"])
+        self.assertEqual(
+            budget_step["env"]["MSYS2_LOCK_HASHES"],
+            "release=${{ steps.msys2-lock.outputs.release_lock_hash }},"
+            "control=${{ steps.msys2-lock.outputs.control_lock_hash }}",
+        )
 
         # All 6 cache-policy shell steps (changes:cache-budget + 5 ccache-policy steps) must pass
         # dynamic expressions through env: (never inline `${{ ... }}` in run:) so valid Git refs
@@ -973,16 +980,10 @@ class WorkflowInvariants(unittest.TestCase):
     @unittest.skipUnless(BASH, "requires Bash")
     def test_weekly_disabled_dispatch_schedule_and_main_checks(self):
         jobs = MSYS2_WEEKLY["jobs"]
-        steps = jobs["resolve"]["steps"]
+        steps = jobs["plan"]["steps"]
         mode = next(s for s in steps if s.get("id") == "mode")
         head = next(s for s in steps if "git ls-remote" in s.get("run", ""))
         self.assertEqual(head["if"], "steps.mode.outputs.action != 'validate' && steps.mode.outputs.action != 'skip'")
-        seed = jobs["seed"]["steps"]
-        saves = [i for i, step in enumerate(seed) if step.get("uses", "").startswith("actions/cache/save@")]
-        self.assertEqual(len(saves), 2)
-        for i in saves:
-            self.assertEqual(seed[i - 1]["run"], head["run"])
-            self.assertNotIn("if", seed[i - 1])
         for action, event, publish, schedule, ref, expected in (
             ("validate", "workflow_dispatch", "false", "false", "topic", "validate"),
             ("update", "schedule", "false", "true", "main", "skip"),
@@ -993,7 +994,7 @@ class WorkflowInvariants(unittest.TestCase):
             *((a, "workflow_dispatch", "true", "false", "main", a) for a in ("bootstrap", "update", "rollback")),
         ):
             with self.subTest(action=action, event=event, publish=publish, schedule=schedule, ref=ref):
-                env = dict(os.environ, MODE=action, TARGET="sha256:" + "1" * 64, PUBLISH=publish, SCHEDULE=schedule,
+                env = dict(os.environ, MODE=action, TARGET="lock-1-aaaaaaaaaaaa", PUBLISH=publish, SCHEDULE=schedule,
                            GITHUB_EVENT_NAME=event, GITHUB_REF="refs/heads/" + ref, GITHUB_OUTPUT="/dev/stdout",
                            GITHUB_REPOSITORY="rahanahu/vehicle-sil")
                 result = subprocess.run([BASH, "-c", mode["run"]], env=env, capture_output=True, text=True)
@@ -1003,96 +1004,48 @@ class WorkflowInvariants(unittest.TestCase):
                 elif publish == "false":
                     self.assertIn("publish_enabled=true", result.stdout)
 
-    @unittest.skipUnless(BASH and shutil.which("jq"), "requires Bash and jq")
-    def test_publication_stops_on_guard_error_seed_eviction_or_stale_main(self):
-        jobs = MSYS2_WEEKLY["jobs"]
-        stage = next(s["run"] for s in jobs["publish"]["steps"] if "oras tag " in s.get("run", ""))
-        head = next(s["run"] for s in jobs["resolve"]["steps"] if "git ls-remote" in s.get("run", ""))
-        checks = stage[stage.index("require_main() {"):stage.index("\nrequire_main\n")]
-        self.assertIn(head.split("\n", 1)[1], checks.replace("\n  ", "\n"))
-        final = checks + "\n" + stage[stage.index("python3 -S scripts/ci_msys2.py validate-publish-guard"):]
-        self.assertTrue(stage.startswith("set -euo pipefail\n"))
-        # Use only local shell functions for all external operations, including the final tag.
-        mocks = r"""
-            set -euo pipefail
-            guard=(--bootstrap)
-            python3() { [[ $FAULT != guard ]]; }
-            git() {
-              [[ $* == 'ls-remote origin refs/heads/main' ]] || return 1
-              printf '%s\trefs/heads/main\n' "$TIP"
-              [[ $FAULT != git-error ]]
-            }
-            gh() {
-              case "$*" in
-                *"key=$RELEASE_KEY") echo "$RELEASE_JSON";;
-                *"key=$CONTROL_KEY") echo "$CONTROL_JSON";;
-                *) return 1;;
-              esac
-              [[ $FAULT != api-error ]]
-            }
-            oras() { [[ $1 == tag ]] && echo TAGGED; }
-        """
-        sha = "a" * 40
-        for mode in ("bootstrap", "update", "rollback"):
-            for fault in ("ok", "guard", "stale", "git-error", "api-error", "release", "control", "ref", "prefix", "zero"):
-                env = dict(os.environ, MODE=mode, FAULT=fault, GITHUB_SHA=sha, GITHUB_REPOSITORY="owner/repo",
-                           TIP="b" * 40 if fault == "stale" else sha, ENV_ID="e" * 16, CHANNEL="current",
-                           REGISTRY="local", candidate="candidate", BASE_DIGEST="", BASE_SEQUENCE="0")
-                for profile in ("release", "control"):
-                    key = f"ccache-msys2-v2-windows-mingw-{profile}-" + env["ENV_ID"] + "-" + "d" * 12 + "-" + "c" * 16
-                    entry = dict(key=key + ("-extra" if fault == "prefix" else ""),
-                                 ref="refs/heads/topic" if fault == "ref" else "refs/heads/main",
-                                 size_in_bytes=0 if fault == "zero" else 1)
-                    env[profile.upper() + "_KEY"] = key
-                    env[profile.upper() + "_JSON"] = json.dumps([{"actions_caches": [] if fault == profile else [entry]}])
-                with self.subTest(mode=mode, fault=fault):
-                    result = subprocess.run([BASH, "-c", mocks + final], env=env, capture_output=True, text=True)
-                    allowed = fault == "ok" or (mode == "rollback" and fault not in ("guard", "stale", "git-error"))
-                    self.assertEqual(result.returncode == 0, allowed, result.stderr)
-                    self.assertEqual("TAGGED" in result.stdout, allowed)
-
-    def test_windows_jobs_share_one_channel_and_preserve_release_and_control_proofs(self):
+    def test_windows_jobs_share_one_lock_commit_and_preserve_release_and_control_proofs(self):
         self.assertIs(MSYS2_CONFIG["publish_enabled"], False)
         self.assertIs(MSYS2_CONFIG["schedule_enabled"], False)
         self.assertEqual(MSYS2_CONFIG["ci_source"], "cache")
+        self.assertEqual(MSYS2_CONFIG["lock_branch"], "ci-data/msys2-lock")
+        self.assertNotIn("vehicle-sil-msys2-ci", CI_TEXT)
         changes = JOBS["changes"]
         outputs = changes["outputs"]
         steps = {s.get("id"): s for s in changes["steps"]}
         self.assertEqual(steps["msys2-config"]["run"], "python3 -S scripts/ci_msys2.py read-config")
         self.assertEqual(outputs["msys2_source"], "${{ steps.msys2-config.outputs.ci_source }}")
-        self.assertEqual(outputs["msys2_registry"], "${{ steps.msys2-config.outputs.registry }}")
-        channel = steps["msys2-channel"]
-        setup = next(s for s in changes["steps"] if s.get("uses", "").startswith("oras-project/setup-oras@"))
-        self.assertEqual(channel["if"], setup["if"])
-        self.assertEqual(channel["if"], "steps.msys2-config.outputs.ci_source == 'ghcr' && "
+        self.assertEqual(outputs["msys2_lock_branch"], "${{ steps.msys2-config.outputs.lock_branch }}")
+        lock_step = steps["msys2-lock"]
+        self.assertEqual(lock_step["if"], "steps.msys2-config.outputs.ci_source == 'lockfile' && "
                          "(steps.look.outputs.windows == 'true' || steps.look.outputs.windows_control == 'true')")
-        self.assertEqual(CI_TEXT.count("oras resolve "), 1)
-        self.assertIn('oras resolve "$REGISTRY:$CHANNEL"', channel["run"])
-        self.assertIn('oras pull -o "$dir" "$REGISTRY@$digest"', channel["run"])
-        self.assertIn("inspect-channel", channel["run"])
-        self.assertNotIn("continue-on-error", channel)
+        self.assertIn("https://github.com/rahanahu/vehicle-sil.git", lock_step["run"])
+        self.assertIn("refs/heads/$LOCK_BRANCH", lock_step["run"])
+        self.assertIn("read-lock", lock_step["run"])
+        self.assertNotIn("continue-on-error", lock_step)
         self.assertNotIn("msys2/setup-msys2", CI_TEXT)
-        self.assertEqual(outputs["msys2_env_id"], "${{ steps.msys2-channel.outputs.env_id }}")
-        self.assertEqual(outputs["msys2_recipe"], "${{ steps.msys2-channel.outputs.recipe_version }}")
+        self.assertEqual(outputs["msys2_lock_sha"], "${{ steps.msys2-lock.outputs.lock_sha }}")
+        self.assertEqual(outputs["msys2_env_id"], "${{ steps.msys2-lock.outputs.env_id }}")
+        self.assertEqual(outputs["msys2_recipe"], "${{ steps.msys2-lock.outputs.recipe_version }}")
+        self.assertEqual(outputs["msys2_release_lock_hash"], "${{ steps.msys2-lock.outputs.release_lock_hash }}")
+        self.assertEqual(outputs["msys2_control_lock_hash"], "${{ steps.msys2-lock.outputs.control_lock_hash }}")
         for job, profile in (("windows", "release"), ("windows-mingw-control", "control")):
             steps = JOBS[job]["steps"]
+            fetch_lock = next(s for s in steps if s.get("name") == "Fetch pinned MSYS2 lockfile")
             install = next(s for s in steps if s.get("uses") == MSYS2_ACTION)
             build = next(s for s in steps if s.get("uses") == VERIFY_ACTION)
+            self.assertEqual(fetch_lock["if"], "needs.changes.outputs.msys2_source == 'lockfile'")
+            self.assertEqual(fetch_lock["env"]["LOCK_SHA"], "${{ needs.changes.outputs.msys2_lock_sha }}")
+            self.assertIn("https://github.com/rahanahu/vehicle-sil.git", fetch_lock["run"])
             self.assertEqual(install["id"], "msys2")
+            self.assertLess(steps.index(fetch_lock), steps.index(install))
             self.assertLess(steps.index(install), steps.index(build))
             self.assertEqual(build["with"]["profile"], profile)
             self.assertEqual(install["with"]["profile"], profile)
-            for field in ("archive_sha256", "packages_hash", "digest", "packages"):
-                source = "msys2-config" if field == "packages" else "msys2-channel"
-                name = profile + "_" + field
-                self.assertEqual(outputs[name], "${{ steps." + source + ".outputs." + name + " }}")
-            for param, name in (("source", "msys2_source"), ("env-id", "msys2_env_id"),
-                                ("recipe-version", "msys2_recipe"), ("packages", profile + "_packages"),
-                                ("expected-archive-sha256", profile + "_archive_sha256"),
-                                ("expected-packages-hash", profile + "_packages_hash")):
-                self.assertEqual(install["with"][param], "${{ needs.changes.outputs." + name + " }}")
-            self.assertEqual(install["with"]["oci-ref"], "${{ needs.changes.outputs.msys2_registry }}@${{ needs.changes.outputs."
-                             + profile + "_digest }}")
+            self.assertEqual(install["with"]["source"], "${{ needs.changes.outputs.msys2_source }}")
+            self.assertEqual(install["with"]["packages"], "${{ needs.changes.outputs." + profile + "_packages }}")
+            self.assertEqual(install["with"]["lockfile-path"], r"${{ runner.temp }}\msys2-lock\lock.json")
+            self.assertNotIn("oci-ref", install["with"])
             if profile == "release":
                 self.assertEqual(build["with"]["ctest-filter"], "${{ needs.changes.outputs.ctest_filter }}")
                 self.assertEqual(build["with"]["presets"], "${{ needs.changes.outputs.presets }}")
@@ -1100,11 +1053,16 @@ class WorkflowInvariants(unittest.TestCase):
         self.assertEqual(proof["if"], "inputs.profile == 'release' && inputs.ctest-filter == ''")
         self.assertIn("mingw_runtime_dlls_standalone", proof["run"])
         for s in MSYS2_STEPS:
-            if s.get("uses", "").startswith(("actions/cache/", "msys2/setup-msys2@")):
+            if s.get("uses", "").startswith("msys2/setup-msys2@"):
                 self.assertTrue(s["if"].startswith("inputs.source == 'cache'"))
         restore = next(s for s in MSYS2_STEPS if s.get("id") == "restore")
         self.assertEqual(restore["with"]["key"], "msys64-ucrt64-v1-${{ inputs.runner-image-version }}-"
                          "${{ steps.config.outputs[format('{0}_pkg_hash', inputs.profile)] }}")
+        lock_restore = next(s for s in MSYS2_STEPS if s.get("id") == "lock-restore")
+        self.assertEqual(
+            lock_restore["with"]["key"],
+            "msys64-ucrt64-lock-v1-${{ inputs.profile }}-${{ steps.lock-meta.outputs[format('{0}_lock_hash', inputs.profile)] }}",
+        )
 
     @unittest.skipIf(BASH is None or not shutil.which("sha256sum"), "requires Bash and sha256sum")
     def test_compiler_keys_reuse_legacy_cache_or_only_the_adopted_pair(self):
@@ -1125,7 +1083,7 @@ class WorkflowInvariants(unittest.TestCase):
             self.assertEqual(save["with"]["key"], restore["with"]["key"])
             packages = " ".join(MSYS2_CONFIG["profiles"][profile]["packages"])
             legacy = hashlib.sha256(packages.encode()).hexdigest()[:12]
-            for source, env_id in (("cache", legacy), ("ghcr", "a" * 16), ("ghcr", "b" * 16), ("ghcr", "")):
+            for source, env_id in (("cache", legacy), ("lockfile", "a" * 16), ("lockfile", "b" * 16), ("lockfile", "")):
                 with self.subTest(source=source, env_id=env_id), tempfile.TemporaryDirectory() as tmp:
                     output = Path(tmp) / "key.txt"
                     env = dict(os.environ, CPP_HASH=cpp, SOURCE=source, ENV_ID=env_id,

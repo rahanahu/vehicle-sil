@@ -87,17 +87,14 @@ jobs:
       ctest_filter: ${{ steps.look.outputs.ctest_filter }}
       cpp_hash: ${{ steps.cpp-hash.outputs.hash }}
       msys2_source: ${{ steps.msys2-config.outputs.ci_source }}
-      msys2_registry: ${{ steps.msys2-config.outputs.registry }}
+      msys2_lock_branch: ${{ steps.msys2-config.outputs.lock_branch }}
       release_packages: ${{ steps.msys2-config.outputs.release_packages }}
       control_packages: ${{ steps.msys2-config.outputs.control_packages }}
-      msys2_env_id: ${{ steps.msys2-channel.outputs.env_id }}
-      msys2_recipe: ${{ steps.msys2-channel.outputs.recipe_version }}
-      release_digest: ${{ steps.msys2-channel.outputs.release_digest }}
-      release_archive_sha256: ${{ steps.msys2-channel.outputs.release_archive_sha256 }}
-      release_packages_hash: ${{ steps.msys2-channel.outputs.release_packages_hash }}
-      control_digest: ${{ steps.msys2-channel.outputs.control_digest }}
-      control_archive_sha256: ${{ steps.msys2-channel.outputs.control_archive_sha256 }}
-      control_packages_hash: ${{ steps.msys2-channel.outputs.control_packages_hash }}
+      msys2_lock_sha: ${{ steps.msys2-lock.outputs.lock_sha }}
+      msys2_env_id: ${{ steps.msys2-lock.outputs.env_id }}
+      msys2_recipe: ${{ steps.msys2-lock.outputs.recipe_version }}
+      msys2_release_lock_hash: ${{ steps.msys2-lock.outputs.release_lock_hash }}
+      msys2_control_lock_hash: ${{ steps.msys2-lock.outputs.control_lock_hash }}
       ccache_source: ${{ steps.ccache-config.outputs.ccache_source }}
       ccache_publish_enabled: ${{ steps.ccache-config.outputs.ccache_publish_enabled }}
       ccache_publish_epoch: ${{ steps.ccache-config.outputs.ccache_publish_epoch }}
@@ -281,26 +278,24 @@ jobs:
       - name: Read Windows toolchain settings
         id: msys2-config
         run: python3 -S scripts/ci_msys2.py read-config
-      - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
-        if: &use-channel >-
-          steps.msys2-config.outputs.ci_source == 'ghcr' &&
+      - name: Pin one MSYS2 lockfile commit for both Windows jobs
+        id: msys2-lock
+        if: >-
+          steps.msys2-config.outputs.ci_source == 'lockfile' &&
           (steps.look.outputs.windows == 'true' || steps.look.outputs.windows_control == 'true')
-      - name: Pin one public MSYS2 channel for both Windows jobs
-        id: msys2-channel
-        if: *use-channel
         env:
-          REGISTRY: ${{ steps.msys2-config.outputs.registry }}
-          CHANNEL: ${{ steps.msys2-config.outputs.channel_tag }}
+          LOCK_BRANCH: ${{ steps.msys2-config.outputs.lock_branch }}
         run: |
           set -euo pipefail
-          digest=$(oras resolve "$REGISTRY:$CHANNEL") || {
-            echo "::error::Cannot resolve $REGISTRY:$CHANNEL. Check publication and anonymous read access."
-            exit 1
-          }
-          [[ $digest =~ ^sha256:[a-f0-9]{64}$ ]]
+          repo_url="https://github.com/rahanahu/vehicle-sil.git"
           dir=$(mktemp -d)
-          oras pull -o "$dir" "$REGISTRY@$digest"
-          python3 -S scripts/ci_msys2.py inspect-channel --current-manifest "$dir/channel.json"
+          git -C "$dir" init -q
+          git -C "$dir" fetch --depth=1 --no-tags -- "$repo_url" "refs/heads/$LOCK_BRANCH"
+          lock_sha=$(git -C "$dir" rev-parse FETCH_HEAD)
+          [[ $lock_sha =~ ^[0-9a-f]{40}$ ]]
+          git -C "$dir" show "$lock_sha:lock.json" > "$dir/lock.json"
+          python3 -S scripts/ci_msys2.py read-lock --lock "$dir/lock.json"
+          echo "lock_sha=$lock_sha" >> "$GITHUB_OUTPUT"
       - name: Read compiler snapshot settings
         id: ccache-config
         run: python3 -S scripts/ci_ccache_oci.py read-config
@@ -315,7 +310,8 @@ jobs:
           POLICY_RUN_NUMBER: ${{ github.run_number }}
           CPP_HASH: ${{ steps.cpp-hash.outputs.hash }}
           MSYS2_PKG_HASHES: release=${{ steps.msys2-config.outputs.release_pkg_hash }},control=${{ steps.msys2-config.outputs.control_pkg_hash }}
-          MSYS2_ENV_ID: ${{ steps.msys2-channel.outputs.env_id }}
+          MSYS2_LOCK_HASHES: release=${{ steps.msys2-lock.outputs.release_lock_hash }},control=${{ steps.msys2-lock.outputs.control_lock_hash }}
+          MSYS2_ENV_ID: ${{ steps.msys2-lock.outputs.env_id }}
         run: >-
           python3 -S scripts/ci_cache_policy.py plan-budget
           --repo "$POLICY_REPO"
@@ -325,6 +321,7 @@ jobs:
           --cpp-hash "$CPP_HASH"
           --run-number "${POLICY_RUN_NUMBER:-0}"
           --msys2-pkg-hashes "$MSYS2_PKG_HASHES"
+          --msys2-lock-hashes "$MSYS2_LOCK_HASHES"
           --msys2-env-id "$MSYS2_ENV_ID"
           --ccache-config .github/ccache-ci.json
           --github-output "$GITHUB_OUTPUT"
@@ -857,8 +854,7 @@ jobs:
         if: >-
           success() && github.event_name == 'push' && github.repository == 'rahanahu/vehicle-sil' &&
           github.ref == 'refs/heads/main' && github.run_attempt == '1' && needs.changes.outputs.ctest_filter == '' &&
-          needs.changes.outputs.ccache_publish_enabled == 'true' && steps.ccache-reader.outputs.ccache_restore_corrupt != 'true' &&
-          env.SEED_FAILED != 'true'
+          needs.changes.outputs.ccache_publish_enabled == 'true' && steps.ccache-reader.outputs.ccache_restore_corrupt != 'true'
         continue-on-error: true
         env: &ccache-candidate-env
           PUBLISH_EPOCH: ${{ needs.changes.outputs.ccache_publish_epoch }}
@@ -1240,6 +1236,24 @@ jobs:
         run: |
           $ver = if ($env:ImageVersion) { $env:ImageVersion } else { 'unknown' }
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - &fetch-msys2-lock
+        name: Fetch pinned MSYS2 lockfile
+        if: needs.changes.outputs.msys2_source == 'lockfile'
+        shell: pwsh
+        env:
+          LOCK_SHA: ${{ needs.changes.outputs.msys2_lock_sha }}
+        run: |
+          if ($env:LOCK_SHA -cnotmatch '^[0-9a-f]{40}$') { throw 'Invalid MSYS2 lock commit SHA' }
+          $lockDir = Join-Path $env:RUNNER_TEMP 'msys2-lock'
+          New-Item -ItemType Directory -Force -Path $lockDir | Out-Null
+          git -C $lockDir init -q
+          if ($LASTEXITCODE) { throw 'git init failed' }
+          git -C $lockDir fetch --depth=1 --no-tags -- https://github.com/rahanahu/vehicle-sil.git $env:LOCK_SHA
+          if ($LASTEXITCODE) { throw 'Failed to fetch pinned MSYS2 lock commit' }
+          $actual = (git -C $lockDir rev-parse FETCH_HEAD).Trim()
+          if ($actual -cne $env:LOCK_SHA) { throw "Fetched commit $actual does not match pinned $env:LOCK_SHA" }
+          git -C $lockDir -c core.autocrlf=false checkout --detach -q FETCH_HEAD
+          if ($LASTEXITCODE) { throw 'Failed to checkout pinned MSYS2 lock commit' }
       - name: Prepare MSYS2
         id: msys2
         uses: ./.github/actions/msys2-env
@@ -1248,13 +1262,9 @@ jobs:
           source: ${{ needs.changes.outputs.msys2_source }}
           packages: ${{ needs.changes.outputs.release_packages }}
           runner-image-version: ${{ steps.runner-img.outputs.version }}
+          lockfile-path: ${{ runner.temp }}\msys2-lock\lock.json
           save-cache: ${{ needs.changes.outputs.msys2_allow_release }}
           max-cache-bytes: ${{ needs.changes.outputs.msys2_max_release }}
-          oci-ref: ${{ needs.changes.outputs.msys2_registry }}@${{ needs.changes.outputs.release_digest }}
-          expected-archive-sha256: ${{ needs.changes.outputs.release_archive_sha256 }}
-          expected-packages-hash: ${{ needs.changes.outputs.release_packages_hash }}
-          recipe-version: ${{ needs.changes.outputs.msys2_recipe }}
-          env-id: ${{ needs.changes.outputs.msys2_env_id }}
       - name: Where ccache keeps its files
         run: echo "CCACHE_DIR=$(cygpath -m "$GITHUB_WORKSPACE/.ccache")" >> "$GITHUB_ENV"
       - &windows-cache-key
@@ -1274,7 +1284,7 @@ jobs:
               [[ $ENV_ID =~ ^[0-9a-f]{12}$ ]]
               prefix="ccache-$WINDOWS_PRESET-"
               key="$prefix$ENV_ID-$compiler-$CPP_HASH" ;;
-            ghcr)
+            lockfile)
               [[ $ENV_ID =~ ^[0-9a-f]{16}$ ]]
               prefix="ccache-msys2-v2-$WINDOWS_PRESET-$ENV_ID-$compiler-"
               key="$prefix$CPP_HASH" ;;
@@ -1299,30 +1309,6 @@ jobs:
           echo "MSYS2_ID=$ENV_ID" >> "$GITHUB_ENV"
       - *ccache-download
       - *ccache-reader
-      - &weekly-seed
-        name: Read the adopted weekly seed before the first compatible snapshot
-        id: weekly-seed
-        if: >-
-          needs.changes.outputs.ccache_source == 'ghcr' && needs.changes.outputs.msys2_source == 'ghcr' &&
-          needs.changes.outputs.msys2_env_id != '' && steps.msys2.outputs.env-id == needs.changes.outputs.msys2_env_id &&
-          steps.ccache-reader.outputs.seed_allowed == 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        continue-on-error: true
-        with:
-          path: .ccache
-          key: ${{ steps.ccache-key.outputs.key }}
-          restore-keys: ${{ steps.ccache-key.outputs.prefix }}
-      - &weekly-seed-clean
-        name: Discard incomplete weekly seed
-        if: >-
-          steps.weekly-seed.outcome == 'failure' ||
-          (steps.weekly-seed.outcome == 'success' && steps.weekly-seed.outputs.cache-matched-key == '')
-        env:
-          OUTCOME: ${{ steps.weekly-seed.outcome }}
-        run: |
-          rm -rf -- .ccache
-          mkdir .ccache
-          if [[ "$OUTCOME" == failure ]]; then echo "SEED_FAILED=true" >> "$GITHUB_ENV"; fi
       - name: Zero compiler cache statistics
         run: |
           ccache -z
@@ -1423,6 +1409,7 @@ jobs:
         run: |
           $ver = if ($env:ImageVersion) { $env:ImageVersion } else { 'unknown' }
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - *fetch-msys2-lock
       - name: Prepare MSYS2
         id: msys2
         uses: ./.github/actions/msys2-env
@@ -1431,13 +1418,9 @@ jobs:
           source: ${{ needs.changes.outputs.msys2_source }}
           packages: ${{ needs.changes.outputs.control_packages }}
           runner-image-version: ${{ steps.runner-img.outputs.version }}
+          lockfile-path: ${{ runner.temp }}\msys2-lock\lock.json
           save-cache: ${{ needs.changes.outputs.msys2_allow_control }}
           max-cache-bytes: ${{ needs.changes.outputs.msys2_max_control }}
-          oci-ref: ${{ needs.changes.outputs.msys2_registry }}@${{ needs.changes.outputs.control_digest }}
-          expected-archive-sha256: ${{ needs.changes.outputs.control_archive_sha256 }}
-          expected-packages-hash: ${{ needs.changes.outputs.control_packages_hash }}
-          recipe-version: ${{ needs.changes.outputs.msys2_recipe }}
-          env-id: ${{ needs.changes.outputs.msys2_env_id }}
       - name: Where ccache keeps its files
         run: echo "CCACHE_DIR=$(cygpath -m "$GITHUB_WORKSPACE/.ccache")" >> "$GITHUB_ENV"
       - *windows-cache-key
@@ -1451,8 +1434,6 @@ jobs:
       - *windows-identity
       - *ccache-download
       - *ccache-reader
-      - *weekly-seed
-      - *weekly-seed-clean
       - name: Zero compiler cache statistics
         run: |
           ccache -z
