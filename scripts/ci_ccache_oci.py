@@ -69,36 +69,158 @@ def _parse_json_dict(headers, body):
     return data
 
 
-def _parse_content_length(headers):
+_MAX_CHUNK_LINE_BYTES = 8192
+_MAX_TRAILER_LINES = 100
+_MAX_TRAILER_BYTES = 65536
+_HTTP_FIELD_NAME_RE = re.compile(rb"[A-Za-z0-9!#$%&'*+\-.^_`|~]+")
+_HEX_BYTES_RE = re.compile(rb"[0-9A-Fa-f]+")
+
+
+def _header_values(headers, name):
     if headers is None:
-        return None
+        return []
     if hasattr(headers, "get_all"):
-        raw_values = headers.get_all("Content-Length") or []
-        transfer_encodings = headers.get_all("Transfer-Encoding") or []
-    else:
-        val = headers.get("Content-Length")
-        raw_values = [val] if val is not None else []
-        te = headers.get("Transfer-Encoding")
-        transfer_encodings = [te] if te is not None else []
-    if not raw_values:
-        return None
-    require(not any(isinstance(te, str) and te.strip() for te in transfer_encodings),
-            "conflicting Transfer-Encoding and Content-Length headers")
-    parsed = set()
-    for raw in raw_values:
-        require(isinstance(raw, str), "invalid Content-Length header")
-        parts = [part.strip() for part in raw.split(",")]
-        require(bool(parts) and all(re.fullmatch(r"[0-9]+", part) for part in parts),
-                "invalid Content-Length header")
-        parsed.update(int(part) for part in parts)
-    require(len(parsed) == 1, "conflicting Content-Length headers")
-    return next(iter(parsed))
+        return list(headers.get_all(name) or ())
+    if hasattr(headers, "items"):
+        target = name.lower()
+        return [v for k, v in headers.items() if isinstance(k, str) and k.lower() == target and v is not None]
+    val = headers.get(name)
+    return [val] if val is not None else []
+
+
+def _parse_framing(headers):
+    te_headers = _header_values(headers, "Transfer-Encoding")
+    cl_headers = _header_values(headers, "Content-Length")
+    if te_headers and cl_headers:
+        raise RegistryTransportError("conflicting Transfer-Encoding and Content-Length headers")
+    if te_headers:
+        codings = []
+        for raw in te_headers:
+            if not isinstance(raw, str):
+                raise RegistryTransportError("invalid Transfer-Encoding header")
+            parts = [part.strip(" \t") for part in raw.split(",")]
+            if not parts or any(not part for part in parts):
+                raise RegistryTransportError("invalid Transfer-Encoding header")
+            codings.extend(part.lower() for part in parts)
+        if codings != ["chunked"]:
+            raise RegistryTransportError("unsupported Transfer-Encoding header")
+        return True, None
+    if cl_headers:
+        parsed = set()
+        for raw in cl_headers:
+            if not isinstance(raw, str):
+                raise RegistryTransportError("invalid Content-Length header")
+            parts = [part.strip(" \t") for part in raw.split(",")]
+            if not parts or not all(len(part) <= 32 and re.fullmatch(r"[0-9]+", part) for part in parts):
+                raise RegistryTransportError("invalid Content-Length header")
+            parsed.update(int(part) for part in parts)
+        if len(parsed) != 1:
+            raise RegistryTransportError("conflicting Content-Length headers")
+        return False, next(iter(parsed))
+    return False, None
+
+
+def _read_exact(raw_fp, size):
+    parts = []
+    remaining = size
+    while remaining > 0:
+        chunk = raw_fp.read(remaining)
+        if not chunk:
+            raise RegistryTransportError("truncated chunked HTTP response", retryable=True)
+        parts.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(parts)
+
+
+def _read_crlf_line(raw_fp, max_line_bytes, label):
+    line = raw_fp.readline(max_line_bytes + 1)
+    if not line:
+        raise RegistryTransportError("truncated chunked HTTP response", retryable=True)
+    if len(line) > max_line_bytes:
+        raise RegistryTransportError(f"oversized HTTP {label} line")
+    if not line.endswith(b"\r\n"):
+        if not line.endswith(b"\n"):
+            raise RegistryTransportError("truncated chunked HTTP response", retryable=True)
+        raise RegistryTransportError(f"invalid HTTP {label} line ending")
+    if b"\r" in line[:-2]:
+        raise RegistryTransportError(f"invalid HTTP {label} line")
+    return line
+
+
+def _read_chunked_strict(raw_fp, max_bytes):
+    chunks = []
+    total_bytes = 0
+    while True:
+        line = _read_crlf_line(raw_fp, _MAX_CHUNK_LINE_BYTES, "chunk-size")
+        content = line[:-2]
+        if b";" in content:
+            size_part, ext_part = content.split(b";", 1)
+            size_part = size_part.rstrip(b" \t")
+            if any((b < 0x20 and b != 0x09) or b == 0x7F for b in ext_part):
+                raise RegistryTransportError("invalid HTTP chunk extension")
+        else:
+            size_part = content
+        if not _HEX_BYTES_RE.fullmatch(size_part):
+            raise RegistryTransportError("invalid HTTP chunk size")
+        stripped_hex = size_part.lstrip(b"0") or b"0"
+        if len(stripped_hex) > 16:
+            raise RegistryTransportError("registry response exceeds size limit")
+        chunk_size = int(stripped_hex, 16)
+        if chunk_size == 0:
+            break
+        if chunk_size > max_bytes - total_bytes:
+            raise RegistryTransportError("registry response exceeds size limit")
+        chunks.append(_read_exact(raw_fp, chunk_size))
+        total_bytes += chunk_size
+        if _read_exact(raw_fp, 2) != b"\r\n":
+            raise RegistryTransportError("invalid chunked HTTP terminator")
+    trailer_lines = 0
+    trailer_bytes = 0
+    while True:
+        line = _read_crlf_line(raw_fp, _MAX_CHUNK_LINE_BYTES, "trailer")
+        if line == b"\r\n":
+            break
+        trailer_lines += 1
+        trailer_bytes += len(line)
+        if trailer_lines > _MAX_TRAILER_LINES or trailer_bytes > _MAX_TRAILER_BYTES:
+            raise RegistryTransportError("oversized HTTP trailer section")
+        trailer_content = line[:-2]
+        if b":" not in trailer_content:
+            raise RegistryTransportError("invalid HTTP trailer line")
+        name, value = trailer_content.split(b":", 1)
+        if not _HTTP_FIELD_NAME_RE.fullmatch(name):
+            raise RegistryTransportError("invalid HTTP trailer field name")
+        if any((b < 0x20 and b != 0x09) or b == 0x7F for b in value):
+            raise RegistryTransportError("invalid HTTP trailer field value")
+    return b"".join(chunks)
+
+
+def _underlying_http_response(stream):
+    if isinstance(stream, http.client.HTTPResponse):
+        return stream
+    if isinstance(stream, urllib.error.HTTPError) and isinstance(stream.fp, http.client.HTTPResponse):
+        return stream.fp
+    return None
 
 
 def _read_bounded(stream, headers, max_bytes):
-    declared_length = _parse_content_length(headers)
+    is_chunked, declared_length = _parse_framing(headers)
+    if is_chunked:
+        http_resp = _underlying_http_response(stream)
+        if http_resp is not None:
+            raw_fp = http_resp.fp
+            if raw_fp is None:
+                raise RegistryTransportError("truncated chunked HTTP response", retryable=True)
+            try:
+                return _read_chunked_strict(raw_fp, max_bytes)
+            finally:
+                http_resp.close()
+        raw_fp = stream.fp if isinstance(stream, urllib.error.HTTPError) else stream
+        if raw_fp is None or not hasattr(raw_fp, "readline"):
+            raise RegistryTransportError("unsupported chunked HTTP stream")
+        return _read_chunked_strict(raw_fp, max_bytes)
     if declared_length is not None and declared_length > max_bytes:
-        raise ValueError("registry response exceeds size limit")
+        raise RegistryTransportError("registry response exceeds size limit")
     chunks = []
     remaining = max_bytes + 1
     while remaining > 0:
@@ -109,7 +231,7 @@ def _read_bounded(stream, headers, max_bytes):
         remaining -= len(chunk)
     body = b"".join(chunks)
     if len(body) > max_bytes:
-        raise ValueError("registry response exceeds size limit")
+        raise RegistryTransportError("registry response exceeds size limit")
     if declared_length is not None and len(body) != declared_length:
         raise RegistryTransportError(
             f"incomplete HTTP response: expected {declared_length} bytes, got {len(body)}",
@@ -316,14 +438,7 @@ def _parse_link_header(header):
 
 def _parse_next_link(headers, current_url, api_base, expected_path):
     next_links = []
-    if headers is None:
-        raw_headers = []
-    elif hasattr(headers, "get_all"):
-        raw_headers = headers.get_all("Link") or []
-    else:
-        val = headers.get("Link")
-        raw_headers = [val] if val is not None else []
-    for header in raw_headers:
+    for header in _header_values(headers, "Link"):
         require(isinstance(header, str), "malformed Link header")
         if not header.strip():
             continue
@@ -363,6 +478,7 @@ def _validate_tags_200(headers, body, repo_path):
 
 
 def _validate_tags_404(headers, body):
+    require(not _header_values(headers, "Link"), "contradictory Link header on 404 tags response")
     data = _parse_json_dict(headers, body)
     require(set(data.keys()) == {"errors"}, "unexpected fields in 404 error envelope")
     errors = data["errors"]

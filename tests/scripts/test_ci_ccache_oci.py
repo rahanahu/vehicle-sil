@@ -1234,19 +1234,60 @@ class RegistryTagListHTTPS(unittest.TestCase):
             ("200 conflicting Content-Length", 200,
              [("Content-Type", "application/json"),
               ("Content-Length", str(len(short_200_body))), ("Content-Length", "500")],
-             short_200_body, ValueError),
+             short_200_body, oci.RegistryTransportError),
             ("200 negative Content-Length", 200,
              [("Content-Type", "application/json"), ("Content-Length", "-1")],
-             short_200_body, ValueError),
+             short_200_body, oci.RegistryTransportError),
             ("200 non-decimal Content-Length", 200,
              [("Content-Type", "application/json"), ("Content-Length", "abc")],
-             short_200_body, ValueError),
+             short_200_body, oci.RegistryTransportError),
             ("200 oversized Content-Length", 200,
              [("Content-Type", "application/json"), ("Content-Length", str(oci.MAX_TAG_PAGE_BYTES + 1))],
-             short_200_body, ValueError),
+             short_200_body, oci.RegistryTransportError),
             ("404 oversized Content-Length", 404,
              [("Content-Type", "application/json"), ("Content-Length", str(oci.MAX_TAG_PAGE_BYTES + 1))],
-             short_404_body, ValueError),
+             short_404_body, oci.RegistryTransportError),
+            ("200 chunked TE with Content-Length", 200,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked"),
+              ("Content-Length", str(len(short_200_body)))],
+             f"{len(short_200_body):x}\r\n{short_200_body}\r\n0\r\n\r\n", oci.RegistryTransportError),
+            ("200 empty TE with Content-Length", 200,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", ""),
+              ("Content-Length", str(len(short_200_body)))],
+             short_200_body, oci.RegistryTransportError),
+            ("404 empty TE with Content-Length", 404,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", ""),
+              ("Content-Length", str(len(short_404_body)))],
+             short_404_body, oci.RegistryTransportError),
+            ("200 whitespace TE with Content-Length", 200,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", "   "),
+              ("Content-Length", str(len(short_200_body)))],
+             short_200_body, oci.RegistryTransportError),
+            ("200 empty TE alone", 200,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", "")],
+             short_200_body, oci.RegistryTransportError),
+            ("404 empty TE alone", 404,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", "")],
+             short_404_body, oci.RegistryTransportError),
+            ("200 unsupported TE", 200,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", "gzip, chunked")],
+             f"{len(short_200_body):x}\r\n{short_200_body}\r\n0\r\n\r\n", oci.RegistryTransportError),
+            ("200 duplicate chunked TE", 200,
+             [("Content-Type", "application/json"),
+              ("Transfer-Encoding", "chunked"), ("Transfer-Encoding", "chunked")],
+             f"{len(short_200_body):x}\r\n{short_200_body}\r\n0\r\n\r\n", oci.RegistryTransportError),
+            ("200 bare LF chunked terminator", 200,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")],
+             f"{len(short_200_body):x}\r\n{short_200_body}\r\n0\n\n", oci.RegistryTransportError),
+            ("200 invalid chunk data terminator", 200,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")],
+             f"{len(short_200_body):x}\r\n{short_200_body}XX0\r\n\r\n", oci.RegistryTransportError),
+            ("200 truncated chunked trailer", 200,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")],
+             f"{len(short_200_body):x}\r\n{short_200_body}\r\n0\r\nTrailer: foo\r\n", oci.RegistryTransportError),
+            ("200 invalid chunked trailer syntax", 200,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")],
+             f"{len(short_200_body):x}\r\n{short_200_body}\r\n0\r\nnot-a-header\r\n\r\n", oci.RegistryTransportError),
         ):
             with self.subTest(label=label):
                 h, st = self._bearer_handler(
@@ -1336,6 +1377,191 @@ class RegistryTagListHTTPS(unittest.TestCase):
                     opener.open.side_effect = err
                 with self.assertRaises(oci.RegistryTransportError):
                     oci._http_get(opener, "https://ghcr.io/v2/x/tags/list", {})
+
+    def test_rejects_404_with_link_header_zero_writes(self):
+        # Any Link header on an authenticated 404 NAME_UNKNOWN contradicts repository absence.
+        body_404 = json.dumps({"errors": [{"code": "NAME_UNKNOWN"}]})
+        head_404_trace = (
+            f'--> Request #2\n> Request URL: "https://ghcr.io/v2/{self.REPO_PATH}/manifests/current"\n'
+            f'> Request method: "HEAD"\n<-- Response #2\n< Response Status: "404 Not Found"\n'
+            f'Error response from registry: failed to resolve digest: ghcr.io/{self.REPO_PATH}:current: not found\n'
+        )
+        plan = dict(action="bootstrap", number=10, epoch=1,
+                    artifacts={p: i for i, p in enumerate(policy.PRESET_SPECS, 1)})
+        for label, link_value in (
+            ("next-link", f'</v2/{self.REPO_PATH}/tags/list?page=2>; rel="next"'),
+            ("relative-next-link", '<?page=2>; rel="next"'),
+            ("prev-link", '<?page=1>; rel="prev"'),
+            ("empty-link", ""),
+        ):
+            with self.subTest(label=label):
+                handler, state = self._bearer_handler(
+                    lambda path, hdrs, lv=link_value: (
+                        404, [("Content-Type", "application/json"), ("Link", lv)], body_404
+                    )
+                )
+                base = self._start_server(handler)
+                state["base"] = base
+                reg = self._registry(base)
+                with self.assertRaisesRegex(ValueError, "contradictory Link header on 404"):
+                    reg.list_tags()
+
+                writes = []
+
+                def fake_run(*args, **kwargs):
+                    if args[0] == "resolve":
+                        raise subprocess.CalledProcessError(1, ["oras", *args], stderr=head_404_trace.encode())
+                    writes.append(args)
+                    raise AssertionError(f"unexpected write: {args}")
+
+                reg.run = fake_run
+                with tempfile.TemporaryDirectory() as tmp, \
+                        mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                        mock.patch.object(writer, "download") as download:
+                    with self.assertRaisesRegex(ValueError, "contradictory Link header on 404"):
+                        writer.publish(reg, CONFIG, plan, Path(tmp), lambda: None)
+                    download.assert_not_called()
+                    self.assertEqual(writes, [])
+
+    def test_strict_chunked_decoding_valid_and_truncated_terminators(self):
+        body_200 = json.dumps({"name": self.REPO_PATH, "tags": ["t1", "t2"]})
+        body_200_empty = json.dumps({"name": self.REPO_PATH, "tags": []})
+        body_404 = json.dumps({"errors": [{"code": "NAME_UNKNOWN"}]})
+        split_at = len(body_200) // 2
+        part1, part2 = body_200[:split_at], body_200[split_at:]
+
+        # Valid chunked responses (single-chunk, multi-chunk, chunk-ext, with & without trailers) pass.
+        valid_cases = [
+            ("200-no-trailers", 200, f"{len(body_200):x}\r\n{body_200}\r\n0\r\n\r\n", ["t1", "t2"]),
+            ("200-with-trailers", 200,
+             f"{len(part1):x};ext=1\r\n{part1}\r\n{len(part2):x}\r\n{part2}\r\n0\r\nTrailer: foo\r\nX-Tag: ok\r\n\r\n",
+             ["t1", "t2"]),
+            ("404-no-trailers", 404, f"{len(body_404):x}\r\n{body_404}\r\n0\r\n\r\n", []),
+            ("404-with-trailers", 404, f"{len(body_404):x}\r\n{body_404}\r\n0\r\nTrailer: foo\r\n\r\n", []),
+        ]
+        for label, status, wire, expected in valid_cases:
+            with self.subTest(valid=label):
+                h, st = self._bearer_handler(
+                    lambda path, hdrs, s=status, w=wire: (
+                        s, [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")], w
+                    )
+                )
+                b = self._start_server(h)
+                st["base"] = b
+                self.assertEqual(self._registry(b).list_tags(), expected)
+
+        head_404_trace = (
+            f'--> Request #2\n> Request URL: "https://ghcr.io/v2/{self.REPO_PATH}/manifests/current"\n'
+            f'> Request method: "HEAD"\n<-- Response #2\n< Response Status: "404 Not Found"\n'
+            f'Error response from registry: failed to resolve digest: ghcr.io/{self.REPO_PATH}:current: not found\n'
+        )
+        plan = dict(action="bootstrap", number=10, epoch=1,
+                    artifacts={p: i for i, p in enumerate(policy.PRESET_SPECS, 1)})
+
+        # Removing 1, 2, 3, or 4 bytes from terminal "0\r\n\r\n" must raise RegistryTransportError
+        # on HTTP 200 (initial & final bootstrap) and HTTP 404, with zero writes / zero tag switch.
+        for trim in (1, 2, 3, 4):
+            tail = "0\r\n\r\n"[:-trim]
+            for status, payload in ((200, body_200_empty), (404, body_404)):
+                wire = f"{len(payload):x}\r\n{payload}\r\n{tail}"
+                with self.subTest(initial_bootstrap_status=status, trim=trim):
+                    h, st = self._bearer_handler(
+                        lambda path, hdrs, s=status, w=wire: (
+                            s, [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")], w
+                        )
+                    )
+                    b = self._start_server(h)
+                    st["base"] = b
+                    reg = self._registry(b)
+                    with self.assertRaisesRegex(oci.RegistryTransportError, "truncated chunked"):
+                        reg.list_tags()
+
+                    writes = []
+
+                    def fake_run(*args, **kwargs):
+                        if args[0] == "resolve":
+                            raise subprocess.CalledProcessError(1, ["oras", *args], stderr=head_404_trace.encode())
+                        writes.append(args)
+                        raise AssertionError(f"unexpected write: {args}")
+
+                    reg.run = fake_run
+                    with tempfile.TemporaryDirectory() as tmp, \
+                            mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                            mock.patch.object(writer, "download") as download:
+                        with self.assertRaisesRegex(oci.RegistryTransportError, "truncated chunked"):
+                            writer.publish(reg, CONFIG, plan, Path(tmp), lambda: None)
+                        download.assert_not_called()
+                        self.assertEqual(writes, [])
+
+            # Final bootstrap /tags/list returning truncated chunked HTTP 200 -> zero tag switch.
+            with self.subTest(final_bootstrap_trim=trim):
+                calls = {"n": 0}
+                staged_body = json.dumps({"name": self.REPO_PATH, "tags": ["stage-101-1-channel"]})
+                wire_final = f"{len(staged_body):x}\r\n{staged_body}\r\n{tail}"
+
+                def final_truncated(path, hdrs, wf=wire_final):
+                    calls["n"] += 1
+                    if calls["n"] <= 2:
+                        return 404, [("Content-Type", "application/json")], body_404
+                    return 200, [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")], wf
+
+                h, st = self._bearer_handler(final_truncated)
+                b = self._start_server(h)
+                st["base"] = b
+                reg = self._registry(b)
+                staged = "sha256:" + "3" * 64
+                switched = []
+
+                def fake_run_final(*args, **kwargs):
+                    if args[0] == "resolve":
+                        raise subprocess.CalledProcessError(1, ["oras", *args], stderr=head_404_trace.encode())
+                    if args[0] == "push":
+                        return json.dumps({"digest": staged if args[1].endswith("-channel") else D2}).encode()
+                    switched.append(args)
+                    raise AssertionError(f"unexpected tag switch: {args}")
+
+                reg.run = fake_run_final
+                reg.snapshot = mock.Mock()
+                with tempfile.TemporaryDirectory() as tmp, \
+                        mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                        mock.patch.object(writer, "summary"), \
+                        mock.patch.object(writer, "require_adopted_windows"), \
+                        mock.patch.object(writer, "download", side_effect=lambda d, p, *a: entry(p, 10)):
+                    root = Path(tmp)
+                    reg.channel = lambda digest: oci.load(root / oci.CHANNEL)
+                    with self.assertRaisesRegex(oci.RegistryTransportError, "truncated chunked"):
+                        writer.publish(reg, CONFIG, plan, root, lambda: None)
+                    self.assertEqual(calls["n"], 3)
+                    self.assertEqual(switched, [])
+
+        # Empty Transfer-Encoding + Content-Length during bootstrap -> RegistryTransportError, zero writes.
+        h_te, st_te = self._bearer_handler(
+            lambda path, hdrs: (
+                200,
+                [("Content-Type", "application/json"), ("Transfer-Encoding", ""),
+                 ("Content-Length", str(len(body_200_empty)))],
+                body_200_empty,
+            )
+        )
+        b_te = self._start_server(h_te)
+        st_te["base"] = b_te
+        reg_te = self._registry(b_te)
+        writes_te = []
+
+        def fake_run_te(*args, **kwargs):
+            if args[0] == "resolve":
+                raise subprocess.CalledProcessError(1, ["oras", *args], stderr=head_404_trace.encode())
+            writes_te.append(args)
+            raise AssertionError(f"unexpected write: {args}")
+
+        reg_te.run = fake_run_te
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                mock.patch.object(writer, "download") as download:
+            with self.assertRaisesRegex(oci.RegistryTransportError, "conflicting Transfer-Encoding and Content-Length"):
+                writer.publish(reg_te, CONFIG, plan, Path(tmp), lambda: None)
+            download.assert_not_called()
+            self.assertEqual(writes_te, [])
 
     def test_bootstrap_zero_writes_on_http_200_denied(self):
         # End-to-end reproducer: HEAD manifests/current returns 404 AND GET /tags/list returns
