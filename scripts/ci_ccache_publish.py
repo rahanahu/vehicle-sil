@@ -256,7 +256,9 @@ def publish(registry, config, plan, root, guard, *, check_tip=None):
         tags = registry.list_tags()
         require(tag + "-channel" in tags and registry.tag not in tags, "cannot prove bootstrap absence")
     oci.validate_publish_guard(config, live, live_digest, base, sequence, candidate, target_digest, target)
-    (check_tip or guard)()
+    guard()
+    if check_tip:
+        check_tip()
     registry.run("tag", f"{registry.repo}@{staged}", registry.tag)
 
 

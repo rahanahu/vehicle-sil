@@ -616,11 +616,14 @@ class PublisherBoundaries(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "live channel changed"):
                 attempt(D1, D2)
             self.assertEqual(calls, expected)
+            with self.subTest(guard=4), self.assertRaisesRegex(ValueError, "stale main"):
+                attempt(D1, D1, fail_at=4)
+            self.assertEqual(calls, [*expected, "guard"])
             with self.assertRaisesRegex(ValueError, "main tip moved"):
                 attempt(D1, D1, fail_tip=True)
-            self.assertEqual(calls, [*expected, "tip"])
+            self.assertEqual(calls, [*expected, "guard", "tip"])
             attempt(D1, D1)
-            self.assertEqual(calls, [*expected, "tip", "switch"])
+            self.assertEqual(calls, [*expected, "guard", "tip", "switch"])
             with self.assertRaisesRegex(ValueError, "existing channel"):
                 attempt("", "")
             self.assertEqual(calls, [])
@@ -646,11 +649,14 @@ class PublisherBoundaries(unittest.TestCase):
                         attempt("", "")
                     self.assertEqual(calls, expected)
                 tags = [tag]
+                with self.subTest(guard=12), self.assertRaisesRegex(ValueError, "stale main"):
+                    attempt("", "", fail_at=12)
+                self.assertEqual(calls, [*expected, "guard"])
                 with self.assertRaisesRegex(ValueError, "main tip moved"):
                     attempt("", "", fail_tip=True)
-                self.assertEqual(calls, [*expected, "tip"])
+                self.assertEqual(calls, [*expected, "guard", "tip"])
                 attempt("", "")
-                self.assertEqual(calls, [*expected, "tip", "switch"])
+                self.assertEqual(calls, [*expected, "guard", "tip", "switch"])
                 self.assertEqual(oci.load(root / oci.CHANNEL)["sequence"], 1)
 
 
@@ -798,6 +804,74 @@ class Provenance(unittest.TestCase):
                     mock.patch.dict(os.environ, GITHUB_SHA="b" * 40), \
                     self.assertRaisesRegex(ValueError, "wrong phase or stale main tip"):
                 writer.preflight()
+
+    def test_bootstrap_rechecks_guard_after_list_tags_and_blocks_superseded_ancestor(self):
+        self.settings["ccache_source"] = "cache"
+        os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
+        ancestor = "d" * 40
+        self.run_data["head_sha"] = ancestor
+        for job in self.jobs:
+            job["head_sha"] = ancestor
+        ids = {p: i for i, p in enumerate(oci.PRESET_SPECS, 1)}
+        candidate_artifacts = [
+            dict(id=aid, name=writer.PREFIX + preset, expired=False, size_in_bytes=123,
+                 workflow_run=dict(id=100, head_sha=ancestor, head_branch="main", head_repository_id=123))
+            for preset, aid in ids.items()
+        ]
+        base_response = self.response
+
+        def response_with_all_nine(endpoint):
+            if endpoint.startswith("runs/100/artifacts?"):
+                return dict(total_count=len(candidate_artifacts), artifacts=candidate_artifacts)
+            return base_response(endpoint)
+
+        self.api.side_effect = response_with_all_nine
+        self.event["inputs"] = dict(action="bootstrap", source_run_id="100")
+        plan = writer.preflight()
+        staged = "sha256:" + "3" * 64
+        tag_calls = []
+        list_tags_calls = 0
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+                os.environ, GITHUB_RUN_ID="201", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                mock.patch.object(writer, "summary"), \
+                mock.patch.object(writer, "require_adopted_windows"), \
+                mock.patch.object(writer, "download", side_effect=lambda directory, p, *args: entry(p, 17)):
+            root = Path(tmp)
+            registry = oci.Registry(self.settings)
+            registry.resolve = mock.Mock(side_effect=["", ""])
+            registry.snapshot = mock.Mock()
+            registry.channel = lambda digest: oci.load(root / oci.CHANNEL) if digest == staged else self.fail(digest)
+
+            def run(*args, **kwargs):
+                if args[0] == "push":
+                    return json.dumps({"digest": staged if args[1].endswith("-channel") else D2}).encode()
+                if args[0] == "tag":
+                    tag_calls.append(args)
+                    return b""
+                self.fail(f"unexpected oras command: {args!r}")
+
+            def list_tags():
+                nonlocal list_tags_calls
+                list_tags_calls += 1
+                # A newer eligible successful main CI run finishes while origin/main tip stays unchanged.
+                self.runs.append(dict(self.run_data, id=101, run_number=18, head_sha=SHA))
+                return ["stage-201-1-channel"]
+
+            registry.run = run
+            registry.list_tags = list_tags
+
+            def guard():
+                oci.require(plan and writer.preflight() == plan, "source, configuration or artifacts changed")
+
+            check_tip = mock.Mock(side_effect=lambda: oci.require(
+                writer.live_config() == (plan["head"], self.settings), "main tip or configuration changed"))
+
+            with self.assertRaisesRegex(ValueError, "newer successful main CI supersedes this run"):
+                writer.publish(registry, self.settings, plan, root, guard, check_tip=check_tip)
+            self.assertEqual(list_tags_calls, 1)
+            self.assertEqual(tag_calls, [])
+            check_tip.assert_not_called()
 
     def test_manual_paths(self):
         os.environ["GITHUB_EVENT_NAME"] = "workflow_dispatch"
