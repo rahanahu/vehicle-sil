@@ -108,6 +108,9 @@
         },
         {
           "$ref": "#/definitions/step_parallel"
+        },
+        {
+          "$ref": "#/definitions/step_repeat"
         }
       ]
     },
@@ -1754,7 +1757,7 @@
         "steps": {
           "type": "array",
           "minItems": 1,
-          "description": "Fixed-time steps executed in order within this branch (set, ramp, wave, or template). Nested parallel, at_ms, dither, wait_until, expect, beside expect, expect_can, start, and stop are not allowed.",
+          "description": "Fixed-time steps executed in order within this branch (set, ramp, wave, repeat, or template). Nested parallel, at_ms, dither, wait_until, expect, beside expect, expect_can, start, and stop are not allowed.",
           "items": {
             "$ref": "#/definitions/parallel_branch_step"
           }
@@ -1782,6 +1785,9 @@
         },
         {
           "$ref": "#/definitions/parallel_branch_step_template"
+        },
+        {
+          "$ref": "#/definitions/parallel_branch_step_repeat"
         }
       ]
     },
@@ -1871,6 +1877,91 @@
           "$ref": "#/definitions/template_params"
         }
       }
+    },
+    "parallel_branch_step_repeat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repeat",
+        "steps"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/definitions/step_name"
+        },
+        "after_ms": {
+          "$ref": "#/definitions/after_ms"
+        },
+        "repeat": {
+          "$ref": "#/definitions/repeat_count"
+        },
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Fixed-time steps repeated in order within this parallel branch.",
+          "items": {
+            "$ref": "#/definitions/parallel_branch_step"
+          }
+        }
+      }
+    },
+    "step_repeat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repeat",
+        "steps"
+      ],
+      "properties": {
+        "name": {
+          "$ref": "#/definitions/step_name"
+        },
+        "at_ms": {
+          "$ref": "#/definitions/at_ms"
+        },
+        "after_ms": {
+          "$ref": "#/definitions/after_ms"
+        },
+        "repeat": {
+          "$ref": "#/definitions/repeat_count"
+        },
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Relative-time steps repeated in order for the given positive integer count. Absolute at_ms is not allowed inside repeat (including inside templates called from repeat).",
+          "items": {
+            "$ref": "#/definitions/repeat_step"
+          }
+        }
+      }
+    },
+    "repeat_step": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/step"
+        },
+        {
+          "not": {
+            "required": [
+              "at_ms"
+            ]
+          },
+          "description": "Absolute at_ms is not allowed inside repeat steps."
+        }
+      ]
+    },
+    "repeat_count": {
+      "description": "How many times to repeat the relative-time steps in order (fixed positive integer, 1 to 10000; shares the 10000-step expansion budget and depth limit 16 with templates).",
+      "anyOf": [
+        {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000
+        },
+        {
+          "$ref": "#/definitions/parameter"
+        }
+      ]
     },
     "template_path": {
       "type": "string",

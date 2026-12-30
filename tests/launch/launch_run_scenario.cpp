@@ -2035,3 +2035,184 @@ void scenario_after_steps(const Options& o)
     }
     log("CHECK standalone/bound/static/dynamic(file+inline) parity + 0 writes on rejection -> ok");
 }
+
+void scenario_repeat(const Options& o)
+{
+    auto strip_line_fields = [](std::string text) {
+        // Normalize `"file": "..."`, `"line": <digits>`, and `"failed_line": <digits>` so hand-written vs repeat
+        // JSON/timelines can be compared strictly for timestamps, verdicts, write order, and failure status.
+        {
+            const std::string key = "\"file\": \"";
+            std::size_t pos = 0;
+            while ((pos = text.find(key, pos)) != std::string::npos)
+            {
+                const std::size_t start = pos + key.size();
+                const std::size_t end = text.find('"', start);
+                if (end != std::string::npos)
+                {
+                    text.replace(start, end - start, "<F>");
+                    pos = start + 3;
+                }
+                else
+                {
+                    break;
+                }
+            }
+        }
+        for (const std::string key : {"\"line\": ", "\"failed_line\": ", "line "})
+        {
+            std::size_t pos = 0;
+            while ((pos = text.find(key, pos)) != std::string::npos)
+            {
+                const std::size_t start = pos + key.size();
+                std::size_t end = start;
+                while (end < text.size() && text[end] >= '0' && text[end] <= '9')
+                {
+                    ++end;
+                }
+                if (end > start)
+                {
+                    text.replace(start, end - start, "<L>");
+                    pos = start + 3;
+                }
+                else
+                {
+                    pos = start;
+                }
+            }
+        }
+        return text;
+    };
+
+    // 1. Pass equivalence against real examples/ecu_main ECUs (Engine + Dashboard) including same-timestamp
+    //    expect+set boundaries at 100, 200, 300 ms, and run the shipped throttle_repeat.yaml example.
+    {
+        const fs::path dir = example_copy(o);
+        write_file(dir / "rep.yaml",
+                   "vehicle_sil_scenario: 2\n"
+                   "name: repeated throttle\n"
+                   "steps:\n"
+                   "  - repeat: 2\n"
+                   "    steps:\n"
+                   "      - set: { Engine.engine.throttle: 50 }\n"
+                   "      - after_ms: 100\n"
+                   "        expect: { Engine.engine.speed: { ge: 0 } }\n"
+                   "      - set: { Engine.engine.throttle: 0 }\n"
+                   "      - after_ms: 100\n"
+                   "        expect: { Engine.engine.speed: { ge: 0 } }\n");
+        write_file(dir / "hand.yaml",
+                   "vehicle_sil_scenario: 2\n"
+                   "name: repeated throttle\n"
+                   "steps:\n"
+                   "  - set: { Engine.engine.throttle: 50 }\n"
+                   "  - after_ms: 100\n"
+                   "    expect: { Engine.engine.speed: { ge: 0 } }\n"
+                   "  - set: { Engine.engine.throttle: 0 }\n"
+                   "  - after_ms: 100\n"
+                   "    expect: { Engine.engine.speed: { ge: 0 } }\n"
+                   "  - set: { Engine.engine.throttle: 50 }\n"
+                   "  - after_ms: 100\n"
+                   "    expect: { Engine.engine.speed: { ge: 0 } }\n"
+                   "  - set: { Engine.engine.throttle: 0 }\n"
+                   "  - after_ms: 100\n"
+                   "    expect: { Engine.engine.speed: { ge: 0 } }\n");
+
+        const Captured runRep = launch(
+            o, {"run", "simulation.yaml", "--scenario", "rep.yaml", "--timeline", "rep.timeline.json", "--speed", "max", "--json"},
+            dir);
+        const Captured runHand = launch(
+            o, {"run", "simulation.yaml", "--scenario", "hand.yaml", "--timeline", "hand.timeline.json", "--speed", "max", "--json"},
+            dir);
+        expect_code(runRep, 0, "repeat pass run");
+        expect_code(runHand, 0, "hand-written pass run");
+        const std::string jRep = strip_line_fields(scenario_json(lf(runRep.standard_output)));
+        const std::string jHand = strip_line_fields(scenario_json(lf(runHand.standard_output)));
+        require(jRep == jHand, "repeat vs hand-written scenario JSON mismatch:\n--- rep ---\n" + jRep + "\n--- hand ---\n" + jHand);
+        const std::string tlRep = strip_line_fields(lf(read_text(dir / "rep.timeline.json")));
+        const std::string tlHand = strip_line_fields(lf(read_text(dir / "hand.timeline.json")));
+        require(tlRep == tlHand, "repeat vs hand-written timeline JSON mismatch");
+
+        // Verify the shipped example runs and passes cleanly.
+        const Captured runEx = launch(
+            o,
+            {"run", "simulation.yaml", "--scenario", (o.example_dir / "scenarios" / "throttle_repeat.yaml").string(),
+             "--speed", "max", "--json"},
+            dir);
+        expect_code(runEx, 0, "throttle_repeat.yaml example");
+        require(contains(lf(runEx.standard_output), "\"status\": \"passed\""), "example passed");
+    }
+    log("CHECK repeat vs hand-written pass equivalence + throttle_repeat.yaml -> ok");
+
+    // 2. Mid-repeat failure equivalence: iteration 2 fails deterministically on Body.requests == 2 != 1,
+    //    and subsequent writes + iteration 3 stay not_run with zero writes after failure.
+    {
+        const fs::path dir = o.work_dir / "fail_eq";
+        fs::create_directories(dir);
+        write_file(dir / "test-ecu-step-ms", "10\n");
+        write_file(dir / "Body.behaviour", "scenario-variables\n");
+        write_file(dir / "sim.yaml",
+                   "vehicle_sil_simulation: 3\nnetworks: []\nparticipants:\n"
+                   "  - name: Body\n    command: [" +
+                       ecu(o) + "]\n");
+        write_file(dir / "rep_fail.yaml",
+                   "vehicle_sil_scenario: 2\n"
+                   "name: fail mid repeat\n"
+                   "steps:\n"
+                   "  - repeat: 3\n"
+                   "    steps:\n"
+                   "      - after_ms: 20\n"
+                   "        set: { Body.level: 50 }\n"
+                   "      - after_ms: 20\n"
+                   "        expect: { Body.level_changed_at_ms: 20 }\n"
+                   "      - after_ms: 20\n"
+                   "        set: { Body.level: 0 }\n");
+        write_file(dir / "hand_fail.yaml",
+                   "vehicle_sil_scenario: 2\n"
+                   "name: fail mid repeat\n"
+                   "steps:\n"
+                   "  - after_ms: 20\n"
+                   "    set: { Body.level: 50 }\n"
+                   "  - after_ms: 20\n"
+                   "    expect: { Body.level_changed_at_ms: 20 }\n"
+                   "  - after_ms: 20\n"
+                   "    set: { Body.level: 0 }\n"
+                   "  - after_ms: 20\n"
+                   "    set: { Body.level: 50 }\n"
+                   "  - after_ms: 20\n"
+                   "    expect: { Body.level_changed_at_ms: 20 }\n"
+                   "  - after_ms: 20\n"
+                   "    set: { Body.level: 0 }\n"
+                   "  - after_ms: 20\n"
+                   "    set: { Body.level: 50 }\n"
+                   "  - after_ms: 20\n"
+                   "    expect: { Body.level_changed_at_ms: 20 }\n"
+                   "  - after_ms: 20\n"
+                   "    set: { Body.level: 0 }\n");
+
+        const Captured runRep = launch(o, {"run", "sim.yaml", "--scenario", "rep_fail.yaml", "--speed", "max", "--json"}, dir);
+        const Captured runHand = launch(o, {"run", "sim.yaml", "--scenario", "hand_fail.yaml", "--speed", "max", "--json"}, dir);
+        expect_code(runRep, 1, "repeat mid-failure exits 1");
+        expect_code(runHand, 1, "hand mid-failure exits 1");
+        const std::string jRep = strip_line_fields(scenario_json(lf(runRep.standard_output)));
+        const std::string jHand = strip_line_fields(scenario_json(lf(runHand.standard_output)));
+        require(jRep == jHand, "repeat vs hand-written mid-failure JSON mismatch:\n--- rep ---\n" + jRep +
+                                   "\n--- hand ---\n" + jHand);
+        require(contains(jRep, "\"status\": \"failed\"") && contains(jRep, "\"status\": \"not_run\""),
+                "mid-failure has failed + not_run tail:\n" + jRep);
+
+        // Fail-fast check rejections.
+        write_file(dir / "huge.yaml", "vehicle_sil_scenario: 2\nsteps:\n  - repeat: 1000000\n    steps: []\n");
+        const Captured chkHuge = launch(o, {"check", "sim.yaml", "--scenario", "huge.yaml", "--json"}, dir);
+        expect_code(chkHuge, 1, "huge repeat rejected");
+        require(contains(chkHuge.standard_output, "scenario-template-steps"),
+                "huge repeat code:\n" + chkHuge.standard_output);
+
+        write_file(dir / "abs_inner.yaml",
+                   "vehicle_sil_scenario: 2\nsteps:\n  - repeat: 2\n    steps:\n      - at_ms: 10\n        set: { Body.level: 1 }\n");
+        const Captured chkAbs = launch(o, {"check", "sim.yaml", "--scenario", "abs_inner.yaml", "--json"}, dir);
+        expect_code(chkAbs, 1, "inner at_ms rejected");
+        require(contains(chkAbs.standard_output, "scenario-time"),
+                "inner at_ms code:\n" + chkAbs.standard_output);
+    }
+    log("CHECK repeat vs hand-written mid-failure + check rejections -> ok");
+}

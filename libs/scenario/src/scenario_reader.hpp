@@ -49,8 +49,8 @@ using YamlNodeKind = config::detail::YamlNodeKind;
 inline const std::vector<std::string> kStepKeys = {"name",       "at_ms",       "after_ms",   "after_steps", "set",        "ramp",
                                                    "wave",       "dither",      "wait_until", "timeout_ms",  "expect",     "expect_can",
                                                    "within_ms",  "hold_for_ms", "undersampled", "template",  "params",     "parallel",
-                                                   "start",      "stop"};
-inline const std::vector<std::string> kActionKeys = {"set", "ramp", "wave", "dither", "wait_until", "expect", "expect_can", "template", "parallel", "start", "stop"};
+                                                   "repeat",     "steps",       "start",      "stop"};
+inline const std::vector<std::string> kActionKeys = {"set", "ramp", "wave", "dither", "wait_until", "expect", "expect_can", "template", "parallel", "repeat", "start", "stop"};
 inline const std::vector<std::string> kParallelKeys = {"branches"};
 inline const std::vector<std::string> kParallelBranchKeys = {"steps"};
 inline const std::vector<std::string> kTemplateTopKeys = {"vehicle_sil_scenario_template", "name", "parameters", "steps"};
@@ -280,6 +280,7 @@ struct ScopeStack
     std::vector<EvalScope> frames{};
     std::vector<SourceFrame> active_templates{};
     std::vector<std::string> active_rel_paths{};
+    std::size_t repeat_depth = 0;
     std::size_t expanded_steps = 0;
     bool too_many_expanded_steps = false;
     bool caller_template_params_incomplete = false;
@@ -287,6 +288,8 @@ struct ScopeStack
     EvalScope& current() noexcept { return frames.back(); }
     const EvalScope& current() const noexcept { return frames.back(); }
     bool is_root() const noexcept { return frames.size() <= 1; }
+    bool in_expansion() const noexcept { return !is_root() || repeat_depth > 0; }
+    std::size_t expansion_depth() const noexcept { return active_templates.size() + repeat_depth; }
     std::string current_file() const { return is_root() ? std::string{} : frames.back().file; }
     const ParsedYamlDoc& doc() const noexcept { return *frames.back().doc; }
 };
@@ -699,6 +702,8 @@ private:
     void mark_timeline_unknown() noexcept;
     void read_template_step(const std::map<std::string, const YamlNode*>& nodes, const std::string& step_name,
                             std::optional<InheritedTiming> inherited, bool valid_call_time, std::size_t step_line);
+    void read_repeat_step(const std::map<std::string, const YamlNode*>& nodes, std::optional<InheritedTiming> inherited,
+                          bool valid_call_time, std::size_t step_line);
     const CachedTemplate* load_template(const std::string& normalized_rel, std::size_t call_line,
                                         const SourceFrame* call_frame = nullptr);
     bool parse_template_parameters(const YamlNode& node, std::vector<ParameterDef>& out);
