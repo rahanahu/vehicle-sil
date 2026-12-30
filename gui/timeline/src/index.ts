@@ -69,6 +69,8 @@ export type {
   TimelineAvailabilityGap,
   TimelineAvailabilityReason,
   TimelineAvailabilityState,
+  TimelineTransition,
+  TimelineTransitionReason,
   TimelineBandSlice,
   TimelineCallStackFrame,
   TimelineCanDiffEntry,

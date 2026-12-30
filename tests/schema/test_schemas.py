@@ -1232,6 +1232,35 @@ SCENARIO_SAMPLES = [
      S + "  - expect: { Engine.engine.speed: { availability: active, near: 5 } }\n", "invalid"),
     ("availability with tolerance without near",
      S + "  - expect: { Engine.engine.speed: { availability: active, tolerance: 1 } }\n", "invalid"),
+    ("transition rising, falling, changed, and parameterized",
+     "vehicle_sil_scenario: 2\nparams:\n  edge: rising\nsteps:\n"
+     "  - at_ms: 10\n    expect: { Dashboard.dashboard.engine_lost: { transition: \"${edge}\" } }\n"
+     "  - expect: { Dashboard.dashboard.engine_lost: { transition: falling } }\n    within_ms: 100\n"
+     "  - wait_until: { Dashboard.dashboard.engine_speed: { transition: changed } }\n    timeout_ms: 100\n",
+     "valid"),
+    ("transition rising on non-bool variable",
+     S + "  - expect: { Engine.engine.speed: { transition: rising } }\n", "check only"),
+    ("transition on built-in variable",
+     S + "  - expect: { Engine.ecu.connected: { transition: rising } }\n", "check only"),
+    ("transition under samples as_sent",
+     "vehicle_sil_scenario: 2\nsamples: as_sent\nsteps:\n"
+     "  - expect: { Dashboard.dashboard.engine_lost: { transition: rising } }\n", "check only"),
+    ("transition with hold_for_ms",
+     S + "  - expect: { Dashboard.dashboard.engine_lost: { transition: rising } }\n    hold_for_ms: 50\n",
+     "check only"),
+    ("transition with unsupported word unchanged",
+     S + "  - expect: { Dashboard.dashboard.engine_speed: { transition: unchanged } }\n", "invalid"),
+    ("transition with invalid word",
+     S + "  - expect: { Dashboard.dashboard.engine_lost: { transition: edge } }\n", "invalid"),
+    ("transition with boolean value",
+     S + "  - expect: { Dashboard.dashboard.engine_lost: { transition: true } }\n", "invalid"),
+    ("transition mixed with value comparison",
+     S + "  - expect: { Dashboard.dashboard.engine_lost: { transition: rising, eq: true } }\n", "invalid"),
+    ("transition mixed with availability",
+     S + "  - expect: { Dashboard.dashboard.engine_lost: { transition: rising, availability: active } }\n", "invalid"),
+    ("transition mixed with variable shorthand",
+     S + "  - expect: { Dashboard.dashboard.engine_lost: { variable: Engine.ecu.connected, transition: rising } }\n",
+     "invalid"),
     ("parallel step with set, ramp, wave, after_steps, and template",
      "vehicle_sil_scenario: 2\nparams: { hold: 20, label: 'b1' }\nsteps:\n"
      "  - name: combined parallel\n"
@@ -1434,6 +1463,11 @@ TEMPLATE_SAMPLES = [
      "  - expect: { Engine.engine.turbo: { availability: \"${avail}\", near: 0.5, tolerance: 0.1 } }\n", "valid"),
     ("availability with invalid word in template",
      T + "steps:\n  - expect: { Engine.engine.speed: { availability: bogus } }\n", "invalid"),
+    ("transition condition in template",
+     T + "parameters:\n  edge: { type: string, default: rising }\nsteps:\n"
+     "  - expect: { Dashboard.dashboard.engine_lost: { transition: \"${edge}\" } }\n", "valid"),
+    ("transition with invalid word in template",
+     T + "steps:\n  - expect: { Dashboard.dashboard.engine_lost: { transition: bogus } }\n", "invalid"),
     ("parallel step inside template with relative template path",
      T + "parameters:\n  ms: { type: integer, default: 30 }\nsteps:\n"
      "  - name: tpl parallel\n"

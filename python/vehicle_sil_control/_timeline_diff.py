@@ -501,7 +501,7 @@ def _diff_step_conditions(
         cb = conds_b.get(cid)
         if ca is None:
             assert cb is not None
-            diffs.append({
+            item: dict[str, Any] = {
                 "condition": cid,
                 "change": "added",
                 "before_variable": None,
@@ -524,9 +524,24 @@ def _diff_step_conditions(
                 "after_availability_reason": cb.get("availability_reason"),
                 "before_compared": None,
                 "after_compared": _clone_json(cb["compared"]) if cb.get("compared") else None,
-            })
+            }
+            if any(
+                k in cb and cb[k] is not None
+                for k in ("expected_transition", "previous", "previous_sample_ms", "transition_reason")
+            ):
+                item.update({
+                    "before_expected_transition": None,
+                    "after_expected_transition": cb.get("expected_transition"),
+                    "before_previous": None,
+                    "after_previous": cb.get("previous"),
+                    "before_previous_sample_ms": None,
+                    "after_previous_sample_ms": cb.get("previous_sample_ms"),
+                    "before_transition_reason": None,
+                    "after_transition_reason": cb.get("transition_reason"),
+                })
+            diffs.append(item)
         elif cb is None:
-            diffs.append({
+            item = {
                 "condition": cid,
                 "change": "removed",
                 "before_variable": ca.get("variable"),
@@ -549,7 +564,22 @@ def _diff_step_conditions(
                 "after_availability_reason": None,
                 "before_compared": _clone_json(ca["compared"]) if ca.get("compared") else None,
                 "after_compared": None,
-            })
+            }
+            if any(
+                k in ca and ca[k] is not None
+                for k in ("expected_transition", "previous", "previous_sample_ms", "transition_reason")
+            ):
+                item.update({
+                    "before_expected_transition": ca.get("expected_transition"),
+                    "after_expected_transition": None,
+                    "before_previous": ca.get("previous"),
+                    "after_previous": None,
+                    "before_previous_sample_ms": ca.get("previous_sample_ms"),
+                    "after_previous_sample_ms": None,
+                    "before_transition_reason": ca.get("transition_reason"),
+                    "after_transition_reason": None,
+                })
+            diffs.append(item)
         else:
             changed_fields: set[str] = set()
             if ca.get("variable") != cb.get("variable"):
@@ -580,13 +610,25 @@ def _diff_step_conditions(
                 changed_fields.add("availability_since_ms")
             if ca.get("availability_reason") != cb.get("availability_reason"):
                 changed_fields.add("availability_reason")
+            if ca.get("expected_transition") != cb.get("expected_transition"):
+                changed_fields.add("expected_transition")
+            prev_ok, _, _ = _values_close(ca.get("previous"), cb.get("previous"), atol=atol, rtol=rtol)
+            if not prev_ok:
+                changed_fields.add("previous")
+            prev_ms_ok, _, _ = _values_close(
+                ca.get("previous_sample_ms"), cb.get("previous_sample_ms"), atol=atol, rtol=rtol
+            )
+            if not prev_ms_ok:
+                changed_fields.add("previous_sample_ms")
+            if ca.get("transition_reason") != cb.get("transition_reason"):
+                changed_fields.add("transition_reason")
             cmp_a = ca.get("compared") or None
             cmp_b = cb.get("compared") or None
             if not _compared_equal(cmp_a, cmp_b, atol=atol, rtol=rtol):
                 changed_fields.add("compared")
             if changed_fields:
                 reasons[cid] = frozenset(changed_fields)
-                diffs.append({
+                item = {
                     "condition": cid,
                     "change": "changed",
                     "before_variable": ca.get("variable"),
@@ -609,7 +651,22 @@ def _diff_step_conditions(
                     "after_availability_reason": cb.get("availability_reason"),
                     "before_compared": _clone_json(cmp_a) if cmp_a is not None else None,
                     "after_compared": _clone_json(cmp_b) if cmp_b is not None else None,
-                })
+                }
+                if any(
+                    (k in ca and ca[k] is not None) or (k in cb and cb[k] is not None)
+                    for k in ("expected_transition", "previous", "previous_sample_ms", "transition_reason")
+                ):
+                    item.update({
+                        "before_expected_transition": ca.get("expected_transition"),
+                        "after_expected_transition": cb.get("expected_transition"),
+                        "before_previous": ca.get("previous"),
+                        "after_previous": cb.get("previous"),
+                        "before_previous_sample_ms": ca.get("previous_sample_ms"),
+                        "after_previous_sample_ms": cb.get("previous_sample_ms"),
+                        "before_transition_reason": ca.get("transition_reason"),
+                        "after_transition_reason": cb.get("transition_reason"),
+                    })
+                diffs.append(item)
     return diffs, reasons
 
 

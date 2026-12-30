@@ -428,6 +428,19 @@ export type TimelineAvailabilityReason =
   | 'no_value_since_availability'
   | 'disconnected';
 
+/** Single-step consecutive-sample transition expected by a scenario condition. */
+export type TimelineTransition = 'changed' | 'rising' | 'falling';
+
+/** Structured failure reason for a transition condition in `steps[].failure.conditions[]`. */
+export type TimelineTransitionReason =
+  | 'mismatch'
+  | 'no_prior_sample'
+  | 'no_new_sample_at_time'
+  | 'generation_reset'
+  | 'sequence_gap'
+  | 'disconnected'
+  | 'non_finite';
+
 /** Serialized availability transition entry in `series[].availability[]`. */
 export interface TimelineDocumentAvailabilityEntry {
   at_ms: number;
@@ -439,6 +452,7 @@ export interface TimelineDocumentWatchCondition {
   variable: string;
   compare: TimelineDocumentComparison[];
   availability?: TimelineAvailabilityState;
+  transition?: TimelineTransition;
   [key: string]: unknown;
 }
 
@@ -471,6 +485,10 @@ export interface TimelineDocumentFailedCondition {
   availability_ms?: number | null;
   availability_since_ms?: number | null;
   availability_reason?: TimelineAvailabilityReason | null;
+  expected_transition?: TimelineTransition;
+  previous?: number | boolean | null;
+  previous_sample_ms?: number | null;
+  transition_reason?: TimelineTransitionReason | null;
   compared?: TimelineDocumentFailedCompared[];
 }
 
@@ -1132,6 +1150,14 @@ export interface TimelineStepConditionDiff {
   readonly afterAvailabilitySinceMs: number | null;
   readonly beforeAvailabilityReason: TimelineAvailabilityReason | null;
   readonly afterAvailabilityReason: TimelineAvailabilityReason | null;
+  readonly beforeExpectedTransition?: TimelineTransition | null;
+  readonly afterExpectedTransition?: TimelineTransition | null;
+  readonly beforePrevious?: TimelineScalarValue;
+  readonly afterPrevious?: TimelineScalarValue;
+  readonly beforePreviousSampleMs?: number | null;
+  readonly afterPreviousSampleMs?: number | null;
+  readonly beforeTransitionReason?: TimelineTransitionReason | null;
+  readonly afterTransitionReason?: TimelineTransitionReason | null;
   readonly beforeCompared: TimelineDocumentFailedCompared[] | null;
   readonly afterCompared: TimelineDocumentFailedCompared[] | null;
 }

@@ -1566,7 +1566,7 @@ function bandTitle(c: TimelineContext, b: WatchBand, info: RawVariable): string 
   return c.t('band.title', {
     step: b.step,
     mode: b.mode,
-    compare: conditionText(b.compare, b.availability, info, c.t),
+    compare: conditionText(b.compare, b.availability, info, c.t, b.transition),
     range,
     limit,
     result,
@@ -1730,7 +1730,7 @@ function drawBandsNumber(
         (mk) =>
           mk.kind === 'condition' && isNum(mk.at) && mk.at >= b.from - 1e-6 && mk.at <= b.to + 1e-6,
       );
-    const compareStr = conditionText(b.compare, b.availability, v.info, c.t);
+    const compareStr = conditionText(b.compare, b.availability, v.info, c.t, b.transition);
     if (!coveredByNgBadge && compareStr && visX1 > 0 && visX0 < scale.width) {
       const fullLabel = c.t('band.expect', { compare: compareStr });
       const maxLabelPx = Math.max(48, Math.min(220, scale.width - 16));
@@ -1810,7 +1810,7 @@ function drawBandsState(
     const g = tooltip(s('g', { class: `band ${bandClass(b)}` }, svg), bandTitle(c, b, info));
     const slices = Array.isArray(b.slices) ? b.slices : [];
     if (!b.dynamic) {
-      if (!slices.length) continue;
+      if (!slices.length && !b.availability && !b.transition) continue;
       const x0 = scale.x(b.from);
       const x1 = Math.max(scale.x(b.to), x0 + 3);
       s(
@@ -1827,7 +1827,7 @@ function drawBandsState(
       const visX0 = Math.max(0, x0);
       const visX1 = Math.min(scale.width, x1);
       const textVal = c.t('band.expect', {
-        compare: conditionText(b.compare, b.availability, info, c.t),
+        compare: conditionText(b.compare, b.availability, info, c.t, b.transition),
       });
       const textW = estimateTextWidth(textVal);
       if (visX1 - visX0 > textW + 6) {

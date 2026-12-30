@@ -1,0 +1,19 @@
+# yaml-language-server: $schema=../../../schema/scenario.schema.json
+# Verify consecutive-sample edge transitions (rising, falling, changed) under samples: every_step:
+#   vehicle_sil_launch run simulation.yaml --scenario scenarios/edge_transitions.yaml
+vehicle_sil_scenario: 2
+name: edge transitions
+steps:
+  - at_ms: 300
+    set: { Engine.ecu.connected: false }
+  - wait_until:
+      Dashboard.dashboard.engine_lost: { transition: rising }
+    timeout_ms: 450
+  - set: { Engine.ecu.connected: true }
+  - expect:
+      Dashboard.dashboard.engine_lost: { transition: falling }
+    within_ms: 250
+  - set: { Engine.engine.throttle: 60 }
+  - wait_until:
+      Dashboard.dashboard.engine_speed: { transition: changed }
+    timeout_ms: 300

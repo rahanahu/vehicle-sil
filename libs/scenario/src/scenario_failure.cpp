@@ -84,6 +84,10 @@ StepFailure describe_failure(const Scenario& scenario, const ScenarioStep& step,
         item.availability_ms = fc.availability_ms;
         item.availability_since_ms = fc.availability_since_ms;
         item.availability_reason = fc.availability_reason;
+        item.expected_transition = fc.expected_transition;
+        item.previous = fc.previous;
+        item.previous_sample = fc.previous_sample;
+        item.transition_reason = fc.transition_reason;
         out.conditions.push_back(std::move(item));
     }
     out.writes.reserve(failure.writes.size());
@@ -304,20 +308,234 @@ bool ScenarioEngine::is_participant_fresh_for_anomaly_at(std::size_t participant
            sampling_[participant].last_sample_time == std::optional<SimTime>(t);
 }
 
+void ScenarioEngine::transition_on_sample(std::size_t participant, SimTime t, const control::Snapshot& snap,
+                                          bool reconnected, bool implicit_reset, bool on_grid,
+                                          std::optional<std::int64_t> first_ns, std::int64_t period_ns) noexcept
+{
+    using Inv = TransitionState::Invalidation;
+    for (TransitionState::Entry& e : transitions_->entries)
+    {
+        if (e.participant != participant)
+        {
+            continue;
+        }
+        const Variable& var = variables_[e.variable];
+        if (!var.index || *var.index >= snap.values.size() || (var.disconnected_at && t <= *var.disconnected_at))
+        {
+            continue;
+        }
+        if (implicit_reset)
+        {
+            ++e.generation;
+        }
+        e.had_sample = true;
+        const std::uint64_t seq = snap.sequence;
+        if (e.curr && e.curr->gen == e.generation && e.curr->time == t && e.curr->seq == seq)
+        {
+            continue; // exact duplicate delivery at same (time, seq)
+        }
+        const control::Value& val = snap.values[*var.index];
+        if (implicit_reset || !e.curr || e.curr->gen != e.generation)
+        {
+            const bool was_reset =
+                implicit_reset || reconnected || e.invalidation == Inv::GenerationReset || e.invalidation == Inv::Disconnected;
+            e.prev.reset();
+            e.curr = TransitionState::SamplePoint{val, t, seq, e.generation};
+            e.invalidation = was_reset ? Inv::GenerationReset : Inv::None;
+            continue;
+        }
+        const bool seq_ok = e.curr->seq > 0 && seq == e.curr->seq + 1;
+        const bool time_ok =
+            period_ns <= 0
+                ? (t > e.curr->time)
+                : (on_grid && first_ns && detail::is_on_step_grid_ns(to_ns(e.curr->time), *first_ns, period_ns) &&
+                   to_ns(t) - to_ns(e.curr->time) == period_ns);
+        if (seq_ok && time_ok)
+        {
+            e.prev = *e.curr;
+            e.curr = TransitionState::SamplePoint{val, t, seq, e.generation};
+            e.invalidation = Inv::None;
+        }
+        else
+        {
+            e.prev.reset();
+            e.curr = TransitionState::SamplePoint{val, t, seq, e.generation};
+            e.invalidation = Inv::SequenceGap;
+        }
+    }
+}
+
+void ScenarioEngine::transition_on_disconnect(std::size_t participant, SimTime t) noexcept
+{
+    for (TransitionState::Entry& e : transitions_->entries)
+    {
+        if (e.participant == participant && (!e.curr || e.curr->time <= t))
+        {
+            ++e.generation;
+            e.prev.reset();
+            e.curr.reset();
+            e.invalidation = TransitionState::Invalidation::Disconnected;
+        }
+    }
+}
+
+void ScenarioEngine::transition_on_peer_lifecycle(std::size_t participant, bool restarted) noexcept
+{
+    using Inv = TransitionState::Invalidation;
+    for (TransitionState::Entry& e : transitions_->entries)
+    {
+        if (e.participant == participant)
+        {
+            ++e.generation;
+            e.prev.reset();
+            e.curr.reset();
+            e.invalidation = restarted ? (e.had_sample ? Inv::GenerationReset : Inv::None) : Inv::Disconnected;
+        }
+    }
+}
+
+void ScenarioEngine::record_watch_transition_eval(std::size_t step_index, const ScenarioCondition& condition, SimTime t)
+{
+    const TransitionEval ev = evaluate_transition_at(condition, t);
+    if (ev.reason == TransitionReason::NoNewSampleAtTime)
+    {
+        return;
+    }
+    for (auto& [idx, stored] : transitions_->watch_evals)
+    {
+        if (idx == step_index)
+        {
+            stored = ev;
+            return;
+        }
+    }
+    transitions_->watch_evals.emplace_back(step_index, ev);
+}
+
+ScenarioEngine::TransitionEval ScenarioEngine::evaluate_transition_at(const ScenarioCondition& condition,
+                                                                      SimTime t) const noexcept
+{
+    TransitionEval ev;
+    if (!condition.transition.has_value())
+    {
+        return ev;
+    }
+    ev.expected = condition.transition;
+    if (variables_[condition.variable].disconnected_at.has_value())
+    {
+        ev.ok = false;
+        ev.reason = TransitionReason::Disconnected;
+        return ev;
+    }
+    const TransitionState::Entry* e = transitions_ ? transitions_->find(condition.variable) : nullptr;
+    if (e == nullptr || !e->curr)
+    {
+        ev.ok = false;
+        ev.reason = (e != nullptr && e->invalidation == TransitionState::Invalidation::GenerationReset)
+                        ? TransitionReason::GenerationReset
+                        : TransitionReason::NoPriorSample;
+        return ev;
+    }
+    ev.actual = finite_or_empty(e->curr->value);
+    ev.sample_ms = e->curr->time;
+    if (e->prev)
+    {
+        ev.previous = finite_or_empty(e->prev->value);
+        ev.previous_sample_ms = e->prev->time;
+    }
+    if (e->curr->time != t)
+    {
+        ev.ok = false;
+        ev.reason = TransitionReason::NoNewSampleAtTime;
+        return ev;
+    }
+    if (!e->prev)
+    {
+        ev.ok = false;
+        ev.reason = e->invalidation == TransitionState::Invalidation::GenerationReset ? TransitionReason::GenerationReset
+                    : e->invalidation == TransitionState::Invalidation::SequenceGap   ? TransitionReason::SequenceGap
+                                                                                      : TransitionReason::NoPriorSample;
+        return ev;
+    }
+    if (e->curr->gen != e->prev->gen)
+    {
+        ev.ok = false;
+        ev.reason = TransitionReason::GenerationReset;
+        return ev;
+    }
+    if (e->prev->seq == 0 || e->curr->seq != e->prev->seq + 1)
+    {
+        ev.ok = false;
+        ev.reason = TransitionReason::SequenceGap;
+        return ev;
+    }
+    if (is_non_finite(e->prev->value) || is_non_finite(e->curr->value))
+    {
+        ev.ok = false;
+        ev.reason = TransitionReason::NonFinite;
+        return ev;
+    }
+    bool matched = false;
+    switch (*condition.transition)
+    {
+    case Transition::Changed: matched = !holds(Compare::Eq, e->curr->value, e->prev->value); break;
+    case Transition::Rising:
+        matched = std::holds_alternative<bool>(e->prev->value) && std::holds_alternative<bool>(e->curr->value) &&
+                  !std::get<bool>(e->prev->value) && std::get<bool>(e->curr->value);
+        break;
+    case Transition::Falling:
+        matched = std::holds_alternative<bool>(e->prev->value) && std::holds_alternative<bool>(e->curr->value) &&
+                  std::get<bool>(e->prev->value) && !std::get<bool>(e->curr->value);
+        break;
+    }
+    ev.ok = matched;
+    if (!matched)
+    {
+        ev.reason = TransitionReason::Mismatch;
+    }
+    return ev;
+}
+
+ScenarioEngine::TransitionEval ScenarioEngine::resolve_watch_close_transition(const ScenarioCondition& condition,
+                                                                              std::size_t step_index,
+                                                                              SimTime t) const noexcept
+{
+    if (!variables_[condition.variable].disconnected_at.has_value() && transitions_)
+    {
+        for (const auto& [idx, stored] : transitions_->watch_evals)
+        {
+            if (idx == step_index)
+            {
+                return stored;
+            }
+        }
+    }
+    return evaluate_transition_at(condition, t);
+}
+
 bool ScenarioEngine::is_condition_authoritatively_unmet_at(const ScenarioCondition& condition,
                                                            std::optional<SimTime> since, SimTime t) const noexcept
 {
     bool judged = false;
-    if (!is_unmet(condition, since, judged))
+    if (!is_unmet(condition, since, judged, t))
     {
         return false;
     }
-    if (scenario_.samples != ScenarioSamples::EveryStep || condition.all.empty())
+    if (scenario_.samples != ScenarioSamples::EveryStep ||
+        (condition.all.empty() && !condition.transition.has_value()))
     {
         return true;
     }
     const Variable& lhs = variables_[condition.variable];
     const bool lhs_fresh = is_participant_fresh_for_anomaly_at(scenario_.variables[condition.variable].participant, t);
+    if (condition.transition.has_value())
+    {
+        if (lhs.disconnected_at.has_value())
+        {
+            return true;
+        }
+        return lhs_fresh;
+    }
     if (condition.availability.has_value())
     {
         const AvailabilityEval av = evaluate_availability(condition, lhs, since);
@@ -410,6 +628,14 @@ bool ScenarioEngine::is_disconnect_only_failure(const ScenarioStep& step, const 
             }
             continue;
         }
+        if (fc.transition_reason.has_value())
+        {
+            if (*fc.transition_reason != TransitionReason::Disconnected)
+            {
+                return false;
+            }
+            continue;
+        }
         const ScenarioCondition& cond = conds[fc.condition];
         const Variable& lhs = variables_[cond.variable];
         if (lhs.disconnected_at.has_value())
@@ -486,8 +712,18 @@ bool ScenarioEngine::is_disconnect_only_failure(const ScenarioStep& step, const 
     return true;
 }
 
-bool ScenarioEngine::is_unmet(const ScenarioCondition& condition, std::optional<SimTime> since, bool& judged) const
+bool ScenarioEngine::is_unmet(const ScenarioCondition& condition, std::optional<SimTime> since, bool& judged,
+                              std::optional<SimTime> eval_time, const TransitionEval* transition_override) const
 {
+    if (condition.transition.has_value())
+    {
+        const TransitionEval ev =
+            transition_override != nullptr
+                ? *transition_override
+                : evaluate_transition_at(condition, eval_time.value_or(now_));
+        judged = true;
+        return !ev.ok;
+    }
     const Variable& lhs = variables_[condition.variable];
     const AvailabilityEval av = evaluate_availability(condition, lhs, since);
     if (av.has_requirement && !av.ok)
@@ -570,17 +806,38 @@ bool ScenarioEngine::is_unmet(const ScenarioCondition& condition, std::optional<
 }
 
 TimelineFailure ScenarioEngine::unmet_values(const ScenarioStep& step, std::optional<SimTime> since,
-                                             std::optional<SimTime> authoritative_at) const
+                                             std::optional<SimTime> authoritative_at,
+                                             std::optional<SimTime> eval_time,
+                                             const TransitionEval* transition_override) const
 {
     TimelineFailure out;
     for (std::size_t i = 0; i < step.conditions.size(); ++i)
     {
         bool judged = false;
         const ScenarioCondition& condition = step.conditions[i];
-        const bool isFailed = authoritative_at ? is_condition_authoritatively_unmet_at(condition, since, *authoritative_at)
-                                               : is_unmet(condition, since, judged);
+        const bool isFailed =
+            authoritative_at ? is_condition_authoritatively_unmet_at(condition, since, *authoritative_at)
+                             : is_unmet(condition, since, judged, eval_time, transition_override);
         if (isFailed)
         {
+            if (condition.transition.has_value())
+            {
+                const TransitionEval ev =
+                    transition_override != nullptr
+                        ? *transition_override
+                        : evaluate_transition_at(condition, eval_time.value_or(authoritative_at.value_or(now_)));
+                TimelineFailedCondition failed{
+                    i,
+                    ev.actual,
+                    ev.sample_ms,
+                };
+                failed.expected_transition = ev.expected;
+                failed.previous = ev.previous;
+                failed.previous_sample = ev.previous_sample_ms;
+                failed.transition_reason = ev.reason;
+                out.conditions.push_back(std::move(failed));
+                continue;
+            }
             const Variable& lhs = variables_[condition.variable];
             const bool hasLhs = !condition.all.empty() && has_sample_since(lhs, since);
             const std::optional<control::Value> lhsVal = hasLhs ? finite_or_empty(lhs.value) : std::nullopt;
@@ -668,7 +925,9 @@ std::string ScenarioEngine::unmet_not_reported(const ScenarioStep& step) const
 }
 
 std::string ScenarioEngine::unmet(const ScenarioStep& step, std::optional<SimTime> since,
-                                  std::optional<SimTime> authoritative_at) const
+                                  std::optional<SimTime> authoritative_at,
+                                  std::optional<SimTime> eval_time,
+                                  const TransitionEval* transition_override) const
 {
     std::string out;
     const bool distinctClauseLines = detail::has_distinct_lines(step.conditions);
@@ -677,8 +936,9 @@ std::string ScenarioEngine::unmet(const ScenarioStep& step, std::optional<SimTim
         const Variable& lhs = variables_[condition.variable];
         const ScenarioVariable& v = scenario_.variables[condition.variable];
         bool judged = false;
-        const bool isFailed = authoritative_at ? is_condition_authoritatively_unmet_at(condition, since, *authoritative_at)
-                                               : is_unmet(condition, since, judged);
+        const bool isFailed =
+            authoritative_at ? is_condition_authoritatively_unmet_at(condition, since, *authoritative_at)
+                             : is_unmet(condition, since, judged, eval_time, transition_override);
         if (!isFailed)
         {
             continue;
@@ -686,6 +946,66 @@ std::string ScenarioEngine::unmet(const ScenarioStep& step, std::optional<SimTim
         const std::string clauseLoc =
             distinctClauseLines && condition.line > 0 ? " (line " + std::to_string(condition.line) + ")" : std::string{};
         const std::string& lhsPeer = scenario_.participants[v.participant].name;
+        if (condition.transition.has_value())
+        {
+            const SimTime ref_time = eval_time.value_or(authoritative_at.value_or(now_));
+            const TransitionEval ev =
+                transition_override != nullptr ? *transition_override : evaluate_transition_at(condition, ref_time);
+            const auto fmt_sample = [&](const std::optional<control::Value>& val,
+                                        const std::optional<SimTime>& ts) -> std::string {
+                if (!val && !ts)
+                {
+                    return "none";
+                }
+                const std::string vstr = val ? value_text(*val, &v) : std::string("non-finite");
+                return ts ? (vstr + " at " + ms_text(*ts) + " ms") : vstr;
+            };
+            std::string entry;
+            switch (ev.reason.value_or(TransitionReason::Mismatch))
+            {
+            case TransitionReason::Mismatch:
+                entry = condition.text + clauseLoc + ", but it was " + fmt_sample(ev.actual, ev.sample_ms) +
+                        " (previous sample was " + fmt_sample(ev.previous, ev.previous_sample_ms) + ")";
+                break;
+            case TransitionReason::NoPriorSample:
+                entry = condition.text + clauseLoc +
+                        (ev.sample_ms
+                             ? ", but there was no prior sample yet (first sample was " +
+                                   fmt_sample(ev.actual, ev.sample_ms) + ")"
+                             : ", but no sample of its ECU had arrived yet");
+                break;
+            case TransitionReason::NoNewSampleAtTime:
+                entry = condition.text + clauseLoc + ", but no new sample arrived at " + ms_text(ref_time) +
+                        " ms (latest sample was " + fmt_sample(ev.actual, ev.sample_ms) +
+                        (ev.previous_sample_ms ? ", previous was " + fmt_sample(ev.previous, ev.previous_sample_ms)
+                                               : std::string{}) +
+                        ")";
+                break;
+            case TransitionReason::GenerationReset:
+                entry = condition.text + clauseLoc +
+                        ", but prior sample history was invalidated by an ECU restart/reconnect (generation reset" +
+                        (ev.sample_ms ? "; latest sample was " + fmt_sample(ev.actual, ev.sample_ms) : std::string{}) +
+                        ")";
+                break;
+            case TransitionReason::SequenceGap:
+                entry = condition.text + clauseLoc +
+                        ", but a sample sequence gap prevented consecutive-sample comparison (latest sample was " +
+                        fmt_sample(ev.actual, ev.sample_ms) + ")";
+                break;
+            case TransitionReason::Disconnected:
+                entry = condition.text + clauseLoc + ", but it was unavailable (participant '" + lhsPeer +
+                        "' disconnected" +
+                        (lhs.disconnected_at ? " at " + ms_text(*lhs.disconnected_at) + " ms" : std::string{}) + ")";
+                break;
+            case TransitionReason::NonFinite:
+                entry = condition.text + clauseLoc + ", but sample value was non-finite (previous was " +
+                        fmt_sample(ev.previous, ev.previous_sample_ms) + ", current was " +
+                        fmt_sample(ev.actual, ev.sample_ms) + ")";
+                break;
+            }
+            out += (out.empty() ? "" : "; ") + entry;
+            continue;
+        }
         const AvailabilityEval av = evaluate_availability(condition, lhs, since);
         const bool hasLhs = !condition.all.empty() && has_sample_since(lhs, since);
         std::string entry;

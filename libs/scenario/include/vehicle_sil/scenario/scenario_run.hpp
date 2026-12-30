@@ -681,9 +681,20 @@ private:
     [[nodiscard]] bool is_participant_fresh_at(std::size_t participant, SimTime t) const noexcept;
     /// True when `participant` is fresh at `t` OR delivered a live ValueSample at exact `t` (for anomaly detection).
     [[nodiscard]] bool is_participant_fresh_for_anomaly_at(std::size_t participant, SimTime t) const noexcept;
-    /// True when `condition` is authoritatively unmet at `t` (fresh/live anomaly, availability-only, or disconnect).
+    struct TransitionState;
+    struct TransitionEval;
+    /// True when `condition` is authoritatively unmet at `t` (fresh/live anomaly, availability-only, transition, or disconnect).
     [[nodiscard]] bool is_condition_authoritatively_unmet_at(const ScenarioCondition& condition,
                                                              std::optional<SimTime> since, SimTime t) const noexcept;
+    void transition_on_sample(std::size_t participant, SimTime t, const control::Snapshot& snap,
+                              bool reconnected, bool implicit_reset, bool on_grid,
+                              std::optional<std::int64_t> first_ns, std::int64_t period_ns) noexcept;
+    void transition_on_disconnect(std::size_t participant, SimTime t) noexcept;
+    void transition_on_peer_lifecycle(std::size_t participant, bool restarted) noexcept;
+    void record_watch_transition_eval(std::size_t step_index, const ScenarioCondition& condition, SimTime t);
+    [[nodiscard]] TransitionEval evaluate_transition_at(const ScenarioCondition& condition, SimTime t) const noexcept;
+    [[nodiscard]] TransitionEval resolve_watch_close_transition(const ScenarioCondition& condition,
+                                                                std::size_t step_index, SimTime t) const noexcept;
     /// True when every failed condition in `failure` was caused solely by participant disconnect (`disconnected_at`).
     [[nodiscard]] bool is_disconnect_only_failure(const ScenarioStep& step, const TimelineFailure& failure,
                                                   std::optional<SimTime> since,
@@ -739,14 +750,20 @@ private:
     /// whose latest sample is at or after it are judged. With `authoritative_at`, under EveryStep
     /// only conditions authoritative at that time are included.
     [[nodiscard]] std::string unmet(const ScenarioStep& step, std::optional<SimTime> since = std::nullopt,
-                                    std::optional<SimTime> authoritative_at = std::nullopt) const;
+                                    std::optional<SimTime> authoritative_at = std::nullopt,
+                                    std::optional<SimTime> eval_time = std::nullopt,
+                                    const TransitionEval* transition_override = nullptr) const;
     /// The same conditions, for the record: which, with the value and the time of its sample.
     [[nodiscard]] TimelineFailure unmet_values(const ScenarioStep& step, std::optional<SimTime> since = std::nullopt,
-                                               std::optional<SimTime> authoritative_at = std::nullopt) const;
+                                               std::optional<SimTime> authoritative_at = std::nullopt,
+                                               std::optional<SimTime> eval_time = std::nullopt,
+                                               const TransitionEval* transition_override = nullptr) const;
     /// Permanent `not_reported` conditions of `step` only (for immediate failure on wait_until / within_ms).
     [[nodiscard]] std::string unmet_not_reported(const ScenarioStep& step) const;
     [[nodiscard]] TimelineFailure unmet_not_reported_values(const ScenarioStep& step) const;
-    [[nodiscard]] bool is_unmet(const ScenarioCondition& condition, std::optional<SimTime> since, bool& judged) const;
+    [[nodiscard]] bool is_unmet(const ScenarioCondition& condition, std::optional<SimTime> since, bool& judged,
+                                std::optional<SimTime> eval_time = std::nullopt,
+                                const TransitionEval* transition_override = nullptr) const;
     /// What a step failed of when `failed` (a target of `result`) did not apply its part of
     /// `write`: every write of the request with whether it was applied, as the results of
     /// their participants say, and which one is the reason, if that is known: both from the
@@ -808,6 +825,7 @@ private:
         std::uint64_t seq = 0;
     };
 
+    std::unique_ptr<TransitionState> transitions_; ///< non-null only when scenario uses transition conditions
     std::vector<bool> peer_connected_; ///< per participant: currently connected in this generation
     std::vector<std::vector<control::VariableInfo>> peer_schemas_;
     std::vector<std::uint64_t> peer_generation_; ///< per participant: 1-based incarnation counter (0 if standby/unstarted)

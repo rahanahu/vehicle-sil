@@ -43,18 +43,22 @@ export function compareText(
     .join(tr('compare.and'));
 }
 
-/** Formats a condition's value comparisons and optional availability expectation together. */
+/** Formats a condition's value comparisons and optional availability or transition expectation together. */
 export function conditionText(
   compare: unknown,
   availability: string | null | undefined,
   info?: RawVariable | null,
   tr: Translator = t,
+  transition?: string | null,
 ): string {
   const parts: string[] = [];
   const valText = compareText(compare, info, tr);
   if (valText) parts.push(valText);
   if (typeof availability === 'string' && availability !== '') {
     parts.push(tr('compare.availability', { state: availability }));
+  }
+  if (typeof transition === 'string' && transition !== '') {
+    parts.push(tr('compare.transition', { op: transition }));
   }
   return parts.join(tr('compare.and'));
 }

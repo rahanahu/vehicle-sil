@@ -128,7 +128,50 @@ export function renderConditions(
     }
     let got: string;
     const hasExpectedAvail = typeof cond.expectedAvailability === 'string';
-    if (hasExpectedAvail) {
+    const hasExpectedTrans = typeof cond.expectedTransition === 'string';
+    if (hasExpectedTrans) {
+      const actualPart =
+        cond.valueText !== null
+          ? c.t('conditions.was', { value: cond.valueText }) +
+            (cond.sampleMs !== null ? c.t('conditions.sampleOf', { at: fmtMs(cond.sampleMs) }) : '')
+          : cond.transitionReason === 'non_finite' && cond.sampleMs !== null
+            ? c.t('conditions.was', { value: 'non-finite' }) +
+              c.t('conditions.sampleOf', { at: fmtMs(cond.sampleMs) })
+            : c.t('conditions.noValue');
+      const prevPart =
+        cond.previousSampleMs !== null && cond.previousSampleMs !== undefined
+          ? c.t('conditions.transPrev', {
+              value: cond.previousText ?? 'null',
+              at: fmtMs(cond.previousSampleMs),
+            })
+          : '';
+      let reasonPart = '';
+      switch (cond.transitionReason) {
+        case 'no_prior_sample':
+          reasonPart = c.t('conditions.transNoPriorSample');
+          break;
+        case 'no_new_sample_at_time':
+          reasonPart = c.t('conditions.transNoNewSampleAtTime');
+          break;
+        case 'generation_reset':
+          reasonPart = c.t('conditions.transGenerationReset');
+          break;
+        case 'sequence_gap':
+          reasonPart = c.t('conditions.transSequenceGap');
+          break;
+        case 'disconnected':
+          reasonPart = c.t('conditions.transDisconnected');
+          break;
+        case 'non_finite':
+          reasonPart = c.t('conditions.transNonFinite');
+          break;
+        default:
+          break;
+      }
+      got = reasonPart
+        ? `${reasonPart}${c.t('conditions.availSep')}${actualPart}${prevPart}`
+        : `${actualPart}${prevPart}`;
+    } else if (hasExpectedAvail) {
       const avSince = cond.availabilitySinceMs ?? null;
       const avSeen = cond.availabilityMs ?? null;
       const avTimes =

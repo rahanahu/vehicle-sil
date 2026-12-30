@@ -2186,6 +2186,22 @@
                   "$ref": "#/definitions/parameter"
                 }
               ]
+            },
+            "transition": {
+              "description": "Expected single-step consecutive-sample transition: changed (any real ECU variable), or rising / falling (bool variables only). Requires samples: every_step and a single variable alone in its step.",
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": [
+                    "changed",
+                    "rising",
+                    "falling"
+                  ]
+                },
+                {
+                  "$ref": "#/definitions/parameter"
+                }
+              ]
             }
           },
           "allOf": [
@@ -2211,6 +2227,16 @@
                 "required": [
                   "near"
                 ]
+              }
+            },
+            {
+              "if": {
+                "required": [
+                  "transition"
+                ]
+              },
+              "then": {
+                "maxProperties": 1
               }
             }
           ]

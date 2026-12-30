@@ -52,6 +52,16 @@ _VALID_AVAILABILITY_REASONS = frozenset({
     "no_value_since_availability",
     "disconnected",
 })
+_VALID_TRANSITIONS = frozenset({"changed", "rising", "falling"})
+_VALID_TRANSITION_REASONS = frozenset({
+    "mismatch",
+    "no_prior_sample",
+    "no_new_sample_at_time",
+    "generation_reset",
+    "sequence_gap",
+    "disconnected",
+    "non_finite",
+})
 _KNOWN_TOP_KEYS = frozenset({
     "vehicle_sil_timeline",
     "vehicle_sil",
@@ -402,6 +412,35 @@ def _normalize_step_failure(
                     raise TimelineError(
                         f"timeline 'steps[{step_idx}].failure.conditions[{cidx}].availability_reason' "
                         f"must be a valid availability failure reason or null, got {av_reason!r}"
+                    )
+
+            if "expected_transition" in fc:
+                exp_tr = fc["expected_transition"]
+                if not isinstance(exp_tr, str) or exp_tr not in _VALID_TRANSITIONS:
+                    raise TimelineError(
+                        f"timeline 'steps[{step_idx}].failure.conditions[{cidx}].expected_transition' "
+                        f"must be one of 'changed', 'rising', 'falling', got {exp_tr!r}"
+                    )
+            elif wc is not None and isinstance(wc.get("transition"), str):
+                fc["expected_transition"] = wc["transition"]
+
+            if "previous" in fc:
+                fc["previous"] = _validate_nullable_scalar(
+                    fc["previous"], f"timeline 'steps[{step_idx}].failure.conditions[{cidx}].previous'"
+                )
+
+            if "previous_sample_ms" in fc and fc["previous_sample_ms"] is not None:
+                fc["previous_sample_ms"] = _to_finite_float(
+                    fc["previous_sample_ms"],
+                    f"steps[{step_idx}].failure.conditions[{cidx}].previous_sample_ms",
+                )
+
+            if "transition_reason" in fc and fc["transition_reason"] is not None:
+                tr_reason = fc["transition_reason"]
+                if not isinstance(tr_reason, str) or tr_reason not in _VALID_TRANSITION_REASONS:
+                    raise TimelineError(
+                        f"timeline 'steps[{step_idx}].failure.conditions[{cidx}].transition_reason' "
+                        f"must be a valid transition failure reason or null, got {tr_reason!r}"
                     )
 
             if "compared" in fc:
@@ -1315,6 +1354,13 @@ class Timeline:
                             raise TimelineError(
                                 f"timeline 'steps[{idx}].watch.conditions[{wci}].availability' "
                                 f"must be one of 'active', 'inactive', 'unknown', got {wc_av!r}"
+                            )
+                    if "transition" in wc:
+                        wc_tr = wc["transition"]
+                        if not isinstance(wc_tr, str) or wc_tr not in _VALID_TRANSITIONS:
+                            raise TimelineError(
+                                f"timeline 'steps[{idx}].watch.conditions[{wci}].transition' "
+                                f"must be one of 'changed', 'rising', 'falling', got {wc_tr!r}"
                             )
             has_failure_key = "failure" in step_copy
             has_failure = has_failure_key and step_copy["failure"] is not None
@@ -2332,6 +2378,18 @@ class Timeline:
                 )
                 if expected_avail is not None:
                     expected_parts.append(f"availability {expected_avail}")
+                expected_trans = (
+                    fc.get("expected_transition")
+                    if isinstance(fc.get("expected_transition"), str)
+                    else (wc.get("transition") if wc is not None and isinstance(wc.get("transition"), str) else None)
+                )
+                if expected_trans is not None:
+                    expected_parts.append(f"transition {expected_trans}")
+                previous_val = fc.get("previous")
+                previous_sample_ms = (
+                    float(fc["previous_sample_ms"]) if _is_finite_number(fc.get("previous_sample_ms")) else None
+                )
+                trans_reason = fc.get("transition_reason") if isinstance(fc.get("transition_reason"), str) else None
 
                 actual = fc["actual"] if "actual" in fc else fc.get("value")
                 actual_avail = fc.get("actual_availability") if isinstance(fc.get("actual_availability"), str) else None
@@ -2371,7 +2429,7 @@ class Timeline:
                             "sample_ms": float(rhs["sample_ms"]) if _is_finite_number(rhs.get("sample_ms")) else None,
                         })
 
-                resolved_conditions.append({
+                cond_entry: dict[str, Any] = {
                     "condition_index": cond_idx if _is_strict_int(cond_idx) else None,
                     "variable": var_name,
                     "expected": expected_list,
@@ -2385,7 +2443,21 @@ class Timeline:
                     "availability_since_ms": avail_since_ms,
                     "availability_reason": avail_reason,
                     "compared": compared_list,
-                })
+                }
+                if (
+                    expected_trans is not None
+                    or previous_val is not None
+                    or previous_sample_ms is not None
+                    or trans_reason is not None
+                ):
+                    cond_entry["expected_transition"] = expected_trans
+                    cond_entry["previous"] = previous_val
+                    cond_entry["previous_text"] = (
+                        var_info.enum_text(previous_val) if var_info is not None else None
+                    )
+                    cond_entry["previous_sample_ms"] = previous_sample_ms
+                    cond_entry["transition_reason"] = trans_reason
+                resolved_conditions.append(cond_entry)
 
             resolved_writes: list[dict[str, Any]] = []
             raw_failed_writes = failed.get("writes") if isinstance(failed.get("writes"), list) else []

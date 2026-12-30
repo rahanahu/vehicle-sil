@@ -1178,11 +1178,19 @@
                 { "type": "string", "enum": ["active", "inactive", "unknown"] },
                 { "$ref": "#/definitions/parameter" }
               ]
+            },
+            "transition": {
+              "description": "Expected single-step consecutive-sample transition: changed (any real ECU variable), or rising / falling (bool variables only). Requires samples: every_step and a single variable alone in its step.",
+              "anyOf": [
+                { "type": "string", "enum": ["changed", "rising", "falling"] },
+                { "$ref": "#/definitions/parameter" }
+              ]
             }
           },
           "allOf": [
             { "if": { "required": ["near"] }, "then": { "required": ["tolerance"] } },
-            { "if": { "required": ["tolerance"] }, "then": { "required": ["near"] } }
+            { "if": { "required": ["tolerance"] }, "then": { "required": ["near"] } },
+            { "if": { "required": ["transition"] }, "then": { "maxProperties": 1 } }
           ]
         }
       ]

@@ -5,7 +5,9 @@
 // (resolve_step_params), metadata scanning (scan_steps_metadata), and catalog binding
 // (read_conditions), so adding a new comparison RHS form requires no duplicate YAML traversal.
 #include "scenario_reader.hpp"
+#include "vehicle_sil/scenario/derived_manifest.hpp"
 
+#include <algorithm>
 #include <map>
 #include <optional>
 #include <set>
@@ -195,7 +197,7 @@ Reader::UnboundConditionEntry Reader::parse_unbound_condition_entry(const YamlNo
             {
                 tolPart = &part;
             }
-            else if (compare_of(key).has_value() || key == "availability")
+            else if (compare_of(key).has_value() || key == "availability" || key == "transition")
             {
                 opKeys.push_back(key);
             }
@@ -225,11 +227,23 @@ Reader::UnboundConditionEntry Reader::parse_unbound_condition_entry(const YamlNo
         {
             if (emit_errors)
             {
-                const std::string exampleTail =
-                    opKeys.size() == 1 && opKeys[0] == "availability" ? "availability: active" : "...";
-                error_at("value", entry_node,
-                         lhs_name + ": variable cannot be combined with " + config::detail::join(opKeys) +
-                             " in the same mapping: write { eq: { variable: " + shownVar + " }, " + exampleTail + " }");
+                const bool hasTransition =
+                    std::find(opKeys.begin(), opKeys.end(), "transition") != opKeys.end();
+                if (hasTransition)
+                {
+                    error_at("value", entry_node,
+                             lhs_name + ": variable cannot be combined with " + config::detail::join(opKeys) +
+                                 " in the same mapping");
+                }
+                else
+                {
+                    const std::string exampleTail =
+                        opKeys.size() == 1 && opKeys[0] == "availability" ? "availability: active" : "...";
+                    error_at("value", entry_node,
+                             lhs_name + ": variable cannot be combined with " + config::detail::join(opKeys) +
+                                 " in the same mapping: write { eq: { variable: " + shownVar + " }, " + exampleTail +
+                                 " }");
+                }
             }
             entry.valid = false;
         }
@@ -283,6 +297,13 @@ Reader::UnboundConditionEntry Reader::parse_unbound_condition_entry(const YamlNo
             entry.value_nodes.push_back(&part);
             entry.availability_node = &part;
             entry.availability_line = part.location.line;
+            continue;
+        }
+        if (key == "transition")
+        {
+            entry.value_nodes.push_back(&part);
+            entry.transition_node = &part;
+            entry.transition_line = part.location.line;
             continue;
         }
         if (!op)
@@ -343,7 +364,20 @@ Reader::UnboundConditionEntry Reader::parse_unbound_condition_entry(const YamlNo
         }
         entry.valid = false;
     }
-    if (entry.valid && entry.comparisons.empty() && entry.availability_node == nullptr)
+    if (entry.transition_node != nullptr &&
+        (!entry.comparisons.empty() || entry.availability_node != nullptr || entry.tolerance_node != nullptr))
+    {
+        if (emit_errors)
+        {
+            error_at("value", *entry.transition_node,
+                     lhs_name +
+                         ": transition cannot be combined with value comparisons or availability in the same "
+                         "condition (v1 supports a single transition operator alone)");
+        }
+        entry.valid = false;
+    }
+    if (entry.valid && entry.comparisons.empty() && entry.availability_node == nullptr &&
+        entry.transition_node == nullptr)
     {
         if (emit_errors)
         {
@@ -533,6 +567,44 @@ std::optional<control::Availability> Reader::read_condition_availability(const Y
     return std::nullopt;
 }
 
+std::optional<Transition> Reader::read_condition_transition(const YamlNode& node, const std::string& lhs_text)
+{
+    record_direct_param_usage(node, ParamType::String);
+    if (has_contract_error_at(node))
+    {
+        return std::nullopt;
+    }
+    std::string transText;
+    const bool isStr = plain_string(node, transText);
+    if (isStr && transText == "changed")
+    {
+        return Transition::Changed;
+    }
+    if (isStr && transText == "rising")
+    {
+        return Transition::Rising;
+    }
+    if (isStr && transText == "falling")
+    {
+        return Transition::Falling;
+    }
+    if (isStr && transText == "unchanged")
+    {
+        error_at("scenario-value", node,
+                 "transition of " + lhs_text +
+                     " does not support 'unchanged' (a single-step unchanged check is easily confused with duration "
+                     "stability); to verify a value stays constant over a window, use a value comparison with "
+                     "hold_for_ms instead");
+        return std::nullopt;
+    }
+    static const std::vector<std::string> kTransitionValues = {"changed", "rising", "falling"};
+    const std::string guess = isStr ? config::detail::closest(transText, kTransitionValues) : std::string{};
+    error_at("scenario-value", node,
+             "transition of " + lhs_text + " must be changed, rising, or falling, not " + shown_value(node) +
+                 (guess.empty() ? std::string{} : ": did you mean '" + guess + "'?"));
+    return std::nullopt;
+}
+
 void Reader::read_conditions(const YamlNode& node, ScenarioStep& step, StepReadState& state, const std::string& action,
                              std::vector<ScenarioCondition>* target)
 {
@@ -639,6 +711,101 @@ void Reader::read_conditions(const YamlNode& node, ScenarioStep& step, StepReadS
                             cp->name, {}, availNode.location.column, availNode.path);
                     }
                 }
+            }
+        }
+
+        if (parsed.transition_node != nullptr)
+        {
+            const YamlNode& transNode = *parsed.transition_node;
+            if (const auto trans = read_condition_transition(transNode, lhsText))
+            {
+                condition.transition = *trans;
+            }
+            else
+            {
+                good = false;
+            }
+            if (scenario_.samples == ScenarioSamples::AsSent)
+            {
+                error_at("scenario-transition-unsupported", transNode,
+                         lhsText +
+                             ": transition conditions require samples: every_step (samples: as_sent cannot verify "
+                             "consecutive ECU samples); remove samples: as_sent or use value comparisons");
+                good = false;
+            }
+            if (action == "if")
+            {
+                error_at("value", transNode,
+                         lhsText +
+                             ": transition conditions cannot be used in 'if' on set; use a standalone expect or "
+                             "wait_until step");
+                good = false;
+            }
+            if (state.beside)
+            {
+                error_at("value", transNode,
+                         lhsText +
+                             ": transition conditions cannot be used in expect beside ramp or wave; use a standalone "
+                             "expect or wait_until step");
+                good = false;
+            }
+            if (state.has_hold_for_ms)
+            {
+                error_at("value", transNode,
+                         lhsText +
+                             ": transition conditions cannot be used with hold_for_ms (a transition checks a single "
+                             "consecutive sample pair); for duration stability over a window, use a value comparison "
+                             "with hold_for_ms instead");
+                good = false;
+            }
+            if (node.mapping_entries.size() > 1)
+            {
+                error_at("value", transNode,
+                         lhsText +
+                             ": a transition condition must be the only variable in its step (v1 supports a single "
+                             "variable with a single transition operator)");
+                good = false;
+            }
+            if (v && is_bound())
+            {
+                const bool isBuiltin = *v < variables_.is_builtin.size() && variables_.is_builtin[*v];
+                if (isBuiltin)
+                {
+                    const CatalogParticipant* cp =
+                        *v < variables_.catalog_participants.size() ? variables_.catalog_participants[*v] : nullptr;
+                    error_at("scenario-transition-unsupported", transNode,
+                             lhsText +
+                                 " is a built-in variable and cannot be used with transition (transition requires a "
+                                 "real ECU variable)",
+                             cp != nullptr ? cp->name : std::string{});
+                    good = false;
+                }
+                else if (context_.derived_manifest != nullptr)
+                {
+                    const std::string& participantName = scenario_.participants[scenario_.variables[*v].participant].name;
+                    const bool isDerived = std::any_of(
+                        context_.derived_manifest->participants.begin(), context_.derived_manifest->participants.end(),
+                        [&participantName](const DerivedParticipantDecl& dp) { return dp.name == participantName; });
+                    if (isDerived)
+                    {
+                        error_at("scenario-transition-unsupported", transNode,
+                                 lhsText +
+                                     " is a derived variable and cannot be used with transition (transition requires a "
+                                     "real ECU variable)",
+                                 participantName);
+                        good = false;
+                    }
+                }
+            }
+            if (!untyped && condition.transition &&
+                (*condition.transition == Transition::Rising || *condition.transition == Transition::Falling) &&
+                scenario_.variables[*v].type != control::ValueType::Bool)
+            {
+                error_at("scenario-value", transNode,
+                         std::string("transition '") + transition_name(*condition.transition) +
+                             "' requires a bool variable, and " + lhsText + " is " +
+                             type_name(scenario_.variables[*v].type) + ": use 'changed' or a value comparison");
+                good = false;
             }
         }
 
@@ -779,6 +946,11 @@ std::string condition_text(const ScenarioVariable& var, const ScenarioCondition&
     if (condition.availability)
     {
         out += std::string(first ? " availability " : " with availability ") + availability_name(*condition.availability);
+        first = false;
+    }
+    if (condition.transition)
+    {
+        out += std::string(first ? " transition " : " with transition ") + transition_name(*condition.transition);
     }
     return out;
 }

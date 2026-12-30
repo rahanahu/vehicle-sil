@@ -59,8 +59,8 @@ inline const std::vector<std::string> kParameterTypes = {"integer", "number", "b
 inline constexpr std::size_t kMaxTemplateDepth = 16;
 inline constexpr std::size_t kMaxExpandedSteps = 10'000;
 inline const std::vector<std::string> kCompareKeys = {"eq", "ne", "ge", "le", "gt", "lt", "near", "tolerance"};
-inline const std::vector<std::string> kConditionMapKeys = {"eq", "ne", "ge", "le", "gt", "lt", "near", "tolerance", "availability"};
-inline const std::vector<std::string> kConditionKeys = {"eq", "ne", "ge", "le", "gt", "lt", "near", "tolerance", "availability", "variable"};
+inline const std::vector<std::string> kConditionMapKeys = {"eq", "ne", "ge", "le", "gt", "lt", "near", "tolerance", "availability", "transition"};
+inline const std::vector<std::string> kConditionKeys = {"eq", "ne", "ge", "le", "gt", "lt", "near", "tolerance", "availability", "transition", "variable"};
 inline const std::vector<std::string> kVariableRefKeys = {"variable"};
 inline const std::vector<std::string> kRampKeys = {"to", "over_ms", "from"};
 // A wave: the shapes (one per variable) and the keys beside the shape.
@@ -443,6 +443,7 @@ struct StepReadState
     std::set<std::string> condition_formatted_absent{};
     bool present_reference = false;
     bool beside = false;
+    bool has_hold_for_ms = false;
     bool unchecked = false;
     std::size_t motion_absent = 0;
     std::vector<InputBase> bases{};
@@ -827,6 +828,8 @@ private:
         std::size_t tolerance_line = 0;
         const YamlNode* availability_node = nullptr;
         std::size_t availability_line = 0;
+        const YamlNode* transition_node = nullptr;
+        std::size_t transition_line = 0;
         bool has_near = false;
         std::vector<const YamlMapEntry*> key_entries{};
         std::vector<const YamlMapEntry*> variable_ref_entries{};
@@ -847,6 +850,7 @@ private:
                          std::vector<ScenarioCondition>* target = nullptr);
     bool read_condition_tolerance(const YamlNode& node, double& tolerance_out);
     std::optional<control::Availability> read_condition_availability(const YamlNode& node, const std::string& lhs_text);
+    std::optional<Transition> read_condition_transition(const YamlNode& node, const std::string& lhs_text);
     bool check_ordered_numeric_variable(Compare op, const ScenarioVariable& var, const YamlNode* node, std::size_t line);
     bool read_rhs_variable(const YamlNode& var_node, Compare op, std::optional<std::size_t> lhs_variable,
                            const std::string& lhs_text, const std::string& what, const std::string& prefix,

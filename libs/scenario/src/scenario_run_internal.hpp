@@ -42,6 +42,71 @@ struct ScenarioEngine::Lines
     std::size_t pending_due_cursor = 0;
 };
 
+struct ScenarioEngine::TransitionEval
+{
+    bool ok = true;
+    std::optional<Transition> expected{};
+    std::optional<control::Value> actual{};
+    std::optional<SimTime> sample_ms{};
+    std::optional<control::Value> previous{};
+    std::optional<SimTime> previous_sample_ms{};
+    std::optional<TransitionReason> reason{};
+};
+
+/// Sparse per-variable consecutive-sample history allocated ONLY when `scenario.uses_transitions()`.
+struct ScenarioEngine::TransitionState
+{
+    struct SamplePoint
+    {
+        control::Value value{};
+        SimTime time{};
+        std::uint64_t seq = 0;
+        std::uint64_t gen = 0;
+    };
+    enum class Invalidation : std::uint8_t
+    {
+        None = 0,
+        GenerationReset,
+        SequenceGap,
+        Disconnected,
+    };
+    struct Entry
+    {
+        std::size_t variable = 0;
+        std::size_t participant = 0;
+        std::optional<SamplePoint> prev{};
+        std::optional<SamplePoint> curr{};
+        Invalidation invalidation = Invalidation::None;
+        std::uint64_t generation = 1;
+        bool had_sample = false;
+    };
+    std::vector<Entry> entries{}; ///< Only variables referenced by non-skipped transition conditions.
+    std::vector<std::pair<std::size_t, TransitionEval>> watch_evals{}; ///< Last in-window eval keyed by step index.
+
+    [[nodiscard]] Entry* find(std::size_t var) noexcept
+    {
+        for (Entry& e : entries)
+        {
+            if (e.variable == var)
+            {
+                return &e;
+            }
+        }
+        return nullptr;
+    }
+    [[nodiscard]] const Entry* find(std::size_t var) const noexcept
+    {
+        for (const Entry& e : entries)
+        {
+            if (e.variable == var)
+            {
+                return &e;
+            }
+        }
+        return nullptr;
+    }
+};
+
 namespace detail {
 
 constexpr std::int64_t kNanosPerMilli = 1'000'000;

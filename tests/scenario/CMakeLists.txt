@@ -34,6 +34,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_scenario_tests
     test_scenario_repeat.cpp
     test_scenario_timeline_peer_lifecycle.cpp
     test_scenario_templates.cpp
+    test_scenario_transitions.cpp
     test_scenario_waves.cpp
     test_scenario_yaml_contract.cpp
   LINK vehicle_sil::scenario vehicle_sil::config

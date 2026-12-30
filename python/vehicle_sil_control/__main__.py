@@ -374,8 +374,20 @@ def _print_timeline_summary(data: dict[str, Any]) -> None:
                     print(f"  called from: {_format_call_frame(frame)}")
         for cond in fail.get("conditions", []):
             exp_av = cond.get("expected_availability")
+            exp_tr = cond.get("expected_transition")
             has_val_cmp = bool(cond.get("expected"))
-            if exp_av is not None:
+            if exp_tr is not None:
+                actual_str = _fmt_scalar(cond.get("actual"), cond.get("actual_text"))
+                prev_str = _fmt_scalar(cond.get("previous"), cond.get("previous_text"))
+                prev_ms = cond.get("previous_sample_ms")
+                prev_part = f", previous {prev_str} (sample {_fmt_num_ms(prev_ms)})" if prev_ms is not None else ""
+                tr_reason = cond.get("transition_reason")
+                tr_reason_s = f" [{tr_reason}]" if tr_reason is not None else ""
+                print(
+                    f"  condition: {cond.get('variable')} expected {cond.get('expected_text')}, "
+                    f"actual {actual_str} (sample {_fmt_num_ms(cond.get('sample_ms'))}){prev_part}{tr_reason_s}"
+                )
+            elif exp_av is not None:
                 act_av = cond.get("actual_availability")
                 av_ms = cond.get("availability_ms")
                 av_since = cond.get("availability_since_ms")
@@ -793,11 +805,14 @@ def _print_step_condition_diffs(
             var_s = cd.get(f"{side}_variable") or "-"
             exp = cd.get(f"{side}_expected")
             exp_av = cd.get(f"{side}_expected_availability")
+            exp_tr = cd.get(f"{side}_expected_transition")
             exp_chunks: list[str] = []
             if exp:
                 exp_chunks.append(_fmt_diff_expected(exp))
             if exp_av is not None:
                 exp_chunks.append(f"availability {exp_av}")
+            if exp_tr is not None:
+                exp_chunks.append(f"transition {exp_tr}")
             if exp_chunks:
                 exp_s = f" ({', '.join(exp_chunks)})"
             elif exp is not None:
@@ -826,6 +841,19 @@ def _print_step_condition_diffs(
                 av_reason = cd.get(f"{side}_availability_reason")
                 if av_reason is not None:
                     detail_parts.append(f"availability_reason={av_reason}")
+            if (
+                exp_tr is not None
+                or cd.get(f"{side}_previous") is not None
+                or cd.get(f"{side}_previous_sample_ms") is not None
+                or cd.get(f"{side}_transition_reason") is not None
+            ):
+                if cd.get(f"{side}_previous") is not None or cd.get(f"{side}_previous_sample_ms") is not None:
+                    detail_parts.append(f"previous={_fmt_scalar(cd.get(f'{side}_previous'))}")
+                    if cd.get(f"{side}_previous_sample_ms") is not None:
+                        detail_parts.append(f"previous_sample_ms={_fmt_num_ms(cd.get(f'{side}_previous_sample_ms'))}")
+                tr_reason = cd.get(f"{side}_transition_reason")
+                if tr_reason is not None:
+                    detail_parts.append(f"transition_reason={tr_reason}")
             cmps = cd.get(f"{side}_compared")
             if cmps:
                 detail_parts.append(f"compared=[{_fmt_diff_compared(cmps)}]")
@@ -847,6 +875,10 @@ def _print_step_condition_diffs(
                     "availability_ms",
                     "availability_since_ms",
                     "availability_reason",
+                    "expected_transition",
+                    "previous",
+                    "previous_sample_ms",
+                    "transition_reason",
                     "compared",
                 )
                 if _diff_field_changed_fallback(cd.get(f"before_{f}"), cd.get(f"after_{f}"))
@@ -861,9 +893,16 @@ def _print_step_condition_diffs(
             exp_ctx_chunks.append(_fmt_diff_expected(cd.get("after_expected")))
         if "expected_availability" not in cr and cd.get("after_expected_availability") is not None:
             exp_ctx_chunks.append(f"availability {cd.get('after_expected_availability')}")
+        if "expected_transition" not in cr and cd.get("after_expected_transition") is not None:
+            exp_ctx_chunks.append(f"transition {cd.get('after_expected_transition')}")
         if exp_ctx_chunks:
             exp_ctx = f" ({', '.join(exp_ctx_chunks)})"
-        elif "expected" not in cr and cd.get("after_expected") is not None and cd.get("after_expected_availability") is None:
+        elif (
+            "expected" not in cr
+            and cd.get("after_expected") is not None
+            and cd.get("after_expected_availability") is None
+            and cd.get("after_expected_transition") is None
+        ):
             exp_ctx = f" ({_fmt_diff_expected(cd.get('after_expected'))})"
         else:
             exp_ctx = ""
@@ -905,6 +944,25 @@ def _print_step_condition_diffs(
             parts.append(
                 f"availability_reason {cd.get('before_availability_reason') or 'none'} -> "
                 f"{cd.get('after_availability_reason') or 'none'}"
+            )
+        if "expected_transition" in cr:
+            parts.append(
+                f"expected_transition {cd.get('before_expected_transition') or '-'} -> "
+                f"{cd.get('after_expected_transition') or '-'}"
+            )
+        if "previous" in cr:
+            parts.append(
+                f"previous {_fmt_scalar(cd.get('before_previous'))} -> {_fmt_scalar(cd.get('after_previous'))}"
+            )
+        if "previous_sample_ms" in cr:
+            parts.append(
+                f"previous_sample_ms {_fmt_num_ms(cd.get('before_previous_sample_ms'))} -> "
+                f"{_fmt_num_ms(cd.get('after_previous_sample_ms'))}"
+            )
+        if "transition_reason" in cr:
+            parts.append(
+                f"transition_reason {cd.get('before_transition_reason') or 'none'} -> "
+                f"{cd.get('after_transition_reason') or 'none'}"
             )
         if "compared" in cr:
             parts.append(

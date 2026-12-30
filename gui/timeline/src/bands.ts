@@ -14,6 +14,7 @@ import type {
   ResolvedComparison,
   ScalarValue,
   TimelineAvailabilityState,
+  TimelineTransition,
   ValueAtResult,
   VariableModel,
   WatchBand,
@@ -432,6 +433,8 @@ export function watchBands(
     );
     const availability =
       typeof c.availability === 'string' ? (c.availability as TimelineAvailabilityState) : null;
+    const transition =
+      typeof c.transition === 'string' ? (c.transition as TimelineTransition) : null;
     bands.push({
       step: step.index,
       condition: index,
@@ -443,6 +446,7 @@ export function watchBands(
       limitValue: resolveLimitValue(compare, slices),
       compare,
       availability,
+      transition,
       dynamic,
       slices,
       status: knows(KNOWN.stepStatus, step.status) ? step.status : 'unknown',
@@ -548,13 +552,36 @@ export function expectedAt(
     const sl = activeBandSlice(b, at);
     const hasValCmp = b.compare.length > 0;
     const hasAvail = b.availability !== null && b.availability !== undefined;
-    const expected = hasAvail
-      ? conditionText(b.dynamic && sl ? sl.resolved : b.compare, b.availability, v.info, tr)
-      : b.dynamic && sl
-        ? compareText(sl.resolved, v.info, tr)
-        : compareText(b.compare, v.info, tr);
+    const hasTransition = b.transition !== null && b.transition !== undefined;
+    const expected =
+      hasAvail || hasTransition
+        ? conditionText(
+            b.dynamic && sl ? sl.resolved : b.compare,
+            b.availability,
+            v.info,
+            tr,
+            b.transition,
+          )
+        : b.dynamic && sl
+          ? compareText(sl.resolved, v.info, tr)
+          : compareText(b.compare, v.info, tr);
     if (!expected) continue;
     const atFailedEnd = b.failed && Math.abs(at - b.to) <= TIME_EPS;
+
+    if (hasTransition) {
+      // Transition watches have empty compare: [] (never evaluate as an always-in-range value band).
+      const atPassedEnd = !b.failed && b.status === 'passed' && Math.abs(at - b.to) <= TIME_EPS;
+      if (atFailedEnd) {
+        elevate('bad');
+        parts.push(tr('readout.expectNg', { expected, delta: '' }));
+      } else if (atPassedEnd) {
+        parts.push(tr('readout.expectOk', { expected }));
+      } else {
+        elevate('neutral');
+        parts.push(tr('readout.expectPending', { expected }));
+      }
+      continue;
+    }
 
     if (!hasAvail) {
       if (!sl || !hasActual) {

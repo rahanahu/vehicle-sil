@@ -313,6 +313,24 @@ steps:
   - **書き込みと enum との非干渉**: `inactive` の変数にも `set`・`ramp`・`wave`・`dither`・`inputs` で通常どおり書き込めるため、利用状態の報告と入力への実挙動を独立した手順で検証できます。`active`（や `inactive`・`unknown`）という項目名を持つ `enum` 変数では、スカラー値や値演算子の右辺は enum 項目として解決され、`availability` キーだけが ECU の I/O 利用状態を判定します。
   - **`ramp`・`wave` の横の `expect`**: 窓 `[from_ms, to_ms]` 内で最初のステップ（値サンプルまたは状態報告）を観測した瞬間から直ちに `availability` を検査し、`no_sample_yet` や `mismatch` があれば即座に失敗させます。窓内にどちらも届かなかった場合は窓終端で `no_sample_in_window` により失敗します。
   - **復旧直後の最初の `active` サンプルの確認**: `wait_until` 直後の `expect` や `within_ms` 付きの `expect` では、最初の `active` サイクルそのものに新しい値が出ていることは保証できません（[待つ手順と復旧直後（最初の active サンプル）の検査](#待つ手順と復旧直後最初の-active-サンプルの検査) および [examples/first_cycle_recovery](../../examples/first_cycle_recovery) を参照）。
+- **前サンプルとの遷移比較（`transition`）**: 単独の `expect` または `wait_until` 手順で、同一 ECU の同一世代・連続連番の隣接実サンプル `(prev, curr)`（欠落ステップなし）を対象に `transition: changed | rising | falling`（またはその 3 語へ展開される `"${param}"`）を検査できます。
+
+```yaml
+  - wait_until:
+      Dashboard.dashboard.engine_lost: { transition: rising }
+    timeout_ms: 450
+  - expect:
+      Dashboard.dashboard.engine_lost: { transition: falling }
+    within_ms: 250
+  - wait_until:
+      Dashboard.dashboard.engine_speed: { transition: changed }
+    timeout_ms: 300
+```
+
+  - **演算子と型**: `changed` は任意の実 ECU 変数で `curr != prev`（有限値同士の厳密比較。誤差許容なし、`-0.0` と `+0.0` は等値）を判定します。`rising`（`false -> true`）と `falling`（`true -> false`）は `bool` 変数限定で、`integer`・`real`・`enum` では照合時に `scenario-value` で拒否されます。
+  - **評価時刻と監視境界**: 遷移は新しい実サンプルが監視時刻内（点 `expect` では `curr.time == at_ms`、`within_ms` / `wait_until` では `curr.time` が `[from_ms, to_ms]` 内）に届いたときに限り、直前サンプル（`prev` は `from_ms` より前でも可）と比較して評価します。したがって点 `expect` は ECU の正確なステップ時刻に一致させる必要があり（一致しない場合は `within_ms` または `wait_until` を使用）、過去ステップの保持値から遷移を捏造せず `no_new_sample_at_time` で失敗します。
+  - **初回サンプル・欠番・切断・再起動・`NaN`**: 初回サンプル（`no_prior_sample`）、切断中（`disconnected`）、停止・再起動・再接続直後の初回サンプル（`generation_reset`）、連番/ステップ欠落（`sequence_gap`）、非有限値（`non_finite`）では遷移は成立しません。点 `expect` はその `transition_reason` で即失敗し、`within_ms` / `wait_until` は後続の有効な連続ペアまで待機します（`every_step` 欠測自体は従来どおり `Incomplete` / `scenario-missing-sample`）。
+  - **適用範囲の制約**: `samples: every_step` 必須（`samples: as_sent` および `ecu.connected` 等の組み込み変数は `scenario-transition-unsupported` で拒否）。1 手順 1 変数・単一条件限定で、値比較・`availability`・`hold_for_ms`・`ramp`/`wave` 横付け `expect`・`set` の `if`・`any` とは併用できません。一定期間の値の維持を検証するには値比較（`eq` / `near`）と `hold_for_ms` を別手順で使います。作例は [examples/ecu_main/scenarios/edge_transitions.yaml](../../examples/ecu_main/scenarios/edge_transitions.yaml) を参照してください。
 
 ### スキーマ
 

@@ -73,6 +73,11 @@ struct TimelineFailedCondition
     std::optional<SimTime> availability_ms{};
     std::optional<SimTime> availability_since_ms{};
     std::optional<AvailabilityReason> availability_reason{};
+    /// Populated when the condition specifies `transition:` (all 4 keys emitted together in JSON).
+    std::optional<Transition> expected_transition{};
+    std::optional<control::Value> previous{};
+    std::optional<SimTime> previous_sample{};
+    std::optional<TransitionReason> transition_reason{};
 };
 
 /// A write of the request a step failed of.

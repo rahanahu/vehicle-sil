@@ -704,6 +704,19 @@ bool ScenarioEngine::unusable(std::size_t index, SimTime time)
                                 }
                             }
                         }
+                        if (cond.transition.has_value())
+                        {
+                            const Variable& lhs = variables_[cond.variable];
+                            fc.expected_transition = cond.transition;
+                            if (lhs.peer_disconnected_at_bind || lhs.disconnected_at)
+                            {
+                                fc.transition_reason = TransitionReason::Disconnected;
+                            }
+                            else
+                            {
+                                fc.transition_reason = TransitionReason::NoPriorSample;
+                            }
+                        }
                         for (const ScenarioComparison& comp : cond.all)
                         {
                             if (comp.rhs_variable &&
@@ -1058,7 +1071,7 @@ void ScenarioEngine::populate_watch_participants(Watch& watch, const ScenarioSte
     };
     for (const ScenarioCondition& condition : step.conditions)
     {
-        if (condition.all.empty())
+        if (condition.all.empty() && !condition.transition.has_value())
         {
             continue;
         }

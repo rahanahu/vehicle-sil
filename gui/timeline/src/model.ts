@@ -121,6 +121,15 @@ export function failureOf(
       const availabilityReason = nonEmptyString(
         c.availability_reason,
       ) as FailureConditionModel['availabilityReason'];
+      const expectedTransition = (nonEmptyString(c.expected_transition) ??
+        (isObject(wc)
+          ? nonEmptyString(wc.transition)
+          : null)) as FailureConditionModel['expectedTransition'];
+      const previousVal = ('previous' in c ? c.previous : null) as ScalarValue;
+      const previousSampleMs = isNum(c.previous_sample_ms) ? c.previous_sample_ms : null;
+      const transitionReason = nonEmptyString(
+        c.transition_reason,
+      ) as FailureConditionModel['transitionReason'];
       const actualVal = ('actual' in c ? c.actual : c.value) as ScalarValue;
       const compared = (Array.isArray(c.compared) ? c.compared : [])
         .filter((rhs) => isObject(rhs))
@@ -136,8 +145,14 @@ export function failureOf(
           };
         });
       const condCompareText =
-        compareArr || expectedAvailability
-          ? conditionText(compareArr ?? [], expectedAvailability, info && info.info, tr)
+        compareArr || expectedAvailability || expectedTransition
+          ? conditionText(
+              compareArr ?? [],
+              expectedAvailability,
+              info && info.info,
+              tr,
+              expectedTransition,
+            )
           : null;
       const entry: FailureConditionModel = {
         variable,
@@ -162,6 +177,21 @@ export function failureOf(
         entry.availabilityMs = availabilityMs;
         entry.availabilitySinceMs = availabilitySinceMs;
         entry.availabilityReason = availabilityReason;
+      }
+      if (
+        expectedTransition !== null ||
+        previousVal !== null ||
+        previousSampleMs !== null ||
+        transitionReason !== null
+      ) {
+        entry.expectedTransition = expectedTransition;
+        entry.previous = previousVal;
+        entry.previousText =
+          previousVal === null || previousVal === undefined
+            ? null
+            : fmtValue(previousVal, info && info.info, true);
+        entry.previousSampleMs = previousSampleMs;
+        entry.transitionReason = transitionReason;
       }
       if (compared.length) entry.compared = compared;
       return entry;

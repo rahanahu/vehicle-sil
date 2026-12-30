@@ -239,6 +239,10 @@ void write_watch(JsonWriter& w, const scenario::Scenario& scenario, const scenar
         {
             w.string("availability", scenario::availability_name(*condition.availability));
         }
+        if (condition.transition)
+        {
+            w.string("transition", scenario::transition_name(*condition.transition));
+        }
         w.end_object();
     }
     w.end_array();
@@ -307,6 +311,20 @@ void write_failure(JsonWriter& w, const scenario::Scenario& scenario, const scen
                 else
                 {
                     w.null("availability_reason");
+                }
+            }
+            if (c.expected_transition)
+            {
+                w.string("expected_transition", scenario::transition_name(*c.expected_transition));
+                write_value(w, "previous", c.previous);
+                write_ms(w, "previous_sample_ms", c.previous_sample);
+                if (c.transition_reason)
+                {
+                    w.string("transition_reason", scenario::transition_reason_name(*c.transition_reason));
+                }
+                else
+                {
+                    w.null("transition_reason");
                 }
             }
             w.end_object();
@@ -390,6 +408,20 @@ void write_failure(JsonWriter& w, const scenario::Scenario& scenario, const scen
                 else
                 {
                     w.null("availability_reason");
+                }
+            }
+            if (c.expected_transition)
+            {
+                w.string("expected_transition", scenario::transition_name(*c.expected_transition));
+                write_value(w, "previous", c.previous);
+                write_ms(w, "previous_sample_ms", c.previous_sample);
+                if (c.transition_reason)
+                {
+                    w.string("transition_reason", scenario::transition_reason_name(*c.transition_reason));
+                }
+                else
+                {
+                    w.null("transition_reason");
                 }
             }
             w.end_object();

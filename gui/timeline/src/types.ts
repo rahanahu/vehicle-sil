@@ -24,6 +24,8 @@ export type {
   VehicleSilTimelineWatchCondition,
   TimelineAvailabilityReason,
   TimelineAvailabilityState,
+  TimelineTransition,
+  TimelineTransitionReason,
   TimelineEventsRecording,
   TimelineNetworkKind,
 } from '../vehicle-sil-timeline.d.ts';
@@ -31,6 +33,8 @@ export type {
 import type {
   TimelineAvailabilityReason,
   TimelineAvailabilityState,
+  TimelineTransition,
+  TimelineTransitionReason,
   TimelineEventsRecording,
   TimelineNetworkKind,
   VehicleSilTimelineCanLogMeta,
@@ -174,6 +178,7 @@ export interface RawWatchCondition {
   variable: string;
   compare: RawComparison[];
   availability?: TimelineAvailabilityState;
+  transition?: TimelineTransition;
   [key: string]: unknown;
 }
 
@@ -203,6 +208,10 @@ export interface RawFailedCondition {
   availability_ms?: number | null;
   availability_since_ms?: number | null;
   availability_reason?: TimelineAvailabilityReason | null;
+  expected_transition?: TimelineTransition;
+  previous?: number | boolean | null;
+  previous_sample_ms?: number | null;
+  transition_reason?: TimelineTransitionReason | null;
   compared?: RawFailedCompared[];
 }
 
@@ -554,6 +563,7 @@ export interface WatchBand {
   limitValue: number | null;
   compare: RawComparison[];
   availability: TimelineAvailabilityState | null;
+  transition?: TimelineTransition | null;
   dynamic: boolean;
   slices: BandSlice[];
   status: string;
@@ -579,6 +589,11 @@ export interface FailureConditionModel {
   availabilityMs?: number | null;
   availabilitySinceMs?: number | null;
   availabilityReason?: TimelineAvailabilityReason | null;
+  expectedTransition?: TimelineTransition | null;
+  previous?: ScalarValue;
+  previousText?: string | null;
+  previousSampleMs?: number | null;
+  transitionReason?: TimelineTransitionReason | null;
   compared?: FailureComparedModel[];
 }
 

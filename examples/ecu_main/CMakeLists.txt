@@ -12,6 +12,8 @@ configure_file(scenarios/throttle_step.yaml scenarios/throttle_step.yaml COPYONL
 configure_file(requests/throttle_step.json requests/throttle_step.json COPYONLY)
 # Taking the engine off the bus and back (--scenario scenarios/engine_disconnect.yaml).
 configure_file(scenarios/engine_disconnect.yaml scenarios/engine_disconnect.yaml COPYONLY)
+# Consecutive-sample edge transitions (rising, falling, changed) (--scenario scenarios/edge_transitions.yaml).
+configure_file(scenarios/edge_transitions.yaml scenarios/edge_transitions.yaml COPYONLY)
 # Stopping and restarting the engine ECU mid-run (--scenario scenarios/engine_restart.yaml).
 configure_file(scenarios/engine_restart.yaml scenarios/engine_restart.yaml COPYONLY)
 # The throttle moved in shapes (--scenario scenarios/throttle_wave.yaml).
