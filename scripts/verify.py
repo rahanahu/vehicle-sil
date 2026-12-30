@@ -3,8 +3,8 @@
 
 The full output of every step goes to build/logs/<tag>-<preset>-{configure,build,test}.log and the
 test results to build/logs/<tag>-<preset>.junit.xml. The summary names the failed stage, the failed
-tests with the first lines of their output and the lines further down that say FAIL or Error, the
-first compiler errors, the slowest CTest tests and the log files.
+tests with the head, middle diagnostic anchors, explicit omission markers, and tail of their output
+plus source log references, the first compiler errors, the slowest CTest tests and the log files.
 
 Exit codes: 0 every preset passed, 1 a preset failed, 2 usage error.
 Requires Python 3.11+ (standard library only); runs on Linux and in MSYS2 on Windows.
@@ -32,11 +32,13 @@ ROOT = verify_common.ROOT
 LOG_DIR = verify_common.LOG_DIR
 MAX_FAILED_NAMES = 20
 MAX_FAILED_OUTPUTS = 3
-OUTPUT_LINES = 15
-# Lines further down a failing test's output that say what failed: shown after its first lines, so that a long
-# output does not hide them (a test's "FAIL: ...", GoogleTest's "[  FAILED  ]", an "Error").
-FAIL_MARK = re.compile(r"FAIL|Error")
-MAX_FAIL_LINES = 5
+HEAD_LINES = verify_common.SUMMARY_HEAD_LINES
+TAIL_LINES = verify_common.SUMMARY_TAIL_LINES
+OUTPUT_LINES = HEAD_LINES
+# Lines in the omitted middle of a failing test's output that say what failed: shown with explicit
+# omission markers between head and tail so long passing prefixes cannot hide the final crash/exception.
+FAIL_MARK = verify_common.FAILURE_DIAG_MARK
+MAX_FAIL_LINES = verify_common.SUMMARY_MAX_MARKED
 # The longest line shown (longer ones are cut): a test's message whole, as far as it is sensible.
 LINE_CHARS = 400
 MAX_ERRORS = 3
@@ -152,14 +154,15 @@ def parse_ctest(text: str, result: Result) -> bool:
 
 
 def shown_output(lines: list[str]) -> list[str]:
-    """What the summary shows of a failing test's output: its first lines, then the lines further down that say what
-    failed (after a line "...")."""
-    lines = _trim(list(lines))
-    marked = [ln for ln in lines[OUTPUT_LINES:] if FAIL_MARK.search(ln)][:MAX_FAIL_LINES]
-    shown = _trim(lines[:OUTPUT_LINES])
-    if marked:
-        shown += ["..."] + [ln[:LINE_CHARS] for ln in marked]
-    return shown
+    """What the summary shows of a failing test's output: its head, key middle anchors (last RUN,
+    Traceback, diagnostic lines), explicit omission markers, and the failing block tail."""
+    return verify_common.summarize_failure_lines(
+        lines,
+        head_lines=HEAD_LINES,
+        tail_lines=TAIL_LINES,
+        max_marked=MAX_FAIL_LINES,
+        line_chars=LINE_CHARS,
+    )
 
 
 def outputs_from_log(text: str, names: list[str]) -> dict[str, list[str]]:
@@ -170,7 +173,7 @@ def outputs_from_log(text: str, names: list[str]) -> dict[str, list[str]]:
         m = STATUS_LINE.match(line)
         if m or START_LINE.match(line) or SUMMARY_LINE.match(line):
             current = None
-            if m and m.group(2) and m.group(1) in wanted and m.group(1) not in found:
+            if m and "***" in (m.group(2) + m.group(3)) and m.group(1) in wanted and m.group(1) not in found:
                 current = m.group(1)
                 found[current] = []
             continue
@@ -505,10 +508,12 @@ def print_result(r: Result, *, slowest: int = MAX_SLOWEST_TESTS) -> None:
         shown = [f"{n} ({s})" for n, s in r.failed_tests[:MAX_FAILED_NAMES]]
         more = len(r.failed_tests) - len(shown)
         print("  failed: " + ", ".join(shown) + (f", and {more} more" if more > 0 else ""))
+        source_log = r.logs.get("test") or r.logs.get("log")
         for name, _ in r.failed_tests[:MAX_FAILED_OUTPUTS]:
             lines = r.outputs.get(name)
             if lines:
-                print(f"  --- {name}")
+                ref = f" (full output: {source_log})" if source_log else ""
+                print(f"  --- {name}{ref}")
                 for ln in lines:
                     print("    " + ln)
     if r.note:

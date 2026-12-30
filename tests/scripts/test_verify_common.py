@@ -859,6 +859,109 @@ class VerifyPythonFilteringTest(unittest.TestCase):
             self.assertIn("later-pass", fail_text)
             self.assertLess(fail_text.index("later-pass"), fail_text.index("INJECTED_BOOM"))
 
+    def test_first_lines_preserves_failing_block_even_with_inner_dollar_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            failing_script = tmp / "fake_failing_test.py"
+            failing_script.write_text(
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_log_assertion(self):\n"
+                "        captured = 'header\\n$ cmake --build --preset linux-gcc-debug\\nbuild output ok\\n'\n"
+                "        self.assertTrue(False, captured)\n"
+                "unittest.main()\n",
+                encoding="utf-8",
+            )
+            # Both Step.run_parallel() and Step.run() must keep the authoritative command header + traceback + assertion.
+            for mode in ("parallel", "serial"):
+                log = tmp / f"{mode}.log"
+                step = self.mod.Step(log, dict(os.environ))
+                try:
+                    if mode == "parallel":
+                        ok = step.run_parallel([
+                            ([sys.executable, "-c", "print('passing_before')"], ROOT, None),
+                            ([sys.executable, str(failing_script)], ROOT, None),
+                        ], max_workers=2)
+                    else:
+                        ok = step.run([sys.executable, "-c", "print('passing_before')"]) and step.run([sys.executable, str(failing_script)])
+                finally:
+                    step.close()
+                self.assertFalse(ok, mode)
+                self.assertIsNotNone(step.last_failed_block, mode)
+                summary = self.mod.first_lines(log, block=step.last_failed_block)
+                joined = "\n".join(summary)
+                self.assertNotIn("passing_before", joined, mode)
+                self.assertIn(str(failing_script), summary[0], mode)
+                self.assertIn("FAIL: test_log_assertion", joined, mode)
+                self.assertIn("Traceback (most recent call last):", joined, mode)
+                self.assertIn("AssertionError:", joined, mode)
+                self.assertIn("$ cmake --build --preset linux-gcc-debug", joined, mode)
+                self.assertIn("(exit code 1)", summary[-1], mode)
+
+            # Deep traceback block must emit explicit omission marker while keeping header, ERROR:, Traceback, and tail.
+            deep_block = "\n".join([
+                "$ /env/bin/python -m unittest -v test_failing_suite",
+                *[f"test_ok_{i:02d} (test_failing_suite.Case.test_ok_{i:02d}) ... ok" for i in range(18)],
+                "======================================================================",
+                "ERROR: test_broken (test_failing_suite.Case.test_broken)",
+                "----------------------------------------------------------------------",
+                "Traceback (most recent call last):",
+                *[f'  File "pkg/layer_{i}.py", line {20 + i}, in step_{i}' for i in range(20)],
+                "ValueError: expected monotonic timeline",
+                "----------------------------------------------------------------------",
+                "Ran 19 tests in 0.50s",
+                "FAILED (errors=1)",
+                "(exit code 1)",
+            ])
+            deep_summary = self.mod.first_lines(tmp / "unused.log", block=deep_block)
+            deep_joined = "\n".join(deep_summary)
+            self.assertIn("$ /env/bin/python -m unittest -v test_failing_suite", deep_summary[0])
+            self.assertIn("ERROR: test_broken (test_failing_suite.Case.test_broken)", deep_joined)
+            self.assertIn("Traceback (most recent call last):", deep_joined)
+            self.assertIn("ValueError: expected monotonic timeline", deep_joined)
+            self.assertIn("FAILED (errors=1)", deep_joined)
+            self.assertIn("(exit code 1)", deep_summary[-1])
+            self.assertTrue(any("lines omitted) ..." in ln for ln in deep_summary), deep_joined)
+
+    def test_verify_python_main_failure_prints_source_log_ref_and_exits_one(self) -> None:
+        out, err = io.StringIO(), io.StringIO()
+        fake_log = ROOT / "build" / "logs" / "t-py3.14-scripts.log"
+        with (
+            mock.patch.object(self.mod, "pinned_version", return_value="3.14"),
+            mock.patch.object(self.mod, "tracked_python_files", return_value=["scripts/verify.py"]),
+            mock.patch.object(self.mod.shutil, "which", return_value="/fake/uv"),
+            mock.patch.object(
+                self.mod,
+                "check_version",
+                return_value=(False, "FAILED (scripts)", ["$ py test.py", "... (4 lines omitted) ...", "RuntimeError: boom"], fake_log),
+            ),
+            mock.patch.object(sys, "argv", ["scripts/verify-python.py", "--python", "3.14", "--skip-lowest", "--only", "scripts"]),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            code = self.mod.main()
+        self.assertEqual(code, 1, err.getvalue() + out.getvalue())
+        self.assertIn("  --- (full output: build/logs/t-py3.14-scripts.log)\n", out.getvalue())
+        self.assertIn("  log: build/logs/t-py3.14-scripts.log\n", out.getvalue())
+        self.assertIn("RuntimeError: boom", out.getvalue())
+
+    def test_summarize_failure_lines_invariant_on_empty_and_boundary_omissions(self) -> None:
+        self.assertEqual(verify_common.summarize_failure_lines([]), [])
+        self.assertEqual(verify_common.summarize_failure_lines(["", "   "]), [])
+        # 26 lines with default head=10, tail=15 omits strictly 1 line ("1 line omitted", singular).
+        seq = [f"line {i}" for i in range(26)]
+        res = verify_common.summarize_failure_lines(seq)
+        self.assertIn("... (1 line omitted) ...", res)
+        self.assertEqual(res[0], "line 0")
+        self.assertEqual(res[-1], "line 25")
+        # head_lines=0 or tail_lines=0 still emits explicit leading/trailing omission markers.
+        head_zero = verify_common.summarize_failure_lines(seq[:20], head_lines=0, tail_lines=5)
+        self.assertEqual(head_zero[0], "... (15 lines omitted) ...")
+        self.assertEqual(head_zero[-1], "line 19")
+        tail_zero = verify_common.summarize_failure_lines(seq[:20], head_lines=5, tail_lines=0)
+        self.assertEqual(tail_zero[0], "line 0")
+        self.assertEqual(tail_zero[-1], "... (15 lines omitted) ...")
+
 
 if __name__ == "__main__":
     unittest.main()
