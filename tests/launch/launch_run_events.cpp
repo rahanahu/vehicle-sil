@@ -752,7 +752,8 @@ void stop_once(const Options& o)
                                       "  - name: Deaf\n"
                                       "    command: [" + ecu(o) + "]\n",
                                       {{"Deaf", "pid hang-after-end ignore-stop"}});
-    Live live(o, dir, {"serve", "--once", "--stdin-commands", "sim.yaml"});
+    const IsolatedSocketTmpDir isolated_sockets;
+    Live live(o, dir, {"serve", "--once", "--stdin-commands", "sim.yaml"}, false, isolated_sockets.environment());
     live.wait_for({"\"phase\":\"running\""});
     const long deaf = read_pid((dir / "Deaf.pid").string(), 60s);
     live.write("{\"command\":\"stop\"}\n");
@@ -1377,7 +1378,8 @@ void stdin_killed(const Options& o)
     // The last resort of a program that runs the launcher: its input closes, and at once it is
     // killed (not its process group or job). Its participants end all the same.
     const fs::path dir = two_ecus(o);
-    Live live(o, dir, {"serve", "--once", "--stdin-commands", "sim.yaml"});
+    const IsolatedSocketTmpDir isolated_sockets;
+    Live live(o, dir, {"serve", "--once", "--stdin-commands", "sim.yaml"}, false, isolated_sockets.environment());
     live.wait_for({"\"phase\":\"running\""});
     const std::vector<long> pids{read_pid((dir / "Engine.pid").string(), 60s), read_pid((dir / "Brake.pid").string(), 60s)};
     live.process().close_input();
