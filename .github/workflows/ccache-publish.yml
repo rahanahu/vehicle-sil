@@ -138,7 +138,9 @@ jobs:
           chmod 600 "$ORAS_CONFIG"
           printf '%s\n' "$GH_TOKEN" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin --registry-config "$ORAS_CONFIG"
           unset GH_TOKEN
-          python3 -S scripts/ci_ccache_oci.py fetch-verification
+          py=python3
+          if [ "${RUNNER_OS:-}" = "Windows" ]; then py=python; fi
+          "$py" -S scripts/ci_ccache_oci.py fetch-verification
       - name: Remove private registry credentials
         if: always()
         shell: bash
@@ -149,7 +151,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y ccache
+          sudo apt-get install -y ccache zstd
           python3 -S scripts/ci_ccache_oci.py verify-restore
       - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2.33.0
         if: runner.os == 'Windows'

@@ -3,18 +3,24 @@
 """Manage per-preset compiler snapshots. Registry reads are optional in CI."""
 
 import argparse
+import base64
 from datetime import datetime
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 import ci_msys2
 
@@ -28,8 +34,194 @@ MAIN = "refs/heads/main"
 ARCHIVE = "ccache.tar.zst"
 CHANNEL = "channel.json"
 FORMAT_EPOCH = 1
-ERRORS = (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, IndexError,
-          tarfile.TarError, EOFError, RecursionError, OverflowError)
+MAX_TAG_PAGES = 100
+MAX_TAG_PAGE_BYTES = 4 * 1024 * 1024
+MAX_TOKEN_BYTES = 65536
+ERRORS = (OSError, http.client.HTTPException, subprocess.SubprocessError, ValueError, TypeError,
+          KeyError, IndexError, tarfile.TarError, EOFError, RecursionError, OverflowError)
+
+
+class RegistryTransportError(OSError):
+    """HTTP or network failure talking to the registry (never proves absence)."""
+
+    def __init__(self, message, *, retryable=False):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _is_json_content_type(headers):
+    raw = (headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+    return raw == "application/json" or (raw.endswith("+json") and "/" in raw)
+
+
+def _parse_json_dict(headers, body):
+    require(_is_json_content_type(headers), "unexpected registry content type")
+    try:
+        data = json.loads(body.decode("utf-8"), object_pairs_hook=unique)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("malformed registry JSON") from exc
+    require(isinstance(data, dict), "expected JSON object from registry")
+    return data
+
+
+def _http_get(opener, url, headers, *, timeout=12, max_bytes=MAX_TAG_PAGE_BYTES):
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status = resp.status
+            resp_headers = resp.headers
+            body = resp.read(max_bytes + 1)
+    except urllib.error.HTTPError as err:
+        try:
+            status = err.code
+            resp_headers = err.headers
+            body = err.read(max_bytes + 1)
+        finally:
+            err.close()
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as err:
+        raise RegistryTransportError(f"registry request failed: {err}", retryable=True) from err
+    if len(body) > max_bytes:
+        raise ValueError("registry response exceeds size limit")
+    return status, resp_headers, body
+
+
+def _parse_www_authenticate(headers):
+    for header in headers.get_all("WWW-Authenticate") or []:
+        stripped = header.strip()
+        if match := re.match(r"(?i)^Bearer\s+(.+)$", stripped):
+            params = {}
+            rest = match.group(1)
+            pos = 0
+            while pos < len(rest):
+                while pos < len(rest) and rest[pos] in " \t,":
+                    pos += 1
+                if pos >= len(rest):
+                    break
+                pm = re.match(r'([A-Za-z0-9_.-]+)=(?:"((?:[^"\\]|\\.)*)"|([^\s,]+))', rest[pos:])
+                if not pm:
+                    params = None
+                    break
+                key = pm.group(1).lower()
+                val = re.sub(r"\\(.)", r"\1", pm.group(2)) if pm.group(2) is not None else pm.group(3)
+                params[key] = val
+                pos += pm.end()
+                if pos < len(rest) and rest[pos] not in " \t,":
+                    params = None
+                    break
+            if params and "realm" in params:
+                return "bearer", params
+        if re.match(r"(?i)^Basic(?:\s|$)", stripped):
+            return "basic", {}
+    return None, {}
+
+
+def _registry_basic_auth(host, auth_path=None):
+    path = Path(auth_path) if auth_path else None
+    if path is None and (configured := os.environ.get("ORAS_CONFIG")):
+        path = Path(configured)
+    if path is not None and path.is_file():
+        data = load(path)
+        auths = data.get("auths") if isinstance(data, dict) else None
+        if isinstance(auths, dict):
+            for key, entry in auths.items():
+                if not isinstance(key, str) or not isinstance(entry, dict):
+                    continue
+                norm = key.removeprefix("https://").removeprefix("http://").split("/", 1)[0].lower()
+                if norm != host.lower():
+                    continue
+                if isinstance(entry.get("auth"), str) and entry["auth"].strip():
+                    raw = entry["auth"].strip()
+                    decoded = base64.b64decode(raw, validate=True).decode("utf-8")
+                    require(":" in decoded, "invalid registry auth entry")
+                    return raw
+                if isinstance(entry.get("username"), str) and isinstance(entry.get("password"), str):
+                    pair = f"{entry['username']}:{entry['password']}".encode("utf-8")
+                    return base64.b64encode(pair).decode("ascii")
+    if token := os.environ.get("GHCR_TOKEN"):
+        user = os.environ.get("GITHUB_ACTOR") or "x-access-token"
+        return base64.b64encode(f"{user}:{token}".encode("utf-8")).decode("ascii")
+    return None
+
+
+def _fetch_bearer_token(opener, api_base, params, basic_auth, *, timeout=12):
+    base_parsed = urllib.parse.urlsplit(api_base)
+    realm_parsed = urllib.parse.urlsplit(params["realm"])
+    require(realm_parsed.scheme == "https" and realm_parsed.netloc == base_parsed.netloc,
+            "unexpected registry auth realm")
+    query = urllib.parse.parse_qsl(realm_parsed.query, keep_blank_values=True)
+    for key in ("service", "scope"):
+        if key in params:
+            query.append((key, params[key]))
+    token_url = urllib.parse.urlunsplit((
+        realm_parsed.scheme, realm_parsed.netloc, realm_parsed.path,
+        urllib.parse.urlencode(query), "",
+    ))
+    token_headers = {"Accept": "application/json"}
+    if basic_auth:
+        token_headers["Authorization"] = f"Basic {basic_auth}"
+    status, resp_headers, body = _http_get(opener, token_url, token_headers,
+                                           timeout=timeout, max_bytes=MAX_TOKEN_BYTES)
+    if status != 200:
+        raise RegistryTransportError(
+            f"registry token HTTP {status}", retryable=status in (429, 500, 502, 503, 504)
+        )
+    data = _parse_json_dict(resp_headers, body)
+    require("errors" not in data, "registry token error response")
+    token = data.get("token") or data.get("access_token")
+    require(isinstance(token, str) and bool(token) and not any(c.isspace() for c in token),
+            "invalid registry token")
+    return token
+
+
+def _parse_next_link(headers, current_url, api_base, expected_path):
+    next_links = []
+    link_re = re.compile(r'<([^>]+)>((?:\s*;\s*[A-Za-z0-9_.-]+(?:=(?:"[^"]*"|[^;,\s]*))?)*)')
+    param_re = re.compile(r';\s*([A-Za-z0-9_.-]+)(?:=(?:"([^"]*)"|([^;,\s]*)))?')
+    for header in headers.get_all("Link") or []:
+        for href, raw_params in link_re.findall(header):
+            for key, quoted, unquoted in param_re.findall(raw_params):
+                if key.lower() == "rel":
+                    rels = (quoted if quoted else unquoted).lower().split()
+                    if "next" in rels:
+                        next_links.append(href)
+                        break
+    require(len(next_links) <= 1, "ambiguous tag pagination")
+    if not next_links:
+        return None
+    next_url = urllib.parse.urljoin(current_url, next_links[0])
+    base_parsed = urllib.parse.urlsplit(api_base)
+    next_parsed = urllib.parse.urlsplit(next_url)
+    require(next_parsed.scheme == "https" and next_parsed.netloc == base_parsed.netloc
+            and next_parsed.path == expected_path and not next_parsed.fragment,
+            "unexpected tag pagination link")
+    return next_url
+
+
+def _validate_tags_200(headers, body, repo_path):
+    data = _parse_json_dict(headers, body)
+    require("errors" not in data, "registry returned errors in HTTP 200 tag list")
+    require(data.get("name") == repo_path, "unexpected repository name in tag list")
+    page_tags = data.get("tags")
+    require(isinstance(page_tags, list)
+            and all(type(t) is str and matches(r"[\w][\w.-]{0,127}", t) for t in page_tags),
+            "invalid tag list payload")
+    return page_tags
+
+
+def _validate_tags_404(headers, body):
+    data = _parse_json_dict(headers, body)
+    errors = data.get("errors")
+    require(isinstance(errors, list) and bool(errors)
+            and all(isinstance(item, dict) and isinstance(item.get("code"), str) for item in errors),
+            "invalid 404 error envelope")
+    codes = {item["code"] for item in errors}
+    require("NAME_UNKNOWN" in codes and not (codes & {"DENIED", "UNAUTHORIZED", "MANIFEST_UNKNOWN"}),
+            "404 error does not confirm repository absence")
 
 
 def read_config(path=CONFIG):
@@ -197,8 +389,17 @@ class Registry:
         self.tag = config["channel_tag"]
         self.flags = ["--oci-layout"] if layout else []
         self.anonymous = anonymous
+        self.auth_path = None
+        if self.layout:
+            self.host = ""
+            self.repo_path = ""
+            self.api_base = ""
+        else:
+            self.host, self.repo_path = self.repo.split("/", 1)
+            self.api_base = f"https://{self.host}"
         if not layout and not anonymous and (auth := os.environ.get("ORAS_CONFIG")):
             require(self.repo == f"ghcr.io/{REPO}-ccache-ci", "unexpected authenticated registry")
+            self.auth_path = Path(auth)
             self.flags = ["--registry-config", auth]
 
     def tagged(self, tag, cwd=None):
@@ -254,20 +455,81 @@ class Registry:
                             f"failed to resolve digest: {self.tagged(self.tag)}: not found"))
         return message.startswith(prefix) and message[len(prefix):] in missing
 
+    def list_tags(self, *, timeout=12):
+        if self.layout:
+            try:
+                tags = self.run("repo", "tags", self.repo, timeout=timeout).decode().splitlines()
+            except subprocess.CalledProcessError as tags_error:
+                if not self.missing(tags_error, tags=True):
+                    raise
+                return []
+            require(all(matches(r"[\w][\w.-]{0,127}", t) for t in tags), "invalid layout tag")
+            return tags
+        basic_auth = None if self.anonymous else _registry_basic_auth(self.host, self.auth_path)
+        if not self.anonymous:
+            require(self.repo == f"ghcr.io/{REPO}-ccache-ci", "unexpected authenticated registry")
+            require(basic_auth, "missing private registry credentials")
+        opener = urllib.request.build_opener(
+            _NoRedirect(),
+            urllib.request.ProxyHandler(),
+            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+        )
+        expected_path = f"/v2/{self.repo_path}/tags/list"
+        url = f"{self.api_base}{expected_path}"
+        seen_urls = set()
+        seen_tags = set()
+        all_tags = []
+        auth_header = None
+        for page in range(MAX_TAG_PAGES):
+            require(url not in seen_urls, "cyclic tag pagination")
+            seen_urls.add(url)
+            req_headers = {"Accept": "application/json"}
+            if auth_header:
+                req_headers["Authorization"] = auth_header
+            status, resp_headers, body = _http_get(opener, url, req_headers, timeout=timeout)
+            if status == 401:
+                scheme, params = _parse_www_authenticate(resp_headers)
+                if scheme == "bearer":
+                    token = _fetch_bearer_token(opener, self.api_base, params, basic_auth, timeout=timeout)
+                    auth_header = f"Bearer {token}"
+                elif scheme == "basic" and basic_auth:
+                    auth_header = f"Basic {basic_auth}"
+                else:
+                    raise RegistryTransportError("registry HTTP 401", retryable=False)
+                req_headers["Authorization"] = auth_header
+                status, resp_headers, body = _http_get(opener, url, req_headers, timeout=timeout)
+            if status == 404:
+                require(page == 0, "inconsistent tag pagination")
+                require(self.anonymous or auth_header is not None,
+                        "unauthenticated 404 cannot prove absence")
+                _validate_tags_404(resp_headers, body)
+                return []
+            if status != 200:
+                raise RegistryTransportError(
+                    f"registry HTTP {status}", retryable=status in (429, 500, 502, 503, 504)
+                )
+            require(self.anonymous or auth_header is not None,
+                    "unauthenticated tag list cannot prove absence")
+            page_tags = _validate_tags_200(resp_headers, body, self.repo_path)
+            next_url = _parse_next_link(resp_headers, url, self.api_base, expected_path)
+            require(len(page_tags) == len(set(page_tags)) and seen_tags.isdisjoint(page_tags),
+                    "duplicate tags in pagination")
+            require(bool(page_tags) or next_url is None, "empty page with next link")
+            seen_tags.update(page_tags)
+            all_tags.extend(page_tags)
+            if next_url is None:
+                return all_tags
+            url = next_url
+        raise ValueError("too many tag list pages")
+
     def resolve(self):
         try:
             digest = self.run("resolve", self.tagged(self.tag)).decode().strip()
         except subprocess.CalledProcessError as exc:
             if not self.missing(exc):
                 raise
-            try:
-                tags = self.run("repo", "tags", self.repo).decode().splitlines()
-            except subprocess.CalledProcessError as tags_error:
-                if not self.missing(tags_error, tags=True):
-                    raise
-                tags = []
-            require(self.tag not in tags and all(matches(r"[\w][\w.-]{0,127}", t) for t in tags),
-                    "inconsistent current tag")
+            tags = self.list_tags()
+            require(self.tag not in tags, "inconsistent current tag")
             return ""
         require(matches(DIGEST, digest), "invalid channel digest")
         return digest
@@ -293,19 +555,20 @@ class Registry:
             self.fetch(digest, path, 65536)
             return validator(load(path))
 
-    def snapshot(self, preset, entry, *, relay=None):
+    def snapshot(self, preset, entry, *, relay=None, verify_zstd=True):
         validate_entry(preset, entry)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / ARCHIVE
             self.fetch(entry["digest"], path, entry["size_bytes"], entry["archive_sha256"])
-            verify_archive(path, entry["archive_sha256"], PRESET_SPECS[preset][0], objects_only=True)
+            if verify_zstd:
+                verify_archive(path, entry["archive_sha256"], PRESET_SPECS[preset][0], objects_only=True)
             if relay:
                 relay.mkdir()
                 shutil.move(path, relay / ARCHIVE)
 
 
 def transport_error(error):
-    if isinstance(error, (subprocess.TimeoutExpired, FileNotFoundError)):
+    if isinstance(error, (subprocess.TimeoutExpired, FileNotFoundError, RegistryTransportError)):
         return True
     return (isinstance(error, subprocess.CalledProcessError) and error.cmd[0] == "oras"
             and not re.search(rb"mismatch|checksum|verification failed|invalid digest|unexpected EOF",
@@ -316,7 +579,9 @@ def retry(operation):
     for attempt in range(3):
         try:
             return operation()
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, RegistryTransportError) as error:
+            if isinstance(error, RegistryTransportError) and not error.retryable:
+                raise
             if attempt == 2 or not transport_error(error):
                 raise
             time.sleep(2 ** attempt)
@@ -363,7 +628,7 @@ def fetch_snapshots(registry, presets, root, *, verify=False):
         require(set(entries) == set(PRESET_SPECS), "incomplete private channel")
     for preset in sorted(presets & entries.keys()):
         try:
-            retry(lambda: registry.snapshot(preset, entries[preset], relay=root / preset))
+            retry(lambda: registry.snapshot(preset, entries[preset], relay=root / preset, verify_zstd=not verify))
             ready.append(preset)
         except ERRORS as exc:
             if verify:

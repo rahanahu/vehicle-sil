@@ -41,8 +41,7 @@ JOBS = WORKFLOW["jobs"]
 GATE = "all-checks"
 # Jobs that `all checks` does not wait for: the thread sanitizer, which does not hold a pull request (its result there
 # is a success because of continue-on-error), and which fails the run on main (release.yml reads the run).
-# Optional fetch is already a dependency of all five compiler jobs.
-NOT_WAITED = {"linux-tsan", "ccache-fetch"}
+NOT_WAITED = {"linux-tsan"}
 BUILD_IF = "!cancelled() && needs.changes.result == 'success' && "
 
 
@@ -72,44 +71,116 @@ class AllChecks(unittest.TestCase):
             f"add a new job to `needs` of {GATE} in .github/workflows/ci.yml (and to its RESULTS list)",
         )
         results = JOBS[GATE]["steps"][0]["env"]["RESULTS"]
+        self.assertEqual(JOBS[GATE]["steps"][0]["env"]["WORKFLOW_CANCELLED"], "${{ cancelled() }}")
         for name in others:
             self.assertIn(f"needs.{name}.result", results, f"RESULTS of {GATE} does not list {name}")
+        # Verify every job's scheduling flag in RESULTS matches its actual `if:` condition in ci.yml.
+        expected_flags = {}
+        for line in results.splitlines():
+            parts = line.strip().split(" ", 1)
+            if len(parts) == 2:
+                job_name, rest = parts
+                marker = f" ${{{{ needs.{job_name}.result }}}}"
+                self.assertTrue(rest.endswith(marker), f"unexpected RESULTS line for {job_name}: {line}")
+                expected_flags[job_name] = rest[: -len(marker)]
+        self.assertEqual(sorted(expected_flags), others)
+        self.assertEqual(expected_flags["changes"], "true")
+        self.assertEqual(expected_flags["ccache-fetch"], "optional")
+        self.assertEqual(expected_flags["python"], "true")
+        for name in others:
+            if name in ("changes", "ccache-fetch", "python"):
+                continue
+            job_if = " ".join(str(JOBS[name].get("if", "")).split())
+            if job_if.startswith(BUILD_IF):
+                job_if = job_if[len(BUILD_IF):]
+            self.assertEqual(
+                expected_flags[name],
+                f"${{{{ {job_if} }}}}",
+                f"all-checks scheduling condition for {name} drifted from ci.yml job `if:`",
+            )
         # `!cancelled()` would leave the job skipped in a cancelled run, and a skipped required check passes.
         self.assertEqual(str(JOBS[GATE]["if"]).strip(), "always()")
 
-    @unittest.skipIf(BASH is None or shutil.which("grep") is None, "bash and grep are needed to run the all-checks verdict")
+    @unittest.skipIf(BASH is None, "bash is needed to run the all-checks verdict")
     def test_all_checks_verdict_handles_windows_control_outcomes(self):
         script = JOBS[GATE]["steps"][0]["run"]
-        base_results = {
-            "changes": "success",
-            "linux": "skipped",
-            "linux-oldest-cmake": "skipped",
-            "windows": "skipped",
-            "windows-mingw-control": "skipped",
-            "gui": "skipped",
-            "gui-e2e": "skipped",
-            "gui-server": "skipped",
-            "python": "success",
+
+        def run_gate(rows: dict[str, tuple[str, str]], *, cancelled: str = "false") -> subprocess.CompletedProcess[str]:
+            results = "\n".join(f"{job} {exp} {res}" for job, (exp, res) in rows.items()) + "\n"
+            return subprocess.run(
+                [BASH, "-euo", "pipefail", "-c", script],
+                env={**os.environ, "RESULTS": results, "WORKFLOW_CANCELLED": cancelled},
+                capture_output=True,
+                text=True,
+            )
+
+        base_rows = {
+            "changes": ("true", "success"),
+            "ccache-fetch": ("optional", "skipped"),
+            "linux": ("false", "skipped"),
+            "linux-oldest-cmake": ("false", "skipped"),
+            "windows": ("false", "skipped"),
+            "windows-mingw-control": ("false", "skipped"),
+            "gui": ("false", "skipped"),
+            "gui-e2e": ("false", "skipped"),
+            "gui-server": ("false", "skipped"),
+            "python": ("true", "success"),
         }
-        cases = [
-            ("skipped", 0),
-            ("success", 0),
-            ("failure", 1),
-            ("cancelled", 1),
-        ]
-        for outcome, expected_rc in cases:
-            with self.subTest(windows_mingw_control=outcome):
-                results = "\n".join(
-                    f"{k} {outcome if k == 'windows-mingw-control' else v}"
-                    for k, v in base_results.items()
-                ) + "\n"
-                proc = subprocess.run(
-                    [BASH, "-euo", "pipefail", "-c", script],
-                    env={**os.environ, "RESULTS": results},
-                    capture_output=True,
-                    text=True,
+        for scheduled, outcome, expected_rc in (
+            ("false", "skipped", 0),
+            ("false", "success", 0),
+            ("false", "failure", 1),
+            ("false", "cancelled", 1),
+            ("true", "success", 0),
+            ("true", "skipped", 1),
+            ("true", "failure", 1),
+            ("true", "cancelled", 1),
+        ):
+            with self.subTest(scheduled=scheduled, windows_mingw_control=outcome):
+                rows = {**base_rows, "windows-mingw-control": (scheduled, outcome)}
+                proc = run_gate(rows)
+                self.assertEqual(proc.returncode, expected_rc, f"{scheduled}/{outcome}: {proc.stdout}\n{proc.stderr}")
+
+        # (a) Scheduled-but-skipped compiler job fails all-checks naming the job.
+        for skipped_job in ("linux", "linux-oldest-cmake", "windows", "windows-mingw-control", "gui", "gui-e2e", "gui-server", "python"):
+            with self.subTest(unexpectedly_skipped=skipped_job):
+                proc = run_gate({**base_rows, skipped_job: ("true", "skipped")})
+                self.assertEqual(proc.returncode, 1, proc.stdout)
+                self.assertIn(skipped_job, proc.stdout)
+
+        # (b) Cancel during ccache-fetch fails all-checks (both via cancelled() and ccache-fetch=cancelled and skipped builds).
+        for label, cancelled_flag, fetch_res, linux_row in (
+            ("cancelled-during-fetch-full", "true", "cancelled", ("true", "skipped")),
+            ("fetch-cancelled-alone", "false", "cancelled", ("false", "skipped")),
+            ("workflow-cancelled-alone", "true", "success", ("false", "skipped")),
+        ):
+            with self.subTest(cancel_case=label):
+                proc = run_gate(
+                    {**base_rows, "ccache-fetch": ("optional", fetch_res), "linux": linux_row},
+                    cancelled=cancelled_flag,
                 )
-                self.assertEqual(proc.returncode, expected_rc, f"outcome={outcome}: {proc.stdout}\n{proc.stderr}")
+                self.assertEqual(proc.returncode, 1, f"{label}: {proc.stdout}\n{proc.stderr}")
+
+        # (c) ccache-fetch failure or skip with all scheduled build jobs succeeding PASSES all-checks.
+        for fetch_res in ("success", "failure", "skipped"):
+            with self.subTest(cold_fallback_fetch=fetch_res):
+                proc = run_gate({
+                    **base_rows,
+                    "ccache-fetch": ("optional", fetch_res),
+                    "linux": ("true", "success"),
+                    "windows": ("true", "success"),
+                })
+                self.assertEqual(proc.returncode, 0, f"{fetch_res}: {proc.stdout}\n{proc.stderr}")
+
+        # (d) Legitimate skips (docs-only PR, gui-docs-only PR, python-only/non-gui-scripts PR) PASS all-checks.
+        for scenario, overrides in (
+            ("docs-only", {}),
+            ("gui-docs-only", {"gui": ("true", "success"), "gui-e2e": ("false", "skipped"), "gui-server": ("true", "success")}),
+            ("non-gui-scripts", {"windows": ("true", "success")}),
+        ):
+            with self.subTest(legit_skip=scenario):
+                proc = run_gate({**base_rows, **overrides})
+                self.assertEqual(proc.returncode, 0, f"{scenario}: {proc.stdout}\n{proc.stderr}")
 
     def test_unwaited_job_holds_only_main_and_warns_on_pr(self):
         for name in NOT_WAITED - {"ccache-fetch"}:
@@ -569,6 +640,13 @@ class WorkflowInvariants(unittest.TestCase):
         self.assertIn("inputs.action == 'verify-restore'", verify["if"])
         commands = [step["run"] for step in verify["steps"] if "run" in step]
         self.assertEqual(sum("ci_ccache_oci.py verify-restore" in c for c in commands), 2)
+        verify_fetch = next(s for s in verify["steps"] if s.get("name") == "Fetch real private snapshots for this OS")
+        self.assertNotIn("python3 -S scripts/ci_ccache_oci.py fetch-verification", verify_fetch["run"])
+        self.assertIn('if [ "${RUNNER_OS:-}" = "Windows" ]; then py=python; fi', verify_fetch["run"])
+        self.assertIn('"$py" -S scripts/ci_ccache_oci.py fetch-verification', verify_fetch["run"])
+        self.assertNotIn("zstd", verify_fetch["run"])
+        verify_linux = next(s for s in verify["steps"] if s.get("name") == "Check first compile and one edited unit on Linux")
+        self.assertIn("ccache zstd", verify_linux["run"])
         self.assertNotIn("continue-on-error", json.dumps(verify))
         inputs = events["workflow_dispatch"]["inputs"]
         self.assertIn("source_run_id", inputs)
@@ -611,8 +689,9 @@ class WorkflowInvariants(unittest.TestCase):
             save = next(s for s in steps if s.get("name") == "Save compiler cache")
             self.assertIn("ccache_source == 'cache'", save["if"])
             for check in ("success()", "github.event_name == 'push'", "github.ref == 'refs/heads/main'",
-                          "github.repository == 'rahanahu/vehicle-sil'", "ctest_filter == ''",
-                          "ccache_publish_enabled == 'true'", "ccache_restore_corrupt != 'true'"):
+                          "github.repository == 'rahanahu/vehicle-sil'", "github.run_attempt == '1'",
+                          "ctest_filter == ''", "ccache_publish_enabled == 'true'",
+                          "ccache_restore_corrupt != 'true'", "env.SEED_FAILED != 'true'"):
                 self.assertIn(check, ids["ccache-decision"]["if"])
             self.assertIn("should_upload == 'true'", ids["ccache-pack"]["if"])
             upload = next(s for s in steps if s.get("name", "").startswith("Upload compiler snapshot"))
@@ -655,7 +734,7 @@ class WorkflowInvariants(unittest.TestCase):
             self.assertIn("ccache_restore_corrupt=true", output.read_text().splitlines())
 
     def test_optional_fetch_never_skips_a_required_build(self):
-        self.assertNotIn("ccache-fetch", JOBS[GATE]["needs"])
+        self.assertIn("ccache-fetch", JOBS[GATE]["needs"])
         for name, condition in {
             "linux": "presets != '[]'",
             "linux-tsan": "tsan == 'true'",
@@ -675,7 +754,12 @@ class WorkflowInvariants(unittest.TestCase):
         self.assertEqual(fetch["needs"], "changes")
         self.assertTrue(fetch["continue-on-error"])
         self.assertEqual(fetch["runs-on"], "ubuntu-24.04")
-        self.assertEqual(fetch["steps"][0]["with"], {"ref": "main", "persist-credentials": False})
+        self.assertEqual(fetch["steps"][0]["with"], {"ref": "refs/heads/main", "persist-credentials": False})
+        fetch_step = next(s for s in fetch["steps"] if s.get("id") == "fetch")
+        unset_idx = fetch_step["run"].find("unset GH_TOKEN")
+        fetch_idx = fetch_step["run"].find("ci_ccache_oci.py fetch")
+        self.assertGreaterEqual(unset_idx, 0)
+        self.assertGreater(fetch_idx, unset_idx)
         self.assertEqual(" ".join(fetch["if"].split()), (
             "github.repository == 'rahanahu/vehicle-sil' && "
             "((github.event_name == 'push' && github.ref == 'refs/heads/main' && "

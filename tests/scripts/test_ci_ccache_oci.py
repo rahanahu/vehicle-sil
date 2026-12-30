@@ -3,18 +3,23 @@
 """Offline tests of compiler snapshots, CI provenance and the single tag switch."""
 
 from contextlib import chdir, redirect_stdout
+import base64
 import hashlib
+import http.server
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import ssl
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 from unittest import mock
+import urllib.parse
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -181,10 +186,9 @@ class Decisions(unittest.TestCase):
 
     def test_fetch_failures_are_not_bootstrap(self):
         registry = oci.Registry(CONFIG)
-        def failure(message, *, tags=False, status="404 Not Found", path=None):
-            method, endpoint = ("GET", "tags/list") if tags else ("HEAD", "manifests/current")
-            url = "https://ghcr.io/v2/rahanahu/vehicle-sil-ccache-ci/" + (path or endpoint)
-            trace = (f'--> Request #2\n> Request URL: "{url}"\n> Request method: "{method}"\n'
+        def failure(message, *, status="404 Not Found", path=None):
+            url = "https://ghcr.io/v2/rahanahu/vehicle-sil-ccache-ci/" + (path or "manifests/current")
+            trace = (f'--> Request #2\n> Request URL: "{url}"\n> Request method: "HEAD"\n'
                      f'<-- Response #2\n< Response Status: "{status}"\nError response from registry: {message}\n')
             return subprocess.CalledProcessError(1, ["oras"], stderr=trace.encode())
 
@@ -192,28 +196,32 @@ class Decisions(unittest.TestCase):
         for message in ("HTTP 401", "HTTP 403", "denied: denied", "HTTP 429", "HTTP 500",
                         "failed to fetch token: not found", "manifest unknown: denied", "HTTP 503: NAME_UNKNOWN",
                         'GET "https://ghcr.io/token": response status code 404: Not Found'):
-            for calls in ([failure(message)], [absent, failure(message)]):
-                with self.subTest(message=message), mock.patch.object(registry, "run", side_effect=calls), \
-                        self.assertRaises(subprocess.CalledProcessError):
-                    registry.resolve()
+            with self.subTest(message=message), mock.patch.object(registry, "run", side_effect=[failure(message)]), \
+                    self.assertRaises(subprocess.CalledProcessError):
+                registry.resolve()
         for overrides in (dict(status="401 Unauthorized"), dict(status="403 Forbidden"),
                           dict(status="429 Too Many Requests"), dict(status="500 Internal Server Error"),
                           dict(path="token")):
-            error = failure("name unknown: repository name not known to registry", tags=True, **overrides)
-            with self.subTest(**overrides), mock.patch.object(registry, "run", side_effect=[absent, error]), \
+            error = failure("name unknown: repository name not known to registry", **overrides)
+            with self.subTest(**overrides), mock.patch.object(registry, "run", side_effect=[error]), \
                     self.assertRaises(subprocess.CalledProcessError):
                 registry.resolve()
         for head in (absent, failure("manifest unknown: manifest unknown")):
-            for tags in (b"old\n", failure("name unknown: repository name not known to registry", tags=True),
-                         failure('GET "https://ghcr.io/v2/rahanahu/vehicle-sil-ccache-ci/tags/list": '
-                                 'response status code 404: Not Found', tags=True)):
-                with mock.patch.object(registry, "run", side_effect=[head, tags]):
+            for tags in (["old"], []):
+                with mock.patch.object(registry, "run", side_effect=[head]), \
+                        mock.patch.object(registry, "list_tags", return_value=tags):
                     self.assertEqual(registry.resolve(), "")
-        with mock.patch.object(registry, "run", side_effect=[absent, b"current\n"]), self.assertRaises(ValueError):
+        with mock.patch.object(registry, "run", side_effect=[absent]), \
+                mock.patch.object(registry, "list_tags", return_value=["current"]), \
+                self.assertRaises(ValueError):
             registry.resolve()
-        for error in (failure("HTTP 503"), subprocess.TimeoutExpired("oras", 2)):
+        for error in (failure("HTTP 503"), subprocess.TimeoutExpired("oras", 2),
+                      oci.RegistryTransportError("registry HTTP 503", retryable=True)):
             with mock.patch.object(registry, "run", side_effect=error), mock.patch.object(oci.time, "sleep"):
                 self.assertEqual(oci.resolve_channel(registry), dict(channel_json={}, channel_status="unavailable"))
+        with mock.patch.object(registry, "run", side_effect=[absent]), \
+                mock.patch.object(registry, "list_tags", side_effect=ValueError("registry returned errors in HTTP 200 tag list")):
+            self.assertEqual(oci.resolve_channel(registry), dict(channel_json={}, channel_status="corrupt"))
 
     def test_fetch_only_scheduled_archives(self):
         env = dict(DOCS_ONLY="false", PRESETS="[]", TSAN="false", FULL="false", WINDOWS="true",
@@ -232,8 +240,15 @@ class Decisions(unittest.TestCase):
         registry.snapshot.side_effect = [None, ValueError("bad digest")] + [None] * 7
         result = oci.fetch_snapshots(registry, expected, Path("fixture"))
         self.assertEqual({call.args[0] for call in registry.snapshot.call_args_list}, expected)
+        self.assertTrue(all(call.kwargs.get("verify_zstd") is True for call in registry.snapshot.call_args_list))
         self.assertEqual(result["rejected"], [sorted(expected)[1]])
         self.assertEqual(len(result["ready"]), 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            registry.snapshot.reset_mock(side_effect=True)
+            registry.snapshot.return_value = None
+            oci.fetch_snapshots(registry, {WINDOWS}, Path(tmp), verify=True)
+            registry.snapshot.assert_called_once()
+            self.assertIs(registry.snapshot.call_args.kwargs.get("verify_zstd"), False)
 
     def test_anonymous_layout_keeps_local_transport(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(subprocess, "run") as run:
@@ -356,6 +371,13 @@ class Archives(unittest.TestCase):
             item = dict(entry(), compat=oci.runner_identity(), source_run_id=2468, **data)
             (self.root / oci.CHANNEL).write_text(json.dumps({LINUX: item}))
             self.assertEqual(oci.verify_restored(self.root, {LINUX}), {"verified": [LINUX]})
+            # Pre-warm the edited probe unit so the second compile gets 2/2 hits instead of 1 hit + 1 miss.
+            oci.probe(self.cache, LINUX, 2468, verify=True)
+            (relay / oci.ARCHIVE).unlink()
+            prewarmed = archive.pack_archive(self.cache, relay / oci.ARCHIVE, self.cap, objects_only=True)
+            (self.root / oci.CHANNEL).write_text(json.dumps({LINUX: dict(item, **prewarmed)}))
+            with self.assertRaisesRegex(ValueError, "expected exactly one edited miss"):
+                oci.verify_restored(self.root, {LINUX})
             (relay / oci.ARCHIVE).unlink()
             with self.assertRaises(FileNotFoundError):
                 oci.verify_restored(self.root, {LINUX})
@@ -508,14 +530,20 @@ class PublisherBoundaries(unittest.TestCase):
                 publish.assert_not_called()
             check.reset_mock()
             check.side_effect = [plan, plan, changed]
-            writer.main()
-            publish.assert_called_once()
-            self.assertEqual(check.call_count, 1)
-            guard = publish.call_args.args[-1]
-            guard()
-            with self.assertRaisesRegex(ValueError, "changed"):
+            with mock.patch.object(writer, "live_config", side_effect=[(SHA, CONFIG), ("b" * 40, CONFIG)]) as live:
+                writer.main()
+                publish.assert_called_once()
+                self.assertEqual(check.call_count, 1)
+                guard = publish.call_args.args[-1]
+                check_tip = publish.call_args.kwargs["check_tip"]
                 guard()
-            self.assertEqual(check.call_count, 3)
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    guard()
+                self.assertEqual(check.call_count, 3)
+                check_tip()
+                with self.assertRaisesRegex(ValueError, "main tip or configuration changed"):
+                    check_tip()
+                self.assertEqual(live.call_count, 2)
 
     def test_candidate_stream_is_bounded_even_if_zip_size_is_wrong(self):
         for actual, error in ((10000, "oversized"), (4000, "truncated")):
@@ -549,15 +577,17 @@ class PublisherBoundaries(unittest.TestCase):
                     kind = "channel" if args[1].endswith("-channel") else "snapshot"
                     calls.append(kind)
                     return json.dumps({"digest": staged if kind == "channel" else D2}).encode()
-                if args[:2] == ("repo", "tags"):
-                    calls.append("tags")
-                    return tags.encode()
                 self.assertEqual(args, ("tag", f"{registry.repo}@{staged}", "current"))
                 calls.append("switch")
 
-            registry.run = run
+            def list_tags():
+                calls.append("tags")
+                return list(tags)
 
-            def attempt(base=D1, live=D1, fail_at=0):
+            registry.run = run
+            registry.list_tags = list_tags
+
+            def attempt(base=D1, live=D1, fail_at=0, fail_tip=False):
                 calls.clear()
                 registry.resolve = mock.Mock(side_effect=[base, live])
                 download.return_value = entry(number=11)
@@ -567,10 +597,15 @@ class PublisherBoundaries(unittest.TestCase):
                     if calls.count("guard") == fail_at:
                         raise ValueError("stale main")
 
-                settings = dict(CONFIG, ccache_source="cache" if plan["action"] == "bootstrap" else "ghcr")
-                writer.publish(registry, settings, plan, root, guard)
+                def check_tip():
+                    calls.append("tip")
+                    if fail_tip:
+                        raise ValueError("main tip moved")
 
-            tags = tag + "\n"
+                settings = dict(CONFIG, ccache_source="cache" if plan["action"] == "bootstrap" else "ghcr")
+                writer.publish(registry, settings, plan, root, guard, check_tip=check_tip)
+
+            tags = [tag]
             expected = ["guard", "snapshot", "guard", "channel", "guard"]
             for n in (1, 2, 3):
                 with self.subTest(guard=n), self.assertRaisesRegex(ValueError, "stale main"):
@@ -579,8 +614,11 @@ class PublisherBoundaries(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "live channel changed"):
                 attempt(D1, D2)
             self.assertEqual(calls, expected)
+            with self.assertRaisesRegex(ValueError, "main tip moved"):
+                attempt(D1, D1, fail_tip=True)
+            self.assertEqual(calls, [*expected, "tip"])
             attempt(D1, D1)
-            self.assertEqual(calls, [*expected, "switch"])
+            self.assertEqual(calls, [*expected, "tip", "switch"])
             with self.assertRaisesRegex(ValueError, "existing channel"):
                 attempt("", "")
             self.assertEqual(calls, [])
@@ -601,13 +639,16 @@ class PublisherBoundaries(unittest.TestCase):
             download.side_effect = lambda directory, p, *args: entry(p, 11)
             expected = ["guard", "snapshot"] * 9 + ["guard", "channel", "guard", "tags"]
             with mock.patch.object(writer, "require_adopted_windows"):
-                for tags in ("", "other\n", tag + "\ncurrent\n"):
+                for tags in ([], ["other"], [tag, "current"]):
                     with self.subTest(tags=tags), self.assertRaisesRegex(ValueError, "bootstrap"):
                         attempt("", "")
                     self.assertEqual(calls, expected)
-                tags = tag + "\n"
+                tags = [tag]
+                with self.assertRaisesRegex(ValueError, "main tip moved"):
+                    attempt("", "", fail_tip=True)
+                self.assertEqual(calls, [*expected, "tip"])
                 attempt("", "")
-                self.assertEqual(calls, [*expected, "switch"])
+                self.assertEqual(calls, [*expected, "tip", "switch"])
                 self.assertEqual(oci.load(root / oci.CHANNEL)["sequence"], 1)
 
 
@@ -728,6 +769,394 @@ class Provenance(unittest.TestCase):
         self.assertIn("ref: refs/heads/main", before)
         self.assertNotIn("actions: write", workflow)
         self.assertIn('workflows: ["ci"]', before)
+
+
+@unittest.skipUnless(shutil.which("openssl"), "requires openssl for local HTTPS mock registry")
+class RegistryTagListHTTPS(unittest.TestCase):
+    REPO_PATH = "rahanahu/vehicle-sil-ccache-ci"
+    EXPECTED_BASIC = base64.b64encode(b"ci-actor:secret-token").decode("ascii")
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        root = Path(cls._tmp.name)
+        cls.cert = root / "cert.pem"
+        cls.key = root / "key.pem"
+        subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", str(cls.key), "-out", str(cls.cert),
+                "-days", "1", "-subj", "/CN=127.0.0.1",
+                "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        cls.oras_config = root / "oras.json"
+        cls.oras_config.write_text(
+            json.dumps({"auths": {"ghcr.io": {"auth": cls.EXPECTED_BASIC}}}),
+            encoding="utf-8",
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def _start_server(self, handler_fn):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                status, headers, body = handler_fn(self.path, self.headers)
+                if isinstance(body, str):
+                    body = body.encode("utf-8")
+                self.send_response(status)
+                for k, v in headers:
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                return
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(certfile=str(self.cert), keyfile=str(self.key))
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def cleanup():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+        self.addCleanup(cleanup)
+        port = server.server_address[1]
+        return f"https://127.0.0.1:{port}"
+
+    def _registry(self, base_url, *, use_token_env=False):
+        env_patch = {
+            "SSL_CERT_FILE": str(self.cert),
+            "NO_PROXY": "127.0.0.1,localhost",
+            "no_proxy": "127.0.0.1,localhost",
+        }
+        if use_token_env:
+            env_patch.update(ORAS_CONFIG="", GHCR_TOKEN="secret-token", GITHUB_ACTOR="ci-actor")
+        else:
+            env_patch.update(ORAS_CONFIG=str(self.oras_config), GHCR_TOKEN="")
+        patcher = mock.patch.dict(os.environ, env_patch)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        reg = oci.Registry(CONFIG)
+        reg.api_base = base_url
+        return reg
+
+    def _bearer_handler(self, tag_responder):
+        token = "valid-bearer-token"
+        state = {"base": ""}
+
+        def handle(path, headers):
+            if path.startswith("/token"):
+                if headers.get("Authorization") != f"Basic {self.EXPECTED_BASIC}":
+                    return 401, [("Content-Type", "application/json")], '{"errors":[{"code":"UNAUTHORIZED"}]}'
+                return 200, [("Content-Type", "application/json")], json.dumps({"token": token})
+            if headers.get("Authorization") != f"Bearer {token}":
+                challenge = (
+                    f'Bearer realm="{state["base"]}/token",service="ghcr.io",'
+                    f'scope="repository:{self.REPO_PATH}:pull"'
+                )
+                return 401, [("WWW-Authenticate", challenge), ("Content-Type", "application/json")], (
+                    '{"errors":[{"code":"UNAUTHORIZED"}]}'
+                )
+            return tag_responder(path, headers)
+
+        return handle, state
+
+    def test_rejects_http_200_error_envelopes_malformed_json_and_bad_404s(self):
+        cases = [
+            ("200 DENIED error envelope", 200, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "DENIED", "message": "denied"}]}), ValueError),
+            ("200 empty object", 200, [("Content-Type", "application/json")], "{}", ValueError),
+            ("200 missing tags", 200, [("Content-Type", "application/json")],
+             json.dumps({"name": self.REPO_PATH}), ValueError),
+            ("200 null tags", 200, [("Content-Type", "application/json")],
+             json.dumps({"name": self.REPO_PATH, "tags": None}), ValueError),
+            ("200 wrong name", 200, [("Content-Type", "application/json")],
+             json.dumps({"name": "other/repo", "tags": []}), ValueError),
+            ("200 errors alongside tags", 200, [("Content-Type", "application/json")],
+             json.dumps({"name": self.REPO_PATH, "tags": ["stage-1-1-channel"],
+                         "errors": [{"code": "DENIED"}]}), ValueError),
+            ("200 non-string tag", 200, [("Content-Type", "application/json")],
+             json.dumps({"name": self.REPO_PATH, "tags": [123]}), ValueError),
+            ("200 plain text", 200, [("Content-Type", "text/plain")],
+             json.dumps({"name": self.REPO_PATH, "tags": []}), ValueError),
+            ("200 malformed json", 200, [("Content-Type", "application/json")], "{not-json", ValueError),
+            ("404 plain text", 404, [("Content-Type", "text/plain")], "404 page not found", ValueError),
+            ("404 MANIFEST_UNKNOWN", 404, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "MANIFEST_UNKNOWN"}]}), ValueError),
+            ("404 NAME_UNKNOWN + DENIED", 404, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "NAME_UNKNOWN"}, {"code": "DENIED"}]}), ValueError),
+            ("404 NAME_UNKNOWN + UNAUTHORIZED", 404, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "NAME_UNKNOWN"}, {"code": "UNAUTHORIZED"}]}), ValueError),
+            ("404 NAME_UNKNOWN + MANIFEST_UNKNOWN", 404, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "NAME_UNKNOWN"}, {"code": "MANIFEST_UNKNOWN"}]}), ValueError),
+            ("403 NAME_UNKNOWN", 403, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "NAME_UNKNOWN"}]}), oci.RegistryTransportError),
+            ("429 rate limit", 429, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "TOOMANYREQUESTS"}]}), oci.RegistryTransportError),
+            ("500 internal error", 500, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "UNKNOWN"}]}), oci.RegistryTransportError),
+        ]
+        current_resp = {"value": (500, [], "")}
+        handler, state = self._bearer_handler(lambda path, headers: current_resp["value"])
+        base = self._start_server(handler)
+        state["base"] = base
+        reg = self._registry(base)
+        for label, status, headers, body, exc_type in cases:
+            with self.subTest(label=label):
+                current_resp["value"] = (status, headers, body)
+                with self.assertRaises(exc_type):
+                    reg.list_tags()
+
+    def test_rejects_401_after_auth_and_unauthenticated_absence(self):
+        # 401 persisting after bearer auth must fail closed.
+        def always_401(path, headers):
+            if path.startswith("/token"):
+                return 200, [("Content-Type", "application/json")], '{"token":"tok"}'
+            return 401, [("WWW-Authenticate", f'Bearer realm="{base}/token"')], '{"errors":[{"code":"UNAUTHORIZED"}]}'
+
+        base = self._start_server(always_401)
+        reg = self._registry(base)
+        with self.assertRaises(oci.RegistryTransportError) as cm:
+            reg.list_tags()
+        self.assertFalse(cm.exception.retryable)
+
+        # Unauthenticated 404 NAME_UNKNOWN or 200 empty tags (no auth challenge) must not prove absence.
+        for status, body in (
+            (404, json.dumps({"errors": [{"code": "NAME_UNKNOWN"}]})),
+            (200, json.dumps({"name": self.REPO_PATH, "tags": []})),
+        ):
+            with self.subTest(unauthenticated_status=status):
+                unauth_base = self._start_server(
+                    lambda path, headers, s=status, b=body: (s, [("Content-Type", "application/json")], b)
+                )
+                with self.assertRaisesRegex(ValueError, "unauthenticated"):
+                    self._registry(unauth_base).list_tags()
+
+    def test_valid_404_name_unknown_basic_auth_ghcr_token_and_pagination(self):
+        # Valid 404 NAME_UNKNOWN with application/json and +json content types.
+        for ct in ("application/json; charset=utf-8", "application/vnd.oci.error.v1+json"):
+            with self.subTest(content_type=ct):
+                handler, state = self._bearer_handler(
+                    lambda path, headers, c=ct: (
+                        404, [("Content-Type", c)],
+                        json.dumps({"errors": [{"code": "NAME_UNKNOWN", "message": "not found"}]}),
+                    )
+                )
+                base = self._start_server(handler)
+                state["base"] = base
+                self.assertEqual(self._registry(base).list_tags(), [])
+
+        # Valid Basic auth + GHCR_TOKEN fallback.
+        def basic_handler(path, headers):
+            if headers.get("Authorization") != f"Basic {self.EXPECTED_BASIC}":
+                return 401, [("WWW-Authenticate", 'Basic realm="ghcr.io"')], ""
+            return 200, [("Content-Type", "application/json")], json.dumps({"name": self.REPO_PATH, "tags": ["old"]})
+
+        basic_base = self._start_server(basic_handler)
+        self.assertEqual(self._registry(basic_base, use_token_env=True).list_tags(), ["old"])
+
+        # Valid multi-page pagination (including empty trailing page with no Link header).
+        def paged_handler(path, headers):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+            last = query.get("last", [""])[0]
+            if not last:
+                return 200, [
+                    ("Content-Type", "application/json"),
+                    ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t2&n=2>; rel="next"'),
+                ], json.dumps({"name": self.REPO_PATH, "tags": ["t1", "t2"]})
+            if last == "t2":
+                return 200, [
+                    ("Content-Type", "application/json"),
+                    ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t3&n=2>; rel="next"'),
+                ], json.dumps({"name": self.REPO_PATH, "tags": ["t3"]})
+            return 200, [("Content-Type", "application/json")], json.dumps({"name": self.REPO_PATH, "tags": []})
+
+        handler, state = self._bearer_handler(paged_handler)
+        base = self._start_server(handler)
+        state["base"] = base
+        self.assertEqual(self._registry(base).list_tags(), ["t1", "t2", "t3"])
+
+        # Inconsistent pagination cases must fail closed.
+        bad_pages = {
+            "page2-denied": lambda last: (
+                (200, [("Content-Type", "application/json"),
+                       ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel="next"')],
+                 json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}))
+                if not last else
+                (200, [("Content-Type", "application/json")], json.dumps({"errors": [{"code": "DENIED"}]}))
+            ),
+            "page2-404": lambda last: (
+                (200, [("Content-Type", "application/json"),
+                       ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel="next"')],
+                 json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}))
+                if not last else
+                (404, [("Content-Type", "application/json")], json.dumps({"errors": [{"code": "NAME_UNKNOWN"}]}))
+            ),
+            "cycle": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", f'</v2/{self.REPO_PATH}/tags/list>; rel="next"')],
+                json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
+            ),
+            "duplicate-tag": lambda last: (
+                (200, [("Content-Type", "application/json"),
+                       ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel="next"')],
+                 json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}))
+                if not last else
+                (200, [("Content-Type", "application/json")], json.dumps({"name": self.REPO_PATH, "tags": ["t1", "t2"]}))
+            ),
+            "empty-with-next": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=none>; rel="next"')],
+                json.dumps({"name": self.REPO_PATH, "tags": []}),
+            ),
+            "cross-host-link": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", f'<https://evil.example/v2/{self.REPO_PATH}/tags/list?last=t1>; rel="next"')],
+                json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
+            ),
+        }
+        for label, fn in bad_pages.items():
+            with self.subTest(pagination=label):
+                h, st = self._bearer_handler(
+                    lambda path, headers, f=fn: f(urllib.parse.parse_qs(urllib.parse.urlsplit(path).query).get("last", [""])[0])
+                )
+                b = self._start_server(h)
+                st["base"] = b
+                with self.assertRaises(ValueError):
+                    self._registry(b).list_tags()
+
+    def test_bootstrap_zero_writes_on_http_200_denied(self):
+        # End-to-end reproducer: HEAD manifests/current returns 404 AND GET /tags/list returns
+        # HTTP 200 {"errors":[{"code":"DENIED"}]}. Bootstrap must fail closed with zero oras pushes.
+        handler, state = self._bearer_handler(
+            lambda path, headers: (
+                200, [("Content-Type", "application/json")],
+                json.dumps({"errors": [{"code": "DENIED", "message": "denied"}]}),
+            )
+        )
+        base = self._start_server(handler)
+        state["base"] = base
+        reg = self._registry(base)
+        head_404_trace = (
+            f'--> Request #2\n> Request URL: "https://ghcr.io/v2/{self.REPO_PATH}/manifests/current"\n'
+            f'> Request method: "HEAD"\n<-- Response #2\n< Response Status: "404 Not Found"\n'
+            f'Error response from registry: failed to resolve digest: {reg.repo}:current: not found\n'
+        )
+        pushes = []
+
+        def fake_run(*args, **kwargs):
+            if args[0] == "resolve":
+                raise subprocess.CalledProcessError(1, ["oras", *args], stderr=head_404_trace.encode())
+            pushes.append(args)
+            raise AssertionError(f"unexpected write call: {args}")
+
+        reg.run = fake_run
+        plan = dict(action="bootstrap", number=10, epoch=1,
+                    artifacts={p: i for i, p in enumerate(policy.PRESET_SPECS, 1)})
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                mock.patch.object(writer, "download") as download:
+            with self.assertRaisesRegex(ValueError, "errors in HTTP 200"):
+                writer.publish(reg, CONFIG, plan, Path(tmp), lambda: None)
+            download.assert_not_called()
+            self.assertEqual(pushes, [])
+
+    def test_bootstrap_final_list_tags_rejects_errors_alongside_staged_tag(self):
+        # Even if initial absence check passes (404 NAME_UNKNOWN), a final /tags/list returning
+        # HTTP 200 with both the staged tag AND "errors" must fail closed before `oras tag`.
+        phase = {"step": 0}
+
+        def respond(path, headers):
+            phase["step"] += 1
+            if phase["step"] <= 2:
+                return 404, [("Content-Type", "application/json")], json.dumps({"errors": [{"code": "NAME_UNKNOWN"}]})
+            return 200, [("Content-Type", "application/json")], json.dumps({
+                "name": self.REPO_PATH,
+                "tags": ["stage-101-1-channel"],
+                "errors": [{"code": "DENIED", "message": "denied"}],
+            })
+
+        handler, state = self._bearer_handler(respond)
+        base = self._start_server(handler)
+        state["base"] = base
+        reg = self._registry(base)
+        head_404_trace = (
+            f'--> Request #2\n> Request URL: "https://ghcr.io/v2/{self.REPO_PATH}/manifests/current"\n'
+            f'> Request method: "HEAD"\n<-- Response #2\n< Response Status: "404 Not Found"\n'
+            f'Error response from registry: failed to resolve digest: {reg.repo}:current: not found\n'
+        )
+        staged = "sha256:" + "3" * 64
+        switched = []
+
+        def fake_run(*args, **kwargs):
+            if args[0] == "resolve":
+                raise subprocess.CalledProcessError(1, ["oras", *args], stderr=head_404_trace.encode())
+            if args[0] == "push":
+                return json.dumps({"digest": staged if args[1].endswith("-channel") else D2}).encode()
+            switched.append(args)
+            raise AssertionError(f"unexpected tag switch: {args}")
+
+        reg.run = fake_run
+        reg.snapshot = mock.Mock()
+        plan = dict(action="bootstrap", number=10, epoch=1,
+                    artifacts={p: i for i, p in enumerate(policy.PRESET_SPECS, 1)})
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                mock.patch.object(writer, "summary"), \
+                mock.patch.object(writer, "require_adopted_windows"), \
+                mock.patch.object(writer, "download", side_effect=lambda d, p, *a: entry(p, 10)):
+            root = Path(tmp)
+            reg.channel = lambda digest: oci.load(root / oci.CHANNEL)
+            with self.assertRaisesRegex(ValueError, "errors in HTTP 200"):
+                writer.publish(reg, CONFIG, plan, root, lambda: None)
+            self.assertEqual(switched, [])
+
+    def test_list_tags_honors_https_proxy_env(self):
+        # Verify urllib.request ProxyHandler honors HTTPS_PROXY by routing through a local HTTP proxy.
+        seen_connect = []
+
+        class ProxyHandler(http.server.BaseHTTPRequestHandler):
+            def do_CONNECT(self):
+                seen_connect.append(self.path)
+                self.send_error(502, "proxy reached")
+
+            def log_message(self, format, *args):
+                return
+
+        proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+        thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        thread.start()
+
+        def cleanup():
+            proxy.shutdown()
+            proxy.server_close()
+            thread.join(timeout=5)
+
+        self.addCleanup(cleanup)
+        proxy_url = f"http://127.0.0.1:{proxy.server_address[1]}"
+        with mock.patch.dict(
+            os.environ,
+            ORAS_CONFIG=str(self.oras_config),
+            HTTPS_PROXY=proxy_url,
+            https_proxy=proxy_url,
+            NO_PROXY="",
+            no_proxy="",
+        ):
+            reg = oci.Registry(CONFIG)
+            with self.assertRaises(oci.RegistryTransportError):
+                reg.list_tags(timeout=5)
+        self.assertEqual(seen_connect, ["ghcr.io:443"])
 
 
 if __name__ == "__main__":

@@ -358,7 +358,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: refs/heads/main
           persist-credentials: false
       - uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
         with:
@@ -1909,26 +1909,74 @@ jobs:
   # required check counts as passed.
   all-checks:
     name: all checks
-    needs: [changes, linux, linux-oldest-cmake, windows, windows-mingw-control, gui, gui-e2e, gui-server, python]
+    needs: [changes, ccache-fetch, linux, linux-oldest-cmake, windows, windows-mingw-control, gui, gui-e2e, gui-server, python]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Every job passed or was left out
         env:
+          WORKFLOW_CANCELLED: ${{ cancelled() }}
           RESULTS: |
-            changes ${{ needs.changes.result }}
-            linux ${{ needs.linux.result }}
-            linux-oldest-cmake ${{ needs.linux-oldest-cmake.result }}
-            windows ${{ needs.windows.result }}
-            windows-mingw-control ${{ needs.windows-mingw-control.result }}
-            gui ${{ needs.gui.result }}
-            gui-e2e ${{ needs.gui-e2e.result }}
-            gui-server ${{ needs.gui-server.result }}
-            python ${{ needs.python.result }}
+            changes true ${{ needs.changes.result }}
+            ccache-fetch optional ${{ needs.ccache-fetch.result }}
+            linux ${{ needs.changes.outputs.presets != '[]' }} ${{ needs.linux.result }}
+            linux-oldest-cmake ${{ needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.full == 'true' }} ${{ needs.linux-oldest-cmake.result }}
+            windows ${{ needs.changes.outputs.windows == 'true' }} ${{ needs.windows.result }}
+            windows-mingw-control ${{ needs.changes.outputs.windows_control == 'true' }} ${{ needs.windows-mingw-control.result }}
+            gui ${{ needs.changes.outputs.gui == 'true' }} ${{ needs.gui.result }}
+            gui-e2e ${{ needs.changes.outputs.gui == 'true' && needs.changes.outputs.docs_only != 'true' }} ${{ needs.gui-e2e.result }}
+            gui-server ${{ needs.changes.outputs.gui_server == 'true' }} ${{ needs.gui-server.result }}
+            python true ${{ needs.python.result }}
         run: |
+          set -euo pipefail
           echo "$RESULTS"
-          if grep -v '^$' <<<"$RESULTS" | grep -qvE ' (success|skipped)$'; then
-            echo "::error::A job did not succeed (listed above; only success and skipped pass): open it, fix it, or re-run it"
+          fail=0
+          if [ "${WORKFLOW_CANCELLED:-false}" = "true" ]; then
+            echo "::error::Workflow run was cancelled"
+            fail=1
+          fi
+          seen=0
+          while read -r job expected result extra; do
+            [ -z "${job:-}" ] && continue
+            seen=$((seen + 1))
+            if [ -n "${extra:-}" ] || [ -z "${result:-}" ]; then
+              echo "::error::Malformed result entry for '$job'"
+              fail=1
+              continue
+            fi
+            case "$expected" in
+              optional)
+                case "$result" in
+                  success|failure|skipped) ;;
+                  *)
+                    echo "::error::Optional job '$job' ended with '$result' (cancelled runs cannot pass)"
+                    fail=1
+                    ;;
+                esac
+                ;;
+              true)
+                if [ "$result" != "success" ]; then
+                  echo "::error::Scheduled job '$job' did not succeed (result: '$result')"
+                  fail=1
+                fi
+                ;;
+              false)
+                case "$result" in
+                  success|skipped) ;;
+                  *)
+                    echo "::error::Job '$job' did not succeed (result: '$result')"
+                    fail=1
+                    ;;
+                esac
+                ;;
+              *)
+                echo "::error::Unexpected scheduling flag '$expected' for '$job'"
+                fail=1
+                ;;
+            esac
+          done <<< "$RESULTS"
+          if [ "$seen" -eq 0 ] || [ "$fail" -ne 0 ]; then
+            echo "::error::One or more required checks failed, were cancelled, or were unexpectedly skipped (listed above)"
             exit 1
           fi

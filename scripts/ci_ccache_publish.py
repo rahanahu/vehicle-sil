@@ -212,7 +212,7 @@ def verified_batch(plan, root):
     return batch
 
 
-def publish(registry, config, plan, root, guard):
+def publish(registry, config, plan, root, guard, *, check_tip=None):
     base = registry.resolve()
     if plan["action"] == "bootstrap":
         require_complete(plan["artifacts"])
@@ -254,9 +254,10 @@ def publish(registry, config, plan, root, guard):
     live_digest = registry.resolve()
     live = registry.channel(live_digest) if live_digest else None
     if not base:
-        tags = registry.run("repo", "tags", registry.repo).decode().splitlines()
+        tags = registry.list_tags()
         require(tag + "-channel" in tags and registry.tag not in tags, "cannot prove bootstrap absence")
     oci.validate_publish_guard(config, live, live_digest, base, sequence, candidate, target_digest, target)
+    (check_tip or guard)()
     registry.run("tag", f"{registry.repo}@{staged}", registry.tag)
 
 
@@ -288,10 +289,13 @@ def main():
     def guard():
         require(plan and preflight() == plan, "source, configuration or artifacts changed")
 
+    def check_tip():
+        require(live_config() == (plan["head"], config), "main tip or configuration changed")
+
     guard()
     config = oci.read_config()
     with tempfile.TemporaryDirectory() as tmp:
-        publish(oci.Registry(config), config, plan, Path(tmp), guard)
+        publish(oci.Registry(config), config, plan, Path(tmp), guard, check_tip=check_tip)
 
 
 if __name__ == "__main__":
