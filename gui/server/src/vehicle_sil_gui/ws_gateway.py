@@ -23,7 +23,7 @@ from aiohttp import WSCloseCode, WSMsgType, web
 
 from . import __version__, process
 from .can_trace import CAN_LIMITS, CanLimits, CanTraceStore, CanWatch, check_can_watch
-from .contracts import PROTOCOL, error_payload
+from .contracts import PROTOCOL, SERVER_FEATURES, error_payload
 from .hub import CLOSE, RESYNC, Client, Hub, Outgoing, encode
 from .run_manager import SOCKETS_CLOSE_S, RunManager
 from .variables import Limits as VariableLimits, Rejected, Variables, Watch, check_watch
@@ -168,6 +168,7 @@ class WsGateway:
             "runtime": self._runs.runtime.status(),
             "can_monitor": can_monitor_summary,
             "timelines": self._runs.timelines.summaries(),
+            "features": list(SERVER_FEATURES),
         }
         if s is None:
             return [hello, {"type": "synced", "stream_seq": sseq, "run_id": None, "last_seq": None}]

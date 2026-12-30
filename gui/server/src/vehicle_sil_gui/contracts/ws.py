@@ -141,6 +141,7 @@ class WsHelloMessage(ContractModel):
     runtime: RuntimeStatus
     can_monitor: CanMonitorSummary | None = None
     timelines: list[RetainedTimelineSummary] = Field(default_factory=list)
+    features: list[NonEmptyStr] = Field(default_factory=list)
 
 
 class WsSyncedMessage(ContractModel):
@@ -185,6 +186,7 @@ class WsVariablesMessage(ContractModel):
 
 
 class PeerValuesSnapshot(ContractModel):
+    sample_connection_id: NonNegInt | None = None
     sample_ms: StrictInt
     values: dict[StrictStr, StrictBool | StrictInt | FiniteFloat | None]
     sample_ns: StrictInt | None = None

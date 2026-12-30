@@ -85,6 +85,7 @@ class AppResponse(ContractModel):
     initial_file: StrictStr | None
     launcher: LauncherInfo
     limits: ServerLimits
+    features: list[NonEmptyStr] = Field(default_factory=list)
 
 
 class ConfigEntry(ContractModel):
