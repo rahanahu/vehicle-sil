@@ -396,9 +396,16 @@ export function mountCustomScreen(front, doc, deps) {
       els.writeStatus.textContent = formatWriteSummary(inputState);
     }
     if (els.timeFailureStatus) {
-      els.timeFailureStatus.textContent = inputState.timeFailure
-        ? `${inputState.timeFailure.op} failed after receipt (${inputState.timeFailure.error.outcome}/${inputState.timeFailure.error.code})`
-        : 'none';
+      if (!inputState.timeFailure) {
+        els.timeFailureStatus.textContent = 'none';
+      } else {
+        const tf = inputState.timeFailure;
+        const timeDetail =
+          tf.timeOutcome === 'refused'
+            ? 'this time command was refused (inspect clock before retrying)'
+            : 'time command outcome unknown (inspect clock before retrying)';
+        els.timeFailureStatus.textContent = `${tf.op} failed after receipt (${tf.timeOutcome}/${tf.error.code}) — ${timeDetail}`;
+      }
     }
 
     if (els.momentaryStatus) {

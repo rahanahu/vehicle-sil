@@ -22,6 +22,8 @@ import {
   ON_SETTLED,
   OperationPeer,
   OperationView,
+  PARTIAL_QUEUED_TRACKER,
+  PartialQueuedTracker,
   QueuedOperation,
   REQUIRE_ALL_QUEUED,
   REQUESTED_AT_MS,
@@ -48,6 +50,7 @@ import {
 import {
   classifyHttpWriteFailure,
   extractOperationFromDetail,
+  isSettledPeerState,
   normalizeOperationDetail,
 } from './write-outcome';
 
@@ -187,10 +190,6 @@ function peerStepMs(session: SessionView | null, peerName: string, timeStepMs: n
     return Math.max(1, Math.ceil(stepNs / 1_000_000));
   }
   return timeStepMs;
-}
-
-function isSettledPeerState(state: string | undefined): boolean {
-  return state !== undefined && state !== 'sent' && state !== 'queued' && state !== 'disconnected';
 }
 
 function peerStateRank(state: string | undefined): number {
@@ -971,14 +970,13 @@ export class WriteTracker {
               let partialOp: OperationView | null = extracted;
               if (
                 extracted !== null &&
-                Object.keys(extracted.peers).length === 0 &&
                 this.currentLinkEpoch() === flight.linkEpoch &&
                 this.host.getEpoch() === flight.epoch
               ) {
-                partialOp =
+                const wsKnown =
                   preArrivedSnapshot?.get(extracted.seq) ??
-                  this.findOperation(flight.session, extracted.seq) ??
-                  extracted;
+                  this.findOperation(flight.session, extracted.seq);
+                partialOp = mergeOperationView(wsKnown, extracted);
               }
               reject(
                 new WriteError(
@@ -1051,42 +1049,36 @@ export class WriteTracker {
             reject(failedWriteError(known));
             return;
           }
-          if (
-            options?.[REQUIRE_ALL_QUEUED] &&
-            (!isObject(answer) || answer['all_queued'] !== true)
-          ) {
-            reject(
-              new WriteError(
-                'no-answer',
-                `not all targets confirmed receipt of write ${opSeq}; some values may still take effect`,
-                'write-not-queued',
-                known ?? {
-                  run_id: answered,
-                  seq: opSeq,
-                  state: 'unknown',
-                  done: false,
-                  peers: {},
-                },
-              ),
+          const notAllQueued = Boolean(
+            options?.[REQUIRE_ALL_QUEUED] && (!isObject(answer) || answer['all_queued'] !== true),
+          );
+          const partialOp: OperationView = known ?? {
+            run_id: answered,
+            seq: opSeq,
+            state: 'unknown',
+            done: false,
+            peers: {},
+          };
+          const notAllQueuedError = () =>
+            new WriteError(
+              'no-answer',
+              `not all targets confirmed receipt of write ${opSeq}; some values may still take effect`,
+              'write-not-queued',
+              partialOp,
             );
+          const hasUnsettledPeer =
+            !partialOp.done &&
+            (Object.values(partialOp.peers).some((p) => !isSettledPeerState(p.state)) ||
+              flight.targetPeers.some((peer) => !Object.hasOwn(partialOp.peers, peer)));
+          if (notAllQueued && !hasUnsettledPeer) {
+            reject(notAllQueuedError());
             return;
           }
           const lostErr = !known?.done && summary ? lost(opSeq, summary) : null;
           const initialSettled: OperationView | WriteError | null = known?.done
             ? known
             : lostErr
-              ? new WriteError(
-                  lostErr.kind,
-                  lostErr.message,
-                  lostErr.code,
-                  known ?? {
-                    run_id: flight.session,
-                    seq: opSeq,
-                    state: 'unknown',
-                    done: false,
-                    peers: {},
-                  },
-                )
+              ? new WriteError(lostErr.kind, lostErr.message, lostErr.code, partialOp)
               : null;
           const activeSessionView = this.host.clock?.session.get() ?? null;
           const sameSessionView =
@@ -1123,6 +1115,23 @@ export class WriteTracker {
               tracker.doneListeners.delete(listener);
             };
           };
+          if (notAllQueued) {
+            const partialErr = notAllQueuedError();
+            const partialTracker: PartialQueuedTracker = {
+              run_id: tracker.session,
+              seq: tracker.seq,
+              operation: partialOp,
+              [ON_SETTLED]: onSettled,
+            };
+            Object.defineProperty(partialErr, PARTIAL_QUEUED_TRACKER, {
+              value: partialTracker,
+              enumerable: false,
+              configurable: true,
+              writable: false,
+            });
+            reject(partialErr);
+            return;
+          }
           const queued: InternalQueuedOperation = {
             run_id: tracker.session,
             seq: tracker.seq,

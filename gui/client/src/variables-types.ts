@@ -100,6 +100,15 @@ export interface QueuedOperation {
 
 /** Internal flag for clients which will advance time after confirming queue admission. */
 export const REQUIRE_ALL_QUEUED = Symbol.for('vehicle-sil.require-all-queued');
+/** Internal symbol carrying a live partial-admission tracker on a `write-not-queued` `WriteError`. */
+export const PARTIAL_QUEUED_TRACKER = Symbol('partialQueuedTracker');
+
+export interface PartialQueuedTracker {
+  readonly run_id: string;
+  readonly seq: number;
+  readonly operation: OperationView;
+  readonly [ON_SETTLED]: (listener: (outcome: OperationView | WriteError) => void) => () => void;
+}
 
 const writeSendGate = Symbol.for('vehicle-sil.write-send-gate');
 

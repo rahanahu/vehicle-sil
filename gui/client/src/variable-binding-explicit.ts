@@ -6,6 +6,8 @@ import {
   InternalQueuedOperation,
   ON_SETTLED,
   OperationView,
+  PARTIAL_QUEUED_TRACKER,
+  PartialQueuedTracker,
   TIMER_MAX_MS,
   VariableRef,
   WriteError,
@@ -14,7 +16,7 @@ import {
   guardedWriteOptions,
 } from './variables-types';
 import { capturePeerTargets, copyWriteTargets, validateWriteTargetsMap } from './variables-wire';
-import { settleItemPhase } from './write-outcome';
+import { isEntrySettledInOperation, isSettledPeerState, settleItemPhase } from './write-outcome';
 import {
   BinderEnqueueOptions,
   BindingSources,
@@ -752,13 +754,16 @@ export class ExplicitAdmissionCoordinator {
       );
     };
 
-    const handleSettled = (outcome: OperationView | WriteError) => {
+    const handleSettled = (
+      outcome: OperationView | WriteError,
+      targetEntries: readonly Entry[] = entries,
+    ) => {
       const failure =
         outcome instanceof WriteError && admission.toActionError
           ? admission.toActionError(outcome)
           : null;
       const toNotify: Entry[] = [];
-      for (const entry of entries) {
+      for (const entry of targetEntries) {
         entry.unsettledOwners.delete(owner.ownerId);
         const sameRun = this.host.entriesMap().get(entry.key) === entry;
         const val = admission.valuesByKey.get(entry.key) ?? null;
@@ -768,7 +773,12 @@ export class ExplicitAdmissionCoordinator {
         }
         if (!sameRun) continue;
         if (outcome instanceof WriteError) {
-          if (outcome.kind === 'failed' && outcome.operation !== null) {
+          if (
+            outcome.operation !== null &&
+            (outcome.kind === 'failed' ||
+              (outcome.kind !== 'refused' &&
+                isEntrySettledInOperation(outcome.operation, entry.ref.peer)))
+          ) {
             applyOperationToEntry(entry, outcome.operation);
           } else {
             const phase = outcome.kind === 'refused' ? 'not-applied' : 'unknown';
@@ -848,28 +858,31 @@ export class ExplicitAdmissionCoordinator {
       }
     };
 
-    let queuedSynced = false;
-    const onQueuedSync = (seq: number, queued: InternalQueuedOperation) => {
-      if (queuedSynced) return;
-      queuedSynced = true;
-      admission.state = 'done';
-      let settledSynchronously = false;
-      const queuedRunId = queued.run_id || admission.session;
-      const queuedTransitionByEntry = new Map<Entry, number>();
-      for (const entry of entries) {
-        if (entry.sendingOwner === owner) entry.sendingOwner = null;
-        if (!admission.silentView) {
-          const val = admission.valuesByKey.get(entry.key)!;
-          entry.unsettledOwners.set(owner.ownerId, {
-            value: val,
-            peerIncarnation: pinnedIncByKey.get(entry.key) ?? '',
-          });
-          if (this.host.entriesMap().get(entry.key) === entry) {
-            const tSeq = this.host.recordTransition(entry, {
+    const trackQueuedEntries = (
+      queuedEntries: readonly Entry[],
+      seq: number,
+      runId: string,
+      operation: OperationView | null,
+      onSettled:
+        ((listener: (outcome: OperationView | WriteError) => void) => () => void) | undefined,
+      settledTargets: readonly Entry[] = queuedEntries,
+      notifyQueued = true,
+    ): boolean => {
+      const transitions = new Map<Entry, number>();
+      for (const entry of queuedEntries) {
+        const val = admission.valuesByKey.get(entry.key)!;
+        entry.unsettledOwners.set(owner.ownerId, {
+          value: val,
+          peerIncarnation: pinnedIncByKey.get(entry.key) ?? '',
+        });
+        if (this.host.entriesMap().get(entry.key) === entry) {
+          transitions.set(
+            entry,
+            this.host.recordTransition(entry, {
               kind: 'queued',
               initiator: admission.initiator,
               callId: admission.callId,
-              run_id: queuedRunId,
+              run_id: runId,
               seq,
               peer: entry.ref.peer,
               name: entry.ref.name,
@@ -878,47 +891,60 @@ export class ExplicitAdmissionCoordinator {
               late: false,
               code: null,
               message: null,
-              operation: null,
+              operation,
               error: null,
-            });
-            queuedTransitionByEntry.set(entry, tSeq);
-          }
+            }),
+          );
         }
       }
-      if (!admission.silentView && typeof queued[ON_SETTLED] === 'function') {
-        queued[ON_SETTLED]((outcome) => {
+      let settledSynchronously = false;
+      if (typeof onSettled === 'function') {
+        onSettled((outcome) => {
           settledSynchronously = true;
-          handleSettled(outcome);
+          handleSettled(outcome, settledTargets);
         });
       }
-      if (!admission.silentView && !settledSynchronously) {
+      if (!settledSynchronously) {
         const queuedNotify: Entry[] = [];
-        for (const entry of entries) {
-          if (this.host.entriesMap().get(entry.key) === entry) {
-            if (claimsViewByKey.get(entry.key) && entry.shownOwnerId === owner.ownerId) {
-              entry.status = attachWriteStatusMeta(
-                {
-                  kind: 'queued',
-                  seq,
-                  value: admission.valuesByKey.get(entry.key)!,
-                },
-                {
-                  transitionSeq: queuedTransitionByEntry.get(entry) ?? entry.transitionSeq,
-                  run_id: queuedRunId,
-                  late: false,
-                  operation: null,
-                  initiator: admission.initiator,
-                },
-              );
-              entry.statusIncarnation = pinnedIncByKey.get(entry.key) ?? null;
-              entry.phase = 'queued';
-            }
-            queuedNotify.push(entry);
+        for (const entry of queuedEntries) {
+          if (this.host.entriesMap().get(entry.key) !== entry) continue;
+          if (claimsViewByKey.get(entry.key) && entry.shownOwnerId === owner.ownerId) {
+            entry.status = attachWriteStatusMeta(
+              { kind: 'queued', seq, value: admission.valuesByKey.get(entry.key)! },
+              {
+                transitionSeq: transitions.get(entry) ?? entry.transitionSeq,
+                run_id: runId,
+                late: false,
+                operation,
+                initiator: admission.initiator,
+              },
+            );
+            entry.statusIncarnation = pinnedIncByKey.get(entry.key) ?? null;
+            entry.phase = 'queued';
           }
+          if (notifyQueued) queuedNotify.push(entry);
         }
-        for (const entry of queuedNotify) {
-          this.host.changed(entry);
-        }
+        for (const entry of queuedNotify) this.host.changed(entry);
+      }
+      return settledSynchronously;
+    };
+
+    let queuedSynced = false;
+    const onQueuedSync = (seq: number, queued: InternalQueuedOperation) => {
+      if (queuedSynced) return;
+      queuedSynced = true;
+      admission.state = 'done';
+      for (const entry of entries) {
+        if (entry.sendingOwner === owner) entry.sendingOwner = null;
+      }
+      if (!admission.silentView) {
+        trackQueuedEntries(
+          entries,
+          seq,
+          queued.run_id || admission.session,
+          null,
+          queued[ON_SETTLED],
+        );
       }
       for (const entry of entries) {
         if (this.host.entriesMap().get(entry.key) === entry) {
@@ -949,21 +975,50 @@ export class ExplicitAdmissionCoordinator {
         admission.state = 'done';
         const failure =
           !admission.silentView && admission.toActionError ? admission.toActionError(error) : null;
+        const partialTracker =
+          error instanceof WriteError && error.code === 'write-not-queued'
+            ? ((error as unknown as Record<symbol, unknown>)[PARTIAL_QUEUED_TRACKER] as
+                PartialQueuedTracker | undefined)
+            : undefined;
+        const partialQueuedEntries: Entry[] = [];
+        const partialTrackedEntries: Entry[] = [];
         // Pass 1: atomically release sendingOwner and update view state on ALL keys before any subscriber runs.
         const sameRunEntries: Entry[] = [];
         for (const entry of entries) {
           if (entry.sendingOwner === owner) entry.sendingOwner = null;
-          if (claimsViewByKey.get(entry.key) && entry.lastOwnerId === owner.ownerId) {
+          const partialPeer =
+            partialTracker && Object.hasOwn(partialTracker.operation.peers, entry.ref.peer)
+              ? partialTracker.operation.peers[entry.ref.peer]
+              : undefined;
+          const isPartialInProgress = Boolean(
+            partialTracker && partialPeer !== undefined && !isSettledPeerState(partialPeer.state),
+          );
+          const isPartialQueued = isPartialInProgress && partialPeer?.state === 'queued';
+          if (
+            !isPartialQueued &&
+            claimsViewByKey.get(entry.key) &&
+            entry.lastOwnerId === owner.ownerId
+          ) {
             entry.pending = null;
             entry.pendingIncarnation = null;
           }
           const val = admission.valuesByKey.get(entry.key) ?? null;
           if (this.host.entriesMap().get(entry.key) === entry) {
             if (!admission.silentView) {
-              if (
+              if (partialTracker && partialPeer !== undefined) {
+                if (isPartialQueued) {
+                  partialQueuedEntries.push(entry);
+                  partialTrackedEntries.push(entry);
+                } else {
+                  applyOperationToEntry(entry, partialTracker.operation);
+                  if (isPartialInProgress) partialTrackedEntries.push(entry);
+                }
+              } else if (
                 error instanceof WriteError &&
-                error.kind === 'failed' &&
-                error.operation !== null
+                error.operation !== null &&
+                (error.kind === 'failed' ||
+                  (error.kind !== 'refused' &&
+                    isEntrySettledInOperation(error.operation, entry.ref.peer)))
               ) {
                 applyOperationToEntry(entry, error.operation);
               } else if (error instanceof WriteError) {
@@ -1031,6 +1086,9 @@ export class ExplicitAdmissionCoordinator {
                   pinnedIncByKey.get(entry.key) ?? null,
                   supersededDispatchIncFor(entry, phase),
                 );
+                if (partialTracker && !partialTracker.operation.done) {
+                  partialTrackedEntries.push(entry);
+                }
               } else if (failure) {
                 const phase = failure.outcome === 'unknown' ? 'unknown' : 'not-applied';
                 const runId = failure.operation?.run_id || entry.session;
@@ -1081,10 +1139,23 @@ export class ExplicitAdmissionCoordinator {
             sameRunEntries.push(entry);
           }
         }
+        const partialSettledSync =
+          !admission.silentView && partialTracker && partialTrackedEntries.length > 0
+            ? trackQueuedEntries(
+                partialQueuedEntries,
+                partialTracker.seq,
+                partialTracker.run_id || admission.session,
+                partialTracker.operation,
+                partialTracker[ON_SETTLED],
+                partialTrackedEntries,
+                false,
+              )
+            : false;
         // Pass 2: notify subscribers on all affected keys.
         if (!admission.silentView) {
+          const alreadyNotified = partialSettledSync ? new Set(partialTrackedEntries) : null;
           for (const entry of sameRunEntries) {
-            this.host.changed(entry);
+            if (!alreadyNotified?.has(entry)) this.host.changed(entry);
           }
         }
         // Pass 3: schedule next waiters/latest writes on all affected keys.

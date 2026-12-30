@@ -1170,6 +1170,23 @@ describe('custom HTML/CSS screen example and contracts', () => {
       await rig.turn();
       expect(doc.el('explicit-status').textContent).toContain('queued #9');
 
+      // Time-command failure after confirmed write receipt renders timeOutcome accurately.
+      doc.el('preset-75').dispatch('pointerdown');
+      doc.el('preset-75').dispatch('click');
+      stepBtn.dispatch('pointerdown');
+      stepBtn.dispatch('click');
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 10, all_queued: true });
+      await rig.turn();
+      rig.http
+        .expectOne('api/time')
+        .flush(
+          { error: { code: 'epoch-mismatch', message: 'another step won' } },
+          { status: 409, statusText: 'Conflict' },
+        );
+      await rig.turn();
+      expect(doc.el('time-failure-status').textContent).toContain('refused/epoch-mismatch');
+      expect(doc.el('time-failure-status').textContent).toContain('this time command was refused');
+
       await rig.deliver(
         h.event({
           event: 'result',
