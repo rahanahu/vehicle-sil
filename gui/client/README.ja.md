@@ -15,6 +15,7 @@
 ## 目次
 
 - [入手とインポート](#入手とインポート)
+- [標準 Web Components と独自 HTML/CSS の選び分け](#標準-web-components-と独自-htmlcss-の選び分け)
 - [`connect()`・`createFront()`・`createClient()` の使い分け](#connectcreatefrontcreateclient-の使い分け)
 - [正面の口（`connect()`）](#正面の口connect)
 - [レシピ](#レシピ)
@@ -76,6 +77,17 @@ import { connect } from './client/vehicle-sil-gui-client.mjs';
 | `@vehicle-sil/gui-client/svelte`       | Svelte 5 向けの型専用 `SvelteHTMLElements` 宣言（`svelte` への実行時依存なし）                                                                                                                                                                                                                                                                                   |
 
 - **開発サーバー（Vite、`ng serve` など）**: `vite.config.ts` で `@vehicle-sil/gui-client/vite` の `vehicleSilViteProxy()` を使うと `/api`・`/ws`・`/vsil`・`/timeline`・`/panels`・`/can-exports` を既定 `http://127.0.0.1:8765` へまとめてプロキシできます。`vehicle-sil-gui` 側は `--dev-origin http://127.0.0.1:<port>` 付きで起動します（ローカル開発では `--no-auth` も併用できます。[docs/ja/gui-custom-screen.md](../../docs/ja/gui-custom-screen.md#開発サーバーを使う) の「開発サーバーを使う」）。
+
+## 標準 Web Components と独自 HTML/CSS の選び分け
+
+どこまで自分で UI を作るかに応じて入口を選びます。
+
+| 作り方                                    | 向いているとき                                                                                                                                                                      | 出発点                                                                                                                         |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| 標準 Web Components（`<vsil-*>`）         | `<vsil-session>`・`<vsil-slider>`・`<vsil-value>`・`<vsil-time-controls>`・`<vsil-write>`・`<vsil-momentary>` の組込み部品で画面が収まるとき。                                      | [examples/gui_starter](../../examples/gui_starter/README.ja.md) と [部品（custom element）](#部品custom-element)               |
+| 独自 HTML/CSS（`Front` + `ManualInputs`） | `<vsil-*>` を使わず独自の HTML/CSS でスライダー・数値入力・メーター・波形・ボタンを作るとき。`bindRange(input, { manual })` と同じ `ManualInputs` の `step` / `resume` を使います。 | [examples/gui_custom](../../examples/gui_custom/README.ja.md) と [操作画面ごとに入力をまとめる](#操作画面ごとに入力をまとめる) |
+
+[examples/gui_custom](../../examples/gui_custom/README.ja.md) は、通常入力（`bindRange` + `ManualInputs`）、明示送信（`enqueue` / `applied`）、モーメンタリ（`createMomentary` / `bindMomentary`）、直近波形（`createWaveforms`）の違いを並べて確認できる、ビルド不要で実行可能な小さな作例です。
 
 ## `connect()`・`createFront()`・`createClient()` の使い分け
 
@@ -239,7 +251,7 @@ stop();
 
 - **起動条件と目標速度**。`const speed = front.createSpeedPreference()` で目標速度を保持し、`const draft = front.createLaunchDraft({ preferredSpeed: speed.preferred })` に渡します。操作盤の設定欄は `draft.get().canEdit` に従います。起動には `draft.start()`、リセットには `draft.resetRun(target)` を使います。リセットは対象の条件を照合してから停止し、同じ登録を条件に新しく起動します。開始時一時停止と目標速度は操作時の設定を使います。静的シナリオと開始時一時停止の併用は拒否されます。
 - **複数変数の同期グループ（`front.variables(refs, { periodMs? })`）**: 名前付きマップで指定した `"ECU.variable"` 文字列や `{ peer, name }` 参照群を**1 本**の内部 watch 購読にまとめる遅延・参照カウント型 `Readable<VariableGroupSnapshot<M>>` を返します（購読されるまでサーバー watch を開きません）。`{ immediate?, signal? }` 付きで購読すると、1 回の `values` フレームごとに `{ run, run_id, sim_ms, paused, values, views }`（ライブ書き込み状態と一致する一時停止点を含む）で `listener(snapshot)` を 1 回だけ呼び出し、変数間の描画ティアリングやコールバック順依存を防ぎます。
-- **ライブ波形（`@vehicle-sil/gui-client/ui` の `createWaveforms`）**: `createWaveforms(frontOrClient, options?)` は `Front` と `GuiClient` のどちらでも受け取り、選択順でリングバッファー履歴（既定 600 点/信号）を保持します。`waves.setSignals(refs)` には `"ECU.variable"` 文字列または `{ peer, name }` の `VariableRef` を渡せます。
+- **ライブ波形（`@vehicle-sil/gui-client/ui` の `createWaveforms`）**: `createWaveforms(frontOrClient, options?)` は `Front` と `GuiClient` のどちらでも受け取り、選択順でリングバッファー履歴（既定 600 点/信号）を保持します。`waves.setSignals(refs)` には `"ECU.variable"` 文字列または `{ peer, name }` の `VariableRef` を渡せます。横軸には壁時計（`Date.now()` / `performance.now()`）ではなく仮想時刻（`point.sampleMs`）を使い、切断や再起動の境界をまたいで線で補間せず点で描くか区切りを入れてください。`createWaveforms` は実行切替で初期化される画面表示用の直近バッファ（ポーリング周期依存）であり永続記録とは別です。実行後の全ステップ記録が必要な場合は `run.start({ record: [...] })` を指定して `front.timeline()` を取得してください。
 - **型付き変数エディター（`@vehicle-sil/gui-client/ui` の `createVariableEditor`）**: `createVariableEditor(front, ref, { periodMs?, visible? }?)` は `"ECU.variable"` または `{ peer, name }` に型付きエディターを接続し、数値・真偽値・列挙値の書き込みを `VariableInfo` に照らして検証します（`visible` の既定値は `false`。`editor.setVisible(true)` または `{ visible: true }` で購読を開始し、終了時に `editor.close()` を呼びます）。
 - **モーメンタリ操作（`@vehicle-sil/gui-client/ui` の `createMomentary`、`bindMomentary`）**: `createMomentary(front, ref, { on?, off?, allowWhilePaused?, periodMs?, onError? }?)` は DOM 非依存の `MomentaryControl`（`state`、`press(source?)`、`release(source?, { keepalive? }?)`、`releaseAll({ keepalive? }?)`、`close()`）を提供し、複数入力ソースの参照カウント、対象 Run 固定の `VariableBinder` 統合直列化書き込み（最終解除を一度記録し `off` 受付完了まで再押下を拒否、切断や不明な `on` 後の自動補償 `off` を廃止して `state.release_unconfirmed: true` で明示）、一時停止・終了時の安全解放、および対象・複合排他を検証する `pagehide` の `keepalive: true` 解放を行います。ブラウザでは `bindMomentary(control, element, { activeClass?, syncDisabled?, releaseOnPageExit?, pointerCapture?, keys?, keyTarget?, shouldHandleKey? }?)` がポインターキャプチャ、キーボード操作、`blur` / `visibilitychange` / `pagehide`、`active` / `disabled` 同期を配線し、冪等な `unbind()` 関数を返します（下のレシピ 6）。
 - **シナリオケース・パラメーター補助関数（`@vehicle-sil/gui-client/ui`）**: `checkSelectionGuidance(check)`、`caseOptionsFor(scenario, variant)`、`buildScenarioParamRows(scenario, overrides, drafts)`、`parseScenarioParamText(raw, control, type, resolvedValue)`、`controlKindFor(...)`、`coerceSelectParamValue(...)`、`normalizeProvenance(...)`、`formatParamValue(...)`、`isParamRecord(...)`（および型 `SelectionGuidance`、`CaseOption`、`ParamControlKind`、`ParamInvalidReason`、`ParamProvenance`、`ParamRow`、`ScenarioParamParseResult`）により、`CheckResult` から型付きパラメーター上書き UI やケース選択 UI を直接構築できます。JavaScript の安全整数範囲（`[-9007199254740991, 9007199254740991]`）外の整数リテラルは暗黙に丸めたり文字列へフォールバックせず無効として拒否します。
@@ -265,24 +277,36 @@ stop();
 
 ### 操作画面ごとに入力をまとめる
 
-同じ画面の入力欄と Step・再開ボタンで一つの `front.createManualInputs()` を共有します。次の例では、編集開始やボタンを押した時点で `begin…()` を呼び、返された関数を確定時に一度だけ呼びます。キャンセル時は関数を捨て、画面を破棄するときは `close()` を呼びます。ジェスチャの判別や確認ダイアログは画面が担当します。
+`<vsil-*>` を使わない独自 HTML/CSS 画面では、操作盤ごとに 1 つの `front.createManualInputs()` を作り、`bindRange(slider, { manual })`・数値入力／プリセット・同じ `ManualInputs` の `step` と `resume` で共有します。通常入力・明示送信（`enqueue` / `applied`）・モーメンタリ（`createMomentary` / `bindMomentary`）の違いを並べて動かせる作例は [examples/gui_custom](../../examples/gui_custom/README.ja.md) にあります。
+
+- 編集開始やボタン押下時に `begin…()` を呼び、返された関数を確定時に 1 回だけ呼びます。キャンセル時は捨て、画面を破棄するときは `close()` で解除します。
+- 数値入力欄は `Enter` と `change` に二重の書込みを付けず、`<form>` の `submit`（`preventDefault()`）だけで確定すると二重送信を防ぎつつ `inputs.write(...)` で同値の意図的な再操作もできます。
+- 接続を `front.close()` で閉じるのは専用の `Front` を作った所有者だけです。共有の `connect()` や借りた `session.front` は閉じないでください。
+- 未接続時（`status.link !== 'online'`）は通常ボタンを無効化し、許可された **Stop** だけは `controls.stop.ok` かつ `status.target !== null` のときに `lifetime.isSameRun(pin)` で操作可能に保ちます。
+- `view.problem` の型は `Reason | null`（`{ code, message }`。`.outcome` はありません）です。結果区分は `view.write_phase`（`'unknown'` / `'not-applied'`）と `ActionError.outcome`（`'refused'` | `'unknown'`）で確認します。**受付**（`enqueue()` / `queued`）、**適用**（`applied()` / `write()`）、**待機中断**（`unknown`）を分け、`inputs.write() === true` や HTTP 200 や実測値の一致だけで成功と断定しないでください。
 
 ```ts
-import type { Front } from '@vehicle-sil/gui-client';
+import type { Front, RangeInputLike } from '@vehicle-sil/gui-client';
 
-export function controls(front: Front) {
+export function controls(front: Front, slider: RangeInputLike) {
   const inputs = front.createManualInputs();
   const lifetime = front.createRunInputLifetime();
   const throttle = 'Engine.engine.throttle';
+  const unbindSlider = front.variable(throttle).bindRange(slider, { manual: inputs });
   return {
     beginEdit() {
       const pin = inputs.capture();
       return (value: number) => inputs.write(throttle, value, pin);
     },
-    values: () => ({
-      measured: front.variable(throttle).get().value,
-      unsent: inputs.pending(throttle),
-    }),
+    values: () => {
+      const view = front.variable(throttle).get();
+      return {
+        measured: view.value,
+        unsent: inputs.pending(throttle),
+        writePhase: view.write_phase,
+        problem: view.problem, // Reason | null ({ code, message }; no .outcome)
+      };
+    },
     beginStep() {
       const pin = inputs.capture();
       return () => inputs.step(10, pin);
@@ -294,21 +318,27 @@ export function controls(front: Front) {
     beginStop() {
       const pin = lifetime.capture();
       return async () => {
-        if (pin.target && lifetime.isCurrent(pin)) await front.run.stop({ target: pin.target });
+        // Stop remains permitted across WS disconnect when a known target exists.
+        if (pin.target && lifetime.isSameRun(pin)) await front.run.stop({ target: pin.target });
       };
     },
-    close: inputs.close,
+    close() {
+      unbindSlider();
+      inputs.close();
+      // Never call front.close() here when Front is shared or borrowed.
+    },
   };
 }
 ```
 
-実行中の通常入力はそのまま送信します。一時停止中は `inputs.changes` を購読して未送信値を再描画します。受信値、未送信値、サーバー受付済みの適用待ちは別の状態です。同じ画面の `inputs.step(ms)` と `inputs.resume()` は変更分を一括送信し、全対象の受付を確認してから進めます。受付後の適用を待つ必要はありません。
+実行中の通常入力はそのまま送信します。一時停止中は `inputs.changes` を購読して未送信値を再描画します。実測値（`display_value` ではなく `view.value`）、未送信値（宛先は編集時に固定）、サーバー受付済みの適用待ち、および 0 ms の Step-0 初期パラメーター入力は別の状態として扱います。同じ画面の `inputs.step(ms)` と `inputs.resume()` は変更分を一括送信し、全対象の受付を確認してから進めます。適用は時間操作のあとに起こります（たとえば 10 ms の Step ではスロットル反映が先に見え、回転数の収束には後続の仮想時間が必要です）。
 
-| 呼び出し                           | 一時停止中                                                                                      | 実行中                                                            | 送信タイミング                                                      |
-| ---------------------------------- | ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------- |
-| `inputs.write(ref, value, pin?)`   | この `ManualInputs` スコープ内に保留する（Step-0 の `parameter` 変数は即送信）                  | 最新値として即時送信する（`writeLatest`）                         | 同じスコープの `inputs.step(ms, pin?)` または `inputs.resume(pin?)` |
-| `inputs.stage(ref, value, pin?)`   | 保留して `'staged'`（または `'refused'`）を返す                                                 | 送信せず `'running'` を返す（即時入力経路を続ける呼び出し元向け） | 同じスコープの `inputs.step(ms, pin?)` または `inputs.resume(pin?)` |
-| `front.variable(ref).write(value)` | `{ allowPausedWait: true }` がなければ即座に `ActionError('run-paused', ..., 'refused')` で拒否 | 即座に送信して ECU 適用まで待つ                                   | 直接 API 呼び出し（`ManualInputs` をバイパス）                      |
+| 入力経路                                                                     | 一時停止中（Step 0 以降の通常 Pause）                                                                                                                                 | 実行中                                                                                                            | 送信タイミング                                                                                                                  |
+| ---------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| 通常入力（`bindRange(input, { manual })`、`inputs.write(ref, value, pin?)`） | この `ManualInputs` スコープ内に保留する（編集時の書込み送信は 0 件。Step-0 の `parameter` 変数は即送信）                                                             | 最新値として即時送信する（`writeLatest`）                                                                         | **同じ** `ManualInputs` スコープの `inputs.step(ms, pin?)` または `inputs.resume(pin?)`（別画面の Step は保留を送らず破棄する） |
+| 低水準ステージ（`inputs.stage(ref, value, pin?)`）                           | 保留して `'staged'`（または `'refused'`）を返す                                                                                                                       | 送信せず `'running'` を返す（即時入力経路を続ける呼び出し元向け）                                                 | 同じスコープの `inputs.step(ms, pin?)` または `inputs.resume(pin?)`                                                             |
+| 明示送信（`variable.enqueue(value)` / `variable.write(value)`）              | `enqueue()` は ECU キューへ即時登録（次の仮想時間進行で適用）。`write()` は `{ allowPausedWait: true }` がなければ `ActionError('run-paused', ..., 'refused')` で拒否 | `enqueue()` は受付を確認、`write()` は ECU 適用まで待つ                                                           | 直接 API 呼び出し（`ManualInputs` のローカル保留をバイパス）                                                                    |
+| モーメンタリ（`createMomentary` + `bindMomentary`）                          | 既定では `running -> paused` で解放（`{ allowWhilePaused: true }` で一時停止中の保持を許可）                                                                          | 押下中に `on`、離したとき・blur・非表示・ページ離脱時に `off` を書き込み、未確認時は `release_unconfirmed` を示す | 直列化 `enqueue()` 直接送信（`ManualInputs` をバイパス）                                                                        |
 
 全体のライフサイクルは、`front.run.start({ start_paused: true }, { waitUntil: 'ready' })` から 1 画面につき 1 つの `ManualInputs`（[Angular の画面スコープサービス例](#angular) を参照）へつなぎ、`run.stepAndRead(...)` または `front.variables(...)` で観測し、`run.stop()` で停止、`front.run.start(...)` で再実行します。他の画面で時間が進む、切断する、Run が替わる、画面を破棄する、のいずれかで古い編集を破棄します。一部拒否や受付不明の場合は進行を中止し、自動再送しません。受付済みの値が次の進行で適用されることがあります。再入力の前に操作結果を確認してください。瞬時押下、Step-0 パラメータ、明示的な `enqueue`・`write`・`front.time.step`・`stepAndRead` はこの保留処理を使いません。
 
@@ -608,6 +638,30 @@ if (runId) {
 ```
 
 インライン行デコードとライブ一括デコードをリビジョン管理付き LRU キャッシュで統一する場合は `@vehicle-sil/gui-client/can` の `createCanRowDecodeCache()` を併用します（`getLowClient(front).getCanBuckets(runId, params?)` および `getLowClient(front).getCanJ1939MessageDetail(runId, seq)` も参照してください）。
+
+`front.can.get().frames` のライブフレームを外部コード（`JSON.stringify`、`structuredClone`、`postMessage`、スプレッド `{ ...frame }` など）へ渡すときは、計算済み表示項目（`network`、`idHex`、`extended`、`rtr`、`fd`、`dataSpaced`、`j1939`）がプロトタイプの遅延ゲッターであるため、公開 13 項目を明示的に変換・コピーしてから渡します:
+
+```ts
+import type { CanFrame } from '@vehicle-sil/gui-client';
+
+export function copyPublicCanFrame(frame: CanFrame): CanFrame {
+  return {
+    seq: frame.seq,
+    atMs: frame.atMs,
+    deltaMs: frame.deltaMs,
+    network: frame.network,
+    id: frame.id,
+    idHex: frame.idHex,
+    extended: frame.extended,
+    rtr: frame.rtr,
+    fd: frame.fd,
+    dlc: frame.dlc,
+    dataHex: frame.dataHex,
+    dataSpaced: frame.dataSpaced,
+    j1939: frame.j1939 ? { ...frame.j1939 } : null,
+  };
+}
+```
 
 ## 部品（custom element）
 
@@ -1420,5 +1474,6 @@ export async function writeSafely(run: RunHandle): Promise<void> {
 | 操作の `reason.code` / `caution.code` 一覧、CSP 制限、ライブポーリングと `--timeline`/`Spy` の境界、自作画面のルール                                | [docs/ja/gui-custom-screen.md](../../docs/ja/gui-custom-screen.md)、[docs/ja/gui.md](../../docs/ja/gui.md) |
 | 独自画面を作成して配信する手順ガイド                                                                                                                | [ブラウザの GUI に自分の画面を作る](../../docs/ja/howto/gui-screen.md)                                     |
 | サーバーの HTTP・WebSocket プロトコル仕様                                                                                                           | [gui/protocol/README.ja.md](../protocol/README.ja.md)                                                      |
-| ビルド不要の HTML/CSS/JS 独自画面スターター                                                                                                         | [examples/gui_starter](../../examples/gui_starter/)                                                        |
+| ビルド不要の HTML/CSS/JS 独自画面スターター（`<vsil-*>` Web Components）                                                                            | [examples/gui_starter](../../examples/gui_starter/)                                                        |
+| `<vsil-*>` を使わない独自 HTML/CSS の実行可能な作例（`bindRange`・`ManualInputs`・`enqueue`・モーメンタリ・`createWaveforms`）                      | [examples/gui_custom](../../examples/gui_custom/)                                                          |
 | Node.js ヘッドレスクライアント例（`run.mjs`、`front.mjs`、`variables.mjs`）                                                                         | [examples/gui_client](../../examples/gui_client/)                                                          |

@@ -22,8 +22,8 @@ GUI に自分のコードを足す道は 3 つあります。サンプルの画�
 
 | 層 | 書くもの | 手に入るもの | 出発点 |
 |---|---|---|---|
-| 部品だけ | HTML と CSS。`<vsil-session>` 内の `<vsil-run-controls>`、`<vsil-slider variable="Engine.engine.throttle">`、`<vsil-value>` のような要素 | 開始と停止、時間の操作、状態、値、スライダー、書き込むボタン、次の実行のシナリオとその結果、実行の時間の軸。スクリプトもビルドも要りません | ガイド [ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) |
-| 自分のスクリプト | `session.front`、`watch`、`client.variable()` と、操作（Promise）を呼ぶスクリプト | 部品にないもの。自分の表示やボタン、ルール。部品と同じ接続を使うので、断られた開始、停止、時間の操作は `<vsil-status>` に出て、断られた変数の書き込みは、その変数を出している部品の所に出ます | 画面のテンプレートの `main.js` と、[gui/client/README.md](../../gui/client/README.ja.md#正面の口connect) の「正面の口（`connect()`）」 |
+| 部品だけ（`<vsil-*>`） | HTML と CSS。`<vsil-session>` 内の `<vsil-run-controls>`、`<vsil-slider variable="Engine.engine.throttle">`、`<vsil-value>` のような要素 | 開始と停止、時間の操作、状態、値、スライダー、書き込むボタン、次の実行のシナリオとその結果、実行の時間の軸。スクリプトもビルドも要りません | ガイド [ブラウザの GUI に自分の画面を作る](howto/gui-screen.md) と [examples/gui_starter](../../examples/gui_starter/README.ja.md) |
+| 独自 HTML/CSS とスクリプト | `<vsil-*>` を使わない独自 HTML/CSS、または部品と併用するスクリプト（`connect()` / `createFront()`、`bindRange(input, { manual })`、`ManualInputs`、`enqueue`、モーメンタリ、`createWaveforms`） | SDK の順序制御・Pause 一括送信・対象固定を再利用しながら、見た目と部品を自由に設計できます | [examples/gui_custom](../../examples/gui_custom/README.ja.md)、`examples/gui_starter/main.js`、[gui/client/README.ja.md](../../gui/client/README.ja.md#標準-web-components-と独自-htmlcss-の選び分け) の「標準 Web Components と独自 HTML/CSS の選び分け」 |
 | フレームワークのプロジェクト | ビルドのあるプロジェクトと、ライブラリのパッケージ（`.tgz`） | React、Vue、Svelte、Angular などのテンプレートの中の、同じ部品とライブラリ（部品は custom element です） | [examples/gui_starter/README.md](../../examples/gui_starter/README.ja.md#フレームワークのプロジェクト) の「フレームワークのプロジェクト」（パッケージ、正面の口だけでの実行の一巡、Angular の signal） |
 
 最初の 2 つの層では、部品とライブラリを GUI サーバー（`/vsil/`）から読むので、コピーするものはありません。フレームワークのプロジェクトはパッケージを使います。サンプルの画面（`gui/web` の Angular のアプリ）のコンポーネントを再利用することは、想定していません。部品を使ってください。
