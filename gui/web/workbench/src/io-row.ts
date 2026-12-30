@@ -101,10 +101,10 @@ const viewport = new IntersectionObserver(
                   [min]="info().min"
                   [max]="info().max"
                   [step]="info().type === 'integer' ? 1 : 'any'"
-                  [value]="draft() ?? shownText()"
-                  (focus)="beginEdit($any($event.target))"
+                  [value]="draft() ?? focusValue() ?? shownText()"
+                  (focus)="beginFocus($any($event.target))"
                   (input)="edit($any($event.target).value)"
-                  (blur)="clearEdit($any($event.target))"
+                  (blur)="endFocus($any($event.target))"
                   (keydown.enter)="commit($any($event.target), pin)"
                   (keydown.escape)="cancelEdit($any($event.target))"
                   [title]="view()?.why?.message ?? ''"
@@ -200,6 +200,11 @@ export class IoRow {
     this.manualRevision();
     return !this.editing()?.canWrite || this.manual().busy;
   });
+  readonly focusValue = linkedSignal({
+    source: () =>
+      [this.operationPin(), this.peer(), this.info().name, this.blocked(), this.pending()] as const,
+    computation: (): string | null => null,
+  });
   readonly draft = linkedSignal({
     source: () => [this.operationPin(), this.peer(), this.info().name, this.blocked()] as const,
     computation: (): string | null => null,
@@ -275,18 +280,37 @@ export class IoRow {
     if (!this.blocked()) void this.send(this.switchValue() !== true, pin);
   }
 
-  beginEdit(element: HTMLInputElement) {
-    if (this.draft() === null) {
-      this.draft.set(element.value);
+  beginFocus(element: HTMLInputElement) {
+    if (this.focusValue() === null) {
+      this.focusValue.set(element.value);
     }
   }
 
   commit(element: HTMLInputElement, pin = this.operationPin()) {
+    if (element.validity.badInput) {
+      element.reportValidity();
+      return;
+    }
+    if (this.draft() === null) {
+      const text = this.shownText();
+      if (element.value !== text) {
+        element.value = text;
+      }
+      if (element.ownerDocument.activeElement === element) {
+        this.focusValue.set(text);
+      }
+      return;
+    }
     if (!element.reportValidity()) return;
     const value = element.valueAsNumber;
     const result = this.send(value, pin);
     if (result === 'staged' && element.ownerDocument.activeElement === element) {
-      this.draft.set(String(value));
+      this.focusValue();
+      this.focusValue.set(String(value));
+    } else if (result === 'refused') {
+      const text = this.shownText();
+      element.value = text;
+      this.focusValue.set(element.ownerDocument.activeElement === element ? text : null);
     }
   }
 
@@ -297,17 +321,21 @@ export class IoRow {
   cancelEdit(element: HTMLInputElement) {
     const text = this.shownText();
     element.value = text;
-    this.draft.set(element.ownerDocument.activeElement === element ? text : null);
+    this.draft.set(null);
+    this.focusValue.set(element.ownerDocument.activeElement === element ? text : null);
   }
 
-  clearEdit(element?: HTMLInputElement) {
+  endFocus(element: HTMLInputElement) {
     this.draft.set(null);
-    if (element) {
-      const text = this.shownText();
-      if (element.value !== text || element.validity.badInput) {
-        element.value = text;
-      }
+    this.focusValue.set(null);
+    const text = this.shownText();
+    if (element.value !== text || element.validity.badInput) {
+      element.value = text;
     }
+  }
+
+  clearEdit() {
+    this.draft.set(null);
   }
 
   send(value: WriteValue, pin = this.operationPin()): 'running' | 'staged' | 'refused' {
