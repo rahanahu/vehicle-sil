@@ -5187,6 +5187,301 @@ class TimelineFormat4GapsAndGenerationsTest(unittest.TestCase):
             self.assertTrue(d_old["identical"])
             self.assertEqual(d_old["events"]["total"], 0)
 
+    def test_v4_ecu_stopped_lifecycle_sdk_cli_diff_and_schema(self) -> None:
+        """v4 ecu_stopped gaps on sampled+written, availability clear, null first_step_ms, CLI window separation, stdlib-only."""
+        doc = _minimal_timeline(
+            vehicle_sil_timeline=4,
+            recorded_to_ms=100.0,
+            scenario={
+                "file": "lifecycle.yaml",
+                "name": "lifecycle",
+                "status": "failed",
+                "over_at_ms": 80.0,
+                "end_ms": None,
+                "failed_at_ms": 80.0,
+            },
+            variables=[
+                {
+                    "name": "Engine.engine.throttle",
+                    "participant": "Engine",
+                    "type": "real",
+                    "causality": "input",
+                    "unit": "%",
+                    "min": 0.0,
+                    "max": 100.0,
+                    "items": [],
+                    "ecu_step_ms": 10.0,
+                    "written": True,
+                    "watched": True,
+                }
+            ],
+            steps=[
+                {
+                    "index": 1,
+                    "line": 3,
+                    "kind": "set",
+                    "text": "set Engine.engine.throttle = 60",
+                    "status": "passed",
+                    "start_ms": 10.0,
+                    "at_ms": 10.0,
+                    "end_ms": 10.0,
+                    "code": None,
+                    "message": None,
+                    "lines": [],
+                    "watch": None,
+                    "failure": None,
+                },
+                {
+                    "index": 2,
+                    "line": 5,
+                    "kind": "stop",
+                    "text": "stop Engine",
+                    "status": "passed",
+                    "start_ms": 20.0,
+                    "at_ms": 25.0,
+                    "end_ms": 30.0,
+                    "code": None,
+                    "message": None,
+                    "lines": [],
+                    "watch": None,
+                    "failure": None,
+                },
+                {
+                    "index": 3,
+                    "line": 7,
+                    "kind": "start",
+                    "text": "start Engine",
+                    "status": "passed",
+                    "start_ms": 50.0,
+                    "at_ms": 70.0,
+                    "end_ms": 80.0,
+                    "code": None,
+                    "message": None,
+                    "lines": [],
+                    "watch": None,
+                    "failure": None,
+                },
+                {
+                    "index": 4,
+                    "line": 9,
+                    "kind": "set",
+                    "text": "set Engine.engine.throttle = 80",
+                    "status": "failed",
+                    "start_ms": 80.0,
+                    "at_ms": 80.0,
+                    "end_ms": None,
+                    "code": "scenario-write",
+                    "message": "rejected write after restart",
+                    "lines": [],
+                    "watch": None,
+                    "failure": {
+                        "at_ms": 80.0,
+                        "code": "scenario-write",
+                        "conditions": [],
+                        "writes": [
+                            {
+                                "variable": "Engine.engine.throttle",
+                                "at_ms": 80.0,
+                                "value": 80.0,
+                                "point": 1,
+                                "applied": False,
+                                "reason": "rejected",
+                            }
+                        ],
+                        "write": 0,
+                    },
+                },
+            ],
+            series=[
+                {
+                    "variable": "Engine.engine.throttle",
+                    "source": "written",
+                    "encoding": "all",
+                    "samples": None,
+                    "first_ms": None,
+                    "last_ms": None,
+                    "not_applied_from": 1,
+                    "columns": ["at_ms", "value"],
+                    "points": [[10.0, 60.0], [80.0, 80.0]],
+                    "gaps": [
+                        {
+                            "after_ms": 20.0,
+                            "before_ms": 80.0,
+                            "kind": "ecu_stopped",
+                            "from_generation": 1,
+                            "to_generation": 2,
+                        }
+                    ],
+                },
+                {
+                    "variable": "Engine.engine.throttle",
+                    "source": "sampled",
+                    "encoding": "changes",
+                    "samples": 4,
+                    "first_ms": 10.0,
+                    "last_ms": 90.0,
+                    "not_applied_from": None,
+                    "columns": ["at_ms", "value"],
+                    "points": [[10.0, 60.0], [80.0, 60.0]],
+                    "availability": [
+                        {"at_ms": 10.0, "state": "active"},
+                        {"at_ms": 25.0, "state": None},
+                        {"at_ms": 80.0, "state": "active"},
+                    ],
+                    "gaps": [
+                        {
+                            "after_ms": 20.0,
+                            "before_ms": 80.0,
+                            "kind": "ecu_stopped",
+                            "from_generation": 1,
+                            "to_generation": 2,
+                        }
+                    ],
+                },
+            ],
+            limits={
+                "points_per_series": 1000,
+                "points_total": 10000,
+                "dropped": [
+                    {
+                        "variable": "Engine.engine.throttle",
+                        "source": "sampled",
+                        "dropped": 2,
+                        "dropped_from_ms": 0.0,
+                        "dropped_before_ms": 10.0,
+                    }
+                ],
+                "availability_per_series": 1000,
+                "availability_total": 10000,
+                "availability_dropped": [],
+            },
+            peer_generations=[
+                {
+                    "participant": "Engine",
+                    "generation": 1,
+                    "first_step_ms": 0.0,
+                    "first_step_origin": "zero",
+                    "reconnects": 0,
+                },
+                {
+                    "participant": "Engine",
+                    "generation": 2,
+                    "first_step_ms": None,
+                    "first_step_origin": "unknown",
+                    "reconnects": 0,
+                },
+            ],
+        )
+
+        # SDK round-trip & queries
+        tl = Timeline.from_dict(doc)
+        roundtripped = Timeline.from_dict(tl.to_dict())
+        self.assertEqual(roundtripped.peer_generations()[1]["first_step_ms"], None)
+        self.assertEqual(roundtripped.series_gaps("Engine.engine.throttle", source="sampled")[0]["kind"], "ecu_stopped")
+        self.assertEqual(roundtripped.series_gaps("Engine.engine.throttle", source="written")[0]["kind"], "ecu_stopped")
+
+        # Endpoints valid, interior strictly None, equal-value post-gap point preserved.
+        self.assertEqual(roundtripped.value_at("Engine.engine.throttle", 20.0, kind="sampled"), 60.0)
+        self.assertIsNone(roundtripped.value_at("Engine.engine.throttle", 50.0, kind="sampled"))
+        self.assertEqual(roundtripped.value_at("Engine.engine.throttle", 80.0, kind="sampled"), 60.0)
+
+        # Written: pre-stop valid at 20, None inside gap at 50, and None after rejected first post-restart write at 90.
+        self.assertEqual(roundtripped.value_at("Engine.engine.throttle", 20.0, kind="written"), 60.0)
+        self.assertIsNone(roundtripped.value_at("Engine.engine.throttle", 50.0, kind="written"))
+        self.assertIsNone(roundtripped.value_at("Engine.engine.throttle", 90.0, kind="written"))
+
+        # Explicit availability clear at stop confirmation.
+        self.assertEqual(roundtripped.availability_at("Engine.engine.throttle", 20.0), "active")
+        self.assertIsNone(roundtripped.availability_at("Engine.engine.throttle", 25.0))
+        self.assertIsNone(roundtripped.availability_at("Engine.engine.throttle", 50.0))
+        self.assertEqual(roundtripped.availability_at("Engine.engine.throttle", 80.0), "active")
+
+        # Window JSON includes both dropped_gaps and gaps separately.
+        win = roundtripped.window(from_ms=0.0, to_ms=100.0)
+        by_src = {s["source"]: s for s in win["series"]}
+        self.assertEqual(len(by_src["sampled"]["dropped_gaps"]), 1)
+        self.assertEqual(by_src["sampled"]["gaps"][0]["kind"], "ecu_stopped")
+        self.assertEqual(by_src["written"]["gaps"][0]["kind"], "ecu_stopped")
+
+        # diff_timelines detects identical vs modified ecu_stopped gap.
+        self.assertTrue(diff_timelines(doc, roundtripped.to_dict())["identical"])
+        changed = copy.deepcopy(doc)
+        changed["series"][0]["gaps"][0]["after_ms"] = 25.0
+        d = diff_timelines(doc, changed)
+        self.assertFalse(d["identical"])
+        self.assertGreater(d["gaps"]["total"], 0)
+
+        # Stdlib-only `python -S` CLI window text & JSON output + zero gRPC import check.
+        with tempfile.TemporaryDirectory() as td:
+            tl_path = pathlib.Path(td) / "lifecycle.timeline.json"
+            tl_path.write_text(json.dumps(doc), encoding="utf-8")
+            env = {**os.environ, "PYTHONPATH": str(_REPO_ROOT / "python")}
+
+            proc_txt = subprocess.run(
+                [
+                    sys.executable,
+                    "-S",
+                    "-m",
+                    "vehicle_sil_control",
+                    "timeline",
+                    "window",
+                    str(tl_path),
+                    "--from-ms",
+                    "0",
+                    "--to-ms",
+                    "100",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_txt.returncode, 0, proc_txt.stderr)
+            self.assertIn("[dropped_gaps=0 ms..10 ms(2)]", proc_txt.stdout)
+            self.assertIn("[gaps=20 ms..80 ms ecu_stopped (gen 1->2)]", proc_txt.stdout)
+
+            proc_json = subprocess.run(
+                [
+                    sys.executable,
+                    "-S",
+                    "-m",
+                    "vehicle_sil_control",
+                    "timeline",
+                    "window",
+                    str(tl_path),
+                    "--from-ms",
+                    "0",
+                    "--to-ms",
+                    "100",
+                    "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_json.returncode, 0, proc_json.stderr)
+            parsed_win = json.loads(proc_json.stdout)
+            self.assertEqual(parsed_win["series"][0]["gaps"][0]["kind"], "ecu_stopped")
+
+            # Verify zero gRPC imports under python -S.
+            proc_import = subprocess.run(
+                [
+                    sys.executable,
+                    "-S",
+                    "-c",
+                    (
+                        "import sys; import vehicle_sil_control; from vehicle_sil_control import Timeline, diff_timelines; "
+                        "assert 'grpc' not in sys.modules, list(sys.modules)"
+                    ),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_import.returncode, 0, proc_import.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

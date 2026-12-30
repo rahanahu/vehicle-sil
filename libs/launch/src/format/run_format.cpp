@@ -1028,7 +1028,8 @@ void detail::write_scenario_step_members(vehicle_sil::json::JsonWriter& w, const
     time("start_ms", step.start);
     time("at_ms", step.at);
     time("end_ms", step.end);
-    if (step.status == scenario::StepStatus::Failed || step.status == scenario::StepStatus::Skipped)
+    if (step.status == scenario::StepStatus::Failed || step.status == scenario::StepStatus::Skipped ||
+        (step.status == scenario::StepStatus::Unfinished && !step.code.empty()))
     {
         w.string("code", step.code);
         w.string("message", step.message);
@@ -1223,7 +1224,8 @@ void detail::write_scenario_json(vehicle_sil::json::JsonWriter& w, std::string_v
     const bool has_failed_step =
         std::any_of(scenario.steps.begin(), scenario.steps.end(),
                     [](const scenario::ScenarioStepRun& step) { return step.status == scenario::StepStatus::Failed; });
-    if (scenario.status == scenario::ScenarioStatus::Failed && !has_failed_step && !scenario.code.empty())
+    if ((scenario.status == scenario::ScenarioStatus::Failed || scenario.status == scenario::ScenarioStatus::Incomplete) &&
+        !has_failed_step && !scenario.code.empty())
     {
         w.string("code", scenario.code);
         if (!scenario.message.empty())

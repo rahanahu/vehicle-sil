@@ -836,6 +836,8 @@ void ScenarioEngine::retire_peer(std::string_view name)
 {
     // All prior steps have passed, and the stop barrier has judged every outstanding ticket
     // touching this peer (including mixed-peer tickets).
+    const SimTime stop_requested_at =
+        (next_ < run_.steps.size() && run_.steps[next_].start) ? *run_.steps[next_].start : now_;
     if (stopping_ == name)
     {
         stopping_ = {};
@@ -907,7 +909,7 @@ void ScenarioEngine::retire_peer(std::string_view name)
             lines_->dither[v] = nullptr;
             if (record_ != nullptr)
             {
-                record_->clear_waiting_dither(v);
+                record_->ecu_stopped(v, now_, stop_requested_at);
             }
         }
         for (std::size_t m = 0; m < lines_->placed.size(); ++m)
@@ -947,6 +949,10 @@ void ScenarioEngine::retire_peer(std::string_view name)
         if (match_scenario || match_extra)
         {
             ev.index.reset();
+            if (record_ != nullptr)
+            {
+                record_->ecu_stopped(ev.timeline_index, now_, stop_requested_at);
+            }
         }
     }
 }

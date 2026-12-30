@@ -782,7 +782,45 @@ if(TARGET vehicle_sil_launch_test_ecu)
     _vehicle_sil_tell_ctest_timeout_factor(launch_late_join.${part})
   endforeach()
 
+  if(TARGET vehicle_sil_engine_ecu AND TARGET vehicle_sil_dashboard_ecu)
+    add_executable(vehicle_sil_launch_scenario_peer_lifecycle_test launch_scenario_peer_lifecycle_test.cpp)
+    target_link_libraries(vehicle_sil_launch_scenario_peer_lifecycle_test PRIVATE
+                          vehicle_sil::trace vehicle_sil::launch vehicle_sil::control SilKit::SilKit
+                          vehicle_sil_test_support rapidyaml)
+    _launch_configure_internal_test_target(vehicle_sil_launch_scenario_peer_lifecycle_test)
+    add_dependencies(vehicle_sil_launch_scenario_peer_lifecycle_test
+                     vehicle_sil_engine_ecu vehicle_sil_dashboard_ecu)
+    _vehicle_sil_scaled_ctest_timeout(_launch_scenario_peer_timeout 300)
+    foreach(part IN ITEMS owner_engine_restart_and_wait_until
+                          stale_value_negatives_and_delayed_exit_wrapper
+                          period_drift_first_step_null_and_incomplete_diagnostics)
+      add_test(NAME launch_scenario_peer.${part}
+               COMMAND vehicle_sil_launch_scenario_peer_lifecycle_test
+                       $<TARGET_FILE:vehicle_sil_engine_ecu>
+                       $<TARGET_FILE:vehicle_sil_dashboard_ecu>
+                       $<TARGET_FILE:vehicle_sil_launch_test_ecu>
+                       ${CMAKE_CURRENT_BINARY_DIR}/scenario_peer_lifecycle ${part})
+      set_tests_properties(launch_scenario_peer.${part} PROPERTIES LABELS "integration;launch;scenario"
+                           TIMEOUT ${_launch_scenario_peer_timeout})
+      _vehicle_sil_tell_ctest_timeout_factor(launch_scenario_peer.${part})
+    endforeach()
+  endif()
+
   if(VEHICLE_SIL_BUILD_CONTROL_SERVER)
+    add_executable(vehicle_sil_launch_scenario_peer_grpc_test launch_scenario_peer_grpc_test.cpp)
+    target_link_libraries(vehicle_sil_launch_scenario_peer_grpc_test PRIVATE
+                          vehicle_sil::trace vehicle_sil::launch vehicle_sil::control vehicle_sil::control_proto
+                          vehicle_sil::control_grpc SilKit::SilKit vehicle_sil_test_support)
+    _launch_configure_internal_test_target(vehicle_sil_launch_scenario_peer_grpc_test)
+    add_test(NAME launch_scenario_peer.real_grpc_rejects_external_ops_across_lifecycle_phases
+             COMMAND vehicle_sil_launch_scenario_peer_grpc_test $<TARGET_FILE:vehicle_sil_launch_test_ecu>
+                     ${CMAKE_CURRENT_BINARY_DIR}/scenario_peer_grpc $<TARGET_FILE:vehicle_sil_process_helper>
+                     real_grpc_rejects_external_ops_across_lifecycle_phases)
+    set_tests_properties(launch_scenario_peer.real_grpc_rejects_external_ops_across_lifecycle_phases
+                         PROPERTIES LABELS "integration;launch;control;scenario"
+                         TIMEOUT ${_launch_late_join_timeout})
+    _vehicle_sil_tell_ctest_timeout_factor(launch_scenario_peer.real_grpc_rejects_external_ops_across_lifecycle_phases)
+
     add_executable(vehicle_sil_launch_late_join_grpc_test launch_late_join_grpc_test.cpp)
     target_link_libraries(vehicle_sil_launch_late_join_grpc_test PRIVATE
                           vehicle_sil::trace vehicle_sil::launch vehicle_sil::control vehicle_sil::control_proto
