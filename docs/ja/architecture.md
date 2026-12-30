@@ -48,10 +48,12 @@ flowchart LR
 vehicle-sil/
 ├── libs/core/        vehicle_sil::core   SIL Kit participant、lifecycle、他参加者の監視、時間ゲート、ホストを participant のステップにつなぐ bind_host()
 ├── libs/step/        vehicle_sil::step   参加者のプロトコル処理をステップで実行する仕組み（ホスト、仮想時間と実時間のドライバー、時計。バスの種類と SIL Kit に依存しない）
+├── libs/signal/      vehicle_sil::signal  時間の関数としてのテスト信号波形（正弦波、三角波、のこぎり波、矩形波、ノイズ、チャープ、一次遅れ、接点バウンス、点列テーブル。ヘッダーのみ、標準ライブラリーのみ。参加者とシナリオの双方で利用可）
 ├── libs/lin/         vehicle_sil::lin    LIN の Master と Slave（スケジュールテーブル、フレームの送受信、診断フレーム、Sleep/Wakeup）、LIN のポートの抽象、プロセス内の仮想 LIN バス（SIL Kit と J1939 に依存しない）
 ├── libs/lin_silkit/  vehicle_sil::lin_silkit  vehicle_sil::lin のポートの SIL Kit 実装（仮想時間）
 ├── libs/can/         vehicle_sil::can    バックエンドに依存しない CAN の基盤（フレーム、ポート、vehicle_sil::step の上のホスト、仮想バス。SIL Kit に依存しない）
 ├── libs/can_log/     vehicle_sil::can_log  バイト予算付きの CAN リングバッファ（CanRingLog）、.canlog v1 バイナリコーデック、OS ハンドル保持のオフライン読み手（CanLogFileReader）、照会・バケット・最新値・統計・差分エンジン、および単体ビルド対応の内部 C ABI（vehicle_sil_can_log_c）（純粋: vehicle_sil::sim_base と標準ライブラリーのみに依存。内部用）
+├── libs/can_codec/   vehicle_sil::can_codec  ランタイムの CAN/J1939 信号デコーダー、DBC パーサー、正準 JSON ローダー、競合検出付きのバス単位レジストリ（単体ビルド可。vehicle_sil::j1939_codec_core と vehicle_sil::json にリンク。SIL Kit、rapidyaml、gRPC に依存しない）
 ├── libs/can_silkit/  vehicle_sil::can_silkit  vehicle_sil::can のポートの SIL Kit 実装（仮想時間と実時間）
 ├── libs/can_netsim/  vehicle_sil::can_netsim  簡易 CAN Network Simulator（SIL Kit の Network Simulator API）
 ├── libs/eth/         vehicle_sil::eth    生のイーサネットのフレームの基盤（フレーム、ポート、vehicle_sil::step の上のチャネル、仮想ネットワーク。SIL Kit に依存しない）
@@ -73,12 +75,15 @@ vehicle-sil/
 ├── libs/control_silkit/ vehicle_sil::control_silkit  Agent と Hub の間を SIL Kit の publish/subscribe で運ぶ層（AgentTransport、HubTransport）
 ├── libs/control_grpc/ vehicle_sil::control_grpc  Control API の gRPC の層（クライアント向けの ControlServer。VEHICLE_SIL_BUILD_CONTROL_SERVER のときだけ）
 ├── libs/trace/       vehicle_sil::trace  ステップと書き込みのプロファイリングのトレース。VEHICLE_SIL_TRACE のときに取る（標準ライブラリーだけ。内部用）
+├── libs/json/        vehicle_sil::json  共有の JSON ライターと厳格な RFC 8259 リーダー（ヘッダーのみ。ほかの vehicle-sil ライブラリや SIL Kit に依存しない。内部用、ライブラリ API の一部ではない）
+├── libs/text/        vehicle_sil::text  vehicle_sil_launch の表とイーサネットブリッジのインターフェース一覧の桁合わせに使う UTF-8 表示幅（ヘッダーのみ。ほかの vehicle-sil ライブラリや SIL Kit に依存しない。内部用、ライブラリ API の一部ではない）
 ├── proto/            Control API の定義（vehicle_sil/control/v1/control.proto）
 ├── python/vehicle_sil_control/ Control API の Python クライアントと CLI、共有の Events v4 プロトコルと gRPC の助け、`vehicle_sil_launch serve`（または `serve --once`）を子プロセスで動かす助け
 ├── bridges/common/  ブリッジの実行ファイルが共有する run_bridge()（止め方、監視のループ、止める順、終了コード。内部用）
 ├── bridges/can/     CAN ブリッジが共有する CanBridge と、別ターゲットの ExternalPortAdapter（移植可能、内部用）
 ├── bridges/vector-xl/ Vector XL CAN Bridge（チャネルの選択と引数はどこでも、XL バックエンドと実行ファイルは Windows 専用）
 ├── bridges/ethernet/ イーサネットのブリッジ（SIL Kit の Ethernet と外部のインターフェースの間の転送、統計、引数の解釈、実行ファイル。どのプラットフォームでもビルドする）
+├── bridges/socketcan/ SocketCAN CAN ブリッジ（Linux 専用: カーネル呼び出しを含まない静的ライブラリ vehicle_sil::socketcan_bridge_core と、LinuxCanDevice を持つ実行ファイル vehicle_sil_socketcan_bridge）
 ├── tools/bench_ecu/  仮想時間ベンチマーク用の決定論的な合成 ECU 実行ファイル（vehicle_sil_bench_ecu。VEHICLE_SIL_BUILD_BENCHMARKS で制御、配布対象外）
 ├── tools/common/     実行ファイル共通のコマンドライン解析、終了コード、ログ出力（内部用、ヘッダーのみ）
 ├── tools/sim_controller/ 仮想時間のシミュレーションを開始・停止する system controller（vehicle_sil_sim_controller）

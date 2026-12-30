@@ -2039,7 +2039,7 @@ TEST_CASE(peer_stop_intake_rejects_invalid_closed_busy_and_global_stop_without_q
     }
 
     // 3. Open intake: 1st accepted and wakes watcher; concurrent 2nd rejected immediately (Busy, no queue).
-    RunControlsAccess::open_peer_stop_intake(t.controls);
+    RunControlsAccess::open_peer_op_intake(t.controls);
     {
         PeerStopRequest req1;
         req1.participant = "Member";
@@ -2056,7 +2056,7 @@ TEST_CASE(peer_stop_intake_rejects_invalid_closed_busy_and_global_stop_without_q
         const PeerStopIntake r2 = t.controls.request_peer_stop(std::move(req2));
         CHECK(!r2.accepted_for_watch && r2.rejection == PeerStopRejection::Busy);
 
-        // Taking pending keeps busy = true until finish_peer_stop().
+        // Taking pending keeps busy = true until finish_peer_op().
         const auto taken = RunControlsAccess::take_pending_peer_stop(t.controls);
         CHECK(taken.has_value());
         CHECK(taken->participant == "Member" && taken->connection_id == 7 && taken->incarnation == "sess-1");
@@ -2068,10 +2068,10 @@ TEST_CASE(peer_stop_intake_rejects_invalid_closed_busy_and_global_stop_without_q
         const PeerStopIntake r3 = t.controls.request_peer_stop(std::move(req3));
         CHECK(!r3.accepted_for_watch && r3.rejection == PeerStopRejection::Busy);
 
-        RunControlsAccess::finish_peer_stop(t.controls);
+        RunControlsAccess::finish_peer_op(t.controls);
     }
 
-    // 4. After finish_peer_stop, next request succeeds; once global stop is claimed (even during
+    // 4. After finish_peer_op, next request succeeds; once global stop is claimed (even during
     //    StopRequests::request_first's before() window where first == -2 and count == 0!), intake
     //    immediately rejects with NotRunning.
     {
@@ -2079,11 +2079,11 @@ TEST_CASE(peer_stop_intake_rejects_invalid_closed_busy_and_global_stop_without_q
         req4.participant = "Member";
         req4.connection_id = 7;
         CHECK(t.controls.request_peer_stop(std::move(req4)).accepted_for_watch);
-        const auto dropped = RunControlsAccess::close_peer_stop_intake(t.controls);
+        const auto dropped = RunControlsAccess::close_peer_op_intake(t.controls).stop;
         CHECK(dropped.has_value());
         CHECK(dropped->participant == "Member");
 
-        RunControlsAccess::open_peer_stop_intake(t.controls);
+        RunControlsAccess::open_peer_op_intake(t.controls);
         bool checked_during_before = false;
         const bool claimed = t.stops.request_first(vehicle_sil::runner::stop_source::kEndOfInput, [&] {
             CHECK_EQ(t.stops.first(), vehicle_sil::runner::stop_source::kEndOfInput);

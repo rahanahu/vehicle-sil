@@ -38,15 +38,16 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from vehicle_sil_control.grpc_helpers import (
     BOUND_WRITE_FEATURE,
-    INT64_MAX,
-    INT64_MIN,
+    LOCAL_PEER_PREPARE_FEATURE,
+    LOCAL_PEER_START_FEATURE,
+    PEER_CONTROL_FEATURE,
     PROTO,
     REASON_METADATA,
     REASON_RUN_CHANGED,
@@ -72,6 +73,7 @@ from vehicle_sil_control.grpc_helpers import (
     to_proto_value,
     trailing_reason,
 )
+from vehicle_sil_control.protocol import validate_initial_input_scalar
 
 from .preflight import (
     GRPCIO_REQUIRED,
@@ -101,7 +103,6 @@ from .source import (
 
 FEATURE = "control-server"  # of vehicle_sil_launch version --json: run --control and the event below
 INITIAL_CONTROL_FEATURE = "initial-control-v1"  # connection_id + opt-in StartCatalog on Watch
-PEER_CONTROL_FEATURE = "peer-control-v1"  # PingReply.features token for StartPeer / StopPeer
 _PEER_OP_MUTATED_PRECONDITION_REASONS = frozenset({
     "handed-over",
     "peer-start-failed",
@@ -1129,17 +1130,43 @@ class GrpcSource:
                 reason="unavailable",
             ) from None
 
-    async def _ensure_peer_control_supported(self, deadline: float, *, op: str) -> None:
-        if self._peer_control_verified:
-            return
+    @property
+    def is_closed(self) -> bool:
+        return bool(self._closed)
+
+    def matches_operator_credentials(self, token: str | None, run_id: str | None) -> bool:
+        return bool(token and run_id) and self._metadata == (
+            ("authorization", f"Bearer {token}"),
+            (RUN_METADATA, run_id),
+        )
+
+    def supports_local_peer_control(self, ping: Any) -> bool:
+        features = getattr(ping, "features", ())
+        request_type = getattr(self._pb, "StartPeerRequest", None)
+        return (
+            PEER_CONTROL_FEATURE in features
+            and LOCAL_PEER_START_FEATURE in features
+            and LOCAL_PEER_PREPARE_FEATURE in features
+            and callable(getattr(self._stub, "StartPeer", None))
+            and callable(getattr(self._stub, "PreparePeer", None))
+            and hasattr(self._pb, "PreparePeerRequest")
+            and hasattr(request_type, "LocalDefinition")
+        )
+
+    async def ping_peer_control(self, deadline: float, *, op: str = "start") -> Any:
         remaining = deadline - asyncio.get_running_loop().time()
-        ping = await self._unary_raw_peer(
+        return await self._unary_raw_peer(
             self._stub.Ping,
             self._pb.PingRequest(),
             remaining,
             op=op,
             mutating_rpc=False,
         )
+
+    async def _ensure_peer_control_supported(self, deadline: float, *, op: str) -> None:
+        if self._peer_control_verified:
+            return
+        ping = await self.ping_peer_control(deadline, op=op)
         if PEER_CONTROL_FEATURE not in getattr(ping, "features", ()):
             raise PeerControlError(
                 409,
@@ -1212,39 +1239,73 @@ class GrpcSource:
                     mutated=False,
                     reason="invalid-field",
                 )
-            if isinstance(raw_val, bool):
-                val: bool | int | float = bool(raw_val)
-            elif isinstance(raw_val, int):
-                if raw_val < INT64_MIN or raw_val > INT64_MAX:
-                    raise PeerControlError(
-                        400,
-                        "invalid-field",
-                        f"initial_inputs[{var_name!r}] is out of signed 64-bit integer range",
-                        mutated=False,
-                        reason="invalid-field",
-                    )
-                val = int(raw_val)
-            elif isinstance(raw_val, float):
-                if not math.isfinite(raw_val):
-                    raise PeerControlError(
-                        400,
-                        "invalid-field",
-                        f"initial_inputs[{var_name!r}] must be a finite number",
-                        mutated=False,
-                        reason="invalid-field",
-                    )
-                val = float(raw_val)
-            else:
+            try:
+                val = validate_initial_input_scalar(raw_val, key=var_name, name="initial_inputs")
+            except (TypeError, ValueError) as exc:
                 raise PeerControlError(
                     400,
                     "invalid-field",
-                    f"initial_inputs[{var_name!r}] must be a bool, int, or finite float",
+                    str(exc),
                     mutated=False,
                     reason="invalid-field",
-                )
+                ) from None
             proto_inputs.append(input_cls(name=var_name, value=to_proto_value(val, self._pb)))
 
         return proto_inputs
+
+    def encode_peer_inputs(self, initial_inputs: Mapping[str, bool | int | float] | None) -> list[Any]:
+        return self._peer_inputs(initial_inputs)
+
+    def build_local_peer_start_request(
+        self,
+        *,
+        resolved_path: str,
+        sha256: str,
+        selection_id: str,
+        peer: str,
+        assignments: Mapping[str, str],
+        initial_inputs: Sequence[Any],
+        timeout_ms: int,
+    ) -> Any:
+        """Build a StartPeerRequest carrying local_definition while keeping peer empty."""
+        # Leave the registered name empty so a server ignoring the new field cannot
+        # accidentally start a vehicle participant of the same name.
+        request = self._pb.StartPeerRequest(initial_inputs=initial_inputs, timeout_ms=timeout_ms)
+        local = request.local_definition
+        local.resolved_path = resolved_path
+        local.sha256 = sha256
+        local.selection_id = selection_id
+        local.peer = peer
+        for port, bus in assignments.items():
+            local.assignments.add(executable_port=port, simulation_bus=bus)
+        return request
+
+    async def send_local_peer_start(self, request: Any, deadline: float) -> StartPeerResult:
+        """Dispatch a prebuilt local-definition StartPeerRequest under the caller's deadline."""
+        return await self._send_peer_start(request, deadline)
+
+    async def prepare_local_peer(
+        self,
+        *,
+        resolved_path: str,
+        sha256: str,
+        saved: bool,
+        deadline: float,
+    ) -> Any:
+        """Dispatch one PreparePeer RPC under the caller's deadline without retries."""
+        request = self._pb.PreparePeerRequest(
+            resolved_path=resolved_path,
+            sha256=sha256,
+            saved=saved,
+        )
+        remaining = deadline - asyncio.get_running_loop().time()
+        return await self._unary_raw_peer(
+            self._stub.PreparePeer,
+            request,
+            remaining,
+            op="start",
+            mutating_rpc=False,
+        )
 
     async def _send_peer_start(self, request: Any, deadline: float) -> StartPeerResult:
         remaining = deadline - asyncio.get_running_loop().time()

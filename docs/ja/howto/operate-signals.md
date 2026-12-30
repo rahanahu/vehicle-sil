@@ -26,7 +26,7 @@
 | vehicle-sil | テンプレートから作ったプロジェクトとビルド済みのツール（[最初の ECU を作る](first-ecu.md)）か、README の「[リポジトリからビルドする](../../../README.ja.md#リポジトリからビルドする)」のとおりにプリセット `linux-gcc-control` でビルドしたもの。 |
 | [uv](https://docs.astral.sh/uv/) | Python のクライアントと CLI の実行に使います。 |
 
-このガイドのコマンドは、リポジトリでビルドしたときのパスを使い、リポジトリのルート（`README.md` のある所）で実行します。テンプレートのプロジェクトとビルド済みのツールを使うときは、左の列のように読み替えます。表の `$T` は、ツールのディレクトリ `tools/vehicle-sil-tools-<version>-linux-x86_64` です。テンプレートの 2 つの ECU は、このガイドの例と同じ変数を持っています。
+このガイドのコマンドは、リポジトリでビルドしたときのパスを使い、リポジトリのルート（`README.md` のある所）で実行します。テンプレートのプロジェクトとビルド済みのツールを使うときは、左の列のように読み替えます。表の `$T` は、`tools/current`（`get_tools.py` が `tools/vehicle-sil-tools-<version>-linux-x86_64` を指すように作成。手動展開で `tools/current` がない場合は実体ディレクトリ `tools/vehicle-sil-tools-<version>-linux-x86_64` を指定）です。テンプレートの 2 つの ECU は、このガイドの例と同じ変数を持っています。
 
 | もの | テンプレートのプロジェクトのとき | リポジトリでビルドしたとき |
 |---|---|---|
@@ -45,7 +45,7 @@
 インストールも生成も要りません。クライアントのパッケージと生成済みの gRPC のスタブは `$T/python` にあり、上の表のとおりに Python を実行すると、初回に uv が `requirements-control.txt` で固定した版のパッケージを入れます。プロジェクトのディレクトリで、シェルを開くたびに `T` を設定します。
 
 ```sh
-T=tools/vehicle-sil-tools-<version>-linux-x86_64   # <version> は tools/ の下のディレクトリ名のとおり
+T=tools/current   # 手動展開で tools/current がない場合は tools/vehicle-sil-tools-<version>-linux-x86_64 を指定
 ```
 
 ### リポジトリのとき

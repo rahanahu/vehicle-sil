@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "schedule_enabled": false,
+  "publish_enabled": false,
+  "ci_source": "cache",
+  "registry": "ghcr.io/rahanahu/vehicle-sil-msys2-ci",
+  "channel_tag": "current",
+  "recipe_version": 1,
+  "retention_count": 3,
+  "cache_headroom_bytes": 200000000,
+  "cache_limit_bytes": 10000000000,
+  "weekly_seed_cap_bytes": 300000000,
+  "profiles": {
+    "release": {
+      "msystem": "UCRT64",
+      "preset": "windows-mingw-release",
+      "packages": [
+        "git",
+        "mingw-w64-ucrt-x86_64-gcc",
+        "mingw-w64-ucrt-x86_64-cmake",
+        "mingw-w64-ucrt-x86_64-ninja",
+        "mingw-w64-ucrt-x86_64-ccache",
+        "mingw-w64-ucrt-x86_64-python",
+        "mingw-w64-ucrt-x86_64-python-yaml",
+        "mingw-w64-ucrt-x86_64-python-jsonschema"
+      ]
+    },
+    "control": {
+      "msystem": "UCRT64",
+      "preset": "windows-mingw-control",
+      "packages": [
+        "git",
+        "mingw-w64-ucrt-x86_64-gcc",
+        "mingw-w64-ucrt-x86_64-cmake",
+        "mingw-w64-ucrt-x86_64-ninja",
+        "mingw-w64-ucrt-x86_64-ccache",
+        "mingw-w64-ucrt-x86_64-python",
+        "mingw-w64-ucrt-x86_64-python-yaml",
+        "mingw-w64-ucrt-x86_64-grpc"
+      ]
+    }
+  }
+}

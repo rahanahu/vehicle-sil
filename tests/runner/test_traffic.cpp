@@ -732,17 +732,17 @@ TEST_CASE(a_participant_that_was_started_again_is_not_counted)
 
 TEST_CASE(run_samples_dynamic_history_seeds_handles_incarnation_change_and_isolates_recorder)
 {
-    // Build a tapped RunSamples with keep_history = true.
+    // Build a tapped RunSamples with keep_history = true and generation-aware recording enabled.
     control::Hub hub;
     TrafficPlan plan;
     RunSamples samples({"A", "B"}, plan, /*keep_history=*/true);
     SimTime now{};
-    samples.tap(hub, 10ms, [&now] { return now; });
+    samples.tap(hub, 10ms, [&now] { return now; }, /*tap_events=*/false, /*tap_generations=*/true);
 
     FakeAgent a(hub, "A", "a1");
     FakeAgent b(hub, "B", "b1");
-    // Start manual timeline recording on A and B.
-    samples.recording_begins({"a1", "b1"});
+    // Start generation-aware manual timeline recording on A and B.
+    samples.recording_generations_begins();
 
     now = at(10ms);
     a.step(10ms, 1, 0);
@@ -758,18 +758,44 @@ TEST_CASE(run_samples_dynamic_history_seeds_handles_incarnation_change_and_isola
     const auto taken = samples.take();
     CHECK(taken.size() == 1 && taken[0].first == 0 && taken[0].second->time == at(20ms));
 
-    // scenario_ends() must NOT clear recorder_queue_.
+    // scenario_ends() must NOT clear recorder_items_ or stop generation recording.
     samples.scenario_ends();
-    const auto recorded = samples.take_recorded();
-    CHECK(recorded.size() == 3);
+    const auto recorded = samples.take_recorded_items();
+    std::size_t recorded_samples = 0;
+    for (const auto& item : recorded)
+    {
+        if (item.kind == RunSamples::RecorderItemKind::Sample)
+        {
+            ++recorded_samples;
+        }
+    }
+    CHECK_EQ(recorded_samples, std::size_t{3});
 
-    // Incarnation change clears prev/curr so stale snapshots from old process are never seeded.
+    // Incarnation change clears prev/curr so stale snapshots from old process are never seeded,
+    // while generation recording continues until take_recorded_items_and_end().
     FakeAgent a_new(hub, "A", "a2");
     a_new.step(30ms, 0, 0);
     const auto stale_seeds = samples.dynamic_scenario_begins({"a1", ""}, at(40ms));
     CHECK(!stale_seeds[0]);
     const auto fresh_seeds = samples.dynamic_scenario_begins({"a2", ""}, at(40ms));
     CHECK(fresh_seeds[0] && fresh_seeds[0]->time == at(30ms));
+
+    const auto tail = samples.take_recorded_items_and_end();
+    std::size_t tail_samples = 0;
+    for (const auto& item : tail)
+    {
+        if (item.kind == RunSamples::RecorderItemKind::Sample)
+        {
+            CHECK_EQ(item.participant, std::size_t{0});
+            CHECK_EQ(item.generation, std::uint64_t{2});
+            CHECK(item.sample && item.sample->time == at(30ms));
+            ++tail_samples;
+        }
+    }
+    CHECK_EQ(tail_samples, std::size_t{1});
+
+    a_new.step(40ms, 0, 0);
+    CHECK(samples.take_recorded_items().empty());
 
     static_cast<void>(samples.finish(50));
 }

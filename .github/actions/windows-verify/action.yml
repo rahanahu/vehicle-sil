@@ -1,0 +1,117 @@
+name: Verify Windows build
+description: Exercise the Release or shared gRPC Control launcher with UCRT64
+inputs:
+  profile:
+    description: release or control
+    required: true
+  ctest-filter:
+    description: Scoped Release test selection
+    default: ''
+  presets:
+    description: Linux preset selection for script-only changes
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Check profile
+      if: inputs.profile != 'release' && inputs.profile != 'control'
+      shell: pwsh
+      run: throw 'Unknown Windows profile'
+    - name: Tools
+      if: inputs.profile == 'release'
+      shell: msys2 {0}
+      run: |
+        gcc --version | head -n 1
+        cmake --version | head -n 1
+        command -v python git
+        python -c "import sys, yaml; print('Python', sys.version.split()[0], 'PyYAML', yaml.__version__)"
+        python -c "import jsonschema, importlib.metadata; print('jsonschema', importlib.metadata.version('jsonschema'))"
+    - name: Configure, build and test
+      if: inputs.profile == 'release'
+      shell: msys2 {0}
+      env:
+        CTEST_FILTER: ${{ inputs.ctest-filter }}
+        PRESETS: ${{ inputs.presets }}
+      run: |
+        extra=()
+        if [ -n "$CTEST_FILTER" ]; then
+          extra+=(--tests "$CTEST_FILTER")
+        else
+          extra+=(--cmake-arg=-DVEHICLE_SIL_BATCH_UNIT_TESTS=ON)
+        fi
+        # Pure Python script/template-fetch checks (not touching scripts/verify.py) need no C++ build on Windows; configure only.
+        if [ "$CTEST_FILTER" = '^(scripts\.|template\.get_tools$)' ] && [ "$PRESETS" = '[]' ]; then
+          cmake --preset windows-mingw-release
+          extra+=(--no-build)
+        fi
+        python scripts/verify.py windows-mingw-release --tag ci "${extra[@]}" || exit $?
+        # CTest can truncate a passing batch's JUnit output before the last startup records.
+        startup_log=build/logs/ci-windows-mingw-release.junit.xml
+        last_test=build/windows-mingw-release/Testing/Temporary/LastTest.log
+        build_log=build/logs/ci-windows-mingw-release-build.log
+        if [ -f "$build_log" ] && [ -s "$last_test" ] && [ "$last_test" -nt "$build_log" ]; then
+          startup_log=$last_test
+        fi
+        LC_ALL=C grep -aoE 'startup rechecked (static-ok|static-ng|dynamic|can-boundary|can-ring-ok|can-ring-ng|availability-now|availability-delayed) probe_us=[0-9]+,[0-9]+ ready_us=(-1|[0-9]+) seen_us=[0-9]+ counts=[0-9]+,[0-9]+' \
+          "$startup_log" | head -n 8 || true
+    - name: Standalone MinGW runtime DLL proof (verbose log)
+      if: inputs.profile == 'release' && inputs.ctest-filter == ''
+      shell: msys2 {0}
+      run: |
+        listed=$(ctest --test-dir build/windows-mingw-release -N -R '^launch\.mingw_runtime_dlls_standalone$' | tr -d '\r')
+        if ! grep -qE 'Test +#[0-9]+: launch\.mingw_runtime_dlls_standalone$' <<<"$listed"; then
+          echo "::error::launch.mingw_runtime_dlls_standalone is not registered in build/windows-mingw-release"
+          exit 1
+        fi
+        ctest --test-dir build/windows-mingw-release -R '^launch\.mingw_runtime_dlls_standalone$' --output-on-failure -V
+    - name: Tools
+      if: inputs.profile == 'control'
+      shell: msys2 {0}
+      run: |
+        gcc --version | head -n 1
+        cmake --version | head -n 1
+        objdump --version | head -n 1
+    - name: Configure and build launcher (shared gRPC)
+      if: inputs.profile == 'control'
+      shell: msys2 {0}
+      run: |
+        mkdir -p build/logs
+        set -o pipefail
+        cmake --preset windows-mingw-control \
+          -DCMAKE_C_FLAGS_DEBUG=-g1 \
+          -DCMAKE_CXX_FLAGS_DEBUG=-g1 \
+          2>&1 | tee build/logs/ci-windows-mingw-control-configure.log
+        if ! grep -qE 'vehicle-sil: gRPC .* found \(.*, shared: [^)]+\)' build/logs/ci-windows-mingw-control-configure.log; then
+          echo "::error::windows-mingw-control did not select shared MSYS2 gRPC via find_package(gRPC CONFIG)"
+          exit 1
+        fi
+        cmake --build --preset windows-mingw-control --target vehicle_sil_launch \
+          2>&1 | tee build/logs/ci-windows-mingw-control-build.log
+        ctest --test-dir build/windows-mingw-control -R '^launch\.copy_dlls_script$' --no-tests=error --output-on-failure \
+          2>&1 | tee build/logs/ci-windows-mingw-control-ctest.log
+    - name: Verify standalone launcher with minimal Windows PATH
+      if: inputs.profile == 'control'
+      shell: pwsh
+      run: |
+        $sysRoot = if ($env:SystemRoot) { $env:SystemRoot } else { 'C:\Windows' }
+        $minimalPath = "$sysRoot\System32;$sysRoot;$sysRoot\System32\Wbem"
+        $exe = (Resolve-Path 'build\windows-mingw-control\tools\launch\vehicle_sil_launch.exe').Path
+        $env:PATH = $minimalPath
+        $output = & $exe version --json
+        $code = $LASTEXITCODE
+        if ($code -ne 0) {
+          $hex = '0x{0:X8}' -f ($code -band 0xFFFFFFFF)
+          Write-Error "vehicle_sil_launch.exe version --json failed with minimal PATH ($minimalPath): exit code $code ($hex)"
+          exit 1
+        }
+        $jsonText = ($output | Out-String).Trim()
+        Write-Host $jsonText
+        $parsed = $jsonText | ConvertFrom-Json
+        if ($parsed.vehicle_sil_launch -lt 1 -or [string]::IsNullOrWhiteSpace($parsed.vehicle_sil)) {
+          Write-Error "Unexpected version --json payload: $jsonText"
+          exit 1
+        }
+        if (-not ($parsed.features -contains 'control-server')) {
+          Write-Error "version --json did not report 'control-server' capability: $jsonText"
+          exit 1
+        }

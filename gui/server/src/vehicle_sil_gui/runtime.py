@@ -12,7 +12,7 @@ import json  # noqa: F401 - kept for callers/tests inspecting runtime.json
 import logging
 from pathlib import Path
 
-from vehicle_sil_control.protocol import EVENTS_FORMAT, _encode_serve_run, serve_run_payload
+from vehicle_sil_control.protocol import _encode_serve_run, serve_run_payload
 
 from . import control, process
 from .contracts import parse_strict_json
@@ -30,6 +30,7 @@ from .runtime_handle import (
     RunSink,
     ServeRunHandle,
     _Resident,
+    _serve_features,
     apply_resident_execution_status,
     handle_resident_stdout_line,
 )
@@ -81,22 +82,6 @@ DEFAULT_FINISH_TIMEOUT_S = process.OUTPUT_GRACE_S + 1 + 3.0
 RESIDENT_READY_TIMEOUT_S = 10.0
 RUN_START_TIMEOUT_S = 10.0
 _FILE_ONLY_EXIT_CODES = frozenset({0, 1, 3, 4})
-
-
-def _serve_features(resident: _Resident) -> tuple[str, ...]:
-    """Use only this child's first hello and its accepted execution status."""
-    hello = resident.hello
-    status = resident.execution_status
-    if not hello or not status or resident.status_rev < 0 or hello.get("run") is not None:
-        return ()
-    version = hello.get("vehicle_sil_events")
-    launcher = hello.get("launcher")
-    features = hello.get("features")
-    if (type(version) is not int or version != EVENTS_FORMAT
-            or not isinstance(launcher, str) or not launcher or launcher != status.get("instance")
-            or not isinstance(features, list) or not all(isinstance(name, str) and name for name in features)):
-        return ()
-    return tuple(features)
 
 
 class _RunStartStatus(Enum):

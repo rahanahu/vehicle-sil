@@ -34,6 +34,12 @@ inline constexpr std::string_view kListenOnNetworkVariable = "VEHICLE_SIL_LISTEN
 /// unset, empty, not an existing writable absolute directory, or too long for sockaddr_un::sun_path.
 inline constexpr std::string_view kSocketDirectoryVariable = "VEHICLE_SIL_SOCKET_DIR";
 
+/// Internal launcher-to-participant environment variable: "1" iff RunParticipants provisioned a
+/// dedicated cooperative-stop stdin pipe for this managed autonomous standard ECU; "0" otherwise.
+/// Read exclusively by ecu_main() (cleared immediately on startup so descendants do not inherit
+/// it), never by direct public Simulation(SilKitOptions) callers.
+inline constexpr std::string_view kCooperativeStopStdinVariable = "VEHICLE_SIL_COOPERATIVE_STOP_STDIN";
+
 namespace registry_uri_detail {
 
 /// The host of "silkit://<host>:<port>...", without the brackets of an IPv6 address; empty if

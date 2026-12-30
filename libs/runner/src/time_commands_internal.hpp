@@ -112,16 +112,13 @@ struct RunControlsAccess
     static void look_time(RunControls& controls, SimulationController& controller, bool publish_state,
                           const std::function<void(const TimeState& gate)>& emit_time);
     static void open_peer_op_intake(RunControls& controls);
-    static void open_peer_stop_intake(RunControls& controls);
     static DroppedPeerOp close_peer_op_intake(RunControls& controls);
-    static std::optional<PeerStopRequest> close_peer_stop_intake(RunControls& controls);
     [[nodiscard]] static bool has_pending_peer_op(const RunControls& controls) noexcept;
     [[nodiscard]] static bool has_pending_peer_stop(const RunControls& controls) noexcept;
     [[nodiscard]] static bool has_pending_peer_start(const RunControls& controls) noexcept;
     static std::optional<PeerStopRequest> take_pending_peer_stop(RunControls& controls);
     static std::optional<PeerStartRequest> take_pending_peer_start(RunControls& controls);
     static void finish_peer_op(RunControls& controls);
-    static void finish_peer_stop(RunControls& controls);
 };
 
 /// Invokes a rejected PeerStopRequest's `on_decision` and `on_complete` callbacks outside any

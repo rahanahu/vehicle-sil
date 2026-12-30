@@ -11,7 +11,7 @@ from unittest.mock import Mock
 import pytest
 from fake_control import load
 from vehicle_sil_gui._local_peer import LocalPeerSelection, build_local_peer_start
-from vehicle_sil_gui.config_service import ConfigService, _canonical_inputs_path
+from vehicle_sil_gui.config_service import ConfigService, canonical_inputs_path
 from vehicle_sil_gui.contracts import PeerStartRequest
 from vehicle_sil_gui.control import GrpcSource, Library
 from vehicle_sil_gui.run_manager import RunManager
@@ -47,7 +47,7 @@ def test_local_start_pins_the_explicit_definition_on_each_request(selection):
     assert wire.peer == "" and wire.timeout_ms == 500
     assert wire.local_definition.selection_id == "picked"
     assert wire.local_definition.peer == "diagnostic"
-    assert wire.local_definition.resolved_path == _canonical_inputs_path(args["approved"].resolved_path)
+    assert wire.local_definition.resolved_path == canonical_inputs_path(args["approved"].resolved_path)
     assert wire.local_definition.sha256 == args["sha256"]
     args["assignments"]["can0"] = "other"
     second = build_local_peer_start(run, source, ping, **args)
@@ -330,7 +330,7 @@ def test_http_selections_require_a_fresh_approved_version_and_explicit_ports(sel
         path.unlink()
         ping.accepted_local_definitions.append("unrelated")
         assert call(PeerDefinitionsRequest)["definitions"] == []
-        identity = f"{_canonical_inputs_path(path)}\n{current['sha256']}"
+        identity = f"{canonical_inputs_path(path)}\n{current['sha256']}"
         ping.accepted_local_definitions.append(hashlib.sha256(identity.encode()).hexdigest())
     else:
         assert call(PeerAttachRequest, **attach)["peer"] == "Diag"

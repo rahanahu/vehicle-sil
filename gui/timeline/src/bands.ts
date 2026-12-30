@@ -1,6 +1,7 @@
 import { compareText, conditionText, fmtNum } from './format.ts';
 import { t } from './i18n.ts';
 import type { Translator } from './i18n.ts';
+import { clampEndToSeriesGaps, isBlockedBySeriesGaps } from './layout.ts';
 import { availabilitySinceAt } from './reader.ts';
 import { KNOWN, compareTarget, isNum, isObject, knows, stepFailureOf } from './types.ts';
 import type {
@@ -58,42 +59,29 @@ export function rhsSampleSegments(
     if (gap && tStart < gap.from && rawEnd > gap.from) rawEnd = gap.from;
     let gapClamped = false;
     if (unobservedGaps) {
-      for (const ug of unobservedGaps) {
-        const matchesStart =
-          ug.before_ms === null || ug.before_ms > ug.after_ms
-            ? tStart <= ug.after_ms
-            : tStart < ug.after_ms;
-        if (matchesStart && rawEnd > ug.after_ms) {
-          rawEnd = ug.after_ms;
-          gapClamped = true;
-        }
-      }
+      const clamped = clampEndToSeriesGaps(unobservedGaps, tStart, rawEnd);
+      rawEnd = clamped.to;
+      gapClamped = clamped.clamped;
     }
-    const isBlockedAt = (atMs: number): boolean =>
-      unobservedGaps !== null &&
-      unobservedGaps.some(
-        (ug) =>
-          atMs > ug.after_ms &&
-          (ug.before_ms === null || ug.before_ms > ug.after_ms
-            ? tStart <= ug.after_ms
-            : tStart < ug.after_ms),
-      );
     if (instant) {
       if (gap && from >= gap.from && from < gap.before) continue;
-      if (isBlockedAt(from)) continue;
+      if (isBlockedBySeriesGaps(unobservedGaps, tStart, from)) continue;
       const active =
         tStart <= from && (tNext === null || gapClamped ? from <= rawEnd : from < rawEnd);
       if (active) segs.push({ from, to, value: val, atEnd: true });
     } else {
       const coversTo =
         !(gap && to >= gap.from && to < gap.before) &&
-        !isBlockedAt(to) &&
+        !isBlockedBySeriesGaps(unobservedGaps, tStart, to) &&
         tStart <= to &&
         (tNext === null || gapClamped ? to <= rawEnd : to < rawEnd);
       const a = Math.max(tStart, from);
       const b = Math.min(rawEnd, to);
       const closedEnd =
-        gapClamped && rawEnd === b && !(gap && b >= gap.from && b < gap.before) && !isBlockedAt(b);
+        gapClamped &&
+        rawEnd === b &&
+        !(gap && b >= gap.from && b < gap.before) &&
+        !isBlockedBySeriesGaps(unobservedGaps, tStart, b);
       if (b > a) {
         segs.push(
           closedEnd

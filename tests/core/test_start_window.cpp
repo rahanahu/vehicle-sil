@@ -1908,16 +1908,22 @@ TEST_CASE(autonomous_individual_stop_guarded_preserves_lifecycle_and_obligation_
         CHECK(rejected->status == PeerStopAcceptStatus::ControllerNotRunning);
         CHECK(controller.is_peer_required_running("B"));
 
-        // Gate invoking commit() (even twice) accepts once and lifts only B's obligation.
+        // Gate invoking commit() (even twice) accepts once, queries global_stop_pending once,
+        // and lifts only B's obligation.
+        int stop_checks = 0;
         const auto accepted = controller.accept_individual_stop_guarded(
             "B",
             [](const std::function<void()>& commit) {
                 commit();
                 commit();
             },
-            [] { return false; });
+            [&] {
+                ++stop_checks;
+                return false;
+            });
         CHECK(accepted.has_value());
         CHECK(accepted->status == PeerStopAcceptStatus::Accepted);
+        CHECK_EQ(stop_checks, 1);
         CHECK(controller.is_peer_required_running("A"));
         CHECK(!controller.is_peer_required_running("B"));
 
@@ -4504,4 +4510,203 @@ TEST_CASE(commit_startup_peer_obligation_guarded_checks_lifecycle_outside_gate_a
         CHECK(controller.commit_startup_peer_obligation("Late", true, {}, /*check_lifecycle_state=*/false).status ==
               PeerStopAcceptStatus::ControllerNotRunning);
     }
+}
+
+TEST_CASE(finished_required_peer_scan_prefers_configured_order_and_defers_global_stop)
+{
+    const InProcessRegistry registry;
+    SimulationControllerOptions c;
+    c.registry_uri = registry.uri;
+    // Reverse of lexicographical map order ("A" < "B") so preferred_order determines the winner.
+    c.required_participants = {"B", "A"};
+    c.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+    c.autonomous_participants = true;
+    SimulationController controller(c);
+
+    ParticipantRuntime a(autonomous_batch_options("A", registry.uri, 10ms));
+    ParticipantRuntime b(autonomous_batch_options("B", registry.uri, 10ms));
+    a.set_step_handler([](SimTime, SimDuration) {});
+    b.set_step_handler([](SimTime, SimDuration) {});
+
+    std::thread ta([&] { a.start(scaled_timeout(60s)); });
+    std::thread tb([&] { b.start(scaled_timeout(60s)); });
+    controller.start(scaled_timeout(60s));
+    ta.join();
+    tb.join();
+    CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+
+    a.report_failure("simultaneous fault A");
+    b.report_failure("simultaneous fault B");
+    CHECK(controller.runtime().wait_for_peer(
+        "A", [](const PeerStatus& s) { return s.state == orch::ParticipantState::Error; }, scaled_timeout(30s)));
+    CHECK(controller.runtime().wait_for_peer(
+        "B", [](const PeerStatus& s) { return s.state == orch::ParticipantState::Error; }, scaled_timeout(30s)));
+
+    int stop_checks = 0;
+    const auto global_stop_true = [&] {
+        ++stop_checks;
+        return true;
+    };
+
+    // 1. failed_participant() follows preferred_order ("B" ahead of "A").
+    CHECK(controller.failed_participant() == std::optional<std::string>("B"));
+
+    // 2. accept_individual_stop() prefers "B" before reading global_stop_pending.
+    const auto stop_b = controller.accept_individual_stop("B", global_stop_true);
+    CHECK(stop_b.status == PeerStopAcceptStatus::TargetAlreadyLeft);
+    CHECK(stop_b.failed_peer == "B");
+    CHECK_EQ(stop_checks, 0);
+
+    const auto stop_a = controller.accept_individual_stop("A", global_stop_true);
+    CHECK(stop_a.status == PeerStopAcceptStatus::OtherRequiredFailed);
+    CHECK(stop_a.failed_peer == "B");
+    CHECK_EQ(stop_checks, 0);
+
+    // 3. check_individual_stop_commit() reports OtherRequiredFailed("B") before reading global_stop_pending.
+    const auto commit_check = controller.check_individual_stop_commit(global_stop_true);
+    CHECK(commit_check.status == PeerStopAcceptStatus::OtherRequiredFailed);
+    CHECK(commit_check.failed_peer == "B");
+    CHECK_EQ(stop_checks, 0);
+
+    // 4. commit_startup_peer_obligation() prefers "B" before reading global_stop_pending.
+    const auto startup_b = controller.commit_startup_peer_obligation("B", false, global_stop_true);
+    CHECK(startup_b.status == PeerStopAcceptStatus::TargetAlreadyLeft);
+    CHECK(startup_b.failed_peer == "B");
+    CHECK_EQ(stop_checks, 0);
+
+    const auto startup_a = controller.commit_startup_peer_obligation("A", false, global_stop_true);
+    CHECK(startup_a.status == PeerStopAcceptStatus::OtherRequiredFailed);
+    CHECK(startup_a.failed_peer == "B");
+    CHECK_EQ(stop_checks, 0);
+
+    CHECK(controller.is_peer_required_running("A"));
+    CHECK(controller.is_peer_required_running("B"));
+
+    controller.abort();
+    a.stop("cleanup");
+    b.stop("cleanup");
+    controller.stop("cleanup");
+}
+
+TEST_CASE(finished_required_peer_scan_checks_out_of_order_peers_and_keeps_check_read_only)
+{
+    const InProcessRegistry registry;
+    SimulationControllerOptions c;
+    c.registry_uri = registry.uri;
+    c.required_participants = {"Base"};
+    c.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+    c.autonomous_participants = true;
+    SimulationController controller(c);
+
+    auto base = std::make_unique<ParticipantRuntime>(autonomous_batch_options("Base", registry.uri, 10ms));
+    base->set_step_handler([](SimTime, SimDuration) {});
+    std::thread tbase([&] { base->start(scaled_timeout(60s)); });
+    controller.start(scaled_timeout(60s));
+    tbase.join();
+    CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
+
+    auto make_dynamic_peer = [&](std::string name) {
+        ParticipantRuntimeOptions opts;
+        opts.participant_name = std::move(name);
+        opts.registry_uri = registry.uri;
+        opts.lifecycle_mode = LifecycleMode::Autonomous;
+        opts.virtual_time = VirtualTimeOptions{10ms, std::nullopt};
+        auto peer = std::make_unique<ParticipantRuntime>(opts);
+        peer->set_step_handler([](SimTime, SimDuration) {});
+        peer->start(scaled_timeout(60s));
+        return peer;
+    };
+
+    auto late = make_dynamic_peer("Late");
+    auto opt = make_dynamic_peer("Opt");
+    CHECK(eventually([&] {
+        controller.runtime().refresh_peer_statuses();
+        return is_running(controller.runtime().peer_status("Late")) &&
+               is_running(controller.runtime().peer_status("Opt"));
+    }, 30s));
+
+    CHECK(controller.commit_startup_peer_obligation("Late", true, [] { return false; }).status ==
+          PeerStopAcceptStatus::Accepted);
+    CHECK(controller.commit_startup_peer_obligation("Opt", false, [] { return false; }).status ==
+          PeerStopAcceptStatus::Accepted);
+    CHECK(controller.is_peer_required_running("Base"));
+    CHECK(controller.is_peer_required_running("Late"));
+    CHECK(!controller.is_peer_required_running("Opt"));
+
+    // 1. check_individual_stop_commit() is strictly read-only and preserves every required peer's obligation.
+    int check_calls = 0;
+    const auto ok_check = controller.check_individual_stop_commit([&] {
+        ++check_calls;
+        return false;
+    });
+    CHECK(ok_check.status == PeerStopAcceptStatus::Accepted);
+    CHECK_EQ(check_calls, 1);
+    CHECK(controller.is_peer_required_running("Base"));
+    CHECK(controller.is_peer_required_running("Late"));
+    CHECK(!controller.is_peer_required_running("Opt"));
+
+    // 2. Optional peer departure is not a failure; unregistered and departed optional targets
+    //    reject with TargetNotRunning before global_stop_pending is queried.
+    opt->stop("optional departure");
+    opt.reset();
+    CHECK(controller.runtime().wait_for_peer(
+        "Opt", [](const PeerStatus& s) { return has_finished(s); }, scaled_timeout(30s)));
+    CHECK(!controller.failed_participant().has_value());
+
+    int stop_checks = 0;
+    const auto global_stop_true = [&] {
+        ++stop_checks;
+        return true;
+    };
+    CHECK(controller.accept_individual_stop("Ghost", global_stop_true).status ==
+          PeerStopAcceptStatus::TargetNotRunning);
+    CHECK_EQ(stop_checks, 0);
+    CHECK(controller.accept_individual_stop("Opt", global_stop_true).status ==
+          PeerStopAcceptStatus::TargetNotRunning);
+    CHECK_EQ(stop_checks, 0);
+    CHECK(controller.commit_startup_peer_obligation("Ghost", true, global_stop_true).status ==
+          PeerStopAcceptStatus::TargetNotRunning);
+    CHECK_EQ(stop_checks, 0);
+    CHECK(controller.commit_startup_peer_obligation("Opt", true, global_stop_true).status ==
+          PeerStopAcceptStatus::TargetNotRunning);
+    CHECK_EQ(stop_checks, 0);
+
+    // 3. Departure of a required peer outside preferred_order ("Late") is caught across all paths
+    //    before global_stop_pending is queried, and leaves all obligations intact.
+    late->stop("out-of-order required departure");
+    late.reset();
+    CHECK(eventually([&] {
+        controller.runtime().refresh_peer_statuses();
+        return has_finished(controller.runtime().peer_status("Late"));
+    }, 30s));
+
+    CHECK(controller.failed_participant() == std::optional<std::string>("Late"));
+
+    const auto stop_base = controller.accept_individual_stop("Base", global_stop_true);
+    CHECK(stop_base.status == PeerStopAcceptStatus::OtherRequiredFailed);
+    CHECK(stop_base.failed_peer == "Late");
+    CHECK_EQ(stop_checks, 0);
+
+    const auto stop_late = controller.accept_individual_stop("Late", global_stop_true);
+    CHECK(stop_late.status == PeerStopAcceptStatus::TargetAlreadyLeft);
+    CHECK(stop_late.failed_peer == "Late");
+    CHECK_EQ(stop_checks, 0);
+
+    const auto commit_check = controller.check_individual_stop_commit(global_stop_true);
+    CHECK(commit_check.status == PeerStopAcceptStatus::OtherRequiredFailed);
+    CHECK(commit_check.failed_peer == "Late");
+    CHECK_EQ(stop_checks, 0);
+
+    const auto startup_base = controller.commit_startup_peer_obligation("Base", false, global_stop_true);
+    CHECK(startup_base.status == PeerStopAcceptStatus::OtherRequiredFailed);
+    CHECK(startup_base.failed_peer == "Late");
+    CHECK_EQ(stop_checks, 0);
+
+    CHECK(controller.is_peer_required_running("Base"));
+    CHECK(controller.is_peer_required_running("Late"));
+
+    controller.abort();
+    base->stop("cleanup");
+    base.reset();
+    controller.stop("cleanup");
 }

@@ -397,7 +397,7 @@ bool RunWatch::complete_peer_stop(const RunParticipants::ActiveStopStep& step, S
     }
     if (std::exchange(active_peer_op_external_, false))
     {
-        RunControlsAccess::finish_peer_stop(ctx_.controls);
+        RunControlsAccess::finish_peer_op(ctx_.controls);
     }
 
     // Publish only committed results. A failed observer cannot change a completion to HandedOver.
@@ -936,7 +936,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                             stop_op_finished = true;
                             if (!from_scenario)
                             {
-                                RunControlsAccess::finish_peer_stop(ctx_.controls);
+                                RunControlsAccess::finish_peer_op(ctx_.controls);
                             }
                         }
                     };
@@ -970,7 +970,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
                                     stop_op_finished = true;
                                     if (!from_scenario)
                                     {
-                                        RunControlsAccess::finish_peer_stop(controls);
+                                        RunControlsAccess::finish_peer_op(controls);
                                     }
                                 }
                                 if (!stop_notified && (req.on_decision || req.on_complete))

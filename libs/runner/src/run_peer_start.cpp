@@ -299,10 +299,7 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
         // with different lengths during teardown. No reference into the old outcome is held.
         const auto n = slot + 1;
         outcome_.participants.reserve(n);
-        startup_incarnations_.reserve(n);
-        uncommitted_mid_run_peer_.reserve(n);
-        handed_over_start_prior_.reserve(n);
-        optional_reap_deadlines_.reserve(n);
+        slot_metadata_.reserve(n);
         gates_.reserve(n);
         children_.reserve(n);
         initial_input_files_.emplace_back();
@@ -433,10 +430,7 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
     if (added)
     {
         recorder.add_participant(request.participant);
-        startup_incarnations_.emplace_back();
-        uncommitted_mid_run_peer_.emplace_back();
-        handed_over_start_prior_.emplace_back();
-        optional_reap_deadlines_.emplace_back();
+        slot_metadata_.emplace_back();
         gates_.emplace_back();
         children_.emplace_back();
         outcome_.participants.push_back(std::move(candidate));
@@ -469,7 +463,7 @@ RunParticipants::BeginStartResult RunParticipants::begin_individual_start(
     proc_opts.input = true;
     proc_opts.on_line = [gate](process::Stream, std::string_view line) { gate->on_line(line); };
     proc_opts.environment.emplace_back(kListenOnNetworkVariable, listen_value);
-    proc_opts.environment.emplace_back("VEHICLE_SIL_COOPERATIVE_STOP_STDIN", "1");
+    proc_opts.environment.emplace_back(kCooperativeStopStdinVariable, "1");
 #ifndef _WIN32
     proc_opts.environment.emplace_back(kSocketDirectoryVariable, socket_dir);
 #endif
@@ -656,9 +650,9 @@ RunParticipants::ActiveStartStep RunParticipants::step_active_peer_start(
         else
         {
             run.reap_unconfirmed = true;
-            if (slot < handed_over_start_prior_.size())
+            if (slot < slot_metadata_.size())
             {
-                handed_over_start_prior_[slot] =
+                slot_metadata_[slot].handed_over_start_prior =
                     UncommittedMidRunPeer{op.prior_hub_connection_id, op.prior_hub_incarnation};
             }
         }
@@ -760,14 +754,12 @@ RunParticipants::ActiveStartStep RunParticipants::step_active_peer_start(
                             if (maybe_commit->status == PeerStopAcceptStatus::Accepted &&
                                 !committed_incarnation.empty())
                             {
-                                startup_incarnations_[slot] = committed_incarnation;
-                                if (slot < uncommitted_mid_run_peer_.size())
+                                if (slot < slot_metadata_.size())
                                 {
-                                    uncommitted_mid_run_peer_[slot].reset();
-                                }
-                                if (slot < handed_over_start_prior_.size())
-                                {
-                                    handed_over_start_prior_[slot].reset();
+                                    SlotMetadata& meta = slot_metadata_[slot];
+                                    meta.startup_incarnation = committed_incarnation;
+                                    meta.uncommitted_mid_run_peer.reset();
+                                    meta.handed_over_start_prior.reset();
                                 }
                                 run.enabled = true;
                                 run.required = op.effective_participant.required;
@@ -995,9 +987,9 @@ RunParticipants::hand_over_active_peer_start(const control::Hub* hub)
             }
         }
     }
-    if (op.slot < handed_over_start_prior_.size())
+    if (op.slot < slot_metadata_.size())
     {
-        handed_over_start_prior_[op.slot] =
+        slot_metadata_[op.slot].handed_over_start_prior =
             UncommittedMidRunPeer{op.prior_hub_connection_id, op.prior_hub_incarnation};
     }
     if (!op.observed_exit && op.slot < children_.size() && children_[op.slot])
@@ -1021,28 +1013,33 @@ RunParticipants::hand_over_active_peer_start(const control::Hub* hub)
 void RunParticipants::record_uncommitted_mid_run_peer(std::size_t slot, control::ConnectionId connection_id,
                                                       std::string incarnation)
 {
-    if (slot >= uncommitted_mid_run_peer_.size())
+    if (slot >= slot_metadata_.size())
     {
         return;
     }
-    uncommitted_mid_run_peer_[slot] = UncommittedMidRunPeer{connection_id, std::move(incarnation)};
+    slot_metadata_[slot].uncommitted_mid_run_peer = UncommittedMidRunPeer{connection_id, std::move(incarnation)};
 }
 
 bool RunParticipants::is_uncommitted_mid_run_peer(std::size_t i, control::ConnectionId connection_id,
                                                   std::string_view incarnation) const noexcept
 {
-    if (i < uncommitted_mid_run_peer_.size() && uncommitted_mid_run_peer_[i].has_value())
+    if (i >= slot_metadata_.size())
     {
-        const UncommittedMidRunPeer& recorded = *uncommitted_mid_run_peer_[i];
+        return false;
+    }
+    const SlotMetadata& meta = slot_metadata_[i];
+    if (meta.uncommitted_mid_run_peer.has_value())
+    {
+        const UncommittedMidRunPeer& recorded = *meta.uncommitted_mid_run_peer;
         if ((recorded.connection_id != 0 && recorded.connection_id == connection_id) ||
             (!recorded.incarnation.empty() && recorded.incarnation == incarnation))
         {
             return true;
         }
     }
-    if (i < handed_over_start_prior_.size() && handed_over_start_prior_[i].has_value())
+    if (meta.handed_over_start_prior.has_value())
     {
-        const UncommittedMidRunPeer& prior = *handed_over_start_prior_[i];
+        const UncommittedMidRunPeer& prior = *meta.handed_over_start_prior;
         if (connection_id != prior.connection_id || incarnation != prior.incarnation)
         {
             return true;

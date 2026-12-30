@@ -107,6 +107,37 @@ bool can_use_autonomous_batch_start(const config::CheckReport& check, const RunP
     return any_enabled && any_required;
 }
 
+void apply_recording_and_can_choices(RunPlan& plan, const RunChoices& choices,
+                                     std::span<const config::NetworkConfig> networks)
+{
+    plan.recorded_variables = choices.recorded_variables;
+    plan.record_events = choices.record_events;
+    plan.record_can = choices.record_can;
+    plan.can_max_bytes = choices.can_max_bytes > 0 ? choices.can_max_bytes : can_log::kDefaultCanMaxBytes;
+    plan.allow_scenarios = choices.allow_scenarios;
+    plan.sample_every_step_all = choices.samples.mode == SamplesSelection::Mode::EveryStep;
+    plan.live_can = choices.live_can;
+    for (const config::NetworkConfig& net : networks)
+    {
+        if (net.valid && net.kind == NetworkKind::Can)
+        {
+            plan.can_networks.push_back(net.name);
+        }
+    }
+}
+
+void apply_output_and_limit_fields(RunPlan& plan, const RunChoices& choices, const RunLimits& limits)
+{
+    plan.log_dir = choices.log_dir;
+    plan.timeline = process::path_from_utf8(choices.timeline);
+    plan.timeline_shown = choices.timeline;
+    plan.poll = limits.poll;
+    plan.outside_lost_after = limits.outside_lost_after;
+    plan.timeout = choices.timeout;
+    plan.control_hello_timeout = limits.control_hello_timeout;
+    plan.ecu_start_margin = limits.ecu_start_margin;
+}
+
 } // namespace
 
 RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck* scenario, std::filesystem::path base,
@@ -288,21 +319,8 @@ RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck
     {
         plan.members.emplace_back().outside = outside;
     }
-    plan.recorded_variables = choices.recorded_variables;
+    apply_recording_and_can_choices(plan, choices, check.config->networks);
     plan.record_after_fail = choices.record_after_fail;
-    plan.record_events = choices.record_events;
-    plan.record_can = choices.record_can;
-    plan.can_max_bytes = choices.can_max_bytes > 0 ? choices.can_max_bytes : can_log::kDefaultCanMaxBytes;
-    plan.allow_scenarios = choices.allow_scenarios;
-    plan.sample_every_step_all = choices.samples.mode == SamplesSelection::Mode::EveryStep;
-    plan.live_can = choices.live_can;
-    for (const config::NetworkConfig& net : check.config->networks)
-    {
-        if (net.valid && net.kind == NetworkKind::Can)
-        {
-            plan.can_networks.push_back(net.name);
-        }
-    }
     for (std::size_t i = 0; i < check.config->faults.size(); ++i)
     {
         plan.faults.push_back(config::FaultEntry{check.config->faults[i], {}, i});
@@ -406,14 +424,7 @@ RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck
     plan.control_server = control_server;
     plan.holds_before_start = choices.start_paused && control_server;
     plan.autonomous_batch_start = can_use_autonomous_batch_start(check, plan);
-    plan.log_dir = choices.log_dir;
-    plan.timeline = process::path_from_utf8(choices.timeline);
-    plan.timeline_shown = choices.timeline;
-    plan.poll = limits.poll;
-    plan.outside_lost_after = limits.outside_lost_after;
-    plan.timeout = choices.timeout;
-    plan.control_hello_timeout = limits.control_hello_timeout;
-    plan.ecu_start_margin = limits.ecu_start_margin;
+    apply_output_and_limit_fields(plan, choices, limits);
     return plan;
 }
 
@@ -543,20 +554,7 @@ RunPlan plan_individual_initial_run(IndividualInitialStartInput input, const Run
     plan.check.config = std::move(view_config);
 
     plan.members.resize(plan.check.config->participants.size());
-    plan.recorded_variables = choices.recorded_variables;
-    plan.record_events = choices.record_events;
-    plan.record_can = choices.record_can;
-    plan.can_max_bytes = choices.can_max_bytes > 0 ? choices.can_max_bytes : can_log::kDefaultCanMaxBytes;
-    plan.allow_scenarios = choices.allow_scenarios;
-    plan.sample_every_step_all = choices.samples.mode == SamplesSelection::Mode::EveryStep;
-    plan.live_can = choices.live_can;
-    for (const config::NetworkConfig& net : plan.fixed_config->networks)
-    {
-        if (net.valid && net.kind == NetworkKind::Can)
-        {
-            plan.can_networks.push_back(net.name);
-        }
-    }
+    apply_recording_and_can_choices(plan, choices, plan.fixed_config->networks);
 
     if (input.sample_every_step)
     {
@@ -605,14 +603,7 @@ RunPlan plan_individual_initial_run(IndividualInitialStartInput input, const Run
     plan.initial_working_directory = std::move(input.working_directory);
     plan.initial_mapped_variables = std::move(input.mapped_variables);
     plan.initial_inputs = std::move(input.initial_inputs);
-    plan.log_dir = choices.log_dir;
-    plan.timeline = process::path_from_utf8(choices.timeline);
-    plan.timeline_shown = choices.timeline;
-    plan.poll = limits.poll;
-    plan.outside_lost_after = limits.outside_lost_after;
-    plan.timeout = choices.timeout;
-    plan.control_hello_timeout = limits.control_hello_timeout;
-    plan.ecu_start_margin = limits.ecu_start_margin;
+    apply_output_and_limit_fields(plan, choices, limits);
     return plan;
 }
 

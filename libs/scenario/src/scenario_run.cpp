@@ -353,55 +353,6 @@ std::vector<bool> scenario_active_participants(const Scenario& scenario)
 
 } // namespace
 
-std::optional<SimDuration> scenario_origin_align(const Scenario& scenario, SimDuration step)
-{
-    std::int64_t align_ns = step.count();
-    if (align_ns <= 0)
-    {
-        return std::nullopt;
-    }
-    const std::vector<bool> used = scenario_active_participants(scenario);
-    for (std::size_t i = 0; i < scenario.participants.size(); ++i)
-    {
-        if (!used[i])
-        {
-            continue;
-        }
-        const std::int64_t b = scenario.participants[i].step.count();
-        if (b <= 0)
-        {
-            continue;
-        }
-        const std::int64_t g = std::gcd(align_ns, b);
-        const std::int64_t q = b / g;
-        if (align_ns > std::numeric_limits<std::int64_t>::max() / q)
-        {
-            return std::nullopt;
-        }
-        align_ns *= q;
-    }
-    return SimDuration(align_ns);
-}
-
-std::optional<std::int64_t> align_origin_ms(std::int64_t min_origin_ms, std::int64_t align_ms) noexcept
-{
-    if (align_ms <= 0 || min_origin_ms < 0 || min_origin_ms > config::kMaxMillis)
-    {
-        return std::nullopt;
-    }
-    const std::int64_t rem = min_origin_ms % align_ms;
-    if (rem == 0)
-    {
-        return min_origin_ms;
-    }
-    const std::int64_t add = align_ms - rem;
-    if (min_origin_ms > config::kMaxMillis - add)
-    {
-        return std::nullopt;
-    }
-    return min_origin_ms + add;
-}
-
 std::optional<SimTime> scenario_aligned_origin(const Scenario& scenario, SimDuration step, SimTime min_origin,
                                                const std::vector<EnginePeer>& peers)
 {
@@ -578,11 +529,6 @@ bool scenario_fits_within_max_time_impl(const Scenario& scenario, SimTime origin
 }
 
 } // namespace
-
-bool scenario_fits_within_max_time(const Scenario& scenario, SimTime origin) noexcept
-{
-    return scenario_fits_within_max_time_impl(scenario, origin, detail::FirstStepLookup{});
-}
 
 bool scenario_fits_within_max_time(const Scenario& scenario, SimTime origin,
                                    const std::vector<EnginePeer>& peers) noexcept
@@ -1570,6 +1516,35 @@ bool ScenarioEngine::has_settled_ready_watch_at(SimTime p) const
     return false;
 }
 
+void ScenarioEngine::settle_and_check_passed(SimTime p)
+{
+    if (phase_ == Phase::Running && can_settle_at(p))
+    {
+        settle_at(p);
+    }
+    if (phase_ == Phase::Running && (end_ms_ || max_parallel_join_ || scenario_.has_peer_actions) &&
+        writes_drained() &&
+        (!end_ms_ || (p >= *end_ms_ && sent_.empty())) &&
+        (!max_parallel_join_ || p >= *max_parallel_join_) &&
+        done_ == run_.steps.size() && to_send_.empty() &&
+        watches_.empty() && can_watches_.empty() && base_.has_value() && !active_group_.has_value() &&
+        next_ == scenario_.steps.size() && lines_->active_motions.empty())
+    {
+        finish(ScenarioStatus::Passed);
+    }
+}
+
+bool ScenarioEngine::step_failing_tail(SimTime p)
+{
+    observe_tail(p, *tail_end_);
+    if (p > *tail_end_)
+    {
+        finish_failing_tail(*tail_end_);
+        return true;
+    }
+    return false;
+}
+
 bool ScenarioEngine::tick(SimTime p)
 {
     settled_at_now_ = false;
@@ -1586,13 +1561,7 @@ bool ScenarioEngine::tick(SimTime p)
     now_ = p;
     if (phase_ == Phase::FailingTail)
     {
-        observe_tail(p, *tail_end_);
-        if (p > *tail_end_)
-        {
-            finish_failing_tail(*tail_end_);
-            return true;
-        }
-        return false;
+        return step_failing_tail(p);
     }
     if (phase_ == Phase::Over)
     {
@@ -1616,20 +1585,7 @@ bool ScenarioEngine::tick(SimTime p)
     {
         issue(p + tick_);
     }
-    if (phase_ == Phase::Running && can_settle_at(p))
-    {
-        settle_at(p);
-    }
-    if (phase_ == Phase::Running && (end_ms_ || max_parallel_join_ || scenario_.has_peer_actions) &&
-        writes_drained() &&
-        (!end_ms_ || (p >= *end_ms_ && sent_.empty())) &&
-        (!max_parallel_join_ || p >= *max_parallel_join_) &&
-        done_ == run_.steps.size() && to_send_.empty() &&
-        watches_.empty() && can_watches_.empty() && base_.has_value() && !active_group_.has_value() &&
-        next_ == scenario_.steps.size() && lines_->active_motions.empty())
-    {
-        finish(ScenarioStatus::Passed);
-    }
+    settle_and_check_passed(p);
     if (phase_ == Phase::Running)
     {
         submit(p, p + tick_, false);
@@ -1637,13 +1593,7 @@ bool ScenarioEngine::tick(SimTime p)
     if (phase_ == Phase::FailingTail)
     {
         // Entered FailingTail during this tick: drain remaining samples < p up to tail_end_.
-        observe_tail(p, *tail_end_);
-        if (p > *tail_end_)
-        {
-            finish_failing_tail(*tail_end_);
-            return true;
-        }
-        return false;
+        return step_failing_tail(p);
     }
     if (phase_ == Phase::Over && !run_.over_at)
     {
@@ -1669,11 +1619,7 @@ std::optional<ScenarioEngine::SettleRequest> ScenarioEngine::tick_begin(SimTime 
     now_ = p;
     if (phase_ == Phase::FailingTail)
     {
-        observe_tail(p, *tail_end_);
-        if (p > *tail_end_)
-        {
-            finish_failing_tail(*tail_end_);
-        }
+        (void)step_failing_tail(p);
         return std::nullopt;
     }
     if (phase_ == Phase::Over)
@@ -1698,20 +1644,7 @@ std::optional<ScenarioEngine::SettleRequest> ScenarioEngine::tick_begin(SimTime 
     {
         issue(p + tick_);
     }
-    if (phase_ == Phase::Running && can_settle_at(p))
-    {
-        settle_at(p);
-    }
-    if (phase_ == Phase::Running && (end_ms_ || max_parallel_join_ || scenario_.has_peer_actions) &&
-        writes_drained() &&
-        (!end_ms_ || (p >= *end_ms_ && sent_.empty())) &&
-        (!max_parallel_join_ || p >= *max_parallel_join_) &&
-        done_ == run_.steps.size() && to_send_.empty() &&
-        watches_.empty() && can_watches_.empty() && base_.has_value() && !active_group_.has_value() &&
-        next_ == scenario_.steps.size() && lines_->active_motions.empty())
-    {
-        finish(ScenarioStatus::Passed);
-    }
+    settle_and_check_passed(p);
     if (phase_ == Phase::Running && has_write_in_window(p, p + tick_))
     {
         SettleRequest req = collect_settle_request(p);
@@ -1728,11 +1661,7 @@ std::optional<ScenarioEngine::SettleRequest> ScenarioEngine::tick_begin(SimTime 
     }
     if (phase_ == Phase::FailingTail)
     {
-        observe_tail(p, *tail_end_);
-        if (p > *tail_end_)
-        {
-            finish_failing_tail(*tail_end_);
-        }
+        (void)step_failing_tail(p);
         return std::nullopt;
     }
     if (phase_ == Phase::Over && !run_.over_at)
@@ -1851,20 +1780,7 @@ bool ScenarioEngine::tick_after_settle(SimTime p, SettleRequest* next_settle,
         }
         break;
     }
-    if (phase_ == Phase::Running && can_settle_at(p))
-    {
-        settle_at(p);
-    }
-    if (phase_ == Phase::Running && (end_ms_ || max_parallel_join_ || scenario_.has_peer_actions) &&
-        writes_drained() &&
-        (!end_ms_ || (p >= *end_ms_ && sent_.empty())) &&
-        (!max_parallel_join_ || p >= *max_parallel_join_) &&
-        done_ == run_.steps.size() && to_send_.empty() &&
-        watches_.empty() && can_watches_.empty() && base_.has_value() && !active_group_.has_value() &&
-        next_ == scenario_.steps.size() && lines_->active_motions.empty())
-    {
-        finish(ScenarioStatus::Passed);
-    }
+    settle_and_check_passed(p);
     if (phase_ == Phase::Running)
     {
         submit(p, p + tick_, false);
@@ -1873,13 +1789,7 @@ bool ScenarioEngine::tick_after_settle(SimTime p, SettleRequest* next_settle,
     {
         // Keep FailingTail draining strictly `< p` so unsettled peers' and extra participants'
         // `t == p` samples are deferred until the next tick (`p + tick`) and recorded together.
-        observe_tail(p, *tail_end_);
-        if (p > *tail_end_)
-        {
-            finish_failing_tail(*tail_end_);
-            return true;
-        }
-        return false;
+        return step_failing_tail(p);
     }
     if (phase_ == Phase::Over && !run_.over_at)
     {

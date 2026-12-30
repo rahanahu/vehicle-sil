@@ -157,7 +157,7 @@ public:
         std::vector<std::string> incarnations, SimTime p,
         std::vector<std::shared_ptr<const control::AvailabilitySnapshot>>* availability_seeds = nullptr);
     /// The scenario gets no sample any more; what it has not taken is dropped. Does not affect
-    /// timeline recording (`recorder_`, `events_recording_`).
+    /// timeline recording (`recorder_items_`, `events_recording_`).
     void scenario_ends();
     /// Arms private early-observation buffering for the single in-flight static scenario start of
     /// `participant`. Must be called before submitting the start request.
@@ -172,8 +172,6 @@ public:
     [[nodiscard]] bool commit_start(const control::PeerInfo& peer, bool subscribe_samples = true);
     /// Clears scenario sample and generation subscriptions for `participant` on confirmed clean stop.
     void commit_stop(const std::string& participant);
-    /// From here on the manual timeline recorder gets samples of `incarnations`.
-    void recording_begins(std::vector<std::string> incarnations);
     /// Starts generation-aware manual timeline recording: atomically seeds currently known
     /// generations, any pre-begin samples on the live generation, and current disconnect state
     /// under `mutex_` so no pre-begin `seq == 1` sample or generation transition is lost.
@@ -205,10 +203,6 @@ public:
     /// Drains only pending first-step metadata for already approved generations (used on shutdown
     /// before cut_short() without touching armed starts or scenario sample/action queues).
     [[nodiscard]] std::vector<FirstStepEvent> take_first_steps();
-    /// The manual timeline recorder's samples since the last call.
-    [[nodiscard]] std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> take_recorded();
-    /// Atomically returns all remaining queued recorder samples and stops queueing new ones.
-    [[nodiscard]] std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> take_recorded_and_end();
     /// Drains the generation-aware recorder stream since the last call.
     [[nodiscard]] std::vector<RecorderItem> take_recorded_items();
     /// Atomically drains the remaining generation-aware recorder items and stops queueing new ones.
@@ -313,8 +307,6 @@ private:
     std::vector<std::pair<std::size_t, std::shared_ptr<const control::AvailabilitySnapshot>>> availability_queue_;
     std::vector<DisconnectEvent> disconnect_queue_;
     std::vector<FirstStepEvent> first_step_queue_;
-    std::vector<std::string> recorder_; ///< per participant: the agent whose samples RunRecorder gets; empty: not recording
-    std::vector<std::pair<std::size_t, std::shared_ptr<const control::Snapshot>>> recorder_queue_;
     GenerationRecordingPhase generation_phase_ = GenerationRecordingPhase::Inactive;
     std::vector<RecorderItem> recorder_items_;
     bool events_recording_ = false;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "launch_individual_start_test.hpp"
 
+#include "launch_control_test_support.hpp"
 #include "test_timeout_scale.hpp"
 #include "usecases/peer_start.hpp"
 
@@ -70,23 +71,12 @@ using namespace std::chrono_literals;
 using vehicle_sil::test::scaled_timeout;
 namespace fs = std::filesystem;
 
-void require(bool condition, const std::string& what)
-{
-    if (!condition)
-    {
-        throw std::runtime_error(what);
-    }
-}
-
-std::string yaml_quote(const std::string& text)
-{
-    std::string out = "'";
-    for (const char c : text)
-    {
-        out += c == '\'' ? std::string("''") : std::string(1, c);
-    }
-    return out + "'";
-}
+using test_control_support::require;
+using test_control_support::wait_pid_gone;
+using test_control_support::yaml_quote;
+#ifndef _WIN32
+using test_control_support::process_alive_posix;
+#endif
 
 std::string filename_utf8(const fs::path& path)
 {
@@ -469,71 +459,6 @@ private:
     std::vector<std::string> lines_;
     bool closed_ = false;
 };
-
-#ifndef _WIN32
-bool process_alive_posix(long pid) noexcept
-{
-    if (pid <= 0)
-    {
-        return false;
-    }
-    return ::kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM;
-}
-#endif
-
-void wait_pid_gone(long pid, std::chrono::milliseconds timeout = 30s)
-{
-    if (pid <= 0)
-    {
-        throw std::runtime_error("invalid pid " + std::to_string(pid));
-    }
-    const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(timeout);
-#ifdef _WIN32
-    while (true)
-    {
-        HANDLE h = ::OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
-        if (h != nullptr)
-        {
-            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::max(std::chrono::steady_clock::duration::zero(), deadline - std::chrono::steady_clock::now()));
-            const DWORD wait_rc = ::WaitForSingleObject(h, static_cast<DWORD>(remaining.count()));
-            const DWORD wait_err = wait_rc == WAIT_FAILED ? ::GetLastError() : 0;
-            ::CloseHandle(h);
-            if (wait_rc == WAIT_OBJECT_0)
-            {
-                return;
-            }
-            if (wait_rc == WAIT_FAILED)
-            {
-                throw std::runtime_error("WaitForSingleObject failed for process " + std::to_string(pid) +
-                                         " (Win32 error " + std::to_string(wait_err) + ")");
-            }
-            throw std::runtime_error("process " + std::to_string(pid) + " still alive after timeout");
-        }
-        const DWORD last_err = ::GetLastError();
-        if (last_err == ERROR_INVALID_PARAMETER)
-        {
-            return;
-        }
-        if (std::chrono::steady_clock::now() >= deadline)
-        {
-            throw std::runtime_error("OpenProcess(SYNCHRONIZE) failed for process " + std::to_string(pid) +
-                                     " (Win32 error " + std::to_string(last_err) + ")");
-        }
-        std::this_thread::sleep_for(5ms);
-    }
-#else
-    while (std::chrono::steady_clock::now() < deadline)
-    {
-        if (!process_alive_posix(pid))
-        {
-            return;
-        }
-        std::this_thread::sleep_for(5ms);
-    }
-    throw std::runtime_error("process " + std::to_string(pid) + " still alive after timeout");
-#endif
-}
 
 void wait_pid_exited_or_zombie(long pid, std::chrono::milliseconds timeout = 30s)
 {

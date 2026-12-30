@@ -424,25 +424,56 @@ export function keptValue(
 }
 
 /**
+ * Single boundary rule for one `series[].gaps` entry: returns true when `gap` blocks
+ * zero-order hold from `from` to `to`.
+ *
+ * Positive-width (`before_ms > after_ms`) and trailing (`before_ms === null`) gaps block
+ * holds starting at or before `after_ms` once `to > after_ms`. Zero-width
+ * (`before_ms === after_ms`) gaps block only holds strictly before `after_ms` once
+ * `to > after_ms`, so a real sample at `after_ms` continues holding.
+ */
+function gapBlocksHold(gap: RawSeriesGap, from: number, to: number): boolean {
+  if (!(to > gap.after_ms)) return false;
+  return gap.before_ms === null || gap.before_ms > gap.after_ms
+    ? from <= gap.after_ms
+    : from < gap.after_ms;
+}
+
+/**
  * Returns true when any unobserved gap in `gaps` blocks zero-order hold from `tPrev` to `atMs`.
  * Real sample endpoints (`atMs === gap.after_ms` or `atMs === gap.before_ms`) are never blocked.
  */
-function isBlockedBySeriesGaps(
+export function isBlockedBySeriesGaps(
   gaps: readonly RawSeriesGap[] | null | undefined,
   tPrev: number,
   atMs: number,
 ): boolean {
   if (!Array.isArray(gaps) || gaps.length === 0) return false;
   for (const g of gaps) {
-    if (atMs > g.after_ms) {
-      if (g.before_ms === null || g.before_ms > g.after_ms) {
-        if (tPrev <= g.after_ms) return true;
-      } else if (tPrev < g.after_ms) {
-        return true;
-      }
-    }
+    if (gapBlocksHold(g, tPrev, atMs)) return true;
   }
   return false;
+}
+
+/**
+ * Clamps a zero-order-hold segment end `to` (starting at `from`) against any blocking
+ * unobserved gap in `gaps`, returning `{ to, clamped }`.
+ */
+export function clampEndToSeriesGaps(
+  gaps: readonly RawSeriesGap[] | null | undefined,
+  from: number,
+  to: number,
+): { to: number; clamped: boolean } {
+  let clampedTo = to;
+  let clamped = false;
+  if (!Array.isArray(gaps) || gaps.length === 0) return { to: clampedTo, clamped };
+  for (const g of gaps) {
+    if (gapBlocksHold(g, from, clampedTo)) {
+      clampedTo = g.after_ms;
+      clamped = true;
+    }
+  }
+  return { to: clampedTo, clamped };
 }
 
 /**
@@ -470,15 +501,7 @@ export function holdSegments(
       }
     }
     if (unobservedGaps) {
-      for (const ug of unobservedGaps) {
-        const matchesStart =
-          ug.before_ms === null || ug.before_ms > ug.after_ms
-            ? from <= ug.after_ms
-            : from < ug.after_ms;
-        if (matchesStart && to > ug.after_ms) {
-          to = ug.after_ms;
-        }
-      }
+      to = clampEndToSeriesGaps(unobservedGaps, from, to).to;
     }
     if (naf !== null && i === naf - 1) to = Math.min(to, series.t[naf]);
     segs.push({

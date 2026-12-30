@@ -110,8 +110,12 @@ def _may_reference_peers(data: bytes) -> bool:
     return _PEER_BYTE_HINT.search(data) is not None
 
 
-def _canonical_inputs_path(path: Path | str) -> str:
-    """Normalizes a canonical resolved path to match C++ `canonical_inputs_path` on POSIX and Windows."""
+def canonical_inputs_path(path: Path | str) -> str:
+    """Normalizes a canonical resolved path to match C++ `canonical_inputs_path` on POSIX and Windows.
+
+    Must stay byte-for-byte consistent with the C++ canonical path convention
+    used for `inputs_sha256`, `PreparePeer`, and direct XL identity checks.
+    """
     out = path.as_posix() if isinstance(path, Path) else path.replace("\\", "/")
     if out.startswith("//?/UNC/"):
         out = "//" + out[8:]
@@ -619,7 +623,7 @@ class ConfigService:
                         raise _peer_changed_error()
                     entry_sha = self._hex64(entry.get("sha256"))
                     if entry_sha is not None:
-                        group_tuples.append((peer_str, _canonical_inputs_path(resolved), entry_sha))
+                        group_tuples.append((peer_str, canonical_inputs_path(resolved), entry_sha))
                     else:
                         group_tuples.append((peer_str, "", "unreadable"))
                     key = (peer_str, entry.get("file"))
@@ -972,13 +976,18 @@ class ConfigService:
             may_reference_peers=may_peer,
         )
 
-    def _read_version_sync(self, relative: str) -> ConfigVersion | None:
+    def read_version_sync(self, relative: str) -> ConfigVersion | None:
+        """Synchronously snapshots verified (resolved_path, file_stat, sha256), or None if unreadable/mutating.
+
+        Intended for synchronous snapshot callers running inside a worker thread
+        (e.g. `asyncio.to_thread`); prefer `read_version()` on the event loop.
+        """
         _, version = self._snapshot_version_sync(relative, raise_404=False)
         return version
 
     async def read_version(self, relative: str) -> ConfigVersion | None:
         """Snapshots verified (resolved_path, file_stat, sha256) off the event loop, or None if unreadable/mutating."""
-        return await asyncio.to_thread(self._read_version_sync, relative)
+        return await asyncio.to_thread(self.read_version_sync, relative)
 
     def _matches_version_sync(self, version: ConfigVersion) -> bool:
         current = self._file_identity(version.relative)
@@ -2130,7 +2139,7 @@ class ConfigService:
             if ident is None:
                 return None
             resolved, file_stat, digest = ident
-            tuples.append((peer_str, _canonical_inputs_path(resolved), digest))
+            tuples.append((peer_str, canonical_inputs_path(resolved), digest))
             out.append(
                 PeerFileVersion(
                     peer=peer_str,

@@ -4,6 +4,7 @@ launcher and its stand-in for the control server (fake_control.py), and what a r
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -390,6 +391,41 @@ def test_api_write_waits_for_queued_without_blocking_other_ecus_over_grpc(tmp_pa
     lib = control.load()
 
     async def main() -> None:
+        loop = asyncio.get_running_loop()
+        wait_queued_events: dict[int, asyncio.Event] = {}
+
+        def wait_queued_event(seq: int) -> asyncio.Event:
+            event = wait_queued_events.get(seq)
+            if event is None:
+                event = asyncio.Event()
+                wait_queued_events[seq] = event
+            return event
+
+        def on_wait_queued_blocked(seq: int) -> None:
+            def _notify() -> None:
+                wait_queued_event(seq).set()
+
+            if not loop.is_closed():
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_notify)
+
+        async def await_wait_queued(seq: int, write_task: asyncio.Task[tuple[int, dict]]) -> None:
+            arrived = asyncio.create_task(wait_queued_event(seq).wait())
+            try:
+                done, _ = await asyncio.wait(
+                    (arrived, write_task),
+                    timeout=scaled(5.0),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                if not arrived.done():
+                    arrived.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await arrived
+            assert arrived in done, f"operation {seq} did not reach WAIT_FOR_QUEUED while SENT"
+            assert not write_task.done(), f"operation {seq} finished before WAIT_FOR_QUEUED blocked"
+
+        grpc_server.on_wait_queued_blocked = on_wait_queued_blocked
         async with in_process_gui(
             root,
             variable_limits=VariableLimits(write_timeout_s=0.25),
@@ -413,38 +449,45 @@ def test_api_write_waits_for_queued_without_blocking_other_ecus_over_grpc(tmp_pa
             slow_engine = asyncio.create_task(
                 app.client.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 25}}, "targets": eng_t})
             )
-            await asyncio.sleep(0.05)
-            assert not slow_engine.done()
+            try:
+                await await_wait_queued(1, slow_engine)
+                assert not slow_engine.done()
 
-            b_status, b_body = await app.client.post(
-                "api/write", {**target, "writes": {"Body": {"body.demand": 60}}, "targets": body_t}
-            )
-            assert (b_status, b_body) == (200, {
-                "run_id": run_id,
-                "operation": 2,
-                "all_queued": True,
-                "operation_record": {
-                    "seq": 2,
-                    "state": "queued",
-                    "done": False,
-                    "peers": {
-                        "Body": {
-                            "state": "queued",
-                            "applied_at_ms": None,
-                            "late": False,
-                            "reason": None,
-                            "applied_writes": None,
-                            "failed_write": None,
+                b_status, b_body = await app.client.post(
+                    "api/write", {**target, "writes": {"Body": {"body.demand": 60}}, "targets": body_t}
+                )
+                assert (b_status, b_body) == (200, {
+                    "run_id": run_id,
+                    "operation": 2,
+                    "all_queued": True,
+                    "operation_record": {
+                        "seq": 2,
+                        "state": "queued",
+                        "done": False,
+                        "peers": {
+                            "Body": {
+                                "state": "queued",
+                                "applied_at_ms": None,
+                                "late": False,
+                                "reason": None,
+                                "applied_writes": None,
+                                "failed_write": None,
+                            },
                         },
                     },
-                },
-            })
+                })
+                assert not slow_engine.done()
 
-            # Engine times out with 504 write-timeout and detail {operation: 1, state: "sent"}.
-            e_status, e_body = await slow_engine
-            assert e_status == 504
-            assert e_body["error"]["code"] == "write-timeout"
-            assert e_body["error"]["detail"] == {"operation": 1, "state": "sent"}
+                # Engine times out with 504 write-timeout and detail {operation: 1, state: "sent"}.
+                e_status, e_body = await slow_engine
+                assert e_status == 504
+                assert e_body["error"]["code"] == "write-timeout"
+                assert e_body["error"]["detail"] == {"operation": 1, "state": "sent"}
+            finally:
+                if not slow_engine.done():
+                    slow_engine.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await slow_engine
 
             # Even though WaitOperation timed out, releasing Engine and stepping still records the applied write!
             grpc_server.hold_sent.clear()
@@ -488,28 +531,68 @@ def test_api_write_waits_for_queued_without_blocking_other_ecus_over_grpc(tmp_pa
             assert f_status == 502
             assert f_body["error"]["code"] == "write-failed"
             assert f_body["error"]["detail"] == {"operation": 4, "state": "sent"}
+            assert 4 not in wait_queued_events
 
             # Run closing mid-wait_queued while still 'sent' & done=False MUST return 502 write-failed (never HTTP 200).
             grpc_server.wait_queued_error = None
             active_vars = app.server.runs.current.variables
             orig_src_close = active_vars.source.close
+            close_holding = asyncio.Event()
+            release_close = asyncio.Event()
+            close_gate_broken = False
 
             async def slow_src_close() -> None:
-                await orig_src_close()
-                await asyncio.sleep(0.05)
+                nonlocal close_gate_broken
+                try:
+                    await orig_src_close()
+                    close_holding.set()
+                    await release_close.wait()
+                except BaseException:
+                    if not release_close.is_set():
+                        close_gate_broken = True
+                    raise
 
             active_vars.source.close = slow_src_close  # type: ignore[method-assign]
             closing_write = asyncio.create_task(
                 app.client.post("api/write", {**target, "writes": {"Engine": {"engine.demand": 15}}, "targets": eng_t})
             )
-            await asyncio.sleep(0.05)
-            assert not closing_write.done()
-            close_task = asyncio.create_task(active_vars.close())
-            c_status, c_body = await closing_write
-            await close_task
-            assert c_status == 502
-            assert c_body["error"]["code"] == "write-failed"
-            assert c_body["error"]["detail"] == {"operation": 5, "state": "sent"}
+            close_task: asyncio.Task[None] | None = None
+            try:
+                await await_wait_queued(5, closing_write)
+                assert not closing_write.done()
+                close_task = asyncio.create_task(active_vars.close())
+                c_status, c_body = await closing_write
+                assert c_status == 502
+                assert c_body["error"]["code"] == "write-failed"
+                assert c_body["error"]["detail"] == {"operation": 5, "state": "sent"}
+                if not close_holding.is_set():
+                    holding_wait = asyncio.create_task(close_holding.wait())
+                    try:
+                        await asyncio.wait(
+                            (holding_wait, close_task),
+                            timeout=scaled(5.0),
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        if not holding_wait.done():
+                            holding_wait.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await holding_wait
+                assert close_holding.is_set()
+                assert not close_gate_broken
+                assert not close_task.done()
+                assert active_vars.operations[5]["state"] == "sent"
+                assert active_vars.operations[5]["done"] is False
+            finally:
+                release_close.set()
+                if close_task is not None:
+                    await close_task
+                if not closing_write.done():
+                    closing_write.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await closing_write
+            assert close_holding.is_set()
+            assert not close_gate_broken
             await sock.close()
 
     try:

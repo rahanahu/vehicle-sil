@@ -153,18 +153,6 @@ control::PeerHello make_hello(std::string participant, std::string incarnation, 
     return h;
 }
 
-struct ThreadJoinGuard
-{
-    std::thread& t;
-    ~ThreadJoinGuard()
-    {
-        if (t.joinable())
-        {
-            t.join();
-        }
-    }
-};
-
 struct DummyStepper
 {
     std::unique_ptr<ParticipantRuntime> runtime;
@@ -704,25 +692,13 @@ TEST_CASE(scenario_peer_restarted_validation_fail_closed_and_index_rebind)
         h.scenario_runner.begin(transport, [] { return false; });
         CHECK(!h.scenario_runner.refused());
 
-        h.scenario_runner.start(controller, h.outcome);
         controller.guard_from(SimTime{});
         DummyStepper stepper(reg.uri);
-        std::thread start_thread([&] {
-        try
-        {
-            controller.start(scaled_timeout(15s));
-        }
-        catch (const std::exception&)
-        {
-        }
-    });
+        controller.start(scaled_timeout(15s));
+        h.scenario_runner.start(controller, h.outcome);
         const auto stop_all = [&] {
             controller.stop("test done");
             stepper.stop();
-            if (start_thread.joinable())
-            {
-                start_thread.join();
-            }
         };
         struct StopGuard
         {
@@ -757,7 +733,7 @@ TEST_CASE(scenario_peer_restarted_validation_fail_closed_and_index_rebind)
                 // Reordered schema for Target: [mode, y, u] -> y is index 1 (value 55).
                 h.control.hub().agent_values(
                     live_conn, control::Snapshot{SimTime{10ms}, 1,
-                                                 {std::int64_t{0}, std::int64_t{55}, std::int64_t{55}}});
+                                                 {std::int64_t{0}, std::int64_t{55}, std::int64_t{99}}});
             }
 
             PeerStartOutcome start_out;
@@ -909,8 +885,18 @@ TEST_CASE(scenario_peer_restarted_validation_fail_closed_and_index_rebind)
 
     // 7. Reordered live schema (shifted indices) + early sample passes and reads from the new live index,
     //    recording generation with "unknown" origin and Hub-observed first_step.
+    //    Use samples: as_sent because this synthetic Hub fixture injects a single early snapshot at 10ms
+    //    while DummyStepper advances virtual time unpaced during start completion.
+    const std::string target_rebind_yaml =
+        "vehicle_sil_scenario: 2\n"
+        "samples: as_sent\n"
+        "steps:\n"
+        "  - at_ms: 0\n"
+        "    start: Target\n"
+        "  - expect: { Target.y: 55 }\n"
+        "    within_ms: 200\n";
     auto ok_outcome = run_start_case(
-        "Target", target_read_yaml, false, false, true,
+        "Target", target_rebind_yaml, false, false, true,
         [&] {
             auto vars = good_target_vars();
             std::vector<control::VariableInfo> shifted{vars[2], vars[1], vars[0]};
@@ -1018,19 +1004,7 @@ TEST_CASE(scenario_peer_finish_approved_only_first_step_drain_and_cutoff)
     controller.guard_from(SimTime{});
     InteractiveEcu base_ecu("Base", reg.uri, true, 10ms, /*initial_y=*/1);
     base_ecu.start_async();
-    std::thread start_thread([&] {
-        try
-        {
-            controller.start(scaled_timeout(15s));
-        }
-        catch (const std::exception&)
-        {
-        }
-    });
-    ThreadJoinGuard join_start{start_thread};
-
-    CHECK(eventually([&] { return controller.runtime().state() == SilKit::Services::Orchestration::ParticipantState::Running; },
-                     scaled_timeout(10s)));
+    controller.start(scaled_timeout(15s));
     scenario_runner.start(controller, outcome);
 
     DroppedPeerOp pending;
@@ -1043,7 +1017,6 @@ TEST_CASE(scenario_peer_finish_approved_only_first_step_drain_and_cutoff)
     stops.request(stop_source::kStopCommand);
     controller.abort();
     base_ecu.stop();
-    start_thread.join();
 
     // Inject two late FirstStep observations BEFORE finish():
     // 1. Approved unsubscribed peer Unsub observes seq==1 strictly past the frozen controller time
@@ -1153,18 +1126,10 @@ TEST_CASE(scenario_peer_private_intake_close_and_external_controls_rejection)
     h.samples.tap(h.control.hub(), 10ms, [] { return SimTime{0ms}; }, false, false, /*scenario_lifecycle=*/true);
     control_silkit::HubTransport transport(h.control.hub(), controller.runtime());
     h.scenario_runner.begin(transport, [] { return false; });
-    h.scenario_runner.start(controller, h.outcome);
     controller.guard_from(SimTime{});
     DummyStepper stepper(reg.uri);
-    std::thread start_thread([&] {
-        try
-        {
-            controller.start(scaled_timeout(15s));
-        }
-        catch (const std::exception&)
-        {
-        }
-    });
+    controller.start(scaled_timeout(15s));
+    h.scenario_runner.start(controller, h.outcome);
 
     // Verify RunWatch::close_peer_ops() closes private intake and delivers exact-once NotRunning rejection.
     {
@@ -1192,7 +1157,6 @@ TEST_CASE(scenario_peer_private_intake_close_and_external_controls_rejection)
     CHECK(stop_cmd.accepted);
     controller.stop("global stop");
     stepper.stop();
-    start_thread.join();
 
     WatchResult watched;
     watched.end = WatchEnd::Interrupted;
@@ -1703,18 +1667,10 @@ TEST_CASE(scenario_peer_finish_preserves_late_action_failure_and_ignores_late_su
         control_silkit::HubTransport transport(h.control.hub(), controller.runtime());
 
         h.scenario_runner.begin(transport, [] { return false; });
-        h.scenario_runner.start(controller, h.outcome);
         controller.guard_from(SimTime{});
         DummyStepper stepper(reg.uri);
-        std::thread start_thread([&] {
-        try
-        {
-            controller.start(scaled_timeout(15s));
-        }
-        catch (const std::exception&)
-        {
-        }
-    });
+        controller.start(scaled_timeout(15s));
+        h.scenario_runner.start(controller, h.outcome);
 
         DroppedPeerOp pending;
         CHECK(eventually([&] {
@@ -1725,7 +1681,6 @@ TEST_CASE(scenario_peer_finish_preserves_late_action_failure_and_ignores_late_su
         h.stops.request(stop_source::kStopCommand);
         controller.abort();
         stepper.stop();
-        start_thread.join();
 
         PeerStartOutcome out;
         out.decision.participant = "Target";
@@ -1816,19 +1771,10 @@ TEST_CASE(scenario_peer_no_premature_commit_on_stop_stop_at_and_terminal_start)
         control_silkit::HubTransport transport(h.control.hub(), controller.runtime());
 
         h.scenario_runner.begin(transport, [] { return false; });
-        h.scenario_runner.start(controller, h.outcome);
         controller.guard_from(SimTime{});
         DummyStepper stepper(reg.uri);
-        std::thread start_thread([&] {
-            try
-            {
-                controller.start(scaled_timeout(15s));
-            }
-            catch (const std::exception&)
-            {
-            }
-        });
-        ThreadJoinGuard join_start{start_thread};
+        controller.start(scaled_timeout(15s));
+        h.scenario_runner.start(controller, h.outcome);
 
         DroppedPeerOp pending;
         CHECK(eventually([&] {
@@ -1853,7 +1799,6 @@ TEST_CASE(scenario_peer_no_premature_commit_on_stop_stop_at_and_terminal_start)
 
         controller.abort();
         stepper.stop();
-        start_thread.join();
 
         WatchResult watched;
         watched.end = WatchEnd::Interrupted;
@@ -1905,19 +1850,10 @@ TEST_CASE(scenario_peer_no_premature_commit_on_stop_stop_at_and_terminal_start)
         control_silkit::HubTransport transport(h.control.hub(), controller.runtime());
 
         h.scenario_runner.begin(transport, [] { return false; });
-        h.scenario_runner.start(controller, h.outcome);
         controller.guard_from(SimTime{});
         DummyStepper stepper(reg.uri);
-        std::thread start_thread([&] {
-            try
-            {
-                controller.start(scaled_timeout(15s));
-            }
-            catch (const std::exception&)
-            {
-            }
-        });
-        ThreadJoinGuard join_start{start_thread};
+        controller.start(scaled_timeout(15s));
+        h.scenario_runner.start(controller, h.outcome);
 
         DroppedPeerOp pending;
         CHECK(eventually([&] {
@@ -1934,7 +1870,6 @@ TEST_CASE(scenario_peer_no_premature_commit_on_stop_stop_at_and_terminal_start)
                        SilKit::Services::Orchestration::ParticipantState::Shutdown;
             },
             scaled_timeout(10s)));
-        start_thread.join();
 
         // Deliver a late Started outcome + early sample right before finish()'s stoppedAt path runs!
         const auto live_conn =
@@ -1995,19 +1930,10 @@ TEST_CASE(scenario_peer_no_premature_commit_on_stop_stop_at_and_terminal_start)
         control_silkit::HubTransport transport(h.control.hub(), controller.runtime());
 
         h.scenario_runner.begin(transport, [] { return false; });
-        h.scenario_runner.start(controller, h.outcome);
         controller.guard_from(SimTime{});
         DummyStepper stepper(reg.uri);
-        std::thread start_thread([&] {
-            try
-            {
-                controller.start(scaled_timeout(15s));
-            }
-            catch (const std::exception&)
-            {
-            }
-        });
-        ThreadJoinGuard join_start{start_thread};
+        controller.start(scaled_timeout(15s));
+        h.scenario_runner.start(controller, h.outcome);
 
         DroppedPeerOp pending;
         CHECK(eventually([&] {
@@ -2031,7 +1957,6 @@ TEST_CASE(scenario_peer_no_premature_commit_on_stop_stop_at_and_terminal_start)
         CHECK(eventually([&] { return h.scenario_runner.over(); }, scaled_timeout(10s)));
         controller.abort();
         stepper.stop();
-        start_thread.join();
 
         WatchResult watched;
         watched.end = WatchEnd::Interrupted;
@@ -2097,19 +2022,10 @@ TEST_CASE(scenario_peer_stop_submission_forwards_crashed_tracked_peer_and_reject
         // Simulate Target crashing on Hub before step 0 (at_ms: 10, stop: Target) submits.
         h.control.hub().agent_disconnected(target_conn);
 
-        h.scenario_runner.start(controller, h.outcome);
         controller.guard_from(SimTime{});
         DummyStepper stepper(reg.uri);
-        std::thread start_thread([&] {
-            try
-            {
-                controller.start(scaled_timeout(15s));
-            }
-            catch (const std::exception&)
-            {
-            }
-        });
-        ThreadJoinGuard join_start{start_thread};
+        controller.start(scaled_timeout(15s));
+        h.scenario_runner.start(controller, h.outcome);
 
         DroppedPeerOp pending;
         CHECK(eventually([&] {
@@ -2127,7 +2043,6 @@ TEST_CASE(scenario_peer_stop_submission_forwards_crashed_tracked_peer_and_reject
 
         controller.abort();
         stepper.stop();
-        start_thread.join();
 
         WatchResult watched;
         watched.end = WatchEnd::Failed;
@@ -2161,26 +2076,16 @@ TEST_CASE(scenario_peer_stop_submission_forwards_crashed_tracked_peer_and_reject
         control_silkit::HubTransport transport(h.control.hub(), controller.runtime());
 
         h.scenario_runner.begin(transport, [] { return false; });
-        h.scenario_runner.start(controller, h.outcome);
         controller.guard_from(SimTime{});
         DummyStepper stepper(reg.uri);
-        std::thread start_thread([&] {
-            try
-            {
-                controller.start(scaled_timeout(15s));
-            }
-            catch (const std::exception&)
-            {
-            }
-        });
-        ThreadJoinGuard join_start{start_thread};
+        controller.start(scaled_timeout(15s));
+        h.scenario_runner.start(controller, h.outcome);
 
         CHECK(eventually([&] { return h.scenario_runner.over(); }, scaled_timeout(10s)));
         CHECK(!h.scenario_runner.has_pending_action());
 
         controller.abort();
         stepper.stop();
-        start_thread.join();
 
         WatchResult watched;
         watched.end = WatchEnd::Interrupted;

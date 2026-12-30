@@ -388,7 +388,7 @@ struct WatchStack
           notes(ctx, participants),
           scenario(ctx, output, control, samples, can_recorder),
           recorder(ctx, control, samples, can_recorder),
-          start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome),
+          start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome),
           watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim, outcome,
                 std::move(clock),
                 hub_binding == HubBinding::SharedHub
@@ -550,7 +550,7 @@ TEST_CASE(run_watch_orders_accepted_stop_against_final_sync_before_shutdown)
         RunNotes notes(ctx, participants);
         RunScenario scenario(ctx, output, control, samples, can_recorder);
         RunRecorder recorder(ctx, control, samples, can_recorder);
-        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+        RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
         bool first_poll = true;
         RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim,
                        outcome, [&] {
@@ -679,7 +679,7 @@ TEST_CASE(run_watch_aborts_when_bridge_bus_off_reaches_outside_lost_after)
     RunNotes notes(ctx, participants);
     RunScenario scenario(ctx, output, control, samples, can_recorder);
     RunRecorder recorder(ctx, control, samples, can_recorder);
-    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
 
     // Feed a bridge bus_off link line right before watch() begins. RunOutput::on_line stamps
     // steady_clock::now(), so advancing RunWatch's clock by +1s past steady_clock::now() makes
@@ -775,7 +775,7 @@ TEST_CASE(run_watch_emits_stand_still_and_recovery_lines_via_run_output)
     RunNotes notes(ctx, participants);
     RunScenario scenario(ctx, output, control, samples, can_recorder);
     RunRecorder recorder(ctx, control, samples, can_recorder);
-    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
 
     const auto base = std::chrono::steady_clock::now();
     std::atomic<int> poll_count{0};
@@ -1489,7 +1489,7 @@ void check_stop_rejection(ExitCase path)
     RunNotes notes(ctx, participants);
     RunScenario scenario(ctx, output, control, samples, can_recorder);
     RunRecorder recorder(ctx, control, samples, can_recorder);
-    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
     RunWatch watch(ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim, outcome,
                    [&] {
                        // Simulate a slow observer returning after the deadline without sleeping.
@@ -1510,7 +1510,7 @@ void check_stop_rejection(ExitCase path)
         CHECK(controller.wait_until_paused(scaled_timeout(10s)) == std::optional(SimTime{}));
     }
     controls.set_phase(Phase::Running);
-    RunControlsAccess::open_peer_stop_intake(controls);
+    RunControlsAccess::open_peer_op_intake(controls);
 
     kill_and_wait_os_exit(pidC.load(std::memory_order_acquire));
     if (before_scan)
@@ -1819,7 +1819,7 @@ void check_active_stop_across_natural_end(NaturalStopReapCase mode)
     RunNotes notes(ctx, participants);
     RunScenario scenario(ctx, output, control, samples, can_recorder);
     RunRecorder recorder(ctx, control, samples, can_recorder);
-    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, participants, fault_sim, outcome);
+    RunStart start(ctx, output, control, notes, scenario, recorder, can_recorder, samples, participants, fault_sim, outcome);
     RunWatch watch(
         ctx, output, notes, samples, scenario, recorder, can_recorder, start, participants, fault_sim, outcome,
         [&] {
@@ -1876,7 +1876,7 @@ void check_active_stop_across_natural_end(NaturalStopReapCase mode)
     vehicle_sil::unit::start_together(controller, {&peerA, &peerB}, scaled_timeout(30s));
     CHECK(controller.wait_until_paused(scaled_timeout(10s)) == std::optional(SimTime{}));
     controls.set_phase(Phase::Running);
-    RunControlsAccess::open_peer_stop_intake(controls);
+    RunControlsAccess::open_peer_op_intake(controls);
 
     RunWatch::Watched watched;
     std::thread watcher([&] { watched = watch.watch(controller); });
@@ -2094,7 +2094,7 @@ void check_individual_stop_target_binding(bool explicit_incarnation)
     vehicle_sil::unit::start_together(controller, {peerA.get(), peerB.get()}, scaled_timeout(30s));
     CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
     stack.controls.set_phase(Phase::Running);
-    RunControlsAccess::open_peer_stop_intake(stack.controls);
+    RunControlsAccess::open_peer_op_intake(stack.controls);
 
     RunWatch::Watched watched;
     std::thread watcher([&] { watched = stack.watch.watch(controller); });
@@ -2444,7 +2444,7 @@ void check_optional_late_connect_stop(OptionalLateStopMode mode)
     vehicle_sil::unit::start_together(controller, {peerA.get(), peerB.get()}, scaled_timeout(30s));
     CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
     stack.controls.set_phase(Phase::Running);
-    RunControlsAccess::open_peer_stop_intake(stack.controls);
+    RunControlsAccess::open_peer_op_intake(stack.controls);
 
     RunWatch::Watched watched;
     std::thread watcher([&] { watched = stack.watch.watch(controller); });
@@ -2753,7 +2753,7 @@ void check_hub_disconnect_preceding_fault(HubFaultCase mode)
     stack.participants.record_startup_incarnation(1, b_inc);
 
     stack.controls.set_phase(Phase::Running);
-    RunControlsAccess::open_peer_stop_intake(stack.controls);
+    RunControlsAccess::open_peer_op_intake(stack.controls);
 
     bool injected = false;
     bool decision_seen = false;
@@ -3016,7 +3016,7 @@ void check_child_exit_and_preceding_fault_order(ExitFaultPrecedenceMode mode, bo
     }
 
     stack.controls.set_phase(Phase::Running);
-    RunControlsAccess::open_peer_stop_intake(stack.controls);
+    RunControlsAccess::open_peer_op_intake(stack.controls);
 
     std::atomic<bool> injected{false};
     std::atomic<bool> decision_seen{false};
@@ -3325,7 +3325,7 @@ TEST_CASE(run_watch_shared_hub_registers_enabled_participants_for_incarnation_hi
                                           scaled_timeout(30s));
         CHECK(controller.wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
         stack.controls.set_phase(Phase::Running);
-        RunControlsAccess::open_peer_stop_intake(stack.controls);
+        RunControlsAccess::open_peer_op_intake(stack.controls);
 
         RunWatch::Watched watched;
         std::thread watcher([&] { watched = stack.watch.watch(controller); });
@@ -3487,7 +3487,7 @@ TEST_CASE(run_watch_shared_hub_registers_enabled_participants_for_incarnation_hi
         CHECK(p1 != 0);
 
         stack.controls.set_phase(Phase::Running);
-        RunControlsAccess::open_peer_stop_intake(stack.controls);
+        RunControlsAccess::open_peer_op_intake(stack.controls);
 
         peerA->report_failure("simulated SIL Kit error on A");
         CHECK(vehicle_sil::unit::eventually(
@@ -3972,7 +3972,7 @@ TEST_CASE(run_watch_peer_stop_failure_detaches_before_finish_and_preserves_fault
 
     // Subcase 1: Unexpected exit code 42 during individual stop (tested under both time_lock.locked
     // and pure SIL, for regular and diagnostic-named ECUs): complete_peer_stop() must detach intake
-    // before finish_peer_stop() so peer start, peer stop, and dynamic scenario are all refused even
+    // before finish_peer_op() so peer start, peer stop, and dynamic scenario are all refused even
     // inside on_complete, while preserving WatchEnd::Failed and failed_participant.
     for (const bool time_locked : {true, false})
     {
