@@ -63,6 +63,14 @@ import {
   Connections,
   ConnectionsRequest,
   DashboardResponse,
+  DirectList,
+  DirectPreparation,
+  DirectRequestOptions,
+  DirectSelection,
+  DirectStarted,
+  DirectStatus,
+  DirectStopRequest,
+  DirectStopResponse,
   PrepareRequest,
   PrepareResponse,
   Recording,
@@ -99,6 +107,11 @@ import {
   readConfigText,
   readConnections,
   readDashboardResponse,
+  readDirectList,
+  readDirectPreparation,
+  readDirectStarted,
+  readDirectStatus,
+  readDirectStopResponse,
   readPrepareResponse,
   readRecording,
   readScenarioList,
@@ -285,6 +298,28 @@ export interface GuiClient {
   waitCanMonitorReady(options?: CanMonitorReadyOptions): Promise<CanMonitorResponse>;
   /** `POST api/can-monitor/stop`: disconnect the active standalone external CAN monitor (idempotent). */
   stopCanMonitor(): Promise<CanMonitorResponse>;
+  /** `GET api/direct/candidates`: lists approved direct Vector XL diagnostic candidates without launching any process. */
+  directCandidates(options?: DirectRequestOptions): Promise<DirectList>;
+  /** `GET api/direct`: returns all outstanding direct diagnostic targets (`DirectXlOwner` authority). */
+  directStatus(options?: DirectRequestOptions): Promise<DirectStatus>;
+  /** `POST api/direct/prepare`: describes one approved candidate and enumerates Vector XL channels under a one-shot version. */
+  prepareDirect(
+    selection: DirectSelection,
+    options?: DirectRequestOptions,
+  ): Promise<DirectPreparation>;
+  /**
+   * `POST api/direct/start`: consumes one prepared channel selection once, reserves the row and channel,
+   * re-verifies files and hardware identity, and starts the direct diagnostic executable. Never auto-retries.
+   */
+  startDirect(selection: DirectSelection, options?: DirectRequestOptions): Promise<DirectStarted>;
+  /**
+   * `POST api/direct/stop-all`: stops the exact displayed set of direct diagnostic targets on `instance`,
+   * validating that the reply confirms the same `instance` and every requested target once. Never auto-retries.
+   */
+  stopAllDirect(
+    request: DirectStopRequest,
+    options?: DirectRequestOptions,
+  ): Promise<DirectStopResponse>;
   /** `GET api/runs/{run_id}/can/summary`: retention stats and per-network drop summary for a run's CAN log. */
   getCanSummary(runId: string, options?: CanRequestOptions): Promise<CanRunSummaryResponse>;
   /** `GET api/runs/{run_id}/can/frames`: cursor-paged, server-filtered CAN frames for live or finished runs. */
@@ -756,6 +791,116 @@ export function validateClientOptions(options: unknown): asserts options is Clie
   validateAndCopyClientOptions(options);
 }
 
+function validateDirectRequestOptions(
+  options: DirectRequestOptions | undefined,
+): ActionError | null {
+  if (options === undefined) return null;
+  if (typeof options !== 'object' || options === null || Array.isArray(options)) {
+    return new ActionError('invalid-argument', 'options must be an object', 'refused');
+  }
+  if (options.timeoutMs !== undefined) {
+    if (
+      typeof options.timeoutMs !== 'number' ||
+      !Number.isFinite(options.timeoutMs) ||
+      options.timeoutMs <= 0
+    ) {
+      return new ActionError(
+        'invalid-argument',
+        'options.timeoutMs must be a finite number of milliseconds greater than 0',
+        'refused',
+      );
+    }
+  }
+  if (options.signal?.aborted) {
+    return new ActionError(
+      'aborted',
+      'the direct request was aborted before it was sent',
+      'refused',
+    );
+  }
+  return null;
+}
+
+function isNonEmptyDirectField(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function validateDirectSelection(selection: DirectSelection): DirectSelection | ActionError {
+  if (typeof selection !== 'object' || selection === null || Array.isArray(selection)) {
+    return new ActionError(
+      'invalid-argument',
+      'selection must be an object with non-empty instance, id, and version',
+      'refused',
+    );
+  }
+  const { instance, id, version } = selection;
+  if (
+    !isNonEmptyDirectField(instance) ||
+    !isNonEmptyDirectField(id) ||
+    !isNonEmptyDirectField(version)
+  ) {
+    return new ActionError(
+      'invalid-argument',
+      'selection requires non-empty instance, id, and version strings',
+      'refused',
+    );
+  }
+  return { instance, id, version };
+}
+
+function validateDirectStopRequest(request: DirectStopRequest): DirectStopRequest | ActionError {
+  if (typeof request !== 'object' || request === null || Array.isArray(request)) {
+    return new ActionError(
+      'invalid-argument',
+      'stop request must be an object with instance and targets',
+      'refused',
+    );
+  }
+  const { instance, targets } = request;
+  if (!isNonEmptyDirectField(instance) || !Array.isArray(targets)) {
+    return new ActionError(
+      'invalid-argument',
+      'stop request requires non-empty instance and a targets array',
+      'refused',
+    );
+  }
+  const seen = new Set<string>();
+  const copy: string[] = [];
+  for (const id of targets) {
+    if (!isNonEmptyDirectField(id)) {
+      return new ActionError(
+        'invalid-argument',
+        'each target in stop request must be a non-empty string',
+        'refused',
+      );
+    }
+    if (seen.has(id)) {
+      return new ActionError(
+        'invalid-argument',
+        `duplicate target ${JSON.stringify(id)} in direct stop request`,
+        'refused',
+      );
+    }
+    seen.add(id);
+    copy.push(id);
+  }
+  return { instance, targets: copy };
+}
+
+function isConfirmedDirectStopBatch(
+  request: DirectStopRequest,
+  reply: DirectStopResponse,
+): boolean {
+  if (reply.instance !== request.instance) return false;
+  if (reply.results.length !== request.targets.length) return false;
+  const returned = new Set<string>();
+  for (const entry of reply.results) {
+    if (returned.has(entry.target)) return false;
+    returned.add(entry.target);
+  }
+  return request.targets.every((id) => returned.has(id));
+}
+
 /** createClient, and the parts the front door is built from. */
 export function buildClient(options: ClientOptions): ClientParts {
   const opts = validateAndCopyClientOptions(options);
@@ -1172,6 +1317,93 @@ export function buildClient(options: ClientOptions): ClientParts {
       sealed ? Promise.reject(closedClientError()) : waitCanMonitorReadyInternal(readyOptions),
     stopCanMonitor: () =>
       call({ method: 'POST', path: 'api/can-monitor/stop', body: {} }, readCanMonitorResponse),
+    directCandidates: (reqOptions) => {
+      if (sealed) return Promise.reject(closedClientError());
+      const bad = validateDirectRequestOptions(reqOptions);
+      if (bad) return Promise.reject(bad);
+      return call(
+        {
+          method: 'GET',
+          path: 'api/direct/candidates',
+          timeoutMs: reqOptions?.timeoutMs ?? 10_000,
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+        },
+        readDirectList,
+      );
+    },
+    directStatus: (reqOptions) => {
+      if (sealed) return Promise.reject(closedClientError());
+      const bad = validateDirectRequestOptions(reqOptions);
+      if (bad) return Promise.reject(bad);
+      return call(
+        {
+          method: 'GET',
+          path: 'api/direct',
+          timeoutMs: reqOptions?.timeoutMs ?? 10_000,
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+        },
+        readDirectStatus,
+      );
+    },
+    prepareDirect: (selection, reqOptions) => {
+      if (sealed) return Promise.reject(closedClientError());
+      const body = validateDirectSelection(selection);
+      if (body instanceof ActionError) return Promise.reject(body);
+      const bad = validateDirectRequestOptions(reqOptions);
+      if (bad) return Promise.reject(bad);
+      return call(
+        {
+          method: 'POST',
+          path: 'api/direct/prepare',
+          body,
+          timeoutMs: reqOptions?.timeoutMs ?? 25_000,
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+        },
+        readDirectPreparation,
+      );
+    },
+    startDirect: (selection, reqOptions) => {
+      if (sealed) return Promise.reject(closedClientError());
+      const body = validateDirectSelection(selection);
+      if (body instanceof ActionError) return Promise.reject(body);
+      const bad = validateDirectRequestOptions(reqOptions);
+      if (bad) return Promise.reject(bad);
+      return call(
+        {
+          method: 'POST',
+          path: 'api/direct/start',
+          body,
+          timeoutMs: reqOptions?.timeoutMs ?? 35_000,
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+        },
+        readDirectStarted,
+      );
+    },
+    stopAllDirect: async (request, reqOptions) => {
+      if (sealed) throw closedClientError();
+      const body = validateDirectStopRequest(request);
+      if (body instanceof ActionError) throw body;
+      const bad = validateDirectRequestOptions(reqOptions);
+      if (bad) throw bad;
+      const reply = await call(
+        {
+          method: 'POST',
+          path: 'api/direct/stop-all',
+          body,
+          timeoutMs: reqOptions?.timeoutMs ?? 20_000,
+          ...(reqOptions?.signal ? { signal: reqOptions.signal } : {}),
+        },
+        readDirectStopResponse,
+      );
+      if (!isConfirmedDirectStopBatch(body, reply)) {
+        throw new ActionError(
+          'unconfirmed-batch',
+          'direct stop response did not confirm every requested target on the same instance',
+          'unknown',
+        );
+      }
+      return reply;
+    },
     getCanSummary: (runId, reqOptions) =>
       sealed
         ? Promise.reject(closedClientError())

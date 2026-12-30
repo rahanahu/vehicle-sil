@@ -129,6 +129,19 @@ export type {
   BusGatesSnapshot,
 } from './bus-gate-control';
 
+export { createDirectDiagnostics } from './direct-diagnostics';
+export type {
+  DirectDiagnosticsController,
+  DirectDiagnosticsOptions,
+  DirectDiagnosticsSnapshot,
+  DirectPreparedChoice,
+  DirectRefreshTrigger,
+  DirectStartOptions,
+  DirectStopAllOptions,
+  DirectStopOutcome,
+  DirectStopPlan,
+} from './direct-diagnostics';
+
 export {
   DEFAULT_LAUNCH_DRAFT_SELECTION,
   DEFAULT_LAUNCH_DRAFT_VALIDATION,

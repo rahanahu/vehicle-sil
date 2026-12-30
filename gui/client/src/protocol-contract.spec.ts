@@ -379,6 +379,11 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
       ['get', '/api/can-monitor'],
       ['post', '/api/can-monitor'],
       ['post', '/api/can-monitor/stop'],
+      ['get', '/api/direct/candidates'],
+      ['post', '/api/direct/prepare'],
+      ['post', '/api/direct/start'],
+      ['get', '/api/direct'],
+      ['post', '/api/direct/stop-all'],
       ['get', '/api/can-codecs'],
       ['post', '/api/can-codecs/register'],
       ['post', '/api/can-codecs/unregister'],
@@ -441,6 +446,44 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
           },
         },
         'api/can-monitor/stop': { instance: 'inst-1', monitor: null },
+        'api/direct/candidates': {
+          instance: 'inst-1',
+          candidates: [{ id: 'cand-1', label: 'Diag', version: 'v1' }],
+        },
+        'api/direct/prepare': {
+          version: 'prep-1',
+          peer: 'Diag',
+          channels: [
+            {
+              id: 'ch-1',
+              label: 'virtual:1',
+              hw_type: 1,
+              hw_index: 0,
+              serial: 1,
+              hw_channel: 0,
+              busy: false,
+              shared: false,
+            },
+          ],
+        },
+        'api/direct/start': { instance: 'inst-1', target: 'D1' },
+        'api/direct': {
+          instance: 'inst-1',
+          targets: [
+            {
+              target: 'D1',
+              peer: 'Diag',
+              channel: 'virtual:1',
+              state: 'running',
+              result: null,
+              shared_bus: false,
+            },
+          ],
+        },
+        'api/direct/stop-all': {
+          instance: 'inst-1',
+          results: [{ target: 'D1', request: 'sent', release: 'released', reason: null }],
+        },
       };
       done({ ok: true, body: replies[path] ?? {} });
       return () => undefined;
@@ -591,6 +634,11 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
         networks: ['CAN1'],
       });
       await idleClient.stopCanMonitor();
+      await idleClient.directCandidates();
+      await idleClient.prepareDirect({ instance: 'inst-1', id: 'cand-1', version: 'v1' });
+      await idleClient.startDirect({ instance: 'inst-1', id: 'ch-1', version: 'prep-1' });
+      await idleClient.directStatus();
+      await idleClient.stopAllDirect({ instance: 'inst-1', targets: ['D1'] });
 
       const postRequests = recorded.filter((r) => r.method === 'POST');
       expect(postRequests.map((r) => r.path)).toEqual(
@@ -607,6 +655,9 @@ describe('generated OpenAPI 3.1 and WebSocket JSON Schemas align with client bui
           'api/run',
           'api/can-monitor',
           'api/can-monitor/stop',
+          'api/direct/prepare',
+          'api/direct/start',
+          'api/direct/stop-all',
         ]),
       );
       for (const req of postRequests) {

@@ -586,6 +586,13 @@ export function fakeFront(): FakeFront {
       ready: vi.fn(async () => ({ instance: '1', monitor: null })),
       stop: spies.stopCanMonitor,
     },
+    direct: {
+      candidates: vi.fn(async () => ({ instance: '1', candidates: [] })),
+      status: vi.fn(async () => ({ instance: '1', targets: [] })),
+      prepare: vi.fn(async () => ({ version: 'prep-1', peer: 'Diag', channels: [] })),
+      start: vi.fn(async () => ({ instance: '1', target: 'D1' })),
+      stopAll: vi.fn(async () => ({ instance: '1', results: [] })),
+    },
     createManualInputs: () => {
       if (fakeClosed) throw new ActionError('closed', 'the client was closed', 'refused');
       return ownedManualInputs(front as unknown as Front);
