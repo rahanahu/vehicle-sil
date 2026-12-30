@@ -69,24 +69,74 @@ def _parse_json_dict(headers, body):
     return data
 
 
+def _parse_content_length(headers):
+    if headers is None:
+        return None
+    if hasattr(headers, "get_all"):
+        raw_values = headers.get_all("Content-Length") or []
+        transfer_encodings = headers.get_all("Transfer-Encoding") or []
+    else:
+        val = headers.get("Content-Length")
+        raw_values = [val] if val is not None else []
+        te = headers.get("Transfer-Encoding")
+        transfer_encodings = [te] if te is not None else []
+    if not raw_values:
+        return None
+    require(not any(isinstance(te, str) and te.strip() for te in transfer_encodings),
+            "conflicting Transfer-Encoding and Content-Length headers")
+    parsed = set()
+    for raw in raw_values:
+        require(isinstance(raw, str), "invalid Content-Length header")
+        parts = [part.strip() for part in raw.split(",")]
+        require(bool(parts) and all(re.fullmatch(r"[0-9]+", part) for part in parts),
+                "invalid Content-Length header")
+        parsed.update(int(part) for part in parts)
+    require(len(parsed) == 1, "conflicting Content-Length headers")
+    return next(iter(parsed))
+
+
+def _read_bounded(stream, headers, max_bytes):
+    declared_length = _parse_content_length(headers)
+    if declared_length is not None and declared_length > max_bytes:
+        raise ValueError("registry response exceeds size limit")
+    chunks = []
+    remaining = max_bytes + 1
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    body = b"".join(chunks)
+    if len(body) > max_bytes:
+        raise ValueError("registry response exceeds size limit")
+    if declared_length is not None and len(body) != declared_length:
+        raise RegistryTransportError(
+            f"incomplete HTTP response: expected {declared_length} bytes, got {len(body)}",
+            retryable=True,
+        )
+    return body
+
+
 def _http_get(opener, url, headers, *, timeout=12, max_bytes=MAX_TAG_PAGE_BYTES):
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            status = resp.status
-            resp_headers = resp.headers
-            body = resp.read(max_bytes + 1)
-    except urllib.error.HTTPError as err:
         try:
-            status = err.code
-            resp_headers = err.headers
-            body = err.read(max_bytes + 1)
-        finally:
-            err.close()
+            with opener.open(req, timeout=timeout) as resp:
+                status = resp.status
+                resp_headers = resp.headers
+                body = _read_bounded(resp, resp_headers, max_bytes)
+        except urllib.error.HTTPError as err:
+            try:
+                status = err.code
+                resp_headers = err.headers
+                body = _read_bounded(err, resp_headers, max_bytes)
+            finally:
+                err.close()
+    except RegistryTransportError:
+        raise
     except (urllib.error.URLError, http.client.HTTPException, OSError) as err:
         raise RegistryTransportError(f"registry request failed: {err}", retryable=True) from err
-    if len(body) > max_bytes:
-        raise ValueError("registry response exceeds size limit")
     return status, resp_headers, body
 
 
@@ -178,18 +228,117 @@ def _fetch_bearer_token(opener, api_base, params, basic_auth, *, timeout=12):
     return token
 
 
+_LINK_TCHAR_RE = re.compile(r"[A-Za-z0-9!#$%&'*+\-.^_`|~]+")
+_ALLOWED_NON_NEXT_RELS = frozenset({"prev", "first", "last", "canonical"})
+
+
+def _parse_link_header(header):
+    """Parse one RFC 8288 Link header into [(href, params)] or raise ValueError."""
+    s = header.strip()
+    if not s:
+        return []
+    entries = []
+    pos = 0
+    n = len(s)
+    while True:
+        while pos < n and s[pos] in " \t":
+            pos += 1
+        require(pos < n and s[pos] == "<", "malformed Link header")
+        pos += 1
+        end_uri = s.find(">", pos)
+        require(end_uri > pos, "malformed Link target")
+        href = s[pos:end_uri]
+        require(bool(href) and all(0x21 <= ord(c) <= 0x7E and c != "<" for c in href),
+                "malformed Link target")
+        pos = end_uri + 1
+        params = []
+        while True:
+            while pos < n and s[pos] in " \t":
+                pos += 1
+            if pos >= n or s[pos] == ",":
+                break
+            require(s[pos] == ";", "malformed Link parameter")
+            pos += 1
+            while pos < n and s[pos] in " \t":
+                pos += 1
+            name_m = _LINK_TCHAR_RE.match(s, pos)
+            require(name_m is not None, "malformed Link parameter name")
+            key = name_m.group(0).lower()
+            pos = name_m.end()
+            while pos < n and s[pos] in " \t":
+                pos += 1
+            if pos < n and s[pos] == "=":
+                pos += 1
+                while pos < n and s[pos] in " \t":
+                    pos += 1
+                require(pos < n and s[pos] not in ",;", "missing Link parameter value")
+                if s[pos] == '"':
+                    pos += 1
+                    chars = []
+                    closed = False
+                    while pos < n:
+                        ch = s[pos]
+                        if ch == "\\":
+                            pos += 1
+                            require(pos < n, "unterminated escape in Link parameter")
+                            esc = s[pos]
+                            require(esc == "\t" or 0x20 <= ord(esc) <= 0x7E, "invalid escape in Link parameter")
+                            chars.append(esc)
+                            pos += 1
+                        elif ch == '"':
+                            pos += 1
+                            closed = True
+                            break
+                        else:
+                            require(ch == "\t" or 0x20 <= ord(ch) <= 0x7E, "invalid char in Link parameter")
+                            chars.append(ch)
+                            pos += 1
+                    require(closed, "unterminated quoted string in Link parameter")
+                    val = "".join(chars)
+                else:
+                    val_m = _LINK_TCHAR_RE.match(s, pos)
+                    require(val_m is not None, "malformed Link parameter value")
+                    val = val_m.group(0)
+                    pos = val_m.end()
+            else:
+                val = None
+            params.append((key, val))
+        entries.append((href, params))
+        if pos >= n:
+            break
+        require(s[pos] == ",", "malformed Link separator")
+        pos += 1
+        while pos < n and s[pos] in " \t":
+            pos += 1
+        require(pos < n, "trailing comma in Link header")
+    return entries
+
+
 def _parse_next_link(headers, current_url, api_base, expected_path):
     next_links = []
-    link_re = re.compile(r'<([^>]+)>((?:\s*;\s*[A-Za-z0-9_.-]+(?:=(?:"[^"]*"|[^;,\s]*))?)*)')
-    param_re = re.compile(r';\s*([A-Za-z0-9_.-]+)(?:=(?:"([^"]*)"|([^;,\s]*)))?')
-    for header in headers.get_all("Link") or []:
-        for href, raw_params in link_re.findall(header):
-            for key, quoted, unquoted in param_re.findall(raw_params):
-                if key.lower() == "rel":
-                    rels = (quoted if quoted else unquoted).lower().split()
-                    if "next" in rels:
-                        next_links.append(href)
-                        break
+    if headers is None:
+        raw_headers = []
+    elif hasattr(headers, "get_all"):
+        raw_headers = headers.get_all("Link") or []
+    else:
+        val = headers.get("Link")
+        raw_headers = [val] if val is not None else []
+    for header in raw_headers:
+        require(isinstance(header, str), "malformed Link header")
+        if not header.strip():
+            continue
+        for href, params in _parse_link_header(header):
+            require(all(key != "rel*" for key, _ in params), "unsupported Link rel* parameter")
+            rel_params = [val for key, val in params if key == "rel"]
+            require(len(rel_params) == 1 and rel_params[0] is not None, "missing or duplicate Link rel parameter")
+            rels = rel_params[0].lower().split()
+            require(bool(rels), "empty Link rel parameter")
+            rel_set = set(rels)
+            if "next" in rel_set:
+                require(rel_set <= {"next", "last"}, "ambiguous Link next relation")
+                next_links.append(href)
+            else:
+                require(rel_set <= _ALLOWED_NON_NEXT_RELS, "unrecognized Link relation")
     require(len(next_links) <= 1, "ambiguous tag pagination")
     if not next_links:
         return None
@@ -215,12 +364,10 @@ def _validate_tags_200(headers, body, repo_path):
 
 def _validate_tags_404(headers, body):
     data = _parse_json_dict(headers, body)
-    errors = data.get("errors")
+    require(set(data.keys()) == {"errors"}, "unexpected fields in 404 error envelope")
+    errors = data["errors"]
     require(isinstance(errors, list) and bool(errors)
-            and all(isinstance(item, dict) and isinstance(item.get("code"), str) for item in errors),
-            "invalid 404 error envelope")
-    codes = {item["code"] for item in errors}
-    require("NAME_UNKNOWN" in codes and not (codes & {"DENIED", "UNAUTHORIZED", "MANIFEST_UNKNOWN"}),
+            and all(isinstance(item, dict) and item.get("code") == "NAME_UNKNOWN" for item in errors),
             "404 error does not confirm repository absence")
 
 

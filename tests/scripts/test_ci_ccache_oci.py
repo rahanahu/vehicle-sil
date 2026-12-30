@@ -4,7 +4,9 @@
 
 from contextlib import chdir, redirect_stdout
 import base64
+import email.message
 import hashlib
+import http.client
 import http.server
 import io
 import json
@@ -809,9 +811,11 @@ class RegistryTagListHTTPS(unittest.TestCase):
                 if isinstance(body, str):
                     body = body.encode("utf-8")
                 self.send_response(status)
+                has_framing = any(k.lower() in ("content-length", "transfer-encoding") for k, _ in headers)
                 for k, v in headers:
                     self.send_header(k, v)
-                self.send_header("Content-Length", str(len(body)))
+                if not has_framing:
+                    self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -900,6 +904,16 @@ class RegistryTagListHTTPS(unittest.TestCase):
              json.dumps({"errors": [{"code": "NAME_UNKNOWN"}, {"code": "UNAUTHORIZED"}]}), ValueError),
             ("404 NAME_UNKNOWN + MANIFEST_UNKNOWN", 404, [("Content-Type", "application/json")],
              json.dumps({"errors": [{"code": "NAME_UNKNOWN"}, {"code": "MANIFEST_UNKNOWN"}]}), ValueError),
+            ("404 NAME_UNKNOWN + TOOMANYREQUESTS", 404, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "NAME_UNKNOWN"}, {"code": "TOOMANYREQUESTS"}]}), ValueError),
+            ("404 NAME_UNKNOWN + UNKNOWN", 404, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "NAME_UNKNOWN"}, {"code": "UNKNOWN"}]}), ValueError),
+            ("404 NAME_UNKNOWN + missing code", 404, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "NAME_UNKNOWN"}, {"message": "partial"}]}), ValueError),
+            ("404 NAME_UNKNOWN alongside tags", 404, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "NAME_UNKNOWN"}], "tags": ["current"]}), ValueError),
+            ("404 NAME_UNKNOWN alongside name", 404, [("Content-Type", "application/json")],
+             json.dumps({"errors": [{"code": "NAME_UNKNOWN"}], "name": self.REPO_PATH}), ValueError),
             ("403 NAME_UNKNOWN", 403, [("Content-Type", "application/json")],
              json.dumps({"errors": [{"code": "NAME_UNKNOWN"}]}), oci.RegistryTransportError),
             ("429 rate limit", 429, [("Content-Type", "application/json")],
@@ -1025,6 +1039,57 @@ class RegistryTagListHTTPS(unittest.TestCase):
                       ("Link", f'<https://evil.example/v2/{self.REPO_PATH}/tags/list?last=t1>; rel="next"')],
                 json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
             ),
+            "missing-rel": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>')],
+                json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
+            ),
+            "empty-rel": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel=""')],
+                json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
+            ),
+            "valueless-rel": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel')],
+                json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
+            ),
+            "unrecognized-rel": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel="continuation"')],
+                json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
+            ),
+            "extended-rel-star": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel*=utf-8\'\'next')],
+                json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
+            ),
+            "duplicate-rel-param": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel="prev"; rel="next"')],
+                json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
+            ),
+            "duplicate-next-links": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel="next", '
+                               f'</v2/{self.REPO_PATH}/tags/list?last=t2>; rel="next"')],
+                json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
+            ),
+            "malformed-link-garbage": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", "not-a-valid-link")],
+                json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
+            ),
+            "malformed-trailing-comma": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel="prev",')],
+                json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
+            ),
+            "malformed-unclosed-quote": lambda last: (
+                200, [("Content-Type", "application/json"),
+                      ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel="next')],
+                json.dumps({"name": self.REPO_PATH, "tags": ["t1"]}),
+            ),
         }
         for label, fn in bad_pages.items():
             with self.subTest(pagination=label):
@@ -1035,6 +1100,242 @@ class RegistryTagListHTTPS(unittest.TestCase):
                 st["base"] = b
                 with self.assertRaises(ValueError):
                     self._registry(b).list_tags()
+
+        # Valid Link headers with whitespace around '=', unquoted rel, and recognized non-next relations.
+        for link_hdr in (
+            f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel = "next"',
+            f'</v2/{self.REPO_PATH}/tags/list?last=t1>; REL = NEXT',
+            f'</v2/{self.REPO_PATH}/tags/list?last=t0>; rel="prev", '
+            f'</v2/{self.REPO_PATH}/tags/list?last=t1>; title="a,b;c"; rel = "next"',
+        ):
+            with self.subTest(valid_link=link_hdr):
+                def spaced_handler(path, headers, hdr=link_hdr):
+                    query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+                    if not query.get("last"):
+                        return 200, [("Content-Type", "application/json"), ("Link", hdr)], (
+                            json.dumps({"name": self.REPO_PATH, "tags": ["t1"]})
+                        )
+                    return 200, [
+                        ("Content-Type", "application/json"),
+                        ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=t1>; rel="prev", '
+                                 f'</v2/{self.REPO_PATH}/tags/list>; rel="first", '
+                                 f'</v2/{self.REPO_PATH}/tags/list?last=t2>; rel="last"'),
+                    ], json.dumps({"name": self.REPO_PATH, "tags": ["t2"]})
+
+                h, st = self._bearer_handler(spaced_handler)
+                b = self._start_server(h)
+                st["base"] = b
+                self.assertEqual(self._registry(b).list_tags(), ["t1", "t2"])
+
+    def test_bootstrap_rejects_spaced_rel_next_with_current_on_page_2(self):
+        # Both initial and final bootstrap tag-list checks must follow `rel = "next"`
+        # and detect `current` on page 2, failing closed with zero writes / zero tag switches.
+        head_404_trace = (
+            f'--> Request #2\n> Request URL: "https://ghcr.io/v2/{self.REPO_PATH}/manifests/current"\n'
+            f'> Request method: "HEAD"\n<-- Response #2\n< Response Status: "404 Not Found"\n'
+            f'Error response from registry: failed to resolve digest: ghcr.io/{self.REPO_PATH}:current: not found\n'
+        )
+        plan = dict(action="bootstrap", number=10, epoch=1,
+                    artifacts={p: i for i, p in enumerate(policy.PRESET_SPECS, 1)})
+
+        # Case 1: Initial absence proof sees `rel = "next"` leading to `current` on page 2 -> zero pushes.
+        def initial_paged(path, headers):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+            if not query.get("last"):
+                return 200, [
+                    ("Content-Type", "application/json"),
+                    ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=old>; rel = "next"'),
+                ], json.dumps({"name": self.REPO_PATH, "tags": ["old"]})
+            return 200, [("Content-Type", "application/json")], json.dumps({"name": self.REPO_PATH, "tags": ["current"]})
+
+        h1, st1 = self._bearer_handler(initial_paged)
+        b1 = self._start_server(h1)
+        st1["base"] = b1
+        reg1 = self._registry(b1)
+        writes1 = []
+
+        def run1(*args, **kwargs):
+            if args[0] == "resolve":
+                raise subprocess.CalledProcessError(1, ["oras", *args], stderr=head_404_trace.encode())
+            writes1.append(args)
+            raise AssertionError(f"unexpected write: {args}")
+
+        reg1.run = run1
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                mock.patch.object(writer, "download") as download:
+            with self.assertRaisesRegex(ValueError, "inconsistent current tag"):
+                writer.publish(reg1, CONFIG, plan, Path(tmp), lambda: None)
+            download.assert_not_called()
+            self.assertEqual(writes1, [])
+
+        # Case 2: Final bootstrap tag-list check sees `rel = "next"` leading to `current` on page 2 -> zero tag switch.
+        calls = {"page1": 0}
+
+        def final_paged(path, headers):
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+            if query.get("last"):
+                return 200, [("Content-Type", "application/json")], json.dumps({"name": self.REPO_PATH, "tags": ["current"]})
+            calls["page1"] += 1
+            if calls["page1"] <= 2:
+                return 404, [("Content-Type", "application/json")], json.dumps({"errors": [{"code": "NAME_UNKNOWN"}]})
+            return 200, [
+                ("Content-Type", "application/json"),
+                ("Link", f'</v2/{self.REPO_PATH}/tags/list?last=stage-101-1-channel>; rel = "next"'),
+            ], json.dumps({"name": self.REPO_PATH, "tags": ["stage-101-1-channel"]})
+
+        h2, st2 = self._bearer_handler(final_paged)
+        b2 = self._start_server(h2)
+        st2["base"] = b2
+        reg2 = self._registry(b2)
+        staged = "sha256:" + "3" * 64
+        switched = []
+
+        def run2(*args, **kwargs):
+            if args[0] == "resolve":
+                raise subprocess.CalledProcessError(1, ["oras", *args], stderr=head_404_trace.encode())
+            if args[0] == "push":
+                return json.dumps({"digest": staged if args[1].endswith("-channel") else D2}).encode()
+            switched.append(args)
+            raise AssertionError(f"unexpected tag switch: {args}")
+
+        reg2.run = run2
+        reg2.snapshot = mock.Mock()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                mock.patch.object(writer, "summary"), \
+                mock.patch.object(writer, "require_adopted_windows"), \
+                mock.patch.object(writer, "download", side_effect=lambda d, p, *a: entry(p, 10)):
+            root = Path(tmp)
+            reg2.channel = lambda digest: oci.load(root / oci.CHANNEL)
+            with self.assertRaisesRegex(ValueError, "bootstrap"):
+                writer.publish(reg2, CONFIG, plan, root, lambda: None)
+            self.assertEqual(calls["page1"], 3)
+            self.assertEqual(switched, [])
+
+    def test_rejects_premature_eof_short_content_length_and_bad_framing(self):
+        # Premature EOF when declared Content-Length > delivered bytes must fail closed
+        # on HTTP 200 (initial & final bootstrap) and HTTP 404.
+        short_200_body = json.dumps({"name": self.REPO_PATH, "tags": []})
+        short_404_body = json.dumps({"errors": [{"code": "NAME_UNKNOWN"}]})
+        for label, status, headers, body, exc_type in (
+            ("200 short Content-Length", 200,
+             [("Content-Type", "application/json"), ("Content-Length", "500")],
+             short_200_body, oci.RegistryTransportError),
+            ("404 short Content-Length", 404,
+             [("Content-Type", "application/json"), ("Content-Length", "500")],
+             short_404_body, oci.RegistryTransportError),
+            ("200 truncated chunked body", 200,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")],
+             f"{len(short_200_body):x}\r\n{short_200_body}\r\n", oci.RegistryTransportError),
+            ("404 truncated chunked body", 404,
+             [("Content-Type", "application/json"), ("Transfer-Encoding", "chunked")],
+             f"{len(short_404_body):x}\r\n{short_404_body}\r\n", oci.RegistryTransportError),
+            ("200 conflicting Content-Length", 200,
+             [("Content-Type", "application/json"),
+              ("Content-Length", str(len(short_200_body))), ("Content-Length", "500")],
+             short_200_body, ValueError),
+            ("200 negative Content-Length", 200,
+             [("Content-Type", "application/json"), ("Content-Length", "-1")],
+             short_200_body, ValueError),
+            ("200 non-decimal Content-Length", 200,
+             [("Content-Type", "application/json"), ("Content-Length", "abc")],
+             short_200_body, ValueError),
+            ("200 oversized Content-Length", 200,
+             [("Content-Type", "application/json"), ("Content-Length", str(oci.MAX_TAG_PAGE_BYTES + 1))],
+             short_200_body, ValueError),
+            ("404 oversized Content-Length", 404,
+             [("Content-Type", "application/json"), ("Content-Length", str(oci.MAX_TAG_PAGE_BYTES + 1))],
+             short_404_body, ValueError),
+        ):
+            with self.subTest(label=label):
+                h, st = self._bearer_handler(
+                    lambda path, hdrs, s=status, rh=headers, b=body: (s, rh, b)
+                )
+                b = self._start_server(h)
+                st["base"] = b
+                with self.assertRaises(exc_type):
+                    self._registry(b).list_tags()
+
+        # Final bootstrap /tags/list returning short Content-Length 200 with staged tag must reject before oras tag.
+        calls = {"n": 0}
+        staged_body = json.dumps({"name": self.REPO_PATH, "tags": ["stage-101-1-channel"]})
+
+        def final_short(path, headers):
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                return 404, [("Content-Type", "application/json")], short_404_body
+            return 200, [
+                ("Content-Type", "application/json"),
+                ("Content-Length", str(len(staged_body) + 100)),
+            ], staged_body
+
+        h, st = self._bearer_handler(final_short)
+        b = self._start_server(h)
+        st["base"] = b
+        reg = self._registry(b)
+        head_404_trace = (
+            f'--> Request #2\n> Request URL: "https://ghcr.io/v2/{self.REPO_PATH}/manifests/current"\n'
+            f'> Request method: "HEAD"\n<-- Response #2\n< Response Status: "404 Not Found"\n'
+            f'Error response from registry: failed to resolve digest: {reg.repo}:current: not found\n'
+        )
+        staged = "sha256:" + "3" * 64
+        switched = []
+
+        def fake_run(*args, **kwargs):
+            if args[0] == "resolve":
+                raise subprocess.CalledProcessError(1, ["oras", *args], stderr=head_404_trace.encode())
+            if args[0] == "push":
+                return json.dumps({"digest": staged if args[1].endswith("-channel") else D2}).encode()
+            switched.append(args)
+            raise AssertionError(f"unexpected tag switch: {args}")
+
+        reg.run = fake_run
+        reg.snapshot = mock.Mock()
+        plan = dict(action="bootstrap", number=10, epoch=1,
+                    artifacts={p: i for i, p in enumerate(policy.PRESET_SPECS, 1)})
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                mock.patch.object(writer, "summary"), \
+                mock.patch.object(writer, "require_adopted_windows"), \
+                mock.patch.object(writer, "download", side_effect=lambda d, p, *a: entry(p, 10)):
+            root = Path(tmp)
+            reg.channel = lambda digest: oci.load(root / oci.CHANNEL)
+            with self.assertRaisesRegex(oci.RegistryTransportError, "incomplete HTTP response"):
+                writer.publish(reg, CONFIG, plan, root, lambda: None)
+            self.assertEqual(calls["n"], 3)
+            self.assertEqual(switched, [])
+
+        # Direct _http_get IncompleteRead on both 200 and HTTPError 404 converts to RegistryTransportError.
+        for kind in ("200", "404"):
+            with self.subTest(incomplete_read=kind):
+                hdrs = email.message.Message()
+                hdrs["Content-Type"] = "application/json"
+
+                class _BadStream:
+                    status = 200
+                    headers = hdrs
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *exc):
+                        return False
+
+                    def read(self, n=-1):
+                        raise http.client.IncompleteRead(b'{"name":', 50)
+
+                    def close(self):
+                        return None
+
+                opener = mock.Mock()
+                if kind == "200":
+                    opener.open.return_value = _BadStream()
+                else:
+                    err = urllib.error.HTTPError("https://ghcr.io/v2/x/tags/list", 404, "Not Found", hdrs, _BadStream())
+                    opener.open.side_effect = err
+                with self.assertRaises(oci.RegistryTransportError):
+                    oci._http_get(opener, "https://ghcr.io/v2/x/tags/list", {})
 
     def test_bootstrap_zero_writes_on_http_200_denied(self):
         # End-to-end reproducer: HEAD manifests/current returns 404 AND GET /tags/list returns

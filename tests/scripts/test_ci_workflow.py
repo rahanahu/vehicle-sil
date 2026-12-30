@@ -70,8 +70,17 @@ class AllChecks(unittest.TestCase):
             others,
             f"add a new job to `needs` of {GATE} in .github/workflows/ci.yml (and to its RESULTS list)",
         )
-        results = JOBS[GATE]["steps"][0]["env"]["RESULTS"]
-        self.assertEqual(JOBS[GATE]["steps"][0]["env"]["WORKFLOW_CANCELLED"], "${{ cancelled() }}")
+        steps = JOBS[GATE]["steps"]
+        self.assertEqual(len(steps), 2)
+        cancel_step, verdict_step = steps
+        self.assertEqual(cancel_step["name"], "Fail if workflow run was cancelled")
+        self.assertEqual(str(cancel_step["if"]).strip(), "cancelled()")
+        self.assertNotIn("env", cancel_step)
+        self.assertIn("exit 1", cancel_step["run"])
+        self.assertEqual(verdict_step["name"], "Every job passed or was left out")
+        self.assertEqual(str(verdict_step["if"]).strip(), "${{ !cancelled() }}")
+        self.assertNotIn("WORKFLOW_CANCELLED", verdict_step["env"])
+        results = verdict_step["env"]["RESULTS"]
         for name in others:
             self.assertIn(f"needs.{name}.result", results, f"RESULTS of {GATE} does not list {name}")
         # Verify every job's scheduling flag in RESULTS matches its actual `if:` condition in ci.yml.
@@ -103,13 +112,22 @@ class AllChecks(unittest.TestCase):
 
     @unittest.skipIf(BASH is None, "bash is needed to run the all-checks verdict")
     def test_all_checks_verdict_handles_windows_control_outcomes(self):
-        script = JOBS[GATE]["steps"][0]["run"]
+        cancel_step, verdict_step = JOBS[GATE]["steps"]
+        cancel_proc = subprocess.run(
+            [BASH, "-euo", "pipefail", "-c", cancel_step["run"]],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(cancel_proc.returncode, 1)
+        self.assertIn("Workflow run was cancelled", cancel_proc.stdout)
 
-        def run_gate(rows: dict[str, tuple[str, str]], *, cancelled: str = "false") -> subprocess.CompletedProcess[str]:
+        script = verdict_step["run"]
+
+        def run_gate(rows: dict[str, tuple[str, str]]) -> subprocess.CompletedProcess[str]:
             results = "\n".join(f"{job} {exp} {res}" for job, (exp, res) in rows.items()) + "\n"
             return subprocess.run(
                 [BASH, "-euo", "pipefail", "-c", script],
-                env={**os.environ, "RESULTS": results, "WORKFLOW_CANCELLED": cancelled},
+                env={**os.environ, "RESULTS": results},
                 capture_output=True,
                 text=True,
             )
@@ -148,17 +166,13 @@ class AllChecks(unittest.TestCase):
                 self.assertEqual(proc.returncode, 1, proc.stdout)
                 self.assertIn(skipped_job, proc.stdout)
 
-        # (b) Cancel during ccache-fetch fails all-checks (both via cancelled() and ccache-fetch=cancelled and skipped builds).
-        for label, cancelled_flag, fetch_res, linux_row in (
-            ("cancelled-during-fetch-full", "true", "cancelled", ("true", "skipped")),
-            ("fetch-cancelled-alone", "false", "cancelled", ("false", "skipped")),
-            ("workflow-cancelled-alone", "true", "success", ("false", "skipped")),
+        # (b) Cancel during ccache-fetch fails all-checks (both via step 1 if: cancelled() and ccache-fetch=cancelled / skipped builds).
+        for label, fetch_res, linux_row in (
+            ("cancelled-during-fetch-full", "cancelled", ("true", "skipped")),
+            ("fetch-cancelled-alone", "cancelled", ("false", "skipped")),
         ):
             with self.subTest(cancel_case=label):
-                proc = run_gate(
-                    {**base_rows, "ccache-fetch": ("optional", fetch_res), "linux": linux_row},
-                    cancelled=cancelled_flag,
-                )
+                proc = run_gate({**base_rows, "ccache-fetch": ("optional", fetch_res), "linux": linux_row})
                 self.assertEqual(proc.returncode, 1, f"{label}: {proc.stdout}\n{proc.stderr}")
 
         # (c) ccache-fetch failure or skip with all scheduled build jobs succeeding PASSES all-checks.
@@ -235,6 +249,34 @@ class AllChecks(unittest.TestCase):
 
 class WorkflowInvariants(unittest.TestCase):
     """Cross-file and security invariants across workflows (avoiding brittle command-flag mirroring)."""
+
+    def test_no_status_check_functions_in_workflow_env(self):
+        # GitHub Actions rejects status-check functions (cancelled(), always(), success(), failure())
+        # inside workflow-, job-, or step-level env: values at workflow parse time.
+        status_fn_re = re.compile(r"\b(?:cancelled|always|success|failure)\s*\(", re.I)
+        expr_re = re.compile(r"\$\{\{(.*?)\}\}", re.S)
+        workflow_paths = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+        self.assertTrue(workflow_paths)
+        for path in workflow_paths:
+            wf = yaml.safe_load(path.read_text(encoding="utf-8"))
+            env_scopes = [(f"{path.name}:workflow", wf.get("env"))]
+            for job_name, job in (wf.get("jobs") or {}).items():
+                if not isinstance(job, dict):
+                    continue
+                env_scopes.append((f"{path.name}:{job_name}", job.get("env")))
+                for idx, step in enumerate(job.get("steps") or []):
+                    if isinstance(step, dict):
+                        step_label = step.get("name") or f"step[{idx}]"
+                        env_scopes.append((f"{path.name}:{job_name}:{step_label}", step.get("env")))
+            for scope, env in env_scopes:
+                if not isinstance(env, dict):
+                    continue
+                for key, val in env.items():
+                    for expr in expr_re.findall(str(val)):
+                        self.assertIsNone(
+                            status_fn_re.search(expr),
+                            f"{scope} env.{key} must not call status-check functions: {val!r}",
+                        )
 
     def test_actions_pinned_by_sha_and_no_broken_env_image_version(self):
         for name, text, wf in (
@@ -644,9 +686,15 @@ class WorkflowInvariants(unittest.TestCase):
         self.assertNotIn("python3 -S scripts/ci_ccache_oci.py fetch-verification", verify_fetch["run"])
         self.assertIn('if [ "${RUNNER_OS:-}" = "Windows" ]; then py=python; fi', verify_fetch["run"])
         self.assertIn('"$py" -S scripts/ci_ccache_oci.py fetch-verification', verify_fetch["run"])
+        verify_unset_idx = verify_fetch["run"].find("unset GH_TOKEN")
+        verify_fetch_idx = verify_fetch["run"].find('"$py" -S scripts/ci_ccache_oci.py fetch-verification')
+        self.assertGreaterEqual(verify_unset_idx, 0)
+        self.assertGreater(verify_fetch_idx, verify_unset_idx)
         self.assertNotIn("zstd", verify_fetch["run"])
         verify_linux = next(s for s in verify["steps"] if s.get("name") == "Check first compile and one edited unit on Linux")
         self.assertIn("ccache zstd", verify_linux["run"])
+        verify_msys2 = next(s for s in verify["steps"] if str(s.get("uses", "")).startswith("msys2/setup-msys2@"))
+        self.assertIn("mingw-w64-ucrt-x86_64-zstd", verify_msys2["with"]["install"].split())
         self.assertNotIn("continue-on-error", json.dumps(verify))
         inputs = events["workflow_dispatch"]["inputs"]
         self.assertIn("source_run_id", inputs)

@@ -1914,9 +1914,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - name: Fail if workflow run was cancelled
+        if: cancelled()
+        run: |
+          echo "::error::Workflow run was cancelled"
+          exit 1
       - name: Every job passed or was left out
+        if: ${{ !cancelled() }}
         env:
-          WORKFLOW_CANCELLED: ${{ cancelled() }}
           RESULTS: |
             changes true ${{ needs.changes.result }}
             ccache-fetch optional ${{ needs.ccache-fetch.result }}
@@ -1932,10 +1937,6 @@ jobs:
           set -euo pipefail
           echo "$RESULTS"
           fail=0
-          if [ "${WORKFLOW_CANCELLED:-false}" = "true" ]; then
-            echo "::error::Workflow run was cancelled"
-            fail=1
-          fi
           seen=0
           while read -r job expected result extra; do
             [ -z "${job:-}" ] && continue
