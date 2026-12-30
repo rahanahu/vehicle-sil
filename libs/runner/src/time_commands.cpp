@@ -144,8 +144,7 @@ namespace {
 /// the attached controller (stop_requested or T + 1 ns stop-sync cutoff at published time >= T).
 template <typename S> bool has_stop_request(const S& s) noexcept
 {
-    if (s.stop_requested.load(std::memory_order_acquire) ||
-        (s.stops != nullptr && (s.stops->count() > 0 || s.stops->first() != 0)))
+    if (s.stop_requested.load(std::memory_order_acquire) || (s.stops != nullptr && s.stops->requested()))
     {
         return true;
     }
@@ -333,7 +332,8 @@ Command decide_and_do(S& s, const Command& command, std::string_view source, con
     // A client may release the last ECU as soon as it sees the receipt. Record the
     // request first so even a throwing event writer cannot leave F cancelled without
     // a request for RunWatch. The state event and wake still follow the command event.
-    const bool record_stop = out.accepted && name == "stop" && accepted && s.stops && s.controller &&
+    const bool is_accepted_stop = out.accepted && name == "stop";
+    const bool record_stop = is_accepted_stop && accepted && s.stops && s.controller &&
                              detail::TimeCommandsAccess::uses_stop_sync(*s.controller);
     if (record_stop)
     {
@@ -343,13 +343,35 @@ Command decide_and_do(S& s, const Command& command, std::string_view source, con
             detail::TimeCommandsAccess::cancel_stop_sync(*s.controller);
         }
     }
-    if (out.accepted && name == "stop")
+    if (is_accepted_stop)
     {
         s.stop_requested.store(true, std::memory_order_release);
     }
     if (s.on_command)
     {
-        s.on_command(out, source);
+        try
+        {
+            s.on_command(out, source);
+        }
+        catch (...)
+        {
+            if (is_accepted_stop)
+            {
+                if (accepted && !record_stop)
+                {
+                    try
+                    {
+                        accepted();
+                    }
+                    catch (...)
+                    {
+                    }
+                }
+                ++s.hold_wake_generation;
+                s.cv.notify_all();
+            }
+            throw;
+        }
     }
     if (!out.accepted)
     {
@@ -457,15 +479,42 @@ Command TimeCommands::apply(const Command& command, std::string_view source, con
 {
     State& s = *state_;
     Command out;
-    bool notify_stop = false;
+    struct NotifyStopOnExit
+    {
+        TimeCommands::State::WaitSignal& signal;
+        bool notify = false;
+        ~NotifyStopOnExit() noexcept
+        {
+            if (notify)
+            {
+                signal.notify();
+            }
+        }
+    } stop_notify{*s.wait_signal};
     {
         const std::lock_guard lock(s.mutex);
         // However this returns: what the command changed (or a stop request the caller made in
-        // `accepted`) is told after the command's event.
+        // `accepted`) is told after the command's event. Guard against throwing during unwind.
         struct Tell
         {
             State& s;
-            ~Tell() { tell(s); }
+            ~Tell()
+            {
+                if (std::uncaught_exceptions() == 0)
+                {
+                    tell(s);
+                }
+                else
+                {
+                    try
+                    {
+                        tell(s);
+                    }
+                    catch (...)
+                    {
+                    }
+                }
+            }
         } const told{s};
         // A command already refused before apply() (e.g. parse error) is never queued or executed.
         if (command.is_refused())
@@ -503,12 +552,24 @@ Command TimeCommands::apply(const Command& command, std::string_view source, con
             out.pending = true;
             return out;
         }
+        struct RecordStopNotify
+        {
+            const State& s;
+            bool is_stop;
+            bool& notify;
+            ~RecordStopNotify() noexcept
+            {
+                if (is_stop && s.stop_requested.load(std::memory_order_relaxed))
+                {
+                    notify = true;
+                }
+            }
+        } const record_stop_notify{s, command.name == "stop", stop_notify.notify};
         out = decide_and_do(s, command, source, accepted);
-        notify_stop = out.accepted && command.name == "stop";
-    }
-    if (notify_stop)
-    {
-        s.wait_signal->notify();
+        if (out.accepted && command.name == "stop")
+        {
+            stop_notify.notify = true;
+        }
     }
     return out;
 }

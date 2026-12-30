@@ -752,7 +752,8 @@ if(TARGET vehicle_sil_launch_test_ecu)
                         individual_initial_start_pre_commit_exits_stop_and_zero_hold
                         individual_initial_start_post_running_optional_and_scenario_exits
                         individual_initial_start_stop_reaping_and_ordinary_stdin
-                        startup_phase_running_barrier_step_run_until_zero_and_hold)
+                        startup_phase_running_barrier_step_run_until_zero_and_hold
+                        coordinated_prior_fault_preserved_before_operator_stop)
     add_test(NAME launch_control.${part}
              COMMAND vehicle_sil_launch_control_test $<TARGET_FILE:vehicle_sil_launch_test_ecu>
                      ${CMAKE_CURRENT_BINARY_DIR}/control $<TARGET_FILE:vehicle_sil_process_helper> ${part})

@@ -250,7 +250,7 @@ void detail::RunControlsAccess::open_peer_op_intake(RunControls& controls)
 {
     controls.time_.look([&controls](const TimeFacts& facts) {
         const Phase p = controls.phase_.load();
-        if (!controls.stops_.requested() && !detail::TimeCommandsAccess::stop_requested(controls.time_) &&
+        if (!facts.situation.stop_requested &&
             (p == Phase::Waiting || p == Phase::Running) && facts.situation.stage == ControlStage::Attached)
         {
             controls.peer_op_intake_open_ = true;
@@ -401,7 +401,7 @@ PeerStopIntake RunControls::request_peer_stop(PeerStopRequest request)
             intake.detail = "individual stop requires a non-empty participant name and non-zero connection_id";
             return;
         }
-        if (stops_.requested() || detail::TimeCommandsAccess::stop_requested(time_) ||
+        if (facts.situation.stop_requested ||
             phase_.load() != Phase::Running || facts.situation.stage != ControlStage::Attached)
         {
             intake.rejection = PeerStopRejection::NotRunning;
@@ -446,7 +446,7 @@ PeerStopIntake RunControls::request_peer_stop(PeerStopRequest request)
 
 PeerStartIntake RunControls::check_peer_start(const TimeFacts& facts) const
 {
-    if (facts.situation.stop_requested || stops_.requested() || detail::TimeCommandsAccess::stop_requested(time_) ||
+    if (facts.situation.stop_requested ||
         phase_.load() != Phase::Running || facts.situation.stage != ControlStage::Attached)
     {
         return {false, PeerStartRejection::NotRunning,

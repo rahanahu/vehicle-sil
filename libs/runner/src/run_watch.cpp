@@ -544,9 +544,16 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
         }
         if (interrupt_pending())
         {
-            if (ctx_.plan.autonomous_batch_start && (watch.failed() || observe_left()))
+            // Preserve an already-confirmed participant, fault-simulator, or bridge failure
+            // (and immediate Error departures in coordinated runs) before treating Stop as a
+            // clean interruption; do not delay Stop for coordinated clean-Shutdown grace.
+            if (watch.failed())
             {
                 return false; // do not erase a required participant failure observed just before Stop
+            }
+            if (const auto left = observe_left(); left && (ctx_.plan.autonomous_batch_start || left->error))
+            {
+                return false;
             }
             if (start_.hold_timed_out() && watch.deadline &&
                 (watch.clock ? watch.clock() : std::chrono::steady_clock::now()) >= *watch.deadline)
@@ -595,9 +602,7 @@ RunWatch::Watched RunWatch::watch(SimulationController& controller, control_silk
         return !controller.runtime().stop_requested() &&
                controller.runtime().state() == orch::ParticipantState::Running;
     };
-    const auto global_stop_claimed = [this] {
-        return ctx_.controls.stops().requested() || TimeCommandsAccess::stop_requested(ctx_.commands);
-    };
+    const auto global_stop_claimed = [this] { return ctx_.stop_requested(); };
     // Both the regular scan and the last poll before acceptance use the same observation
     // point. Re-read the controller *after* polling (stop_at may have won), but before
     // publishing an exit: a slow or throwing observer cannot erase a known failure.
