@@ -250,6 +250,7 @@ class Variables:
         self._finalized = False
         self._last_read_ended = False
         self._lost_at_end = False
+        self._ending_lost = False
         self._end_flushed = False
 
     # ------------------------------------------------------------ the state
@@ -269,6 +270,7 @@ class Variables:
             self._closed
             or self.state in (ENDED, FAILED)
             or self._fatal_reason is not None
+            or self._ending_lost
             or (self._had_source and self.source is None)
         )
 
@@ -2012,6 +2014,7 @@ class Variables:
                 self._set_state(FAILED, self._fatal_reason)
                 return
             if ending:
+                self._ending_lost = True
                 if not self.was_ready and self._lost is None:
                     self._lost = self._clean(reason)
                 if self._closing:
@@ -2025,6 +2028,7 @@ class Variables:
             else:
                 self._lost = self._clean(reason)
                 if self._closing:
+                    self._ending_lost = True
                     return
                 self._set_state(CONNECTING, reason + ": connecting again")
 

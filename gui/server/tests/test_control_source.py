@@ -1573,4 +1573,165 @@ def test_grpc_source_bound_write_feature_guard_and_caching(control_env) -> None:
         new_srv.stop()
 
 
+def test_grpc_source_does_not_reconnect_watch_after_terminal_ended_time(control_env) -> None:
+    """Once Watch observes TimeState.ended=True, GrpcSource._read_loop() must deliver the stream's
+    end without opening a spurious second Watch stream (on clean EOF or RpcError), while unary RPCs
+    continue working until close() and non-ended transient disconnects still reconnect."""
+    from types import SimpleNamespace
+
+    lib = library()
+    pb = lib.pb
+
+    class _FakeRpcError(lib.grpc.RpcError):
+        def __init__(self, code, details: str):
+            super().__init__()
+            self._code = code
+            self._details = details
+
+        def code(self):
+            return self._code
+
+        def details(self):
+            return self._details
+
+        def trailing_metadata(self):
+            return ()
+
+    class _FakeWatchCall:
+        def __init__(self, items, exc=None):
+            self._items = items
+            self._exc = exc
+
+        def cancel(self):
+            pass
+
+        def __iter__(self):
+            yield from self._items
+            if self._exc is not None:
+                raise self._exc
+
+    class _RecordingSink:
+        def __init__(self):
+            self.events: list[tuple[str, object]] = []
+            self.lost_event = asyncio.Event()
+            self.lost_count = 0
+
+        def on_peers(self, peers, removed):
+            self.events.append(("peers", [(p.name, p.connected, p.incarnation, p.connection_id) for p in peers]))
+
+        def on_availability(self, name, incarnation, states):
+            self.events.append(("availability", name))
+
+        def on_samples(self, samples):
+            self.events.append(("samples", sorted(samples)))
+
+        def on_operations(self, operations):
+            self.events.append(("operations", [o.seq for o in operations]))
+
+        def on_time(self, info):
+            self.events.append(("time", info.ended))
+
+        def on_synced(self):
+            self.events.append(("synced", True))
+
+        def on_dropped(self):
+            self.events.append(("dropped", True))
+
+        def on_lost(self, reason, fatal):
+            self.events.append(("lost", fatal))
+            self.lost_count += 1
+            self.lost_event.set()
+
+    async def run_case(*, ended: bool, stream_exc, expect_watch_calls: int) -> None:
+        watch_calls = 0
+        second_watch_seen = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        src = control.GrpcSource(lib, "127.0.0.1:1", None, run_id="run-watch-end")
+
+        def fake_watch(request, metadata=None):
+            nonlocal watch_calls
+            watch_calls += 1
+            if watch_calls == 1:
+                return _FakeWatchCall(
+                    [
+                        pb.Update(peer=pb.PeerInfo(
+                            participant="Engine", incarnation="1", connected=True,
+                            has_agent=True, virtual_time=True, connection_id=1,
+                        )),
+                        pb.Update(time=pb.TimeState(
+                            now_ns=200_000_000, paused=not ended, running=not ended, ended=ended, time_epoch=3,
+                        )),
+                        pb.Update(initial_done=True),
+                    ],
+                    exc=stream_exc,
+                )
+            loop.call_soon_threadsafe(second_watch_seen.set)
+            raise _FakeRpcError(lib.grpc.StatusCode.UNAUTHENTICATED, "stop-reconnect")
+
+        class _DoneFuture:
+            def __init__(self, reply):
+                self._reply = reply
+
+            def add_done_callback(self, cb):
+                cb(self)
+
+            def result(self):
+                return self._reply
+
+            def cancel(self):
+                return False
+
+        def fake_get_snapshot_future(request, timeout=None, metadata=None):
+            return _DoneFuture(
+                pb.GetSnapshotReply(
+                    time=pb.TimeState(now_ns=200_000_000, paused=False, running=False, ended=True, time_epoch=3),
+                    values=[],
+                    consistent=False,
+                    settled=False,
+                )
+            )
+
+        src._stub = SimpleNamespace(
+            Watch=fake_watch,
+            GetSnapshot=SimpleNamespace(future=fake_get_snapshot_future),
+        )
+        sink = _RecordingSink()
+        src.start(sink)
+        try:
+            await asyncio.wait_for(sink.lost_event.wait(), timeout=scaled(5.0))
+            assert src._thread_done is not None
+            await asyncio.wait_for(src._thread_done.wait(), timeout=scaled(5.0))
+            assert watch_calls == expect_watch_calls
+            assert ("time", ended) in sink.events
+            assert ("lost", False) in sink.events
+            if ended:
+                assert not second_watch_seen.is_set()
+                # Unary final-read RPCs must still work on the channel after Watch exits on ended=True.
+                snap = await src.read_snapshot([], timeout_s=1.0, settle=False)
+                assert snap.time.ended is True
+            else:
+                assert second_watch_seen.is_set()
+        finally:
+            await src.close()
+
+    async def main() -> None:
+        # 1. Clean EOF after TimeState.ended=True -> no reconnect.
+        await run_case(ended=True, stream_exc=None, expect_watch_calls=1)
+        # 2. UNAVAILABLE RpcError after TimeState.ended=True -> no reconnect.
+        await run_case(
+            ended=True,
+            stream_exc=_FakeRpcError(lib.grpc.StatusCode.UNAVAILABLE, "shutting down"),
+            expect_watch_calls=1,
+        )
+        # 3. Control check: transient UNAVAILABLE while ended=False still reconnects.
+        await run_case(
+            ended=False,
+            stream_exc=_FakeRpcError(lib.grpc.StatusCode.UNAVAILABLE, "transient"),
+            expect_watch_calls=2,
+        )
+
+    asyncio.run(main())
+
+
+
 

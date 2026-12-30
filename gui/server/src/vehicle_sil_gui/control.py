@@ -704,6 +704,7 @@ class GrpcSource:
         self._cond = threading.Condition(self._lock)
         self._stop_flag = False
         self._taken_flag = False  # the loop has taken a lost connection: the reader may connect again
+        self._watch_ended = False  # terminal TimeState.ended=True observed on Watch: do not open another Watch stream
         self._call = None
         self._scheduled = False
         self._closed = False
@@ -739,6 +740,7 @@ class GrpcSource:
         with self._cond:
             self._stop_flag = False
             self._taken_flag = False
+            self._watch_ended = False
         self._thread = threading.Thread(target=self._read, name="vehicle_sil_gui control", daemon=True)
         try:
             self._thread.start()
@@ -1978,7 +1980,7 @@ class GrpcSource:
                 self._taken_flag = False
                 self._lost = (reason, fatal)
                 self._wake()
-                if fatal:
+                if fatal or getattr(self, "_watch_ended", False):
                     return
                 # Not before the loop has taken the end of this connection: what the next one sends comes after it.
                 self._cond.wait_for(lambda: self._taken_flag or self._stop_flag)
@@ -2141,6 +2143,8 @@ class GrpcSource:
                         self._initial_catalogs.append(catalog)
                 elif kind == "time":
                     self._time = update.time
+                    if update.time.ended:
+                        self._watch_ended = True
                 elif kind == "initial_done":
                     watchdog.cancel()
                     self._synced = synced = True
