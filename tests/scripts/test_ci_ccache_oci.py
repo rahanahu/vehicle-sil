@@ -261,6 +261,65 @@ class Decisions(unittest.TestCase):
             self.assertEqual(run.call_args.args[0][:-1],
                              ["oras", "resolve", "layout:current", "--oci-layout", "--registry-config"])
 
+    def test_verify_restored_windows_uses_gpp_exe_banner_and_reports_mismatch(self):
+        settings = dict(ci_msys2.read_config(), ci_source="cache")
+        outputs = ci_msys2.config_outputs(settings)
+        win_presets = ("windows-mingw-control", WINDOWS)
+        expected_hash = "72b58b847b35"
+        mismatched_hash = "73eff5a7e786"
+        entries = {}
+        for preset in win_presets:
+            profile = preset.removeprefix("windows-mingw-")
+            compat = dict(identity(preset, "cache"), compiler_hash=expected_hash,
+                          msys2_env_id_or_pkg_hash=outputs[profile + "_pkg_hash"])
+            entries[preset] = dict(entry(preset), compat=compat)
+
+        calls = []
+
+        def fake_check_output(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd == ["ccache", "--version"]:
+                return "ccache version 4.10.2\n"
+            if cmd == ["g++.exe", "--version"]:
+                return b"g++.exe (Rev9, Built by MSYS2 project) 16.2.0\r\nCopyright\r\n"
+            if cmd == ["g++", "--version"]:
+                return b"g++ (Rev9, Built by MSYS2 project) 16.2.0\r\nCopyright\r\n"
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / oci.CHANNEL).write_text(json.dumps(entries), encoding="utf-8")
+            with mock.patch.dict(os.environ, RUNNER_OS="Windows", RUNNER_ARCH="X64"), \
+                    mock.patch.object(ci_msys2, "read_config", return_value=settings), \
+                    mock.patch.object(subprocess, "check_output", side_effect=fake_check_output), \
+                    mock.patch.object(oci, "verify_archive") as verify_archive, \
+                    mock.patch.object(oci, "probe") as probe:
+                self.assertEqual(oci.verify_restored(root, set(win_presets)),
+                                 {"verified": list(win_presets)})
+                self.assertEqual([cmd for cmd in calls if cmd[0] != "ccache"],
+                                 [["g++.exe", "--version"], ["g++.exe", "--version"]])
+                self.assertEqual(verify_archive.call_count, 2)
+                self.assertEqual(probe.call_count, 2)
+
+            calls.clear()
+            mismatched = dict(entries["windows-mingw-control"],
+                              compat=dict(entries["windows-mingw-control"]["compat"],
+                                          compiler_hash=mismatched_hash))
+            (root / oci.CHANNEL).write_text(json.dumps({"windows-mingw-control": mismatched}), encoding="utf-8")
+            with mock.patch.dict(os.environ, RUNNER_OS="Windows", RUNNER_ARCH="X64"), \
+                    mock.patch.object(ci_msys2, "read_config", return_value=settings), \
+                    mock.patch.object(subprocess, "check_output", side_effect=fake_check_output), \
+                    mock.patch.object(oci, "verify_archive") as verify_archive, \
+                    mock.patch.object(oci, "probe") as probe:
+                with self.assertRaises(ValueError) as ctx:
+                    oci.verify_restored(root, {"windows-mingw-control"})
+                message = str(ctx.exception)
+                self.assertIn("incompatible verification toolchain for windows-mingw-control", message)
+                self.assertIn(f"expected={mismatched['compat']}", message)
+                self.assertIn(f"actual={entries['windows-mingw-control']['compat']}", message)
+                verify_archive.assert_not_called()
+                probe.assert_not_called()
+
 
 @unittest.skipUnless(shutil.which("zstd"), "requires zstd")
 class Archives(unittest.TestCase):
