@@ -10,14 +10,17 @@ import {
   type ClientParts,
   type GuiClient,
   buildClient,
+  clientBatchCoordinator,
   clientPartsOf,
   clientVariableBinder,
+  registerObservableBatch,
   copyOwnOptions,
   rejectHrefOption,
   validateClientOptions,
 } from './client';
 import type { SocketFactory } from './connection';
 import type { HttpTransport } from './http';
+import { PROTOCOL_VERSION, SAMPLE_PROVENANCE_FEATURE } from './protocol';
 import { ANSWER_TIMEOUT_MS } from './time';
 import { takeToken } from './token';
 import { getLowClient, registerFrontLow } from './front-low';
@@ -25,6 +28,7 @@ import {
   type AbortSignalLike,
   ActionError,
   type ConnectOptions,
+  type Control,
   type CreateFrontOptions,
   type Front,
   type FrontCan,
@@ -237,15 +241,21 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient 
     onError,
   );
 
-  const writeControl = derived(
+  const variableGate = derived(
     [...sources, actions.busy, awaitingStartCell, runControl.stopConfirmedFor],
     () => {
       const s = snapshot();
-      return writeOf(s, runOf(s));
+      const r = runOf(s);
+      return { control: writeOf(s, r), run: r };
     },
     sameData,
     onError,
   );
+  const writeControl: Readable<Control> = {
+    get: () => variableGate.get().control,
+    subscribe: (listener, subOptions) =>
+      variableGate.subscribe((next) => listener(next.control), subOptions),
+  };
 
   const status: Readable<FrontStatus> = derived(
     [...sources, actions.busy, awaitingStartCell, runControl.stopConfirmedFor, actions.failure],
@@ -370,13 +380,71 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient 
   const closedRefusal = (what: string) =>
     new ActionError('closed', `the client was closed before ${what}`, 'refused');
 
-  const guardReadable = <T>(source: Readable<T>): Readable<T> => ({
-    get: () => source.get(),
-    subscribe: (listener, subOptions) =>
-      closed ? () => undefined : source.subscribe(listener, subOptions),
-  });
+  const batch = clientBatchCoordinator(low);
+  const internalStops: (() => void)[] = [];
 
-  const guardedStatus = guardReadable(status);
+  const guardReadable = <T>(source: Readable<T>): Readable<T> => {
+    const guarded: Readable<T> = {
+      get: () => source.get(),
+      subscribe: (listener, subOptions) =>
+        closed ? () => undefined : source.subscribe(listener, subOptions),
+    };
+    if (batch) registerObservableBatch(guarded, batch);
+    return guarded;
+  };
+
+  const makePublishedObservable = <T>(
+    source: Readable<T>,
+    eq: (a: T, b: T) => boolean,
+  ): Readable<T> => {
+    const published = new Writable<T>(source.get(), eq, onError);
+    const sync = (): void => {
+      if (closed) return;
+      published.set(source.get());
+    };
+    const stopSource = source.subscribe(() => {
+      if (closed) return;
+      if (batch?.isDeferringStatus()) {
+        batch.scheduleStatus(sync);
+      } else {
+        sync();
+      }
+    });
+    internalStops.push(stopSource);
+    const observable: Readable<T> = {
+      get: () => source.get(),
+      subscribe: (listener, subOptions) => {
+        if (closed || subOptions?.signal?.aborted) return () => undefined;
+        if (subOptions?.immediate === true) {
+          const initial = source.get();
+          let lastDelivered: T = initial;
+          let hasDelivered = false;
+          const wrapped = (next: T): void => {
+            if (hasDelivered && eq(lastDelivered, next)) return;
+            lastDelivered = next;
+            hasDelivered = true;
+            listener(next);
+          };
+          const off = published.subscribe(wrapped, { ...subOptions, immediate: false });
+          try {
+            if (!closed) {
+              hasDelivered = true;
+              listener(initial);
+            }
+          } catch (error) {
+            off();
+            throw error;
+          }
+          return off;
+        }
+        return published.subscribe(listener, subOptions);
+      },
+    };
+    if (batch) registerObservableBatch(observable, batch);
+    return observable;
+  };
+
+  const guardedStatus = makePublishedObservable(status, sameData);
   const guardedClock = guardReadable(clock);
   const guardedControls = guardReadable(controls);
   const guardedScenario = guardReadable(scenario);
@@ -729,7 +797,7 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient 
       const key = `${named.peer}\u0000${named.name}`;
       let variable = lookupVariable(named.peer, named.name);
       if (!variable) {
-        const base = makeVariable(low, named, refuseWriteForLink, writeControl);
+        const base = makeVariable(low, named, refuseWriteForLink, writeControl, { run });
         let strongEntry: { variable: FrontVariable; refs: number } | null = null;
         const retain = () => {
           if (!strongEntry) {
@@ -920,13 +988,15 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient 
               ? () => undefined
               : bindRangeControl(wrapped, low, named, input, bindOptions, onError),
         };
+        if (batch) registerObservableBatch(wrapped, batch);
         variable = wrapped;
         variableRefs.set(key, new WeakRef(variable));
         variableFinalizer?.register(variable, key);
       }
       return variable;
     },
-    variables: (refs, varOptions) => guardReadable(createVariableGroup(front, refs, varOptions)),
+    variables: (refs, varOptions) =>
+      guardReadable(createVariableGroup(front, refs, varOptions, status)),
     enqueueVariables: (writes, writeOptions) => {
       if (closed) {
         return Promise.reject(
@@ -1038,6 +1108,7 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient 
       if (ownsClient) {
         parts.seal();
       }
+      for (const stop of internalStops.splice(0, internalStops.length)) stop();
       stopVariablePrune();
       stopAwaitingSync();
       for (const cancel of [...waitCancelers]) cancel();
@@ -1272,12 +1343,20 @@ async function openSplit(
   const low = getLowClient(front);
   low.connect();
   try {
-    await awaitWithDeadlineAndSignal(
+    const appInfo = await awaitWithDeadlineAndSignal(
       low.loadApp(),
       deadline,
       `connect() did not finish loading /api/app within ${totalBudgetMs / 1000} s`,
       signal,
     );
+    if (!appInfo.features.includes(SAMPLE_PROVENANCE_FEATURE)) {
+      throw new ActionError(
+        'incompatible',
+        `the server does not advertise required feature '${SAMPLE_PROVENANCE_FEATURE}' ` +
+          `(GUI protocol ${PROTOCOL_VERSION}): update the GUI server to match this client`,
+        'refused',
+      );
+    }
     if (waitForSync) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
@@ -1509,8 +1588,14 @@ function createFrontInternal(
       if (closed || appLoading || low.app.get() !== null) return;
       appLoading = true;
       void low.loadApp().then(
-        () => {
+        (appInfo) => {
           appLoading = false;
+          if (!closed && !appInfo.features.includes(SAMPLE_PROVENANCE_FEATURE)) {
+            clientPartsOf(low)?.sessionFeed.markIncompatible(
+              `the server does not advertise required feature '${SAMPLE_PROVENANCE_FEATURE}' ` +
+                `(GUI protocol ${PROTOCOL_VERSION}): update the GUI server to match this client`,
+            );
+          }
         },
         () => {
           appLoading = false;

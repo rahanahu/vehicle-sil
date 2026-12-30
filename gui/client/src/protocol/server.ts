@@ -7,6 +7,7 @@ export { parseProtocolJson } from './json-bigint';
 
 export {
   PROTOCOL_VERSION,
+  SAMPLE_PROVENANCE_FEATURE,
   readRuntimeStatus,
   readServerAllowed,
   readServerProblem,

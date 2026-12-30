@@ -162,6 +162,7 @@ function hello(o: { state?: Rec; session?: Rec; peers?: VariablePeer[]; instance
   return {
     type: 'hello',
     vehicle_sil_gui: 7,
+    features: ['sample-provenance-v1'],
     version: '0.1.0',
     instance: o.instance ?? 'inst-1',
     runtime: { mode: 'cold', state: 'idle', config: null, reason: null, message: null },

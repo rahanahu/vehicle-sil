@@ -25,6 +25,23 @@ const DEFINITIVELY_ZERO_APPLIED_PEER_STATES: ReadonlySet<string> = new Set([
 /** Settled peer states that may have applied a partial prefix or an unknown count (`applied_writes`). */
 const PARTIAL_APPLY_CAPABLE_PEER_STATES: ReadonlySet<string> = new Set(['rejected', 'cancelled']);
 
+/** True when a peer operation state is terminal (not `sent`, `queued`, or `disconnected`). */
+export function isSettledPeerState(state: string | undefined): boolean {
+  return state !== undefined && state !== 'sent' && state !== 'queued' && state !== 'disconnected';
+}
+
+/**
+ * True when `operation` already has a terminal outcome for `peer` (either a settled per-peer entry
+ * in `operation.peers`, or `operation.done === true` when `peer` is absent from `operation.peers`).
+ */
+export function isEntrySettledInOperation(operation: OperationView | null, peer: string): boolean {
+  if (!operation) return false;
+  if (Object.hasOwn(operation.peers, peer)) {
+    return isSettledPeerState(operation.peers[peer]?.state);
+  }
+  return operation.done;
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

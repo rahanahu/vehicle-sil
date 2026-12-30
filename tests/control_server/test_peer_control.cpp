@@ -182,6 +182,12 @@ TEST_CASE(control_server_peer_control_local_definition_requires_designated_opera
 {
     constexpr const char* sdk = "sdk-operator-token-0123456789";
     auto pc = std::make_shared<ScriptedPeerControl>();
+    struct SeenStop
+    {
+        bool allow_run_end = false;
+        bool local_peer_authorized = false;
+    };
+    std::vector<SeenStop> seen_stops;
     pc->on_start = [](const control_grpc::StartPeerRequest& req, const control_grpc::PeerOpContext& ctx) {
         CHECK(ctx.local_peer_authorized == req.local_definition.has_value());
         if (req.local_definition)
@@ -197,6 +203,12 @@ TEST_CASE(control_server_peer_control_local_definition_requires_designated_opera
             CHECK(req.peer == "Diag");
         }
         return control_grpc::StartPeerResult{control_grpc::PeerOpStatus::Ok, "Diag", 1, "inc-1", {}};
+    };
+    pc->on_stop = [&](const control_grpc::StopPeerRequest& req, const control_grpc::PeerOpContext& ctx) {
+        seen_stops.push_back({req.allow_run_end, ctx.local_peer_authorized});
+        CHECK(!ctx.local_peer_authorized);
+        return control_grpc::StopPeerResult{control_grpc::PeerOpStatus::Ok, req.peer, req.connection_id, "inc-1", false,
+                                            {}};
     };
     control_grpc::ServerOptions o;
     o.monitor_period = 0ms;
@@ -263,6 +275,31 @@ TEST_CASE(control_server_peer_control_local_definition_requires_designated_opera
     mixed.clear_local_definition();
     CHECK(start(mixed, sdk, nullptr) == grpc::StatusCode::OK);
     CHECK_EQ(pc->start_calls.load(), 2);
+
+    // StopPeer must never receive local_peer_authorized, even from the designated gui_operator
+    // on the current run with local_peer_start_available == true, nor when allow_run_end is true.
+    const auto stop = [&](const char* token, const char* run) {
+        grpc::ClientContext ctx;
+        prepare(ctx, token, run);
+        v1::StopPeerRequest req;
+        req.mutable_target()->set_peer("Diag");
+        req.mutable_target()->set_connection_id(1);
+        req.mutable_target()->set_incarnation("inc-1");
+        v1::StopPeerReply reply;
+        return stub->StopPeer(&ctx, req, &reply).error_code();
+    };
+    CHECK_EQ(pc->stop_calls.load(), 0);
+    CHECK(stop(kOperator, "R") == grpc::StatusCode::OK);
+    CHECK(stop(kAdmin, "R") == grpc::StatusCode::OK);
+    CHECK_EQ(pc->stop_calls.load(), 2);
+    CHECK_EQ(seen_stops.size(), std::size_t{2});
+    if (seen_stops.size() == 2)
+    {
+        CHECK(!seen_stops[0].allow_run_end);
+        CHECK(!seen_stops[0].local_peer_authorized);
+        CHECK(seen_stops[1].allow_run_end);
+        CHECK(!seen_stops[1].local_peer_authorized);
+    }
 }
 
 TEST_CASE(control_server_local_peer_ping_checks_the_caller_and_live_backend_each_time)
@@ -633,7 +670,15 @@ TEST_CASE(control_server_peer_control_admin_boundary_and_refusal_reasons)
     FakeTimeControl time;
     auto pc = std::make_shared<ScriptedPeerControl>();
     AuditRecorder audit;
-    pc->on_stop = [](const control_grpc::StopPeerRequest& req, const control_grpc::PeerOpContext&) {
+    struct SeenStop
+    {
+        bool allow_run_end = false;
+        bool local_peer_authorized = false;
+    };
+    std::vector<SeenStop> seen_stops;
+    pc->on_stop = [&](const control_grpc::StopPeerRequest& req, const control_grpc::PeerOpContext& ctx) {
+        seen_stops.push_back({req.allow_run_end, ctx.local_peer_authorized});
+        CHECK(!ctx.local_peer_authorized);
         if (!req.allow_run_end)
         {
             throw control_grpc::PermissionDenied(
@@ -701,9 +746,10 @@ TEST_CASE(control_server_peer_control_admin_boundary_and_refusal_reasons)
         CHECK(st.error_code() == grpc::StatusCode::PERMISSION_DENIED);
         CHECK(reason_of(ctx) == "admin-required");
         CHECK(audit.count() == before + 1);
+        CHECK_EQ(pc->stop_calls.load(), 1);
     }
 
-    // Admin gets allow_run_end == true -> succeeds cleanly.
+    // Admin gets allow_run_end == true -> succeeds cleanly, still without local_peer_authorized.
     {
         grpc::ClientContext ctx;
         prepare(ctx, kAdmin);
@@ -716,6 +762,15 @@ TEST_CASE(control_server_peer_control_admin_boundary_and_refusal_reasons)
         CHECK(st.ok());
         CHECK(reason_of(ctx).empty());
         CHECK(rep.peer() == "Base");
+        CHECK_EQ(pc->stop_calls.load(), 2);
+    }
+    CHECK_EQ(seen_stops.size(), std::size_t{2});
+    if (seen_stops.size() == 2)
+    {
+        CHECK(!seen_stops[0].allow_run_end);
+        CHECK(!seen_stops[0].local_peer_authorized);
+        CHECK(seen_stops[1].allow_run_end);
+        CHECK(!seen_stops[1].local_peer_authorized);
     }
 
     // Refused and std::invalid_argument mapping.

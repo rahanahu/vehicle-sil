@@ -245,25 +245,36 @@ export class WatchRegistry {
    * Invalidates cached readings and frame provenance for one peer (e.g. after a same-name restart
    * introduces a new launch `incarnation`) while preserving other peers and histories.
    */
-  clearPeerReadings(peer: string, touched: Set<string>): boolean {
+  clearPeerReadings(peer: string, touched: Set<string>, keepConnectionId?: number): boolean {
     const prefix = `${peer}\u0000`;
+    const keep =
+      typeof keepConnectionId === 'number' && keepConnectionId > 0 ? keepConnectionId : 0;
     let changed = false;
     for (const key of [...this.readings.keys()]) {
-      if (key.startsWith(prefix)) {
+      if (
+        key.startsWith(prefix) &&
+        !(keep > 0 && this.readings.get(key)?.sampleConnection === keep)
+      ) {
         this.readings.delete(key);
         touched.add(key);
         changed = true;
       }
     }
     for (const key of [...this.readingFrameGens.keys()]) {
-      if (key.startsWith(prefix)) {
+      if (
+        key.startsWith(prefix) &&
+        !(keep > 0 && this.readings.get(key)?.sampleConnection === keep)
+      ) {
         this.readingFrameGens.delete(key);
         touched.add(key);
         changed = true;
       }
     }
     for (const key of [...this.awaitingRefresh]) {
-      if (key.startsWith(prefix)) {
+      if (
+        key.startsWith(prefix) &&
+        !(keep > 0 && this.readings.get(key)?.sampleConnection === keep)
+      ) {
         this.awaitingRefresh.delete(key);
         touched.add(key);
         changed = true;
@@ -332,6 +343,9 @@ export class WatchRegistry {
     }
     for (const [peer, entry] of Object.entries(peers)) {
       if (!isObject(entry) || !isObject(entry['values'])) continue;
+      const rawConn = numberOrNull(entry['sample_connection_id']);
+      const sampleConnection =
+        rawConn !== null && Number.isSafeInteger(rawConn) && rawConn >= 0 ? rawConn : null;
       const sampleMs = numberOrNull(entry['sample_ms']) ?? 0;
       const sampleNs = bigIntOrNull(entry, 'sample_ns');
       const rawSampleSeq = bigIntOrNull(entry, 'sample_seq');
@@ -344,11 +358,20 @@ export class WatchRegistry {
         const key = keyOf(peer, name);
         // Do not keep variables nobody watches (values arriving right after a stop, extras of an "all" subscription)
         if (!this.isKeyWatched(key)) continue;
+        const seen = this.readings.get(key)?.sampleConnection;
+        if (
+          typeof seen === 'number' &&
+          seen > 0 &&
+          (sampleConnection === null || sampleConnection <= 0 || sampleConnection < seen)
+        ) {
+          continue;
+        }
         if (!isHoldingFrame) this.readingFrameGens.set(key, gen);
         const refreshed = this.awaitingRefresh.delete(key);
         const before = this.readings.get(key);
         if (
           before !== undefined &&
+          (before.sampleConnection ?? null) === sampleConnection &&
           before.sampleMs === sampleMs &&
           before.simMs === simMs &&
           before.paused === paused &&
@@ -372,6 +395,7 @@ export class WatchRegistry {
           holding,
           sampleNs,
           sampleSeq,
+          ...(sampleConnection !== null ? { sampleConnection } : {}),
         });
         touched.add(key);
         this.histories.record(key, sampleMs, value);

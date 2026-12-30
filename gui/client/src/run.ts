@@ -124,6 +124,7 @@ export class RunControl implements ClientRun {
      * How long to wait for the answer to a start (ms). Long, because the server may check again as part of the start.
      */
     private readonly startTimeoutMs: () => number = () => 0,
+    private readonly runInBatch?: <T>(fn: () => T) => T,
   ) {
     this.confirmedStop = new Writable<RunTarget | null>(null, sameOptionalRunTarget, onError);
     this.stopConfirmedFor = this.confirmedStop.readonly();
@@ -729,10 +730,14 @@ export class RunControl implements ClientRun {
           }
           // Publish before clearing currentStopping. A late reply for an old run
           // must not replace the current target’s acknowledged stop.
-          if (path === 'api/stop-session' && sameOptionalRunTarget(this.activeTarget(), ack)) {
-            this.confirmedStop.set({ instance: ack.instance, run_id: ack.run_id });
-          }
-          done(ack);
+          const commitAck = () => {
+            if (path === 'api/stop-session' && sameOptionalRunTarget(this.activeTarget(), ack)) {
+              this.confirmedStop.set({ instance: ack.instance, run_id: ack.run_id });
+            }
+            done(ack);
+          };
+          if (this.runInBatch) this.runInBatch(commitAck);
+          else commitAck();
           resolve(ack);
         });
       } catch (error) {

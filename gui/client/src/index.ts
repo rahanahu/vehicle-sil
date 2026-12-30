@@ -105,7 +105,7 @@ export type {
   XlTargetKind,
 } from './front-types';
 
-export type { ManualInputs } from './manual-inputs';
+export type { ManualInputs, PendingTargetStatus } from './manual-inputs';
 export type {
   LaunchDraft,
   LaunchDraftCheckSnapshot,

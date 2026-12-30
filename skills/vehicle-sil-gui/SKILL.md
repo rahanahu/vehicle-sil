@@ -48,31 +48,43 @@ Discover exact ECU participant names, variable names, ranges, enum items, and bu
 - **5 root runtime exports** from `@vehicle-sil/gui-client` (DOM-free): `connect`, `createFront`, `watch`, `until`, `ActionError`.
 - **Entrypoints** (`package.json` `exports`): `.`, `./ui`, `./can`, `./low`, `./protocol`, `./elements`, `./elements.css`, `./panel`, `./timeline`, `./vite`, `./react`, `./vue`, `./svelte`.
 
-## 3. Ready-made `<vsil-*>` parts vs custom controls (`ManualInputs`)
+## 3. Choose the UI path: `<vsil-*>` Web Components vs custom HTML/CSS (`ManualInputs`)
 
-Prefer `<vsil-*>` custom elements inside `<vsil-session>` (`<vsil-status>`, `<vsil-run-controls>`, `<vsil-time-controls>`, `<vsil-value>`, `<vsil-slider>`, `<vsil-momentary>`, `<vsil-write>`, `<vsil-scenario-select>`, `<vsil-case-select>`, `<vsil-scenario-result>`, `<vsil-timeline>`) whenever they fit. Inside `<vsil-session>`, the 4 ordinary input parts (`<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`) share `ManualInputs` paused local staging (`data-unsent`) with `<vsil-time-controls>` **Step** / **Resume**, whereas `<vsil-write>` and `<vsil-bus-gates>` pin the run on press and queue immediately on the ECU via `enqueue` / `enqueueVariables` (`data-write-status="queued"`, applied on the next virtual-time advance). For custom JS alongside them, reuse `const front = document.querySelector('vsil-session').front` rather than opening a second connection.
+Split the entry point up front so you never mix two competing `ManualInputs` scopes on one panel:
 
-When building **custom UI controls** on a screen (numeric inputs, presets, toggles, **Step**, and **Resume**), create **one** `front.createManualInputs()` per control panel and route all ordinary edits/presets and time advances on that panel through it:
+| Path | When to use | Runnable starting point |
+| --- | --- | --- |
+| **Standard Web Components (`<vsil-*>`)** | Ready-made `<vsil-session>`, `<vsil-status>`, `<vsil-run-controls>`, `<vsil-time-controls>`, `<vsil-value>`, `<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, `<vsil-momentary>`, `<vsil-write>`, `<vsil-scenario-*>`, `<vsil-timeline>` fit the screen. | `examples/gui_starter/` (`tools/current/gui_starter/`) |
+| **Custom HTML/CSS (no `<vsil-*>`)** | You author custom HTML/CSS controls, meters, and waveforms directly on `Front`. Use `front.variable(ref).bindRange(input, { manual })` and the **same** `ManualInputs`'s `step` / `resume`. | `examples/gui_custom/` (ordinary input, explicit `enqueue`, momentary, and `createWaveforms` side by side) |
+
+Inside `<vsil-session>`, the 4 ordinary input parts (`<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`) already share `<vsil-session>`'s internal `ManualInputs` (`data-unsent`) with `<vsil-time-controls>` **Step** / **Resume**, whereas `<vsil-write>` and `<vsil-bus-gates>` pin the run on press and queue immediately on the ECU via `enqueue` / `enqueueVariables` (`data-write-status="queued"`, applied on the next virtual-time advance). For a small script alongside `<vsil-*>` parts, reuse `const front = document.querySelector('vsil-session').front` rather than opening a second connection, and do **not** create a duplicate `front.createManualInputs()` alongside those built-in `<vsil-*>` input/time elements.
+
+When building a **custom HTML/CSS screen without `<vsil-*>`**, create **one** `front.createManualInputs()` per control panel and route `bindRange(slider, { manual })`, numeric/preset edits, and **Step** / **Resume** on that panel through it:
 
 ```js
-import { ActionError, watch } from '/vsil/vehicle-sil-gui-client.mjs';
+import { ActionError, createFront, watch } from '/vsil/vehicle-sil-gui-client.mjs';
 
-const front = document.querySelector('vsil-session').front;
+const front = createFront(); // dedicated handle owned by this screen (close only because we own it)
 const inputs = front.createManualInputs();
+const lifetime = front.createRunInputLifetime();
 const throttleRef = 'Engine.engine.throttle';
 
-// Edit or preset: buffers locally while paused; sends via writeLatest while running.
-const pin = inputs.capture();
-inputs.write(throttleRef, 50, pin); // returns false if refused
+// Continuous slider: delegate exclusively to bindRange(slider, { manual }); never add duplicate input/change write listeners.
+const unbindSlider = front.variable(throttleRef).bindRange(sliderEl, { manual: inputs, periodMs: 50 });
 
-// Show unsent local edits separately from measured ECU readings.
+// Numeric form / preset: submit on <form> submit (preventDefault) instead of Enter + change so Enter never double-sends
+// and re-submitting the same value still works intentionally.
+const pin = inputs.capture();
+inputs.write(throttleRef, 50, pin); // returns false if refused; true is local acceptance only, not ECU application
+
+// Show unsent local paused edits separately from measured ECU readings (`view.value`, never `display_value`).
 const stopDraft = watch(inputs.changes, () => {
   const pending = inputs.pending(throttleRef);
-  draftLabel.textContent = pending === null ? '' : `Pending: ${pending}`;
+  draftLabel.textContent = pending === null ? '' : `Pending: ${pending} (target fixed at edit)`;
   stepButton.disabled = inputs.busy;
 });
 
-// Step or Resume sends the latest staged value per variable once, confirms queueing,
+// Step or Resume on the SAME ManualInputs sends the latest staged value per variable once, confirms queueing,
 // and clears the draft automatically on advance, disconnect, or run replacement.
 async function onStep(stepMs) {
   try {
@@ -81,15 +93,28 @@ async function onStep(stepMs) {
     handleActionError(error);
   }
 }
+
+// Allowed Stop remains operable across WS disconnect when a known target exists (`isSameRun`, not `isCurrent`).
+async function onStop(stopPin) {
+  if (stopPin.target && lifetime.isSameRun(stopPin)) {
+    await front.run.stop({ target: stopPin.target });
+  }
+}
 ```
 
-Key `ManualInputs` rules:
+Key input-path distinctions and `ManualInputs` rules:
+- **Ordinary input vs explicit immediate send vs momentary**:
+  - *Ordinary input* (`bindRange(input, { manual })`, `inputs.write(ref, value, pin)`): while running, coalesces via `writeLatest`; while normally paused (after Step 0), buffers locally with **0 write requests** until the **same** `ManualInputs`'s `step()` / `resume()` sends the batch once (another screen's Step discards local edits without sending them). Keep normal paused edits distinct from 0 ms initial Step-0 `parameter` inputs (`holding === true` / `options.parameters`).
+  - *Explicit immediate send* (`variable.enqueue(value, { target })` / `variable.write(value, { target })`): bypasses `ManualInputs` pause staging. Separate **receipt** (`enqueue()` resolving with `seq`), **application** (`queued.applied()` / `write()`), and **interrupted wait** (`ActionError` with `outcome === 'unknown'`). Direct `write()` rejects immediately while stationary paused (`ActionError('run-paused', ..., 'refused')`) unless `{ allowPausedWait: true }` is passed.
+  - *Momentary press-and-hold* (`createMomentary` + `bindMomentary` from `@vehicle-sil/gui-client/ui`): serializes `on`/`off` writes, handles pointer capture/blur/hide/`pagehide` (`keepalive: true`), releases on `running -> paused` unless `{ allowWhilePaused: true }`, and surfaces `state.release_unconfirmed` instead of sending automatic compensating writes after disconnect or uncertain `on`.
 - **Gate writes on `can_write`**: Even right after `paused 0 ms` appears, `front.variable(ref).get().can_write` can briefly be `false` (`why.code === 'not-ready'`) until the variable catalog settles; gate custom write controls with `watch(front.variable(ref), (v) => { writeBtn.disabled = !v.can_write; })` before calling `inputs.write(...)`.
-- **Avoid duplicate `ManualInputs` alongside `<vsil-session>` built-ins**: `<vsil-session>` already owns an internal `ManualInputs` shared by `<vsil-slider>`, `<vsil-number>`, `<vsil-select>`, `<vsil-switch>`, and `<vsil-time-controls>`. Do not create a separate `front.createManualInputs()` on the same control panel alongside those built-in `<vsil-*>` input/time elements; either use the built-in elements together, or route all custom edits and Step/Resume on that panel through a single `front.createManualInputs()`.
-- Use `inputs.write(ref, value, pin)` (returns `boolean`) for ordinary UI controls and presets. `inputs.stage(ref, value, pin)` (returns `'running' | 'staged' | 'refused'`) is low-level only for integrating custom immediate write paths (such as `bindRange`); it does **not** send when it returns `'running'`. Do not create separate `ManualInputs` instances on the same control panel.
-- For continuous sliders, prefer `front.variable(ref).bindRange(input, { manual: inputs })`; do not add an extra `write()`/`writeLatest()` inside an `onchange` handler on top of `oninput` or `bindRange()` (avoid double-sending). Note that `writeLatest()` returns `void` and silently ignores calls while offline/blocked or with no target, so subscribe to `view.write_phase` rather than showing immediate success.
-- Read unsent local edits with `inputs.pending(ref)` and subscribe to `inputs.changes` (not `watch(inputs, ...)`). Drafts clear automatically on time advance, disconnect, run replacement, or `inputs.close()`, so nothing carries over into the next run.
-- Direct `front.variable(ref).write(value)` is an immediate in-run write that waits for application and is **refused while paused** (`ActionError` with `code: 'run-paused'`, `outcome: 'refused'`). Do not use `variable.write()` for a control meant to stage or work while paused.
+- Use `inputs.write(ref, value, pin)` (returns `boolean`) for ordinary UI controls and presets. `inputs.stage(ref, value, pin)` (returns `'running' | 'staged' | 'refused'`) is low-level only for integrating custom immediate write paths (such as `bindRange`); it does **not** send when it returns `'running'`.
+- For continuous sliders, use `front.variable(ref).bindRange(input, { manual: inputs })`; do not add an extra `write()`/`writeLatest()` inside an `onchange` handler on top of `oninput` or `bindRange()` (avoid double-sending). Note that `writeLatest()` returns `void` and silently ignores calls while offline/blocked or with no target, so subscribe to `view.write_phase` rather than showing immediate success.
+- **Read and discard paused drafts**: Read unsent local edits with `inputs.pending(ref)` and subscribe to `inputs.changes` (not `watch(inputs, ...)`). Check `inputs.pendingTarget(ref)` (`'none' | 'match' | 'mismatch' | 'unknown'`, re-read on `inputs.changes`, `front.status`, or `front.peers`) to detect peer generation/connection drift while paused (`'match'` does not guarantee later write acceptance or ECU application). Call `inputs.discardPending()` to drop all unsent paused edits in the same `ManualInputs` scope (including edits for other ECUs in that scope) with 0 requests and no virtual-time advance. Drafts also clear automatically on time advance, disconnect, run replacement, or `inputs.close()`.
+- **Prefer `@vehicle-sil/gui-client/ui` custom-screen binders over hand-rolled DOM wiring**:
+  - `bindActionButton(front, button, { scope, peer?, isValid?, onCommit, onError? })`: gesture-pinned Run-targeted buttons (`scope: 'same-run'` for Stop/Force Stop across reconnect, `'run'` for Pause/peer ops, `'point'` for paused Step/Resume; requires active `pin.target !== null`, not idle Start Run; set `type="button"` inside `<form>`).
+  - `bindNumberInput(front, ref, { input, form?, submit?, manual?, onInvalid?, onError? })`: shares `<vsil-number>`'s draft preservation, full-width normalization, range/integer validation, single-submit `<form>` commit, pause-epoch/run-boundary invalidation, and `ManualInputs` staging (prefer `<input type="text" inputmode="decimal">`).
+  - `createPeerControlView(front, { tracker?, filterPeer? })`: read-only reactive per-peer Start/Stop operability (`state` + `launchEpoch`) plus `captureAction(peer)` / `isActionCurrent(pin)` press-to-release pinning (server-only dynamic refusals still surface on `PeerOpTracker` / `row.op.problem`).
 - For programmatic paused writes outside a manual UI panel, use `const q = await variable.enqueue(value, { atMs })` -> `await run.time.step(ms)` (or `runUntil`) -> `await q.applied()`, or `run.stepAndRead(...)`. `applied()` (and `write()`) rejects with `'run-paused'` while stationary paused unless `{ allowPausedWait: true }` is passed (bounded by real-time `timeoutMs` and disconnect; use `{ allowPausedWait: true }` only when another actor will advance time).
 
 ## 4. Run lifecycle, stepping, and cleanup
@@ -138,9 +163,11 @@ const stopVar = watch(front.variable('Engine.engine.speed'), (view) => {
 });
 ```
 
-- **Check all `VariableView` flags**: `view.value`, `view.display_value`, `view.text`, `view.unit`, `view.stale`, `view.condition`, `view.peer_connected`, `view.availability` (`'unknown' | 'active' | 'inactive'`), and `view.note` (plus `view.can_write`, `view.why`, `view.write_phase`, and `view.write_status` for writable controls).
-- **Reset live UI state together on disconnect or run end**: When `status.link !== 'online'` or `status.run === 'ended'` (or `'crashed'`), reset/clear buttons (disabled/pending states), live charts, active alarms, and status indicators together so stale controls or alerts from a previous session never linger.
-- **`write_phase` vs `write_status`**: Render `view.write_phase` (`'idle' | 'sending' | 'queued' | 'applied' | 'not-applied' | 'unknown'`) for status text or badges. `view.write_status` is the detailed `WriteStatus` object (`{ kind, seq?, value?, at_ms?, code?, message? }`)—converting it directly to a string produces `[object Object]`.
+- **Check `current_value` vs `value` and all `VariableView` flags (`0`/`false` are valid)**: Prefer `view.current_value` for live/current-connection meters (`0` and `false` preserved, never pending/in-flight writes; `null` while disconnected, awaiting post-restart/reconnect samples, held at `0 ms`, resuming from pause, or without `sample-provenance-v1`), and use `view.value` when inspecting retained historical or post-end readings (never `display_value` for meters). Inspect `view.condition` (including `condition.kind === 'live' && condition.reading.paused === true` right after Resume, and `condition.reading.holding === true` at 0 ms initial hold vs normal pause), `view.stale`, `view.peer_connected`, `view.availability` (`'unknown' | 'active' | 'inactive'`), and `view.note` (plus `view.can_write`, `view.why`, `view.write_phase`, `view.write_status`, and `view.problem` for writable controls).
+- **Disconnect controls and allowed Stop**: When `status.link !== 'online'`, disable ordinary action/write controls and clear stale live charts/alarms, while keeping allowed **Stop** operable via `lifetime.isSameRun(pin)` when `controls.stop.ok && status.target !== null`. On run end (`ended` / `crashed`), reset/clear active indicators together so stale state from a previous run never lingers.
+- **`view.problem` is `Reason | null` (no `.outcome`)**: `view.problem` only has `{ code, message }`—never read a nonexistent `view.problem.outcome`. Check `view.write_phase` (`'idle' | 'sending' | 'queued' | 'applied' | 'not-applied' | 'unknown'`) for badge/status text and `view.write_status` (`{ kind, seq?, value?, at_ms?, code?, message? }`) for details (converting `view.write_status` directly to a string produces `[object Object]`). Separate **receipt** (`queued`), **application** (`applied`), and **interrupted/uncertain wait** (`unknown` / `manual.queuedFailure`); when `manual.queuedFailure` is set, read `manual.queuedFailure.timeOutcome` (`'refused' | 'unknown'`) for the outcome of that screen's time command separately from the confirmed batch write receipt (`error.outcome` stays `'unknown'` because queued writes may apply on a later advance). Never claim success from `inputs.write() === true`, HTTP 200, or a matching measured value.
+- **Recent live waveforms (`createWaveforms`) vs recorded timelines**: Use `createWaveforms(front, { history: 600, periodMs: 50 })` from `@vehicle-sil/gui-client/ui` for recent live plots; use virtual time `point.sampleMs` on the x-axis (never `Date.now()` / `performance.now()`), avoid interpolating across disconnect/restart gaps, and call `waves.close()` on teardown. Remember `createWaveforms` is a live display ring buffer reset on run switch—for full recorded virtual-time series, start with `record: [...]` and fetch `front.timeline()`.
+- **Passing live CAN frames to external code**: `front.can.get().frames` holds lazy objects whose computed fields (`network`, `idHex`, `extended`, `rtr`, `fd`, `dataSpaced`, `j1939`) are prototype getters. Explicitly copy the 13 public `CanFrame` fields (`seq`, `atMs`, `deltaMs`, `network`, `id`, `idHex`, `extended`, `rtr`, `fd`, `dlc`, `dataHex`, `dataSpaced`, `j1939`) before passing frames to `JSON.stringify`, `structuredClone`, `postMessage`, or `{ ...frame }`.
 - **Syncing custom input controls**: Use `view.display_value` (`pending -> sending -> queued -> confirmed value`) instead of `view.value` so controls do not briefly snap back to the old value while an in-run write is in flight. If you track a local "currently typing" flag, reset it when virtual time advances or the run changes so unsubmitted digits do not linger across steps.
 - **Exact stop-point assertions in scripts/tests**: Do not assume `watch()` DOM callbacks have fired on the microtask when `step()` resolves. For deterministic reads at a stop point (with optional atomic writes), use `run.stepAndRead`:
 

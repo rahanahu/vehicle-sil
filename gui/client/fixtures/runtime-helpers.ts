@@ -366,6 +366,7 @@ export function createSmokeFront(smoke: SmokeState): Front {
       emitWs({
         type: 'hello',
         vehicle_sil_gui: PROTOCOL_VERSION,
+        features: ['sample-provenance-v1'],
         version: '0.13.0',
         instance: 'smoke',
         stream_seq: ++streamSeq,
@@ -493,6 +494,7 @@ export function createSmokeFront(smoke: SmokeState): Front {
     if (req.method === 'GET' && path === 'api/app') {
       return okOutcome({
         vehicle_sil_gui: PROTOCOL_VERSION,
+        features: ['sample-provenance-v1'],
         version: '0.13.0',
         instance: 'smoke',
         root: '/smoke',

@@ -35,6 +35,7 @@ function makeBusGateHello(runId: string, streamSeq = 1) {
     type: 'hello',
     stream_seq: streamSeq,
     vehicle_sil_gui: 7,
+    features: ['sample-provenance-v1'],
     version: '0.1.0',
     instance: 'fault-e2e',
     runtime: RUNTIME,
@@ -224,7 +225,9 @@ async function setupMockBusGateSession(page: Page) {
         run_id: currentRunId,
         sim_ms: sampleMs,
         paused: false,
-        peers: { Engine: { sample_ms: sampleMs, values: { ...stateValues } } },
+        peers: {
+          Engine: { sample_ms: sampleMs, sample_connection_id: 1, values: { ...stateValues } },
+        },
       }),
     );
   };
@@ -389,6 +392,7 @@ test('timeline fault bar navigates to /can with Tap asymmetry banner inside/outs
             type: 'hello',
             stream_seq: 1,
             vehicle_sil_gui: 7,
+            features: ['sample-provenance-v1'],
             version: '0.1.0',
             instance: 'fault-tl-e2e',
             runtime: RUNTIME,

@@ -27,20 +27,51 @@ import { Writable, type Readable } from './values';
 
 type InputRef = string | VariableRef;
 
+/**
+ * Comparison between a staged edit's pinned peer target and the currently observed peer roster.
+ * A `'match'` result reflects only the last observed catalog and does not guarantee write
+ * acceptance or ECU application.
+ */
+export type PendingTargetStatus = 'none' | 'match' | 'mismatch' | 'unknown';
+
 export interface ManualInputs {
   /** Aborts any queued immediate editor writes on screen close. */
   readonly signal: AbortSignalLike;
-  /** Notifies when a local edit is buffered/discarded or `busy` changes. */
+  /** Notifies when a local edit is buffered/discarded, a staged target status changes, or `busy` changes. */
   readonly changes: Readable<number>;
   /** True while this screen's Step or Resume is in flight, including its write admission. */
   readonly busy: boolean;
   /** Unsent edits were discarded when the simulation left their pause. Cleared on the next edit or advance. */
   readonly discarded: boolean;
   /** Only after confirmed batch receipt and an unsuccessful Step/Resume. Observe via changes. */
-  readonly queuedFailure: { readonly op: 'step' | 'resume'; readonly error: ActionError } | null;
+  readonly queuedFailure: {
+    readonly op: 'step' | 'resume';
+    readonly error: ActionError;
+    /**
+     * Existing `ActionError.outcome` of this screen's follow-up Step/Resume command itself.
+     * `'refused'` means only that this screen's time command was refused; it does not guarantee
+     * that virtual time stayed unchanged if another screen or scenario advanced.
+     * `'unknown'` means the time command's execution outcome is uncertain.
+     */
+    readonly timeOutcome: ActionError['outcome'];
+  } | null;
   capture(): RunInputPin;
   /** Latest unsent edit in this scope. Continue to read measurements from `front.variable(ref)`. */
   pending(ref: InputRef): WriteValue | null;
+  /**
+   * Compares the peer generation and connection pinned when `ref` was staged against the currently
+   * observed peer roster (`'none'` when no unsent edit is staged for `ref` at the current pause).
+   * Re-read when `changes`, `front.status`, or `front.peers` updates.
+   * Matching does not guarantee that a later write will be accepted or applied by the ECU.
+   */
+  pendingTarget(ref: InputRef): PendingTargetStatus;
+  /**
+   * Explicitly discards all unsent edits buffered in this scope at the current pause (including
+   * edits for other ECUs in the same scope) without sending requests, advancing time, aborting
+   * `signal`, or affecting in-flight, queued, applied, or other screens' operations.
+   * Returns `true` if unsent edits were discarded, `false` otherwise.
+   */
+  discardPending(): boolean;
   /** Buffers at a confirmed pause, or sends a normal latest-value write when editing immediately. */
   write(ref: InputRef, value: WriteValue, pin?: RunInputPin | null): boolean;
   /** Use `running` to continue an existing immediate editor path, including Step-0. */
@@ -60,6 +91,7 @@ interface Edit {
   readonly info: VariableInfo;
   readonly value: WriteValue;
   readonly target: WriteTargetRef;
+  targetStatus: PendingTargetStatus;
 }
 
 interface Draft {
@@ -155,11 +187,37 @@ export function ownedManualInputs(front: Front): ManualInputs {
       notify();
     }
   };
+  const evaluatePendingTarget = (draft: Draft, edit: Edit): PendingTargetStatus => {
+    const vars = low.variables.state.get();
+    if (vars.status !== 'ready' || vars.run_id !== draft.pin.target?.run_id) return 'unknown';
+    const livePeer = vars.peers.find((p) => p.name === edit.ref.peer);
+    if (!livePeer || !livePeer.connected) return 'unknown';
+    const currentTarget = capturePeerTarget(vars.peers, edit.ref.peer);
+    if (currentTarget === null) return 'unknown';
+    return currentTarget.incarnation === edit.target.incarnation &&
+      currentTarget.connection_id === edit.target.connection_id
+      ? 'match'
+      : 'mismatch';
+  };
+  const reconcileVariables = () => {
+    reconcile();
+    if (typeof state !== 'object') return;
+    let targetChanged = false;
+    for (const edit of state.edits.values()) {
+      const next = evaluatePendingTarget(state, edit);
+      if (edit.targetStatus !== next) {
+        edit.targetStatus = next;
+        targetChanged = true;
+      }
+    }
+    if (targetChanged) notify();
+  };
   const stops = [
     front.status.subscribe(reconcile),
     low.session.session.subscribe(reconcile),
     low.session.ready.subscribe(reconcile),
     low.connection.epoch.subscribe(reconcile),
+    low.variables.state.subscribe(reconcileVariables),
   ];
 
   const stage = (ref: VariableRef, value: WriteValue, pin: RunInputPin | null) => {
@@ -208,7 +266,15 @@ export function ownedManualInputs(front: Front): ManualInputs {
       existing.target.connection_id !== peerTarget.connection_id
     ) {
       discarded = false;
-      state.edits.set(key, { ref, info, value, target: peerTarget });
+      const entry: Edit = {
+        ref,
+        info,
+        value,
+        target: peerTarget,
+        targetStatus: 'unknown',
+      };
+      entry.targetStatus = evaluatePendingTarget(state, entry);
+      state.edits.set(key, entry);
       notify();
     }
     return 'staged';
@@ -284,11 +350,13 @@ export function ownedManualInputs(front: Front): ManualInputs {
       }
       return null;
     };
-    // Reject an invalid time request before consuming any local edits.
-    const invalidStep = checkStep();
-    if (invalidStep) throw invalidStep;
-    // Consume once. An unsuccessful or missing reply can still mean some ECUs accepted a write.
+    // Reject pre-send invalid time or batch conditions before consuming any local edits.
+    const preSendInvalid = checkBatch();
+    if (preSendInvalid) throw preSendInvalid;
+    // Consume once for dispatch; restore the untouched draft only on a pre-dispatch (0-POST) refusal at the same pause.
     let queued: FrontQueuedOperation | undefined;
+    let writeDispatched = false;
+    let restoreDraft: Draft | null = null;
     discarded = false;
     queuedFailure = null;
     noticePin = null;
@@ -318,14 +386,28 @@ export function ownedManualInputs(front: Front): ManualInputs {
           target,
           undefined,
           true,
+          () => {
+            writeDispatched = true;
+          },
         );
       }
       const invalid = checkScope();
       if (invalid) throw invalid;
       return await command(guardedTimeOptions({ target }, checkScope));
     } catch (cause) {
-      if (!queued) throw cause;
       const err = actionError(cause);
+      if (!queued) {
+        if (
+          batch !== null &&
+          !writeDispatched &&
+          err.outcome === 'refused' &&
+          err.operation === null &&
+          atSamePause(batch)
+        ) {
+          restoreDraft = batch;
+        }
+        throw cause;
+      }
       const { run_id, seq } = queued;
       const operation =
         active(pin) &&
@@ -339,13 +421,20 @@ export function ownedManualInputs(front: Front): ManualInputs {
         operation || { run_id, seq, state: 'queued', done: false, peers: {} },
       );
       if (canShowNotice(pin)) {
-        queuedFailure = { op: name, error };
+        queuedFailure = { op: name, error, timeOutcome: err.outcome };
         noticePin = pin;
       }
       throw error;
     } finally {
       if (!closed()) {
-        state = 'idle';
+        if (restoreDraft && atSamePause(restoreDraft)) {
+          for (const edit of restoreDraft.edits.values()) {
+            edit.targetStatus = evaluatePendingTarget(restoreDraft, edit);
+          }
+          state = restoreDraft;
+        } else {
+          state = 'idle';
+        }
         notify();
       }
     }
@@ -368,6 +457,18 @@ export function ownedManualInputs(front: Front): ManualInputs {
       return typeof state === 'object' && atSamePause(state)
         ? (state.edits.get(keyOf(refOf(ref)))?.value ?? null)
         : null;
+    },
+    pendingTarget(ref) {
+      if (typeof state !== 'object' || !atSamePause(state)) return 'none';
+      const edit = state.edits.get(keyOf(refOf(ref)));
+      return edit ? evaluatePendingTarget(state, edit) : 'none';
+    },
+    discardPending() {
+      reconcile();
+      if (typeof state !== 'object') return false;
+      state = 'idle';
+      notify();
+      return true;
     },
     stage: (ref, value, pin = lifetime.capture()) => stage(refOf(ref), value, pin),
     write(ref, value, pin = lifetime.capture()) {

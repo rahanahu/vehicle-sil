@@ -40,6 +40,7 @@ function viewOf(fields: Partial<VariableView> = {}): VariableView {
   return {
     info: null,
     value,
+    current_value: fields.current_value !== undefined ? fields.current_value : value,
     display_value: fields.display_value !== undefined ? fields.display_value : value,
     pending_value: null,
     text: '1',

@@ -37,6 +37,8 @@ from vehicle_sil_control.protocol import (
 )
 
 PROTOCOL: int = 7
+SAMPLE_PROVENANCE_FEATURE: str = "sample-provenance-v1"
+SERVER_FEATURES: tuple[str, ...] = (SAMPLE_PROVENANCE_FEATURE,)
 STAMP_PATTERN: str = r"^[0-9a-f]{64}$"
 REQUEST_FIELDS: tuple[str, ...] = (
     "file",

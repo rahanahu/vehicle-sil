@@ -3,6 +3,7 @@ import {
   AuthMessage,
   LauncherEvent,
   PROTOCOL_VERSION,
+  SAMPLE_PROVENANCE_FEATURE,
   ProtocolError,
   RetainedTimelineSummary,
   RuntimeStatus,
@@ -258,6 +259,7 @@ export class SessionFeed implements ClientSession {
   >();
   private noticeId = 0;
   private stoppedFlag = false;
+  private missingProvenanceFeature = false;
 
   readonly session: Readable<SessionView | null>;
   readonly ready: Readable<boolean>;
@@ -286,6 +288,7 @@ export class SessionFeed implements ClientSession {
       ) => () => void;
       stageBatch?: (rawToDeliver: readonly unknown[], sessionId: string | null) => () => void;
       runInBatch?: <T>(fn: () => T) => T;
+      runWithImmediateStatus?: <T>(fn: () => T) => T;
     },
   ) {
     this.current = new Writable<SessionView | null>(null, Object.is, onError);
@@ -311,6 +314,7 @@ export class SessionFeed implements ClientSession {
     this.incompatible = this.incompatibleValue.readonly();
     this.ready = this.readyValue.readonly();
     connection.state.subscribe((state) => {
+      if (state !== 'open') this.missingProvenanceFeature = false;
       this.readyValue.set(state === 'open' && this.syncedFlag);
     });
     connection.onBatch((batch) => this.receive(batch));
@@ -324,6 +328,22 @@ export class SessionFeed implements ClientSession {
     return this.stoppedFlag;
   }
 
+  /** Permanently marks the session incompatible (e.g. when `/api/app` lacks a required feature). */
+  markIncompatible(message: string): void {
+    if (this.stoppedFlag || this.incompatibleValue.get() !== null) return;
+    const run = () => {
+      if (this.stoppedFlag || this.incompatibleValue.get() !== null) return;
+      this.stoppedFlag = true;
+      const notifyIncompatible = this.incompatibleValue.setDeferred(message);
+      const notifyReady = this.setSyncedDeferred(false);
+      this.connection.close();
+      notifyReady();
+      notifyIncompatible();
+    };
+    if (this.hooks?.runInBatch) this.hooks.runInBatch(run);
+    else run();
+  }
+
   private setSyncedDeferred(value: boolean): () => void {
     this.syncedFlag = value;
     return this.readyValue.setDeferred(this.connection.state.get() === 'open' && value);
@@ -335,6 +355,7 @@ export class SessionFeed implements ClientSession {
    * only inside the library.
    */
   resumeFields(): Pick<AuthMessage, 'instance' | 'run_id' | 'after_stream_seq'> {
+    this.missingProvenanceFeature = false;
     this.setSyncedDeferred(false)();
     const session = this.current.get();
     if (this.instanceId === null || session === null || this.lastStreamSeq < 0) return {};
@@ -458,6 +479,33 @@ export class SessionFeed implements ClientSession {
         continue;
       }
       if (message === null) continue;
+      if (message.type === 'hello') {
+        const hasFeatures =
+          typeof value === 'object' &&
+          value !== null &&
+          (value as Record<string, unknown>)['features'] !== undefined;
+        if (hasFeatures && !message.features.includes(SAMPLE_PROVENANCE_FEATURE)) {
+          incompatible =
+            `the server does not advertise required feature '${SAMPLE_PROVENANCE_FEATURE}' ` +
+            `(GUI protocol ${PROTOCOL_VERSION}): update the GUI server to match this client`;
+          stop = 'incompatible';
+          batch.length = 0;
+          accepted.length = 0;
+          break;
+        }
+        this.missingProvenanceFeature = !hasFeatures;
+      } else if (message.type === 'values' && this.missingProvenanceFeature) {
+        if (Object.values(message.peers).some((peer) => peer.sample_connection_id === undefined)) {
+          incompatible =
+            `the server does not advertise required feature '${SAMPLE_PROVENANCE_FEATURE}' ` +
+            `and omitted sample_connection_id on values (GUI protocol ${PROTOCOL_VERSION}): ` +
+            `update the GUI server to match this client`;
+          stop = 'incompatible';
+          batch.length = 0;
+          accepted.length = 0;
+          break;
+        }
+      }
       batch.push(message);
       accepted.push(value);
       if (message.type === 'error' && message.code === 'unauthorized') {
@@ -756,7 +804,13 @@ export class SessionFeed implements ClientSession {
       (this.current.get()?.id ?? null) === sessionId;
     const instanceChanged =
       instance !== null && beforeInstance !== null && instance !== beforeInstance;
-    const committed = runInBatch(() => {
+    const droppedReady = this.syncedFlag && (!synced || syncReset);
+    const liveRunSwitch = !droppedReady && before !== null && batchRunSwitches > 0;
+    const rawToDeliver =
+      this.hooks?.beforeRunSwitch && lastSwitchRawIndex >= 0
+        ? selectedRaw.slice(lastSwitchRawIndex)
+        : selectedRaw;
+    const runHeader = (): boolean => {
       const notifyTimelines = this.timelinesValue.setDeferred(timelinesNow);
       const notifySession = this.current.setDeferred(session);
       const notifyAllowed = this.allowedValue.setDeferred(allowedNow);
@@ -775,10 +829,6 @@ export class SessionFeed implements ClientSession {
         this.onInstance?.(instance);
         if (!sameStream()) return false;
       }
-      const rawToDeliver =
-        this.hooks?.beforeRunSwitch && lastSwitchRawIndex >= 0
-          ? selectedRaw.slice(lastSwitchRawIndex)
-          : selectedRaw;
       const notifyBatchStage = this.hooks?.stageBatch?.(rawToDeliver, sessionId);
       const transitionNotifiers: (() => void)[] = [];
       if (this.transitionStagers.size > 0) {
@@ -822,6 +872,9 @@ export class SessionFeed implements ClientSession {
       if (!sameStream()) return false;
       if (stale > 0) this.notify(STALE_EVENTS_NOTICE, stale);
       if (!sameStream()) return false;
+      return true;
+    };
+    const runTail = (): boolean => {
       if (rawToDeliver.length > 0) {
         callEach(this.rawListeners, [rawToDeliver, sameStream], this.onError, sameStream);
       }
@@ -840,7 +893,14 @@ export class SessionFeed implements ClientSession {
         this.syncingInstance = prevSyncingInstance;
       }
       return true;
-    });
+    };
+    const runHeaderNow = (): boolean =>
+      liveRunSwitch && this.hooks?.runWithImmediateStatus
+        ? this.hooks.runWithImmediateStatus(runHeader)
+        : runHeader();
+    const committed = droppedReady
+      ? runInBatch(runHeader) && sameStream() && runInBatch(runTail)
+      : runInBatch(() => runHeaderNow() && runTail());
     if (!committed || !sameStream()) return;
     if (selectedBatch.length > 0) {
       callEach(this.messageListeners, [selectedBatch], this.onError, sameStream);

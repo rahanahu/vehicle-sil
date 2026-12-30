@@ -421,27 +421,84 @@ export interface ClientParts {
 
 export interface BatchCoordinator {
   run<T>(fn: () => T): T;
+  runCoalesced<T>(fn: () => T): T;
+  runWithImmediateStatus<T>(fn: () => T): T;
   isBatching(): boolean;
+  isDeferring(): boolean;
+  isDeferringStatus(): boolean;
+  isPublishing(): boolean;
+  scheduleVariable(update: () => void): void;
+  markFlush(): void;
   onFlush(listener: () => void): () => void;
+  scheduleStatus(publish: () => void): void;
+  scheduleCompound(dispatch: () => void): void;
+  trackSubscriber(): () => void;
 }
 
 function createBatchCoordinator(onError: ErrorSink): BatchCoordinator {
   let depth = 0;
+  let forceDeferDepth = 0;
+  let immediateStatusDepth = 0;
+  let subscriberCount = 0;
+  let publishing = false;
+  let flushNeeded = false;
+  const variableUpdates = new Set<() => void>();
   const flushListeners = new Set<() => void>();
-  const flush = (): void => {
-    for (const listener of [...flushListeners]) {
-      if (!flushListeners.has(listener)) continue;
+  const statusUpdates = new Set<() => void>();
+  const compoundUpdates = new Set<() => void>();
+
+  const runSafe = (fn: () => void): void => {
+    try {
+      fn();
+    } catch (error) {
       try {
-        listener();
-      } catch (error) {
-        try {
-          onError(error);
-        } catch (sinkError) {
-          rethrowLater(sinkError);
-        }
+        onError(error);
+      } catch (sinkError) {
+        rethrowLater(sinkError);
       }
     }
   };
+
+  const drainSet = (set: Set<() => void>): void => {
+    if (set.size === 0) return;
+    const snapshot = [...set];
+    set.clear();
+    for (const fn of snapshot) {
+      runSafe(fn);
+    }
+  };
+
+  const hasPending = (): boolean =>
+    variableUpdates.size > 0 || flushNeeded || statusUpdates.size > 0 || compoundUpdates.size > 0;
+
+  const drain = (): void => {
+    if (publishing) return;
+    publishing = true;
+    try {
+      const MAX_PASSES = 64;
+      for (let pass = 0; pass < MAX_PASSES && hasPending(); pass++) {
+        drainSet(variableUpdates);
+        if (flushNeeded) {
+          flushNeeded = false;
+          for (const listener of [...flushListeners]) {
+            if (!flushListeners.has(listener)) continue;
+            runSafe(listener);
+          }
+        }
+        if (variableUpdates.size > 0 || flushNeeded) continue;
+        drainSet(statusUpdates);
+        if (variableUpdates.size > 0 || flushNeeded || statusUpdates.size > 0) continue;
+        drainSet(compoundUpdates);
+      }
+    } finally {
+      variableUpdates.clear();
+      flushNeeded = false;
+      statusUpdates.clear();
+      compoundUpdates.clear();
+      publishing = false;
+    }
+  };
+
   return {
     run<T>(fn: () => T): T {
       depth += 1;
@@ -449,14 +506,58 @@ function createBatchCoordinator(onError: ErrorSink): BatchCoordinator {
         return fn();
       } finally {
         depth -= 1;
-        if (depth === 0) flush();
+        if (depth === 0) drain();
+      }
+    },
+    runCoalesced<T>(fn: () => T): T {
+      depth += 1;
+      forceDeferDepth += 1;
+      try {
+        return fn();
+      } finally {
+        forceDeferDepth -= 1;
+        depth -= 1;
+        if (depth === 0) drain();
+      }
+    },
+    runWithImmediateStatus<T>(fn: () => T): T {
+      immediateStatusDepth += 1;
+      try {
+        return fn();
+      } finally {
+        immediateStatusDepth -= 1;
       }
     },
     isBatching: () => depth > 0,
+    isDeferring: () => depth > 0 && (forceDeferDepth > 0 || subscriberCount > 0),
+    isDeferringStatus: () =>
+      depth > 0 && immediateStatusDepth === 0 && (forceDeferDepth > 0 || subscriberCount > 0),
+    isPublishing: () => publishing,
+    scheduleVariable(update: () => void): void {
+      variableUpdates.add(update);
+    },
+    markFlush(): void {
+      flushNeeded = true;
+    },
     onFlush(listener: () => void): () => void {
       flushListeners.add(listener);
       return () => {
         flushListeners.delete(listener);
+      };
+    },
+    scheduleStatus(publish: () => void): void {
+      statusUpdates.add(publish);
+    },
+    scheduleCompound(dispatch: () => void): void {
+      compoundUpdates.add(dispatch);
+    },
+    trackSubscriber(): () => void {
+      subscriberCount += 1;
+      let active = true;
+      return () => {
+        if (!active) return;
+        active = false;
+        subscriberCount = Math.max(0, subscriberCount - 1);
       };
     },
   };
@@ -465,6 +566,7 @@ function createBatchCoordinator(onError: ErrorSink): BatchCoordinator {
 const clientErrorSinks = new WeakMap<GuiClient, ErrorSink>();
 const clientStaleChecks = new WeakMap<GuiClient, (ref: VariableRef) => boolean>();
 const clientBatches = new WeakMap<GuiClient, BatchCoordinator>();
+const observableBatches = new WeakMap<object, BatchCoordinator>();
 // A host and its elements can load separate copies of the package. Both
 // must enqueue through the coordinator that owns the client's write slots.
 const binderKey = Symbol.for('vehicle-sil.variable-binder');
@@ -488,6 +590,16 @@ export function isClientVariableStale(client: GuiClient, ref: VariableRef): bool
 /** Internal helper for front-layer helpers to coalesce notifications across a single SessionFeed batch. */
 export function clientBatchCoordinator(client: GuiClient): BatchCoordinator | undefined {
   return clientBatches.get(client);
+}
+
+/** Registers a Front-owned observable with its owning client's `BatchCoordinator`. */
+export function registerObservableBatch(observable: object, batch: BatchCoordinator): void {
+  observableBatches.set(observable, batch);
+}
+
+/** Looks up the owning `BatchCoordinator` for a registered Front observable, if any. */
+export function observableBatchOf(observable: object): BatchCoordinator | undefined {
+  return observableBatches.get(observable);
 }
 
 /** Internal accessor for the single GuiClient-owned VariableBinder coordinator. */
@@ -740,6 +852,7 @@ export function buildClient(options: ClientOptions): ClientParts {
     stageBatch: (rawToDeliver, sessionId) =>
       variablesFeed?.stageValuesSimMs(rawToDeliver, sessionId) ?? (() => undefined),
     runInBatch: (fn) => batch.run(fn),
+    runWithImmediateStatus: (fn) => batch.runWithImmediateStatus(fn),
   });
   const session = feed;
   variablesFeed = new VariablesFeed(
@@ -772,7 +885,13 @@ export function buildClient(options: ClientOptions): ClientParts {
     connection.state,
   );
   const can = canFeed;
-  const run = new RunControl(session, http, onError, () => longRequestMs(limits.get()));
+  const run = new RunControl(
+    session,
+    http,
+    onError,
+    () => longRequestMs(limits.get()),
+    (fn) => batch.runCoalesced(fn),
+  );
   const time = new TimeControl(
     session.session,
     http,
