@@ -26,6 +26,9 @@ import { Caution, Finding, readCaution, readFinding } from './launcher';
  */
 export const PROTOCOL_VERSION = 7;
 
+/** Required server feature advertising per-peer sample connection provenance (`sample_connection_id`). */
+export const SAMPLE_PROVENANCE_FEATURE = 'sample-provenance-v1';
+
 // --- Internal reader helpers (not re-exported by protocol/server.ts) -----------------------------
 
 export const nonEmptyString: Reader<string> = (value, path) => {

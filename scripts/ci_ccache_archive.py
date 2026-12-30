@@ -39,7 +39,7 @@ def header(name, size):
     return item
 
 
-def pack_archive(root, path, cap):
+def pack_archive(root, path, cap, *, objects_only=False):
     root = Path(root)
     require(root.is_dir() and not root.is_symlink(), "missing cache directory")
     with Path(path).open("xb") as output, subprocess.Popen(
@@ -53,7 +53,7 @@ def pack_archive(root, path, cap):
                         continue
                     src = Path(directory) / filename
                     name = src.relative_to(root).as_posix()
-                    if not (is_object(name) or matches(METADATA, name)):
+                    if not (is_object(name) or (not objects_only and matches(METADATA, name))):
                         continue
                     info = src.lstat()
                     require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "unsafe cache file")
@@ -61,7 +61,7 @@ def pack_archive(root, path, cap):
                         tar.addfile(header(name, info.st_size), stream)
         require(encoder.wait() == 0, "compression failed")
     digest = sha256(path)
-    verify_archive(path, digest, cap)
+    verify_archive(path, digest, cap, objects_only=objects_only)
     return dict(archive_sha256=digest, size_bytes=Path(path).stat().st_size)
 
 
@@ -93,7 +93,7 @@ def scan_tar(stream, length):
         require(not any(stream.read(-member.size % 512)), "nonzero file padding")
 
 
-def verify_archive(path, expected, cap, destination=None):
+def verify_archive(path, expected, cap, destination=None, *, objects_only=False):
     path = Path(path)
     require(0 < path.stat().st_size <= cap and matches(HEX, expected) and sha256(path) == expected,
             "archive size or SHA-256 mismatch")
@@ -114,6 +114,12 @@ def verify_archive(path, expected, cap, destination=None):
         length = raw.tell()
         raw.seek(0)
         entries = scan_tar(raw, length)
+        if objects_only:
+            for name, offset, size in entries:
+                raw.seek(offset)
+                # ccache v4 entry magic followed by the format and entry type.
+                require(is_object(name) and size > 4 and raw.read(2) == b"\xcc\xac",
+                        "expected only ccache objects")
         if destination is not None:
             destination = Path(destination)
             require(not destination.exists(), "destination already exists")
@@ -130,3 +136,4 @@ def verify_archive(path, expected, cap, destination=None):
                             output.write(chunk)
                             size -= len(chunk)
                 root.rename(destination)
+        return dict(objects=sum(is_object(name) for name, _, _ in entries), expanded_bytes=length)

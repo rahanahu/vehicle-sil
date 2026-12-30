@@ -31,6 +31,15 @@ export type { BindNumberInputOptions, NumberInputInvalidDetail } from './number-
 
 export { createPeerOpTracker, parseExplicitInitialInputs } from './peer-control-state';
 export type { PeerOpPhase, PeerOpProblem, PeerOpState, PeerOpTracker } from './peer-control-state';
+export { createPeerControlView } from './peer-control-view';
+export type {
+  PeerActionPin,
+  PeerControlRow,
+  PeerControlSnapshot,
+  PeerControlStatusKind,
+  PeerControlView,
+  PeerControlViewOptions,
+} from './peer-control-view';
 
 export {
   appliedRangeValue,

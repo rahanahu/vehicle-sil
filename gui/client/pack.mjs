@@ -230,6 +230,8 @@ import {
   caseOptionsFor,
   computeBusGateState,
   createMomentary,
+  createPeerControlView,
+  createPeerOpTracker,
   createVariableEditor,
   createWaveforms,
   parseBusGateVariable,
@@ -243,6 +245,8 @@ import type {
   BusGateState,
   CaseOption,
   NumberInputInvalidDetail,
+  PeerActionPin,
+  PeerControlView,
   VariableEditor,
   Waveforms,
 } from '@vehicle-sil/gui-client/ui';
@@ -268,6 +272,13 @@ async function checkDomSubpaths(): Promise<void> {
   const front: Front = await connect();
   const waves: Waveforms = createWaveforms(front);
   waves.setSignals(['Engine.engine.speed']);
+  const peerTracker = createPeerOpTracker(front);
+  const peerView: PeerControlView = createPeerControlView(front, { tracker: peerTracker });
+  const peerPin: PeerActionPin | null = peerView.captureAction('Engine');
+  const peerPinValid: boolean = peerView.isActionCurrent(peerPin);
+  peerView.close();
+  peerTracker.close();
+  void peerPinValid;
   const editor: VariableEditor = createVariableEditor(front, 'Engine.engine.throttle', { visible: true });
   const btn = document.createElement('button');
   btn.type = 'button';
@@ -1094,6 +1105,7 @@ if (sample?.value !== 10) throw new Error('timeline valueAt unexpected: ' + JSON
           status: 200,
           text: async () => JSON.stringify({
             vehicle_sil_gui: protocol.PROTOCOL_VERSION,
+            features: [protocol.SAMPLE_PROVENANCE_FEATURE],
             version: '0.13.0',
             instance: 'inst-1',
             root: '.',
@@ -1148,6 +1160,7 @@ if (sample?.value !== 10) throw new Error('timeline valueAt unexpected: ' + JSON
             data: JSON.stringify({
               type: 'hello',
               vehicle_sil_gui: protocol.PROTOCOL_VERSION,
+              features: [protocol.SAMPLE_PROVENANCE_FEATURE],
               version: '0.13.0',
               instance: 'inst-1',
               stream_seq: 1,

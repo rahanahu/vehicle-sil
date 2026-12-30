@@ -19,6 +19,7 @@ import {
   type QueuedWrite,
   type RangeInputLike,
   type Reason,
+  type RunState,
   type VariableSubscribeOptions,
   type VariableView,
   type VariableWriteLatestOptions,
@@ -56,6 +57,7 @@ import {
   OperationView,
   REQUESTED_AT_MS,
   RUN_EPOCH,
+  VariablePeer,
   VariableRef,
   VariableValue,
   VariableWatch,
@@ -401,6 +403,8 @@ export function resolveDisplayValue(
 }
 
 export interface ViewOfOptions {
+  readonly run?: RunState;
+  readonly peers?: readonly VariablePeer[];
   readonly writePhase?: WriteOutcomePhase;
   readonly pendingValue?: WriteValue | null;
   readonly peerConnected?: boolean | null;
@@ -419,6 +423,23 @@ export function viewOf(
   extras?: ViewOfOptions,
 ): VariableView {
   const status = bound.writeStatus;
+  const cond = bound.condition;
+  const origin = bound.reading?.sampleConnection;
+  const hasLiveOrigin = typeof origin === 'number' && Number.isSafeInteger(origin) && origin > 0;
+  const measured =
+    bound.availability !== 'inactive' &&
+    hasLiveOrigin &&
+    ((extras?.run === 'paused' &&
+      cond.kind === 'paused' &&
+      cond.reading.paused &&
+      cond.reading.holding !== true &&
+      cond.reading.simNs != null &&
+      cond.reading.timeEpoch != null) ||
+      (extras?.run === 'running' && cond.kind === 'live' && !cond.reading.paused)) &&
+    (extras?.peers?.some(
+      (p) => p.name === bound.ref.peer && p.connected && p.connection_id === origin,
+    ) ??
+      false);
   const failed =
     status.kind === 'invalid' || status.kind === 'dropped' || 'code' in status
       ? ({
@@ -438,6 +459,7 @@ export function viewOf(
   return {
     info: bound.info ?? null,
     value: bound.reading?.value ?? null,
+    current_value: measured ? (bound.reading?.value ?? null) : null,
     display_value: resolveDisplayValue(bound, pendingValue),
     pending_value: pendingValue,
     text: textOf(bound),
@@ -782,6 +804,7 @@ export function toLowWriteOptions(options?: FrontWriteAppliedOptions): WriteOpti
 }
 
 export interface MakeVariableOptions {
+  readonly run?: () => RunState;
   /** Called synchronously whenever the variable drops to 0 active subscribers. */
   readonly onIdle?: () => void;
 }
@@ -1176,6 +1199,8 @@ export function makeVariable(
         binder.problem(ref),
         launcher.get(),
         {
+          run: options?.run?.(),
+          peers: low.variables.state.get().peers,
           writePhase: binder.phase(ref),
           pendingValue: binder.pendingLatestValue(ref),
           peerConnected: binder.peerConnectedStatus(ref.peer),
@@ -1194,6 +1219,8 @@ export function makeVariable(
       const bound = once.state.get();
       const peerEntry = low.variables.state.get().peers.find((p) => p.name === ref.peer);
       return viewOf(bound, false, null, launcher.get(), {
+        run: options?.run?.(),
+        peers: low.variables.state.get().peers,
         peerConnected: peerEntry ? peerEntry.connected : null,
       });
     } finally {
