@@ -116,7 +116,7 @@ class FakeElement {
   readonly attrs = new Map<string, string>();
   readonly listenerEntries = new Map<string, Set<ListenerEntry>>();
   readonly drawnRects: [number, number, number, number][] = [];
-  readonly drawnLines: number[] = [];
+  readonly drawnPolylines: [number, number][][] = [];
   ownerDocument: FakeDocument;
 
   constructor(id: string, tagName: string, doc: FakeDocument) {
@@ -205,27 +205,40 @@ class FakeElement {
   getContext(): {
     clearRect: () => void;
     fillStyle: string;
+    strokeStyle: string;
+    lineWidth: number;
     fillRect: (...a: number[]) => void;
     beginPath: () => void;
-    moveTo: () => void;
-    lineTo: () => void;
+    moveTo: (x: number, y: number) => void;
+    lineTo: (x: number, y: number) => void;
     stroke: () => void;
   } {
+    let currentPath: [number, number][] = [];
     return {
       clearRect: () => {
         this.drawnRects.length = 0;
-        this.drawnLines.length = 0;
+        this.drawnPolylines.length = 0;
+        currentPath = [];
       },
       fillStyle: '',
+      strokeStyle: '',
+      lineWidth: 1,
       fillRect: (x: number, y: number, w: number, h: number) => {
         this.drawnRects.push([x, y, w, h]);
       },
-      beginPath: () => undefined,
-      moveTo: () => undefined,
-      lineTo: () => {
-        this.drawnLines.push(1);
+      beginPath: () => {
+        currentPath = [];
       },
-      stroke: () => undefined,
+      moveTo: (x: number, y: number) => {
+        currentPath = [[x, y]];
+      },
+      lineTo: (x: number, y: number) => {
+        currentPath.push([x, y]);
+      },
+      stroke: () => {
+        if (currentPath.length >= 2) this.drawnPolylines.push([...currentPath]);
+        currentPath = [];
+      },
     };
   }
 }
@@ -1065,7 +1078,7 @@ describe('custom HTML/CSS screen example and contracts', () => {
     expect(launcherAllowed().stop.ok).toBe(true);
   });
 
-  it('bindRange slider 15% -> 85% rapid input coalesces and waveform plots discrete points without lineTo', async () => {
+  it('bindRange slider 15% -> 85% rapid input coalesces and waveform draws contiguous polylines and clears on Run 2', async () => {
     const rig = await startRig(stateEvent(1));
     const doc = new FakeDocument();
     const dispose = screenMod.mountCustomScreen(rig.front, doc, mountDeps());
@@ -1073,8 +1086,9 @@ describe('custom HTML/CSS screen example and contracts', () => {
       await sendValues(rig, { simMs: 100, paused: false, throttle: 20, speed: 1200 });
       await sendValues(rig, { simMs: 900, paused: false, throttle: 20, speed: 600 });
       const wave = doc.el('rpm-wave');
-      expect(wave.drawnRects.length).toBeGreaterThanOrEqual(2);
-      expect(wave.drawnLines).toHaveLength(0);
+      expect(wave.drawnPolylines).toHaveLength(1);
+      expect(wave.drawnPolylines[0]).toHaveLength(2);
+      expect(wave.drawnRects).toHaveLength(0);
 
       const slider = doc.el('throttle-slider');
       slider.dispatch('pointerdown');
@@ -1121,7 +1135,680 @@ describe('custom HTML/CSS screen example and contracts', () => {
       expect(doc.el('rpm-value').textContent).toBe('—');
       expect(doc.el('throttle-measured').textContent).toBe('—');
       expect(doc.el('throttle-input').value).toBe('');
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(0);
       expect(doc.el('rpm-wave').drawnRects).toHaveLength(0);
+    } finally {
+      dispose();
+    }
+  });
+
+  it('buildWaveformSegments preserves 0 and splits segments on null, non-monotonic sampleMs, and recorded gap boundaries even at the same value', () => {
+    // Valid 0 reading is preserved in a contiguous segment.
+    expect(
+      screenMod.buildWaveformSegments(
+        [
+          { sampleMs: 100, value: 0 },
+          { sampleMs: 200, value: 1200 },
+        ],
+        [],
+        250,
+        10_000,
+      ),
+    ).toEqual([
+      [
+        { sampleMs: 100, value: 0 },
+        { sampleMs: 200, value: 1200 },
+      ],
+    ]);
+
+    // Same value (1200 -> 1200) across a recorded breakAfterMs boundary splits into 2 segments.
+    expect(
+      screenMod.buildWaveformSegments(
+        [
+          { sampleMs: 100, value: 1200 },
+          { sampleMs: 200, value: 1200 },
+          { sampleMs: 500, value: 1200 },
+          { sampleMs: 600, value: 1200 },
+        ],
+        new Set([200]),
+        650,
+        10_000,
+      ),
+    ).toEqual([
+      [
+        { sampleMs: 100, value: 1200 },
+        { sampleMs: 200, value: 1200 },
+      ],
+      [
+        { sampleMs: 500, value: 1200 },
+        { sampleMs: 600, value: 1200 },
+      ],
+    ]);
+
+    // Null values and non-monotonic sampleMs split without bridging.
+    expect(
+      screenMod.buildWaveformSegments(
+        [
+          { sampleMs: 100, value: 1200 },
+          { sampleMs: 200, value: null },
+          { sampleMs: 300, value: 1200 },
+          { sampleMs: 300, value: 1200 },
+          { sampleMs: 250, value: 1200 },
+        ],
+        [],
+        400,
+        10_000,
+      ),
+    ).toEqual([
+      [{ sampleMs: 100, value: 1200 }],
+      [{ sampleMs: 300, value: 1200 }],
+      [{ sampleMs: 300, value: 1200 }],
+      [{ sampleMs: 250, value: 1200 }],
+    ]);
+  });
+
+  it('splits waveform across ECU stop, same-name restart, and WS disconnect even when RPM returns to the exact same value, and preserves 0 rpm', async () => {
+    const fake = new FakeWebSockets();
+    const http = new FakeHttp();
+    const p = connectWithTransport({
+      baseUrl: 'http://127.0.0.1:1/',
+      token: 'secret',
+      waitForSync: false,
+      http: http.transport,
+      socket: fake.factory,
+      answerTimeoutMs: 1000,
+    });
+    http.expectOne('api/app').flush(h.app());
+    const front = await p;
+    const sock1 = fake.last();
+    sock1.open();
+    sock1.send(
+      helloMsg({
+        stream_seq: 1,
+        session: summary({ launcher_state: stateEvent(1), variables: ENGINE_VARIABLES }),
+        allowed: serverAllowed(1, alreadyRunning),
+        runtime: defaultRuntime,
+      }),
+    );
+    sock1.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 10 });
+    await vi.advanceTimersByTimeAsync(100);
+
+    const doc = new FakeDocument();
+    const dispose = screenMod.mountCustomScreen(front, doc, mountDeps(true));
+    const sendOn = async (
+      sock: ReturnType<FakeWebSockets['last']>,
+      simMs: number,
+      speed: number,
+      connectionId: number,
+    ) => {
+      await vi.advanceTimersByTimeAsync(60);
+      const ids: number[] = [];
+      for (const raw of sock.sent) {
+        if (typeof raw !== 'object' || raw === null) continue;
+        const msg = raw as { type?: string; id?: number };
+        if (msg.type === 'watch' && typeof msg.id === 'number') ids.push(msg.id);
+      }
+      for (const id of ids) {
+        sock.send({
+          ...makeValuesMsg(id, simMs, false, {
+            Engine: {
+              sample_ms: simMs,
+              sample_ns: simMs * 1_000_000,
+              sample_seq: 1,
+              sample_connection_id: connectionId,
+              values: { 'engine.throttle': 20, 'engine.speed': speed },
+            },
+          }),
+          sim_ns: simMs * 1_000_000,
+          holding: false,
+        });
+      }
+      await vi.advanceTimersByTimeAsync(60);
+    };
+
+    try {
+      // 1. Valid 0 rpm followed by 1200 rpm forms 1 contiguous polyline.
+      await sendOn(sock1, 100, 0, 1);
+      expect(doc.el('rpm-value').textContent).toBe('0 rpm');
+      expect(doc.el('rpm-value').dataset['current']).toBe('true');
+      expect(doc.el('rpm-wave').drawnRects).toHaveLength(1);
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(0);
+
+      await sendOn(sock1, 200, 1200, 1);
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(1);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnRects).toHaveLength(0);
+
+      // 2. ECU stop + same-name restart with exact same value (1200 rpm): leaves a blank gap!
+      sock1.send({
+        type: 'variables',
+        stream_seq: 3,
+        run_id: '1',
+        variables: makeEngineVariables({
+          connected: false,
+          connectionId: 0,
+          incarnation: 'inc-Engine-1',
+        }),
+      });
+      await vi.advanceTimersByTimeAsync(60);
+      expect(doc.el('rpm-value').textContent).toBe('—');
+      expect(doc.el('rpm-value').dataset['current']).toBe('false');
+
+      sock1.send({
+        type: 'variables',
+        stream_seq: 4,
+        run_id: '1',
+        variables: makeEngineVariables({
+          connected: true,
+          connectionId: 2,
+          incarnation: 'inc-Engine-2',
+        }),
+      });
+      await vi.advanceTimersByTimeAsync(60);
+      await sendOn(sock1, 500, 1200, 2);
+      // Isolated first post-restart point is a dot; pre-stop segment stays separate (no bridge!).
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(1);
+      expect(doc.el('rpm-wave').drawnRects).toHaveLength(1);
+
+      await sendOn(sock1, 600, 1200, 2);
+      // Now 2 distinct polylines (100->200 and 500->600), zero bridge across 200->500!
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnPolylines[1]).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnRects).toHaveLength(0);
+      expect(doc.el('wave-meta').textContent).toContain('2 segs');
+
+      // 3. WS disconnect clears canvas; reconnect at exact same value (1200 rpm) starts a 3rd segment!
+      sock1.close();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(0);
+      expect(doc.el('rpm-wave').drawnRects).toHaveLength(0);
+
+      await vi.advanceTimersByTimeAsync(1000);
+      const sock2 = fake.last();
+      sock2.open();
+      sock2.send(
+        helloMsg({
+          stream_seq: 1,
+          session: summary({
+            launcher_state: stateEvent(2),
+            variables: makeEngineVariables({
+              connected: true,
+              connectionId: 2,
+              incarnation: 'inc-Engine-2',
+            }),
+          }),
+          allowed: serverAllowed(2, alreadyRunning),
+          runtime: defaultRuntime,
+        }),
+      );
+      sock2.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 11 });
+      await vi.advanceTimersByTimeAsync(100);
+
+      await sendOn(sock2, 900, 1200, 2);
+      await sendOn(sock2, 1000, 1200, 2);
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(3);
+      expect(doc.el('wave-meta').textContent).toContain('3 segs');
+    } finally {
+      dispose();
+    }
+  });
+
+  it('handles trailing pre-stop values delivered with/after variables(connected=false) without spurious pre-stop split or gap bridging', async () => {
+    const rig = await startRig(stateEvent(1));
+    const doc = new FakeDocument();
+    const dispose = screenMod.mountCustomScreen(rig.front, doc, mountDeps());
+    try {
+      // Pre-stop samples at 2450 ms and 2500 ms (both 800 rpm).
+      await sendValues(rig, {
+        simMs: 2450,
+        paused: false,
+        throttle: 0,
+        speed: 800,
+        connectionId: 1,
+      });
+      await sendValues(rig, {
+        simMs: 2500,
+        paused: false,
+        throttle: 0,
+        speed: 800,
+        connectionId: 1,
+      });
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(1);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(2);
+
+      // Same-batch / trailing pre-stop values sample at 2550 ms delivered alongside variables(connected=false).
+      const ids = watchIds(rig);
+      expect(ids.length).toBeGreaterThan(0);
+      await rig.deliver(
+        {
+          type: 'variables',
+          run_id: '1',
+          variables: makeEngineVariables({
+            connected: false,
+            connectionId: 0,
+            incarnation: 'inc-Engine-1',
+          }),
+        },
+        ...ids.map((id) => ({
+          ...makeValuesMsg(id, 2550, false, {
+            Engine: {
+              sample_ms: 2550,
+              sample_ns: 2_550_000_000,
+              sample_seq: 1,
+              sample_connection_id: 1,
+              values: { 'engine.throttle': 0, 'engine.speed': 800 },
+            },
+          }),
+          sim_ns: 2_550_000_000,
+          holding: false,
+        })),
+      );
+      await rig.turn();
+
+      // Zero spurious split between 2500 -> 2550: all 3 pre-stop points stay in 1 polyline.
+      expect(doc.el('rpm-value').textContent).toBe('—');
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(1);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(3);
+      expect(doc.el('rpm-wave').drawnRects).toHaveLength(0);
+
+      // Restart Engine after a 1555 ms gap and deliver post-restart samples at 4105 ms and 4155 ms (same 800 rpm).
+      await rig.deliver({
+        type: 'variables',
+        run_id: '1',
+        variables: makeEngineVariables({
+          connected: true,
+          connectionId: 2,
+          incarnation: 'inc-Engine-2',
+        }),
+      });
+      await sendValues(rig, {
+        simMs: 4105,
+        paused: false,
+        throttle: 0,
+        speed: 800,
+        connectionId: 2,
+      });
+      expect(doc.el('rpm-value').textContent).toBe('800 rpm');
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(1);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(3);
+      expect(doc.el('rpm-wave').drawnRects).toHaveLength(1);
+
+      await sendValues(rig, {
+        simMs: 4155,
+        paused: false,
+        throttle: 0,
+        speed: 800,
+        connectionId: 2,
+      });
+      // Exactly 2 distinct polylines: [2450, 2500, 2550] and [4105, 4155], zero bridge across 2550 -> 4105!
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(3);
+      expect(doc.el('rpm-wave').drawnPolylines[1]).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnRects).toHaveLength(0);
+      expect(doc.el('wave-meta').textContent).toContain('2 segs');
+      expect(doc.el('rpm-wave').drawnPolylines[0]![2]![0]).toBeLessThan(
+        doc.el('rpm-wave').drawnPolylines[1]![0]![0],
+      );
+
+      // Rapid same-name restart where peer change + fresh sample arrive in one WS batch (no offline render).
+      await rig.deliver(
+        {
+          type: 'variables',
+          run_id: '1',
+          variables: makeEngineVariables({
+            connected: true,
+            connectionId: 3,
+            incarnation: 'inc-Engine-3',
+          }),
+        },
+        ...ids.map((id) => ({
+          ...makeValuesMsg(id, 5500, false, {
+            Engine: {
+              sample_ms: 5500,
+              sample_ns: 5_500_000_000,
+              sample_seq: 1,
+              sample_connection_id: 3,
+              values: { 'engine.throttle': 0, 'engine.speed': 800 },
+            },
+          }),
+          sim_ns: 5_500_000_000,
+          holding: false,
+        })),
+      );
+      await rig.turn();
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnRects).toHaveLength(1);
+      expect(doc.el('wave-meta').textContent).toContain('3 segs');
+    } finally {
+      dispose();
+    }
+  });
+
+  it('splits strictly at pre-stop boundary when post-restart values(cid: 3) arrive before variables(connected: true, cid: 3)', async () => {
+    const rig = await startRig(stateEvent(1));
+    await rig.deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: makeEngineVariables({
+        connected: true,
+        connectionId: 2,
+        incarnation: 'inc-Engine-2',
+      }),
+    });
+    const doc = new FakeDocument();
+    const dispose = screenMod.mountCustomScreen(rig.front, doc, mountDeps());
+    try {
+      await sendValues(rig, {
+        simMs: 650,
+        paused: false,
+        throttle: 0,
+        speed: 800,
+        connectionId: 2,
+      });
+      await sendValues(rig, {
+        simMs: 700,
+        paused: false,
+        throttle: 0,
+        speed: 800,
+        connectionId: 2,
+      });
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(1);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(2);
+
+      // stopPeer disconnects Engine while keeping connection_id: 2 on variables.
+      await rig.deliver({
+        type: 'variables',
+        run_id: '1',
+        variables: makeEngineVariables({
+          connected: false,
+          connectionId: 2,
+          incarnation: 'inc-Engine-2',
+        }),
+      });
+      await rig.turn();
+      expect(doc.el('rpm-value').textContent).toBe('—');
+
+      // Defect 1A wire order: startPeer's first values(sample_ms: 2105, cid: 3) arrives BEFORE variables(connected: true, cid: 3).
+      await sendValues(rig, {
+        simMs: 2105,
+        paused: false,
+        throttle: 0,
+        speed: 800,
+        connectionId: 3,
+      });
+      // Break must already be recorded strictly after 700 (pre-stop [650, 700] stays 1 polyline, 2105 is isolated dot).
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(1);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnRects).toHaveLength(1);
+
+      // ~24 ms later, variables(connected: true, cid: 3) arrives, followed by values(2125, cid: 3).
+      await rig.deliver({
+        type: 'variables',
+        run_id: '1',
+        variables: makeEngineVariables({
+          connected: true,
+          connectionId: 3,
+          incarnation: 'inc-Engine-3',
+        }),
+      });
+      await rig.turn();
+      await sendValues(rig, {
+        simMs: 2125,
+        paused: false,
+        throttle: 0,
+        speed: 800,
+        connectionId: 3,
+      });
+      // Exactly 2 polylines ([650, 700] and [2105, 2125]): zero bridge across 700 -> 2105 and zero spurious break at 2105!
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnPolylines[1]).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnRects).toHaveLength(0);
+      expect(doc.el('wave-meta').textContent).toContain('2 segs');
+    } finally {
+      dispose();
+    }
+  });
+
+  it('splits strictly at pre-disconnect boundary when WS reconnect delivers multiple values frames before first live render', async () => {
+    const fake = new FakeWebSockets();
+    const http = new FakeHttp();
+    const p = connectWithTransport({
+      baseUrl: 'http://127.0.0.1:1/',
+      token: 'secret',
+      waitForSync: false,
+      http: http.transport,
+      socket: fake.factory,
+      answerTimeoutMs: 1000,
+    });
+    http.expectOne('api/app').flush(h.app());
+    const front = await p;
+    const sock1 = fake.last();
+    sock1.open();
+    sock1.send(
+      helloMsg({
+        stream_seq: 1,
+        session: summary({ launcher_state: stateEvent(1), variables: ENGINE_VARIABLES }),
+        allowed: serverAllowed(1, alreadyRunning),
+        runtime: defaultRuntime,
+      }),
+    );
+    sock1.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 10 });
+    await vi.advanceTimersByTimeAsync(100);
+
+    const doc = new FakeDocument();
+    const dispose = screenMod.mountCustomScreen(front, doc, mountDeps(true));
+    const watchIdsOf = (sock: ReturnType<FakeWebSockets['last']>) => {
+      const ids: number[] = [];
+      for (const raw of sock.sent) {
+        if (typeof raw !== 'object' || raw === null) continue;
+        const msg = raw as { type?: string; id?: number };
+        if (msg.type === 'watch' && typeof msg.id === 'number') ids.push(msg.id);
+      }
+      return ids;
+    };
+    const sendFrame = (
+      sock: ReturnType<FakeWebSockets['last']>,
+      simMs: number,
+      speed: number,
+      connectionId: number,
+    ) => {
+      for (const id of watchIdsOf(sock)) {
+        sock.send({
+          ...makeValuesMsg(id, simMs, false, {
+            Engine: {
+              sample_ms: simMs,
+              sample_ns: simMs * 1_000_000,
+              sample_seq: 1,
+              sample_connection_id: connectionId,
+              values: { 'engine.throttle': 0, 'engine.speed': speed },
+            },
+          }),
+          sim_ns: simMs * 1_000_000,
+          holding: false,
+        });
+      }
+    };
+
+    try {
+      await vi.advanceTimersByTimeAsync(60);
+      sendFrame(sock1, 1150, 800, 1);
+      await vi.advanceTimersByTimeAsync(60);
+      sendFrame(sock1, 1200, 800, 1);
+      await vi.advanceTimersByTimeAsync(60);
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(1);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(2);
+
+      // WS drops after 1200 ms.
+      sock1.close();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(0);
+
+      // Reconnect delivers hello + synced + 2 post-reconnect values frames (2520, 2570) in the same burst before live render.
+      await vi.advanceTimersByTimeAsync(1000);
+      const sock2 = fake.last();
+      sock2.open();
+      sock2.send(
+        helloMsg({
+          stream_seq: 1,
+          session: summary({ launcher_state: stateEvent(2), variables: ENGINE_VARIABLES }),
+          allowed: serverAllowed(2, alreadyRunning),
+          runtime: defaultRuntime,
+        }),
+      );
+      sock2.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 11 });
+      sendFrame(sock2, 2520, 800, 1);
+      sendFrame(sock2, 2570, 800, 1);
+      await vi.advanceTimersByTimeAsync(100);
+
+      // Exactly 2 polylines: [1150, 1200] and [2520, 2570] (zero bridge across 1200 -> 2520, zero split between 2520 and 2570!).
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnPolylines[1]).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnRects).toHaveLength(0);
+      expect(doc.el('wave-meta').textContent).toContain('2 segs');
+    } finally {
+      dispose();
+    }
+  });
+
+  it('keeps a single continuous waveform segment across Pause (awaiting-stop-point) and Resume (resuming) without disconnect', async () => {
+    const rig = await startRig(stateEvent(1));
+    const doc = new FakeDocument();
+    const dispose = screenMod.mountCustomScreen(rig.front, doc, mountDeps());
+    try {
+      await sendValues(rig, { simMs: 100, paused: false, throttle: 20, speed: 1200 });
+      await sendValues(rig, { simMs: 200, paused: false, throttle: 20, speed: 1200 });
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(1);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(2);
+
+      // Pause transition: awaiting-stop-point (current_value briefly null) -> confirmed paused sample at 250 ms.
+      await rig.deliver(
+        h.event({
+          ...pausedState(2, 250),
+          paused_at_ns: 250_000_000,
+          time_epoch: 2,
+          holding: false,
+        }),
+      );
+      await rig.turn();
+      expect(doc.el('rpm-state').textContent).toContain('awaiting-stop-point');
+      await sendValues(rig, {
+        simMs: 250,
+        paused: true,
+        holding: false,
+        throttle: 20,
+        speed: 1200,
+        timeEpoch: 2,
+      });
+      expect(doc.el('rpm-state').textContent).toContain('paused ·');
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(1);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(3);
+
+      // Resume transition: resuming (current_value briefly null) -> running sample at 300 ms.
+      await rig.deliver(h.event(stateEvent(3, { paused: false, holding: false, time_epoch: 3 })));
+      await rig.turn();
+      expect(doc.el('rpm-state').textContent).toContain('resuming');
+      await sendValues(rig, {
+        simMs: 300,
+        paused: false,
+        holding: false,
+        throttle: 20,
+        speed: 1200,
+        timeEpoch: 3,
+      });
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(1);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(4);
+      expect(doc.el('rpm-wave').drawnRects).toHaveLength(0);
+      expect(doc.el('wave-meta').textContent).toContain('1 segs');
+    } finally {
+      dispose();
+    }
+  });
+
+  it('recovers full control when mounted mid-run (page reload simulation) with zero accidental starts or writes', async () => {
+    const rig = await startRig(stateEvent(1));
+    // Fresh screen mounted while Run 1 is ALREADY running (no front.run.start() called by this screen).
+    const doc = new FakeDocument();
+    const dispose = screenMod.mountCustomScreen(rig.front, doc, mountDeps());
+    try {
+      await sendValues(rig, { simMs: 300, paused: false, throttle: 35, speed: 1500 });
+
+      // Zero accidental POST /api/run or POST /api/write on mount.
+      expect(rig.http.requests.filter((r) => r.request.path.endsWith('api/run'))).toHaveLength(0);
+      expect(rig.http.requests.filter((r) => r.request.path.endsWith('api/write'))).toHaveLength(0);
+
+      // Controls recovered from front.controls / front.status / front.variable().
+      expect(doc.el('run-state').textContent).toBe('running');
+      expect(doc.el('rpm-value').textContent).toBe('1500 rpm');
+      expect(doc.el('throttle-measured').textContent).toBe('35 %');
+      expect(doc.el('btn-start').disabled).toBe(true);
+      expect(doc.el('btn-pause').disabled).toBe(false);
+      expect(doc.el('btn-stop').disabled).toBe(false);
+
+      // Pause works without a saved RunHandle.
+      doc.el('btn-pause').dispatch('pointerdown');
+      doc.el('btn-pause').dispatch('click');
+      const pauseReq = rig.http.expectOne('api/time');
+      expect(pauseReq.request.body).toMatchObject({ command: 'pause', run_id: '1' });
+      pauseReq.flush({
+        run_id: '1',
+        command: { command: 'pause' },
+        decision: { accepted: true, command: 'pause', id: 1, seq: 61, time_epoch: 2 },
+      });
+      await rig.deliver(
+        h.event({
+          ...pausedState(2, 310),
+          paused_at_ns: 310_000_000,
+          time_epoch: 2,
+          holding: false,
+        }),
+      );
+      await sendValues(rig, {
+        simMs: 310,
+        paused: true,
+        holding: false,
+        throttle: 35,
+        speed: 1500,
+        timeEpoch: 2,
+      });
+      expect(doc.el('run-state').textContent).toBe('paused');
+      expect(doc.el('btn-step-10').disabled).toBe(false);
+      expect(doc.el('btn-resume').disabled).toBe(false);
+
+      // Stage throttle edit while paused -> Step sends 1 write + 1 step.
+      doc.el('preset-75').dispatch('pointerdown');
+      doc.el('preset-75').dispatch('click');
+      expect(rig.http.requests.filter((r) => r.request.path.endsWith('api/write'))).toHaveLength(0);
+      doc.el('btn-step-10').dispatch('pointerdown');
+      doc.el('btn-step-10').dispatch('click');
+      const writeReq = rig.http.expectOne('api/write');
+      expect(writeReq.request.body).toMatchObject({
+        writes: { Engine: { 'engine.throttle': 75 } },
+      });
+      writeReq.flush({ run_id: '1', operation: 1, all_queued: true });
+      await rig.turn();
+      const stepReq = rig.http.expectOne('api/time');
+      expect(stepReq.request.body).toMatchObject({ command: 'step', ms: 10, run_id: '1' });
+      stepReq.flush(decision('step', 2, 3, 320));
+      await rig.deliver(
+        h.event(commandEvent(62, 'step', 2, { at_ms: 320, time_epoch: 3 })),
+        h.event({
+          ...pausedState(3, 320),
+          paused_at_ns: 320_000_000,
+          time_epoch: 3,
+          holding: false,
+        }),
+      );
+
+      // Stop works cleanly via front.run.stop({ target: pin.target }).
+      doc.el('btn-stop').dispatch('pointerdown');
+      doc.el('btn-stop').dispatch('click');
+      const stopReq = rig.http.expectOne('api/stop-session');
+      expect(stopReq.request.body).toMatchObject({ instance: 'x', run_id: '1', force: false });
+      stopReq.flush({ instance: 'x', run_id: '1' });
+      await rig.turn();
     } finally {
       dispose();
     }

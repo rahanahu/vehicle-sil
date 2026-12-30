@@ -104,6 +104,8 @@ vehicle_sil_launch run simulation.yaml --stop-at-ms 1000
 vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml
 ```
 
+If Ninja is not installed, install `ninja-build` (or `mingw-w64-ucrt-x86_64-ninja` on MSYS2 UCRT64), or build without presets using Makefiles: `cmake -S . -B build/linux -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Debug && cmake --build build/linux` (on Windows MSYS2 UCRT64 / MinGW: `-G "MinGW Makefiles" -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++`).
+
 | Command | What it does |
 |---|---|
 | `cmake --preset` | Downloads vehicle-sil and SIL Kit. To build against a local `vehicle-sil` repository checkout instead of fetching the tagged GitHub release (`GIT_TAG`), pass `-DFETCHCONTENT_SOURCE_DIR_VEHICLE_SIL=<repo>` (for example `cmake --preset linux -DFETCHCONTENT_SOURCE_DIR_VEHICLE_SIL=/path/to/vehicle-sil`). |

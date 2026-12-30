@@ -5,7 +5,7 @@
 GUI サーバー（`vehicle-sil-gui`）に配信させる自分の画面で、標準の `<vsil-*>` Web Components で作られています。`<vsil-slider variable="Engine.engine.throttle">` のような要素を HTML に並べると、スクリプトもビルドもなしで動きます。これをコピーして、変数の名前を自分の ECU のものに変えて使います。その手順は、ガイド [ブラウザの GUI に自分の画面を作る](../../docs/ja/howto/gui-screen.md) にあります。
 
 > [!TIP]
-> **標準 Web Components と独自 HTML/CSS の使い分け**: `<vsil-*>` 部品で要件を満たせる場合は、このスターター（`examples/gui_starter`）を使ってください。`<vsil-*>` を使わず独自の HTML/CSS でスライダー・数値入力・メーター・波形・ボタンを作る場合は、`bindRange(input, { manual })` と同じ `ManualInputs` の `step` / `resume`、明示送信（`enqueue`）、モーメンタリ、`createWaveforms` を備えた実行可能な作例 [examples/gui_custom](../gui_custom/README.ja.md) から始めてください。
+> **標準 Web Components と独自 HTML/CSS の使い分け**: `<vsil-*>` 部品で要件を満たせる場合は、このスターター（`examples/gui_starter`。ビルド済みツールの `tools/current/gui_starter/` に同梱）を使ってください。`<vsil-*>` を使わず独自の HTML/CSS でスライダー・数値入力・メーター・波形・ボタンを作る場合は、`view.current_value`、`bindRange(input, { manual })` と同じ `ManualInputs` の `step` / `resume`、明示送信（`enqueue`）、モーメンタリ、非補間 `createWaveforms`、実行中リロード復帰を備えた実行可能な作例 [examples/gui_custom](../gui_custom/README.ja.md) から始めてください。`examples/gui_custom` はリポジトリ（一致するリリースタグ）にあり、`tools/current/` には同梱されていません。
 
 | ファイル | 内容 |
 |---|---|
@@ -42,9 +42,9 @@ uv run vehicle-sil-gui --launcher build/<preset>/tools/launch/vehicle_sil_launch
 |---|---|---|
 | 開く | 表示された `#token=...` つきの URL を開く | `<vsil-status>` に `ready` と出ます。変数は実行がないため利用不可と表示され、**Throttle to 100 % (while running)** は無効（`Start a run to send a direct write.`）になります。 |
 | 開始 | **Start** を押す（または **Start paused** をオンにしてから **Start** を押す） | `<vsil-status>` が仮想時間つきの `running`（一時停止開始時は `0 ms` で `paused`）になり、スライダーとライブ値が動き出します。 |
-| 入力・観測（実行中） | **Throttle** スライダーを動かし、**Throttle to 100 % (while running)** を押す | つまみを離すと即時書込みされ、**Engine speed**（`<vsil-value>` と独自 `<meter>`）が変わります。独自ボタンを押すと `100` が直接書き込まれ、スライダーとメーターが追従します。 |
-| 入力・観測（一時停止中） | **Pause** を押し、**Throttle** を `40` に動かしてから **Step** と **Resume** を押す | 一時停止中、**Throttle to 100 % (while running)** は無効になり、**Throttle** スライダーで **Step** / **Resume** 向けの値を設定するよう案内が出ます（押しても書込みは送られず、保留中の `40` も維持されます）。**Step** で `40` が適用されて進み、**Resume** で再開すると直接書込みが再び有効になります。 |
-| 停止 | **Stop** を押す | `<vsil-status>` に `The run was stopped by a stop request without errors` と出ます。入力は無効化され、値は終了時の値として薄く表示され、独自ボタンのエラーも消えます。 |
+| 入力・観測（実行中） | **Throttle** スライダーを動かし、**Throttle to 100 % (while running)** を押す | つまみを離すと即時書込みされ、**Engine speed**（`<vsil-value>` と `main.js` の独自 `role="meter"` ゲージ）が変わります。独自ボタンを押すと `100` が直接書き込まれ、スライダーとゲージが追従します。 |
+| 入力・観測（一時停止中） | **Pause** を押し、**Throttle** を `40` に動かしてから **Step** と **Resume** を押す | 一時停止中、**Throttle to 100 % (while running)** は無効になり、**Throttle** スライダーで **Step** / **Resume** 向けの値を設定するよう案内が出ます（押しても書込みは送られず、保留中の `40` も維持されます）。独自ゲージは一時停止時刻の有効な `view.current_value` を表示し続けます（`view.note` に一時停止中である旨が出ます）。**Step** で `40` が適用されて進み、**Resume** で再開すると直接書込みが再び有効になります。 |
+| 停止 | **Stop** を押す | `<vsil-status>` に `The run was stopped by a stop request without errors` と出ます。入力は無効化され、`<vsil-value>` は終了時の値として薄く表示され、独自ライブゲージはクリアされ（`view.current_value === null` により単位なしの `—`、バー・針を非表示、`aria-valuenow` 除去）、独自ボタンのエラーも消えます。 |
 | 再実行 | もう一度 **Start** を押す（または **Scenario** でシナリオを選んで **Start** を押す） | 新しい実行がライブ値で始まります。シナリオ実行では自動で終わり、`passed` / `failed` と各ステップ結果、`<vsil-timeline>` が表示されます。 |
 
 変数は、ランチャーが Control Server を持つときに出ます。例の ECU では `Engine.engine.throttle` が `Engine.engine.speed` を動かします。
@@ -103,7 +103,7 @@ uv run vehicle-sil-gui --launcher build/<preset>/tools/launch/vehicle_sil_launch
 
 | `main.js` の中 | 見せること |
 |---|---|
-| `watch(client.variable('Engine.engine.speed'), fn)` | 自分の流儀で描く値（メーター）。`fn` はいま呼ばれ、変わるたびに呼ばれます。 |
+| `watch(client.variable('Engine.engine.speed'), fn)` | `view.current_value` で直接駆動するアクセシブルな独自ゲージ（`role="meter"`）。`0` / `false` や確認済み一時停止中の値（`view.note` 付き）を有効値として保持し、`view.current_value === null` で数値・単位・バー・針・`aria-valuenow` をすべてクリアします（`view.value` は履歴表示専用、`view.display_value` は入力欄同期専用）。 |
 | `watch([client.status, throttle], renderFloor)` + `throttle.write(100, { target: run.target })` | 実行中専用の直接操作。一時停止中や未実行時はスライダー案内付きで無効化し、現在の実行（`run.target`）へ固定して書き込み、停止・切替時に古いエラーを消し、`ActionError`（`outcome` は `refused` か `unknown`）を扱います。 |
 
 設定ファイルの選択には同じ親の中に `<vsil-config-select>` を置きます。独自のボタンで同じ設定を使うには `session.draft.check()` と `session.draft.start()` を使います。

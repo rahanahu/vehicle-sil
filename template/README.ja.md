@@ -104,6 +104,8 @@ vehicle_sil_launch run simulation.yaml --stop-at-ms 1000
 vehicle_sil_launch run simulation.yaml --scenario scenarios/throttle_step.yaml
 ```
 
+Ninja が入っていない場合は `ninja-build`（MSYS2 UCRT64 では `mingw-w64-ucrt-x86_64-ninja`）を入れるか、プリセットを使わず Makefiles でビルドします: `cmake -S . -B build/linux -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Debug && cmake --build build/linux`（Windows MSYS2 UCRT64 / MinGW では `-G "MinGW Makefiles" -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++`）。
+
 | コマンド | すること |
 |---|---|
 | `cmake --preset` | vehicle-sil と SIL Kit をダウンロードします。GitHub のタグ付きリリース（`GIT_TAG`）ではなく手元の `vehicle-sil` リポジトリチェックアウトに対してビルドする場合は、`-DFETCHCONTENT_SOURCE_DIR_VEHICLE_SIL=<repo>` を渡します（例: `cmake --preset linux -DFETCHCONTENT_SOURCE_DIR_VEHICLE_SIL=/path/to/vehicle-sil`）。 |
