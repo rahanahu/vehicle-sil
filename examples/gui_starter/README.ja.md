@@ -2,7 +2,10 @@
 
 [English](README.md)
 
-GUI サーバー（`vehicle-sil-gui`）に配信させる自分の画面です。部品でできています。`<vsil-slider variable="Engine.engine.throttle">` のような要素を HTML に並べると、スクリプトもビルドもなしで動きます。これをコピーして、変数の名前を自分の ECU のものに変えて使います。その手順は、ガイド [ブラウザの GUI に自分の画面を作る](../../docs/ja/howto/gui-screen.md) にあります。
+GUI サーバー（`vehicle-sil-gui`）に配信させる自分の画面で、標準の `<vsil-*>` Web Components で作られています。`<vsil-slider variable="Engine.engine.throttle">` のような要素を HTML に並べると、スクリプトもビルドもなしで動きます。これをコピーして、変数の名前を自分の ECU のものに変えて使います。その手順は、ガイド [ブラウザの GUI に自分の画面を作る](../../docs/ja/howto/gui-screen.md) にあります。
+
+> [!TIP]
+> **標準 Web Components と独自 HTML/CSS の使い分け**: `<vsil-*>` 部品で要件を満たせる場合は、このスターター（`examples/gui_starter`）を使ってください。`<vsil-*>` を使わず独自の HTML/CSS でスライダー・数値入力・メーター・波形・ボタンを作る場合は、`bindRange(input, { manual })` と同じ `ManualInputs` の `step` / `resume`、明示送信（`enqueue`）、モーメンタリ、`createWaveforms` を備えた実行可能な作例 [examples/gui_custom](../gui_custom/README.ja.md) から始めてください。
 
 | ファイル | 内容 |
 |---|---|

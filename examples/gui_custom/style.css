@@ -1,0 +1,164 @@
+:root {
+  color-scheme: light dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  font-family: system-ui, -apple-system, sans-serif;
+  margin: 0;
+  padding: 1rem;
+  line-height: 1.5;
+  background: light-dark(#f6f7f9, #11151c);
+  color: light-dark(#151a23, #eef2f7);
+}
+
+main {
+  max-width: 52rem;
+  margin: 0 auto;
+  display: grid;
+  gap: 1rem;
+}
+
+.card {
+  background: light-dark(#ffffff, #1a212d);
+  border: 1px solid light-dark(#d8dee9, #2e3848);
+  border-radius: 0.5rem;
+  padding: 1rem 1.25rem;
+}
+
+h1,
+h2 {
+  margin: 0 0 0.5rem;
+  font-size: 1.15rem;
+}
+
+h1 {
+  font-size: 1.35rem;
+}
+
+.subtitle,
+.hint,
+.meta {
+  margin: 0 0 0.75rem;
+  color: light-dark(#4c566a, #a6b2c6);
+  font-size: 0.9rem;
+}
+
+.status-grid,
+.metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+
+.metric {
+  padding: 0.65rem 0.85rem;
+  border-radius: 0.4rem;
+  background: light-dark(#f1f4f8, #141a24);
+  display: grid;
+  gap: 0.2rem;
+}
+
+.label {
+  font-size: 0.8rem;
+  color: light-dark(#566175, #9aa6ba);
+}
+
+.value {
+  font-size: 1.5rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.value[data-current='false'] {
+  opacity: 0.55;
+}
+
+.button-row,
+.control-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.65rem;
+}
+
+button {
+  padding: 0.4rem 0.75rem;
+  border-radius: 0.35rem;
+  border: 1px solid light-dark(#b7c2d4, #3d4b61);
+  background: light-dark(#f8fafc, #242e3e);
+  color: inherit;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+button.active {
+  background: light-dark(#1d4ed8, #3b82f6);
+  color: #ffffff;
+  border-color: transparent;
+}
+
+input[type='range'] {
+  flex: 1 1 14rem;
+}
+
+input[type='text'] {
+  width: 7rem;
+  padding: 0.35rem 0.5rem;
+  border-radius: 0.35rem;
+  border: 1px solid light-dark(#b7c2d4, #3d4b61);
+  background: light-dark(#ffffff, #141a24);
+  color: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+.wave-wrap {
+  display: grid;
+  gap: 0.4rem;
+}
+
+canvas {
+  width: 100%;
+  height: auto;
+  border: 1px solid light-dark(#d8dee9, #2e3848);
+  border-radius: 0.35rem;
+  background: light-dark(#f8fafc, #0f141c);
+}
+
+.axes {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.25rem 1rem;
+  margin: 0.5rem 0 0;
+  font-size: 0.9rem;
+}
+
+.axes dt {
+  color: light-dark(#4c566a, #a6b2c6);
+}
+
+.axes dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.alert {
+  min-height: 1.25rem;
+  margin: 0 0 0.5rem;
+  color: light-dark(#b00020, #ff8a80);
+  font-weight: 500;
+}
+
+.alert:empty {
+  min-height: 0;
+  margin: 0;
+}

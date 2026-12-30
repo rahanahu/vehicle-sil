@@ -15,6 +15,7 @@ In a closed shadow tree, let keyboard events reach the control. If a host hides 
 ## Contents
 
 - [Installing and importing](#installing-and-importing)
+- [Choosing standard Web Components vs custom HTML/CSS](#choosing-standard-web-components-vs-custom-htmlcss)
 - [Choosing `connect()`, `createFront()`, or `createClient()`](#choosing-connect-createfront-or-createclient)
 - [The front door (`connect()`)](#the-front-door-connect)
 - [Recipes](#recipes)
@@ -76,6 +77,17 @@ Package subpaths (`package.json` `exports`):
 | `@vehicle-sil/gui-client/svelte`       | Type-only `SvelteHTMLElements` types for Svelte 5 (no runtime dependency on `svelte`)                                                                                                                                                                                                                                                                                               |
 
 - **Development server (Vite, `ng serve`, etc.)**: use `vehicleSilViteProxy()` from `@vehicle-sil/gui-client/vite` in `vite.config.ts` (proxies `/api`, `/ws`, `/vsil`, `/timeline`, `/panels`, and `/can-exports` to `http://127.0.0.1:8765` by default) and start `vehicle-sil-gui` with `--dev-origin http://127.0.0.1:<port>` (optionally `--no-auth` for local development; see "[Use a development server](../../docs/gui-custom-screen.md#use-a-development-server)" in `docs/gui-custom-screen.md`).
+
+## Choosing standard Web Components vs custom HTML/CSS
+
+Pick the entry path that matches how much of the UI you build yourself:
+
+| Approach                                   | When to choose it                                                                                                                                                                              | Start here                                                                                                                                   |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| Standard Web Components (`<vsil-*>`)       | Ready-made `<vsil-session>`, `<vsil-slider>`, `<vsil-value>`, `<vsil-time-controls>`, `<vsil-write>`, and `<vsil-momentary>` cover your screen.                                                | [examples/gui_starter](../../examples/gui_starter/README.md) and [Parts (custom elements)](#parts-custom-elements)                           |
+| Custom HTML/CSS (`Front` + `ManualInputs`) | You build your own HTML/CSS sliders, numeric fields, gauges, waveforms, and buttons without `<vsil-*>`. Use `bindRange(input, { manual })` with the same `ManualInputs`'s `step` and `resume`. | [examples/gui_custom](../../examples/gui_custom/README.md) and [Share manual edits within one screen](#share-manual-edits-within-one-screen) |
+
+[examples/gui_custom](../../examples/gui_custom/README.md) is a small, runnable no-build screen showing ordinary input (`bindRange` + `ManualInputs`), explicit immediate send (`enqueue` / `applied`), momentary press-and-hold (`createMomentary` / `bindMomentary`), and a recent live waveform (`createWaveforms`) side by side.
 
 ## Choosing `connect()`, `createFront()`, or `createClient()`
 
@@ -239,7 +251,7 @@ The `view` passed to `subscribe()` is a `VariableView`: it carries `info` (`Vari
 
 - **Launch conditions and target speed**. Pass the target from `const speed = front.createSpeedPreference()` to `const draft = front.createLaunchDraft({ preferredSpeed: speed.preferred })`. Use `draft.get().canEdit` for configuration fields, `draft.start()` for a fresh run and `draft.resetRun(target)` for Reset. Reset checks the target's launch conditions before stopping it and starts only against that same registration. It uses the current start-paused setting and target speed. Static scenarios cannot start paused.
 - **Synchronized multi-variable group (`front.variables(refs, { periodMs? })`)**: returns a lazy, ref-counted `Readable<VariableGroupSnapshot<M>>` watching a named map of `"ECU.variable"` strings or `{ peer, name }` refs under a **single** underlying watch subscription (opening zero server watches until subscribed). Subscribing with `{ immediate?, signal? }` invokes `listener(snapshot)` once per `values` frame with `{ run, run_id, sim_ms, paused, values, views }` (reflecting live binder write states and aligned pause stop points), avoiding cross-variable tearing and callback-ordering bugs.
-- **Live waveforms (`createWaveforms` in `@vehicle-sil/gui-client/ui`)**: `createWaveforms(frontOrClient, options?)` accepts either a `Front` or a `GuiClient` and keeps ring-buffered histories (600 points per signal by default) in selection order across run resets. Pass `"ECU.variable"` strings or `{ peer, name }` `VariableRef` objects to `waves.setSignals(refs)`.
+- **Live waveforms (`createWaveforms` in `@vehicle-sil/gui-client/ui`)**: `createWaveforms(frontOrClient, options?)` accepts either a `Front` or a `GuiClient` and keeps ring-buffered histories (600 points per signal by default) in selection order across run resets. Pass `"ECU.variable"` strings or `{ peer, name }` `VariableRef` objects to `waves.setSignals(refs)`. Plot points against virtual time (`point.sampleMs`, never wall-clock `Date.now()` / `performance.now()`), and draw discrete points or break lines across disconnect/restart boundaries instead of interpolating across gaps. `createWaveforms` is a recent live display buffer (reset on run switch and subject to polling cadence), not a persistent recording—for full recorded virtual-time series after a run, start with `record: [...]` and fetch `front.timeline()`.
 - **Typed variable editor (`createVariableEditor` in `@vehicle-sil/gui-client/ui`)**: `createVariableEditor(front, ref, { periodMs?, visible? }?)` binds a typed editor to `"ECU.variable"` or `{ peer, name }`, validating numeric, boolean, and enum writes against `VariableInfo` (`visible` defaults to `false`; call `editor.setVisible(true)` or pass `{ visible: true }`, and call `editor.close()` when done).
 - **Momentary press-and-hold controls (`createMomentary`, `bindMomentary` in `@vehicle-sil/gui-client/ui`)**: `createMomentary(front, ref, { on?, off?, allowWhilePaused?, periodMs?, onError? }?)` provides a DOM-independent `MomentaryControl` (`state`, `press(source?)`, `release(source?, { keepalive? }?)`, `releaseAll({ keepalive? }?)`, `close()`) with multi-source reference counting, target-pinned serialized `VariableBinder` writes (recording final release once, refusing re-press until `off` is accepted, and never sending automatic compensating `off` writes after disconnect or uncertain `on` — instead surfacing `state.release_unconfirmed: true`), safe release on pause/close, and target/compound-gated `keepalive: true` release on `pagehide`. In browsers, `bindMomentary(control, element, { activeClass?, syncDisabled?, releaseOnPageExit?, pointerCapture?, keys?, keyTarget?, shouldHandleKey? }?)` wires pointer capture, keyboard shortcuts, `blur`/`visibilitychange`/`pagehide`, and `active`/`disabled` state sync, returning an idempotent `unbind()` function (see Recipe 6 below).
 - **Scenario case and parameter helpers (`@vehicle-sil/gui-client/ui`)**: `checkSelectionGuidance(check)`, `caseOptionsFor(scenario, variant)`, `buildScenarioParamRows(scenario, overrides, drafts)`, `parseScenarioParamText(raw, control, type, resolvedValue)`, `controlKindFor(...)`, `coerceSelectParamValue(...)`, `normalizeProvenance(...)`, `formatParamValue(...)`, and `isParamRecord(...)` (with types `SelectionGuidance`, `CaseOption`, `ParamControlKind`, `ParamInvalidReason`, `ParamProvenance`, `ParamRow`, and `ScenarioParamParseResult`) build typed parameter override and case-selection UIs directly from `CheckResult`, rejecting integer literals outside JavaScript's safe integer range (`[-9007199254740991, 9007199254740991]`) without silent rounding or string fallback.
@@ -265,24 +277,36 @@ The `view` passed to `subscribe()` is a `VariableView`: it carries `info` (`Vari
 
 ### Share manual edits within one screen
 
-Create one `front.createManualInputs()` for the screen's editors and Step/Resume controls. Call a `begin…()` function when editing or pressing starts. Invoke the returned function once on commit, discard it on cancellation, and call `close()` when leaving the screen. The view handles the gesture and confirmation dialog.
+For custom HTML/CSS screens without `<vsil-*>`, create one `front.createManualInputs()` per control panel and share it across `bindRange(slider, { manual })`, numeric/preset editors, and the same `ManualInputs`'s `step` and `resume` controls. See the runnable screen in [examples/gui_custom](../../examples/gui_custom/README.md) for ordinary input, explicit immediate send (`enqueue` / `applied`), and momentary press-and-hold (`createMomentary` / `bindMomentary`) side by side.
+
+- Call a `begin…()` function when editing or pressing starts, invoke the returned function once on commit, discard it on cancellation, and call `close()` when leaving the screen.
+- For numeric text inputs, submit on `<form>` `submit` (`preventDefault()`) instead of binding both `Enter` and `change` (avoiding double-sends while allowing intentional re-application of the same value via `inputs.write(...)`).
+- Only the owner of a dedicated `Front` calls `front.close()`; never close a shared `connect()` or borrowed `session.front`.
+- While disconnected (`status.link !== 'online'`), disable ordinary controls and keep allowed **Stop** operable via `lifetime.isSameRun(pin)` whenever `controls.stop.ok` and `status.target !== null`.
+- `view.problem` has type `Reason | null` (`{ code, message }` — no `.outcome`); check `view.write_phase` (`'unknown'` / `'not-applied'`) and `ActionError.outcome` (`'refused'` | `'unknown'`). Keep **receipt** (`enqueue()` / `queued`), **application** (`applied()` / `write()`), and **interrupted wait** (`unknown`) distinct, and never infer success from `inputs.write() === true`, HTTP 200, or a matching reading.
 
 ```ts
-import type { Front } from '@vehicle-sil/gui-client';
+import type { Front, RangeInputLike } from '@vehicle-sil/gui-client';
 
-export function controls(front: Front) {
+export function controls(front: Front, slider: RangeInputLike) {
   const inputs = front.createManualInputs();
   const lifetime = front.createRunInputLifetime();
   const throttle = 'Engine.engine.throttle';
+  const unbindSlider = front.variable(throttle).bindRange(slider, { manual: inputs });
   return {
     beginEdit() {
       const pin = inputs.capture();
       return (value: number) => inputs.write(throttle, value, pin);
     },
-    values: () => ({
-      measured: front.variable(throttle).get().value,
-      unsent: inputs.pending(throttle),
-    }),
+    values: () => {
+      const view = front.variable(throttle).get();
+      return {
+        measured: view.value,
+        unsent: inputs.pending(throttle),
+        writePhase: view.write_phase,
+        problem: view.problem, // Reason | null ({ code, message }; no .outcome)
+      };
+    },
     beginStep() {
       const pin = inputs.capture();
       return () => inputs.step(10, pin);
@@ -294,21 +318,27 @@ export function controls(front: Front) {
     beginStop() {
       const pin = lifetime.capture();
       return async () => {
-        if (pin.target && lifetime.isCurrent(pin)) await front.run.stop({ target: pin.target });
+        // Stop remains permitted across WS disconnect when a known target exists.
+        if (pin.target && lifetime.isSameRun(pin)) await front.run.stop({ target: pin.target });
       };
     },
-    close: inputs.close,
+    close() {
+      unbindSlider();
+      inputs.close();
+      // Never call front.close() here when Front is shared or borrowed.
+    },
   };
 }
 ```
 
-Ordinary edits send immediately while running. Subscribe to `inputs.changes` to redraw unsent edits while paused. Keep measurements, local edits and server-queued writes distinct. This screen's `inputs.step(ms)` and `inputs.resume()` send only the last edit per variable and wait for every target to accept the batch. Application can follow the time command.
+Ordinary edits send immediately while running. Subscribe to `inputs.changes` to redraw unsent edits while paused. Keep measurements (`view.value`, never `display_value`), local edits (target fixed at edit time), server-queued writes, and 0 ms initial Step-0 parameter inputs distinct. This screen's `inputs.step(ms)` and `inputs.resume()` send only the last edit per variable and wait for every target to accept the batch. Application can follow the time command (for example, a 10 ms step can reflect a throttle edit before engine speed finishes converging over subsequent steps).
 
-| Call                               | While paused                                                                                            | While running                                                                         | Flushed by                                                         |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| `inputs.write(ref, value, pin?)`   | Buffers locally in this `ManualInputs` scope (for Step-0 `parameter` variables, sends immediately)      | Sends an immediate latest-value write (`writeLatest`)                                 | `inputs.step(ms, pin?)` or `inputs.resume(pin?)` of the same scope |
-| `inputs.stage(ref, value, pin?)`   | Buffers locally and returns `'staged'` (or `'refused'`)                                                 | Returns `'running'` without sending (for callers continuing an immediate editor path) | `inputs.step(ms, pin?)` or `inputs.resume(pin?)` of the same scope |
-| `front.variable(ref).write(value)` | Refused immediately with `ActionError('run-paused', ..., 'refused')` unless `{ allowPausedWait: true }` | Sends immediately and waits for ECU application                                       | Direct API call (bypasses `ManualInputs`)                          |
+| Input path                                                                    | While paused (normal pause after Step 0)                                                                                                                                                | While running                                                                                                        | Flushed / sent by                                                                                                                                       |
+| ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Ordinary (`bindRange(input, { manual })`, `inputs.write(ref, value, pin?)`)   | Buffers locally in this `ManualInputs` scope (0 write requests while editing; Step-0 `parameter` variables send immediately)                                                            | Sends an immediate latest-value write (`writeLatest`)                                                                | `inputs.step(ms, pin?)` or `inputs.resume(pin?)` of the **same** `ManualInputs` scope (another screen's Step discards local edits without sending them) |
+| Low-level stage (`inputs.stage(ref, value, pin?)`)                            | Buffers locally and returns `'staged'` (or `'refused'`)                                                                                                                                 | Returns `'running'` without sending (for callers continuing an immediate editor path)                                | `inputs.step(ms, pin?)` or `inputs.resume(pin?)` of the same scope                                                                                      |
+| Explicit immediate send (`variable.enqueue(value)` / `variable.write(value)`) | `enqueue()` queues immediately on the ECU (applied on next virtual-time advance); `write()` rejects with `ActionError('run-paused', ..., 'refused')` unless `{ allowPausedWait: true }` | `enqueue()` confirms receipt; `write()` waits for ECU application                                                    | Direct API call (bypasses `ManualInputs` local pause buffer)                                                                                            |
+| Momentary (`createMomentary` + `bindMomentary`)                               | Releases on `running -> paused` by default (pass `{ allowWhilePaused: true }` to allow holding while paused)                                                                            | Writes `on` while held and `off` on release / blur / hide / page exit; surfaces `release_unconfirmed` if unconfirmed | Direct serialized `enqueue()` (bypasses `ManualInputs`)                                                                                                 |
 
 For the full lifecycle, pair `front.run.start({ start_paused: true }, { waitUntil: 'ready' })` with one `ManualInputs` scope per screen (see the [Angular screen-scoped service example](#angular)), observe results with `run.stepAndRead(...)` or `front.variables(...)`, stop with `run.stop()`, and start a fresh run with `front.run.start(...)`. Edits expire on another screen's progress, disconnect, run change or disposal. A partial refusal or uncertain admission halts progress without automatic retries. An accepted subset can still take effect on the next advance. Check the operation before editing again. Momentary actions, Step-0 parameters and explicit `enqueue`, `write`, `front.time.step` and `stepAndRead` calls bypass this buffer.
 
@@ -608,6 +638,30 @@ if (runId) {
 ```
 
 For inline/batch signal decoding behind one revision-fenced LRU cache, combine this with `createCanRowDecodeCache()` from `@vehicle-sil/gui-client/can` (see `getLowClient(front).getCanBuckets(runId, params?)` and `getLowClient(front).getCanJ1939MessageDetail(runId, seq)`).
+
+When passing live frames from `front.can.get().frames` to external code (`JSON.stringify`, `structuredClone`, `postMessage`, or object spread `{ ...frame }`), copy the 13 public `CanFrame` fields explicitly because computed display fields (`network`, `idHex`, `extended`, `rtr`, `fd`, `dataSpaced`, `j1939`) are lazy prototype getters:
+
+```ts
+import type { CanFrame } from '@vehicle-sil/gui-client';
+
+export function copyPublicCanFrame(frame: CanFrame): CanFrame {
+  return {
+    seq: frame.seq,
+    atMs: frame.atMs,
+    deltaMs: frame.deltaMs,
+    network: frame.network,
+    id: frame.id,
+    idHex: frame.idHex,
+    extended: frame.extended,
+    rtr: frame.rtr,
+    fd: frame.fd,
+    dlc: frame.dlc,
+    dataHex: frame.dataHex,
+    dataSpaced: frame.dataSpaced,
+    j1939: frame.j1939 ? { ...frame.j1939 } : null,
+  };
+}
+```
 
 ## Parts (custom elements)
 
@@ -1420,5 +1474,6 @@ export async function writeSafely(run: RunHandle): Promise<void> {
 | Control `reason.code` / `caution.code` tables, CSP restrictions, live polling vs `--timeline`/`Spy`, and screen rules                                          | [docs/gui-custom-screen.md](../../docs/gui-custom-screen.md), [docs/gui.md](../../docs/gui.md) |
 | Step-by-step guide to build and serve your own screen                                                                                                          | [Build your own screen for the browser GUI](../../docs/howto/gui-screen.md)                    |
 | Server HTTP and WebSocket protocol specification                                                                                                               | [gui/protocol/README.md](../protocol/README.md)                                                |
-| No-build HTML/CSS/JS screen starter template                                                                                                                   | [examples/gui_starter](../../examples/gui_starter/)                                            |
+| No-build HTML/CSS/JS screen starter template (`<vsil-*>` Web Components)                                                                                       | [examples/gui_starter](../../examples/gui_starter/)                                            |
+| No-build custom HTML/CSS screen without `<vsil-*>` (`bindRange`, `ManualInputs`, `enqueue`, momentary, `createWaveforms`)                                      | [examples/gui_custom](../../examples/gui_custom/)                                              |
 | Node.js headless client examples (`run.mjs`, `front.mjs`, `variables.mjs`)                                                                                     | [examples/gui_client](../../examples/gui_client/)                                              |
