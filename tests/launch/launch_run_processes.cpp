@@ -1741,13 +1741,22 @@ void autonomous_batch_start(const Options& o)
             {
                 const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(120s);
                 bool started = false;
+                bool exited = false;
                 {
                     std::unique_lock lock(mutex);
-                    while (!running && !launcher.poll().has_value() && std::chrono::steady_clock::now() < deadline)
+                    while (!running && !exited && std::chrono::steady_clock::now() < deadline)
                     {
                         static_cast<void>(changed.wait_for(lock, 100ms, [&] { return running; }));
+                        if (!running)
+                        {
+                            exited = launcher.poll().has_value();
+                        }
                     }
                     started = running;
+                    if (!started && !exited)
+                    {
+                        exited = launcher.poll().has_value();
+                    }
                 }
                 if (!started)
                 {
@@ -1758,9 +1767,13 @@ void autonomous_batch_start(const Options& o)
                     }
                     changed.notify_all();
 #endif
+                    if (!exited)
+                    {
+                        launcher.kill_tree();
+                    }
                     launcher.finish_output(scaled_timeout(10s));
                     const std::lock_guard lock(mutex);
-                    require(running, "simulation did not reach running:\n" + err);
+                    require(exited && running, "simulation did not reach running:\n" + err);
                 }
             }
 #ifdef __linux__

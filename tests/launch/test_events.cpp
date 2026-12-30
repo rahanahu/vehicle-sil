@@ -259,6 +259,11 @@ TEST_CASE(time_commands_from_another_thread_never_reach_a_controller_that_is_gon
             options.required_participants = {"NeverJoins"};
             options.time_control = TimeControlOptions{.step = std::chrono::milliseconds(10)};
             SimulationController controller(options);
+            struct DetachController
+            {
+                TimeCommands& commands;
+                ~DetachController() { commands.detach(); }
+            } const detach_controller{commands};
             wait_calls(20);
             vehicle_sil::runner::detail::attach_controller(commands, controller, 10, std::nullopt);
             wait_calls(20);
@@ -491,6 +496,8 @@ TEST_CASE(the_hold_before_the_start_ends_with_resume_step_or_run_until_a_give_up
         result = static_cast<int>(commands.hold_before_start([] { return false; }, std::chrono::milliseconds(5),
                                                              [&] { again_holding.set_value(); }));
     });
+    int detached = 0;
+    ControllerSnapshot detached_snapshot;
     struct DetachAgain
     {
         TimeCommands& commands;
@@ -498,8 +505,6 @@ TEST_CASE(the_hold_before_the_start_ends_with_resume_step_or_run_until_a_give_up
     } const detach_again{commands};
     CHECK(again_holding_future.wait_for(vehicle_sil::test::scaled_timeout(std::chrono::seconds(10))) ==
           std::future_status::ready);
-    int detached = 0;
-    ControllerSnapshot detached_snapshot;
     commands.set_on_detach([&](const ControllerSnapshot& snapshot) {
         ++detached;
         detached_snapshot = snapshot;

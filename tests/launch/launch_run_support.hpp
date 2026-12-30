@@ -247,21 +247,34 @@ std::pair<std::optional<vehicle_sil::process::ExitStatus>, std::string> run_unti
     {
         const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(120s);
         bool started = false;
+        bool exited = false;
         {
             std::unique_lock lock(mutex);
             // Only a last line against a hang: the start takes a second or two.
             // Poll in 100 ms slices so early process exit wakes promptly instead of waiting 120 s.
-            while (!running && !launcher.poll().has_value() && std::chrono::steady_clock::now() < deadline)
+            while (!running && !exited && std::chrono::steady_clock::now() < deadline)
             {
                 static_cast<void>(changed.wait_for(lock, 100ms, [&] { return running; }));
+                if (!running)
+                {
+                    exited = launcher.poll().has_value();
+                }
             }
             started = running;
+            if (!started && !exited)
+            {
+                exited = launcher.poll().has_value();
+            }
         }
         if (!started)
         {
+            if (!exited)
+            {
+                launcher.kill_tree();
+            }
             launcher.finish_output(scaled_timeout(10s));
             const std::lock_guard lock(mutex);
-            require(running, "the simulation did not start:\n" + err);
+            require(exited && running, "the simulation did not start:\n" + err);
         }
     }
     bool logged = false;

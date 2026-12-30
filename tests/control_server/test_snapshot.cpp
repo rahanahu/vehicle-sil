@@ -16,11 +16,13 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -33,6 +35,13 @@
 namespace {
 
 using namespace std::chrono_literals;
+
+std::uint32_t scaled_settle_ms(std::chrono::milliseconds base)
+{
+    const auto scaled = vehicle_sil::test::scaled_timeout(base).count();
+    return static_cast<std::uint32_t>(
+        std::clamp<std::chrono::milliseconds::rep>(scaled, 0, std::numeric_limits<std::uint32_t>::max()));
+}
 using namespace vehicle_sil;
 namespace v1 = vehicle_sil::control::v1;
 using vehicle_sil::unit::InProcessRegistry;
@@ -706,7 +715,7 @@ TEST_CASE(control_server_snapshot_liveness_step_and_settle)
     CHECK(reply.consistent() && reply.settled());
 
     // Scheduled step (10ms): settle_timeout_ms > 0 waits event-driven until both Engine & Dash arrive.
-    const auto settle_limit_ms = static_cast<std::uint32_t>(vehicle_sil::test::scaled_timeout(5000ms).count());
+    const std::uint32_t settle_limit_ms = scaled_settle_ms(5000ms);
     time.set(at(10ms), true, false, true, 5ms);
     std::jthread feed([&] {
         std::this_thread::sleep_for(15ms);
@@ -813,7 +822,7 @@ TEST_CASE(control_server_snapshot_settle_real_silkit)
     // Step 5ms at a time up to 40ms: at 5,15,25,35 neither schedules a sample (0 wait, previous 10ms sample);
     // at 0,10,20,30,40 both schedule a sample and settle deterministically to exact t == now.
     v1::GetSnapshotReply reply;
-    const auto settle_limit_ms = static_cast<std::uint32_t>(vehicle_sil::test::scaled_timeout(5000ms).count());
+    const std::uint32_t settle_limit_ms = scaled_settle_ms(5000ms);
     CHECK(client.snapshot({}, reply, settle_limit_ms).ok());
     CHECK(reply.consistent() && reply.settled());
     CHECK_EQ(reply.time().time_step_ns(), ns(5ms));
@@ -868,7 +877,7 @@ TEST_CASE(control_server_snapshot_includes_final_values_after_simulation_end_and
         auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(server.port()), grpc::InsecureChannelCredentials());
         auto stub = v1::ControlService::NewStub(channel);
         grpc::ClientContext ctx;
-        ctx.set_deadline(std::chrono::system_clock::now() + 20s);
+        ctx.set_deadline(std::chrono::system_clock::now() + vehicle_sil::test::scaled_timeout(20s));
         ctx.AddMetadata("authorization", "Bearer secret-token-for-drain-test");
         v1::GetSnapshotRequest req;
         for (const auto& p : peers)
@@ -897,8 +906,9 @@ TEST_CASE(control_server_snapshot_includes_final_values_after_simulation_end_and
     time.set(at(50ms), false, /*ended=*/true, /*running=*/false, 10ms);
     std::atomic<bool> drain_finished{false};
     const auto drain_start = std::chrono::steady_clock::now();
-    std::jthread drainer([&] {
-        server.wait_for_final_snapshot(vehicle_sil::test::scaled_timeout(5000ms));
+    std::jthread drainer([&](const std::stop_token& stop) {
+        server.wait_for_final_snapshot(vehicle_sil::test::scaled_timeout(5000ms),
+                                       [&stop] { return stop.stop_requested(); });
         drain_finished.store(true);
     });
 
@@ -970,7 +980,7 @@ TEST_CASE(control_server_wait_for_final_snapshot_waits_for_all_peers_on_split_re
     auto stub = v1::ControlService::NewStub(channel);
     const auto authed_snapshot = [&](const std::vector<std::string>& peers, v1::GetSnapshotReply& out) {
         grpc::ClientContext ctx;
-        ctx.set_deadline(std::chrono::system_clock::now() + 20s);
+        ctx.set_deadline(std::chrono::system_clock::now() + vehicle_sil::test::scaled_timeout(20s));
         ctx.AddMetadata("authorization", "Bearer secret-token-for-split-drain");
         v1::GetSnapshotRequest req;
         for (const auto& p : peers)
@@ -983,8 +993,9 @@ TEST_CASE(control_server_wait_for_final_snapshot_waits_for_all_peers_on_split_re
 
     std::atomic<bool> drain_finished{false};
     const auto drain_start = std::chrono::steady_clock::now();
-    std::jthread drainer([&] {
-        server.wait_for_final_snapshot(vehicle_sil::test::scaled_timeout(5000ms));
+    std::jthread drainer([&](const std::stop_token& stop) {
+        server.wait_for_final_snapshot(vehicle_sil::test::scaled_timeout(5000ms),
+                                       [&stop] { return stop.stop_requested(); });
         drain_finished.store(true);
     });
 
