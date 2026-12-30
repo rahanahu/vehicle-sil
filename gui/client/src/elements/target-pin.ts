@@ -10,7 +10,14 @@ import type {
   WriteTargetRef,
 } from '../index';
 import { watch } from '../index';
+import { bindActionButton } from '../ui';
+import type { BindActionButtonOptions } from '../ui';
+import type { BindActionButtonInternalOptions, InvalidatedPin } from '../action-button';
 import { quietly } from './part';
+
+const BIND_ACTION_BUTTON_INTERNAL_SYMBOL = Symbol.for(
+  'vehicle-sil.gui-client.bind-action-button-internal',
+);
 
 export function sameRunTarget(left: RunTarget | null, right: RunTarget | null): boolean {
   return left?.instance === right?.instance && left?.run_id === right?.run_id;
@@ -53,8 +60,11 @@ export function createStatusPinTracker(client: Front): StatusPinTracker {
   };
   const stopStatus = watch(client.status, notify);
   const stopPeers = client.peers ? watch(client.peers, notify) : undefined;
-  const lowVars = tryGetLowClient(client)?.variables.state;
-  const stopVars = lowVars ? lowVars.subscribe(notify) : undefined;
+  const low = tryGetLowClient(client);
+  const stopVars = low?.variables?.state?.subscribe?.(notify);
+  const stopSession = low?.session?.session?.subscribe?.(notify);
+  const stopReady = low?.session?.ready?.subscribe?.(notify);
+  const stopEpoch = low?.connection?.epoch?.subscribe?.(notify);
   return {
     ...lifetime,
     client,
@@ -70,35 +80,17 @@ export function createStatusPinTracker(client: Front): StatusPinTracker {
       stopStatus();
       stopPeers?.();
       stopVars?.();
+      stopSession?.();
+      stopReady?.();
+      stopEpoch?.();
     },
   };
 }
 
-const isActivationKey = (key: string): key is 'Enter' | ' ' => key === 'Enter' || key === ' ';
 const SELECT_PASSING_KEYS = new Set(['Tab', 'Shift', 'Control', 'Alt', 'Meta']);
 const IDLE_RUNS = new Set<FrontStatus['run']>(['none', 'ended', 'crashed']);
 
-// The browser decides whether to forward the click. A press on a link can end
-// on adjacent label text, so capture the association at the press.
-function pressedLabel(
-  path: EventTarget[],
-  button: HTMLButtonElement,
-): HTMLLabelElement | undefined {
-  for (const node of path) {
-    if (node instanceof HTMLLabelElement && node.control === button) return node;
-  }
-  return undefined;
-}
-
-interface InvalidatedPin {
-  readonly kind: 'invalidated';
-}
-
-/**
- * A physical click must match a press on the button or its then-associated
- * label. Keyboard activation and independent zero-detail clicks have their own
- * start points.
- */
+/** Delegates pinned button gestures to the shared `bindActionButton` core in `../action-button`. */
 function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(options: {
   readonly button: HTMLButtonElement;
   readonly root?: Node;
@@ -110,138 +102,24 @@ function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }>(optio
   readonly isValid: (pin: TPin) => boolean;
   readonly onCommit: (pin: TPin) => void;
 }): () => void {
-  const { button, root, tracker, alive, isDisabled, beforeCapture, capture, isValid, onCommit } =
-    options;
-  const win = button.ownerDocument.defaultView;
-  const tree = (root ?? button).getRootNode();
-  const scope = tree instanceof ShadowRoot ? tree : button.ownerDocument;
-  // Observe keys before host shortcuts stop propagation, at the outermost
-  // scope whose composedPath still exposes this button.
-  let visibleRoot = tree;
-  while (visibleRoot instanceof ShadowRoot && visibleRoot.mode === 'open') {
-    visibleRoot = visibleRoot.host.getRootNode();
-  }
-  const keyScope = visibleRoot instanceof ShadowRoot ? visibleRoot : (win ?? scope);
-  const invalid: InvalidatedPin = { kind: 'invalidated' };
-  type Pin = TPin | InvalidatedPin;
-  const stillValid = (pin: Pin | undefined): pin is TPin =>
-    !!pin && pin.kind === 'pinned' && isValid(pin);
-  let pointer:
-    { pin: Pin; id: number | undefined; label: HTMLLabelElement | undefined } | undefined;
-  let key: { readonly source: 'Enter' | ' '; pin: Pin } | undefined;
-  let spaceHeld = false;
-  let keyExpiry: ReturnType<typeof setTimeout> | undefined;
-
-  const clearKeyExpiry = () => {
-    clearTimeout(keyExpiry);
-    keyExpiry = undefined;
+  const internal: BindActionButtonInternalOptions<TPin> = {
+    ...(options.root !== undefined ? { root: options.root } : {}),
+    tracker: options.tracker,
+    alive: options.alive,
+    isDisabled: options.isDisabled,
+    beforeCapture: options.beforeCapture,
+    capture: options.capture,
+    isValid: options.isValid,
+    onCommit: options.onCommit,
   };
-  const unsubscribe = tracker.onChange(() => {
-    if (pointer && !stillValid(pointer.pin)) pointer.pin = invalid;
-    if (key && !stillValid(key.pin)) key.pin = invalid;
+  const bridgeOptions = {} as BindActionButtonOptions;
+  Object.defineProperty(bridgeOptions, BIND_ACTION_BUTTON_INTERNAL_SYMBOL, {
+    value: internal,
+    enumerable: false,
+    configurable: true,
+    writable: false,
   });
-
-  const begin = (event: Event) => {
-    const e = event as MouseEvent;
-    if (e.button !== 0) return;
-    // A primary press normally arrives as pointerdown before mousedown.
-    // When a secondary button is already held, only mousedown arrives.
-    if (e.type === 'mousedown' && e.isTrusted && !(e.buttons & ~1)) return;
-    const path = e.composedPath();
-    const direct = path.includes(button);
-    const label = direct ? undefined : pressedLabel(path, button);
-    pointer = undefined;
-    if (direct || label) {
-      if (alive()) beforeCapture?.();
-      pointer = { pin: capture(), id: e instanceof PointerEvent ? e.pointerId : undefined, label };
-    }
-  };
-  const cancel = (e: PointerEvent) => {
-    if (pointer && (pointer.id === undefined || pointer.id === e.pointerId)) pointer = undefined;
-  };
-  const consumedSpace = () => (spaceHeld ? { source: ' ' as const, pin: invalid } : undefined);
-  const down = (event: Event) => {
-    const e = event as KeyboardEvent;
-    if (!isActivationKey(e.key) || !e.composedPath().includes(button)) return;
-    if (e.repeat) {
-      if (e.key === 'Enter') e.preventDefault();
-      else spaceHeld = true;
-      key ??= { source: e.key, pin: invalid };
-      return;
-    }
-    clearKeyExpiry();
-    key = undefined;
-    if (alive()) beforeCapture?.();
-    key = { source: e.key, pin: capture() };
-    if (e.key === ' ') spaceHeld = true;
-  };
-  const up = (event: Event) => {
-    const e = event as KeyboardEvent;
-    if (!isActivationKey(e.key) || !e.composedPath().includes(button)) return;
-    if (e.key === ' ') {
-      if (!spaceHeld || key?.source !== ' ') e.preventDefault();
-      spaceHeld = false;
-      if (key?.source !== ' ') return;
-      // Space activates after keyup. A canceled default has no click.
-      clearKeyExpiry();
-      keyExpiry = setTimeout(() => {
-        keyExpiry = undefined;
-        key = undefined;
-      }, 0);
-    } else if (key?.source === 'Enter') {
-      key = consumedSpace();
-    }
-  };
-  const blur = () => {
-    clearKeyExpiry();
-    spaceHeld = false;
-    key = undefined;
-  };
-  const click = (e: MouseEvent) => {
-    if (alive()) beforeCapture?.();
-    const id = e instanceof PointerEvent ? e.pointerId : -1;
-    const physical = e.detail > 0 || id >= 0;
-    let pin: Pin | undefined;
-    if (physical) {
-      const press = pointer;
-      pointer = undefined;
-      if (
-        press &&
-        (id < 0 || press.id === undefined || press.id === id) &&
-        (!press.label || press.label.control === button)
-      ) {
-        pin = press.pin;
-      }
-    } else {
-      pin = key?.pin ?? capture();
-      clearKeyExpiry();
-      key = consumedSpace();
-    }
-    if (!alive() || isDisabled() || !stillValid(pin)) return;
-    // Mouse and Space held on one control form a single activation.
-    if (physical && spaceHeld && key?.source === ' ') key.pin = invalid;
-    if (!physical) pointer = undefined;
-    onCommit(pin);
-  };
-
-  scope.addEventListener('pointerdown', begin, true);
-  scope.addEventListener('mousedown', begin, true);
-  win?.addEventListener('pointercancel', cancel, true);
-  keyScope.addEventListener('keydown', down, true);
-  keyScope.addEventListener('keyup', up, true);
-  button.addEventListener('blur', blur);
-  button.addEventListener('click', click);
-  return () => {
-    clearKeyExpiry();
-    unsubscribe();
-    scope.removeEventListener('pointerdown', begin, true);
-    scope.removeEventListener('mousedown', begin, true);
-    win?.removeEventListener('pointercancel', cancel, true);
-    keyScope.removeEventListener('keydown', down, true);
-    keyScope.removeEventListener('keyup', up, true);
-    button.removeEventListener('blur', blur);
-    button.removeEventListener('click', click);
-  };
+  return bindActionButton(options.tracker.client, options.button, bridgeOptions);
 }
 
 /**
