@@ -8,6 +8,7 @@
 #include "test_harness.hpp"
 
 #include "vehicle_sil/launch/probe.hpp"
+#include "vehicle_sil/launch/run.hpp"
 #include "vehicle_sil/launch/timeline_format.hpp"
 #include "run_faults.hpp"
 #include "vehicle_sil/process/child_process.hpp"
@@ -4134,4 +4135,164 @@ TEST_CASE(timeline_json_emits_availability_watch_failure_series_and_limits_only_
     CHECK(json.find("\"availability_dropped\": [") != std::string::npos);
     CHECK(json.find("\"dropped_from_ms\": 0") != std::string::npos);
     CHECK(json.find("\"dropped_before_ms\": null") != std::string::npos);
+}
+
+TEST_CASE(timeline_written_gaps_due_gate_closure_and_incomplete_observation_diagnostics)
+{
+    // 1. Written series emits ecu_stopped gap, uses Written::due for not_applied_from and ecu_gate fault
+    //    effective times, and closes open ecu_gate fault intervals at the ecu_stopped stop boundary.
+    {
+        ScenarioCatalog cat = catalog();
+        control::VariableInfo gate_var;
+        gate_var.name = "ecu.bus.CAN1.connected";
+        gate_var.type = control::ValueType::Bool;
+        gate_var.causality = control::Causality::Input;
+        cat[0].variables.push_back(gate_var);
+
+        const Scenario s = read(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 10\n"
+            "    set: { Body.ecu.bus.CAN1.connected: false }\n"
+            "  - at_ms: 40\n"
+            "    stop: Body\n"
+            "  - after_ms: 30\n"
+            "    start: Body\n"
+            "  - after_ms: 10\n"
+            "    set: { Body.ecu.bus.CAN1.connected: false }\n",
+            cat);
+
+        TimelineRecord rec(s);
+        rec.peer_generation(PeerGeneration{"Body", 1, at(0ms), "zero", 0});
+        // Gen-1 gate disabled at 10ms (due=10ms), then confirmed stop at 40ms closes the gate interval!
+        rec.written(0, 0, at(10ms), control::Value{false}, false, 0.0, at(10ms));
+        rec.ecu_stopped(0, at(45ms), at(40ms));
+        // Gen-2 restarted with offset first_step=75ms: write at 90ms has reflected due=95ms.
+        rec.peer_generation(PeerGeneration{"Body", 2, at(75ms), "unknown", 0});
+        rec.written(3, 0, at(90ms), control::Value{false}, false, 0.0, at(95ms));
+        rec.close(at(90ms));
+
+        ScenarioRun run = scenario_not_run(s);
+        run.file = "gate_stop.yaml";
+        run.status = ScenarioStatus::Passed;
+        // over_at = 90ms: legacy 0-origin applied_at(90ms) would be 90ms (<= 90ms),
+        // but reflected due = 95ms (> 90ms) MUST mark point 1 as not_applied_from = 1!
+        run.over_at = at(90ms);
+
+        TimelineInput in;
+        in.file = "simulation.yaml";
+        in.time_step_ms = 10;
+        in.catalog = &cat;
+        in.scenario = &s;
+        in.run = &run;
+        in.record = &rec;
+
+        const std::string json = format_timeline_json(in);
+        CHECK(json.find("\"kind\": \"ecu_stopped\"") != std::string::npos);
+        CHECK(json.find("\"not_applied_from\": 1") != std::string::npos);
+
+        // Synthesized ecu_gate fault: closed at stop boundary (40ms, end_reason=cleared), and gen-2
+        // unapplied write at 90ms (due 95ms > over_at 90ms) is excluded!
+        const std::vector<runner::FaultRun> gates = synthesize_ecu_gate_faults(in);
+        CHECK_EQ(gates.size(), std::size_t{1});
+        CHECK(gates[0].placement == "ecu_gate");
+        CHECK(gates[0].effective_start_ms == std::optional<double>(10.0));
+        CHECK(gates[0].effective_end_ms == std::optional<double>(40.0));
+        CHECK(gates[0].end_reason == runner::FaultEndReason::Cleared);
+    }
+
+    // 2. scenario-first-step-unobserved and scenario-missing-sample stay incomplete on scenario + unfinished step
+    //    across assess_run (CLI), format_run_json, and format_timeline_json, distinct from scenario-incomplete,
+    //    while actual participant fault precedence is preserved.
+    for (const std::string code : {"scenario-first-step-unobserved", "scenario-missing-sample"})
+    {
+        const ScenarioCatalog cat = catalog();
+        const Scenario s = read(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 10\n"
+            "    expect: { Body.level: 42 }\n",
+            cat);
+        TimelineRecord rec(s);
+        rec.close(at(10ms));
+
+        ScenarioRun run = scenario_not_run(s);
+        run.file = "obs.yaml";
+        run.status = ScenarioStatus::Incomplete;
+        run.code = code;
+        run.message = "missing observation detail for " + code;
+        run.steps[0].status = StepStatus::Unfinished;
+        run.steps[0].start = at(10ms);
+        run.steps[0].at = at(10ms);
+        run.steps[0].code = code;
+        run.steps[0].message = "missing observation detail for " + code;
+
+        runner::RunOutcome outcome;
+        outcome.end.simulation = runner::SimulationEnd::Ended;
+        outcome.timing.sim_ms = 10;
+        outcome.scenario.result = run;
+        const std::vector<config::Finding> findings = runner::assess_run(outcome);
+        CHECK_EQ(findings.size(), std::size_t{1});
+        CHECK(findings[0].severity == config::Severity::Error);
+        CHECK(findings[0].code == code);
+        CHECK_EQ(findings[0].line, run.steps[0].line);
+        CHECK(findings[0].file == "obs.yaml");
+
+        // Timeline JSON preserves scenario.code/message, steps[0].code/message, and findings[].code.
+        TimelineInput in;
+        in.file = "simulation.yaml";
+        in.time_step_ms = 10;
+        in.catalog = &cat;
+        in.scenario = &s;
+        in.run = &run;
+        in.record = &rec;
+        in.findings = findings;
+        const std::string tl_json = format_timeline_json(in);
+        CHECK(tl_json.find("\"status\": \"incomplete\"") != std::string::npos);
+        CHECK(tl_json.find("\"code\": \"" + code + "\"") != std::string::npos);
+        CHECK(tl_json.find("\"status\": \"unfinished\"") != std::string::npos);
+
+        // run --json preserves scenario.code/message and steps[0].code/message.
+        RunReport rep;
+        rep.check.file = "simulation.yaml";
+        rep.run = outcome;
+        rep.findings = findings;
+        const std::string run_json = format_run_json(rep);
+        CHECK(run_json.find("\"status\": \"incomplete\"") != std::string::npos);
+        CHECK(run_json.find("\"code\": \"" + code + "\"") != std::string::npos);
+        CHECK(run_json.find("\"status\": \"unfinished\"") != std::string::npos);
+    }
+
+    // 3. Ordinary cut-short Incomplete (empty step.code/run.code) still emits scenario-incomplete,
+    //    and actual participant-failed fault retains Error precedence.
+    {
+        const ScenarioCatalog cat = catalog();
+        const Scenario s = read("vehicle_sil_scenario: 2\nsteps:\n  - at_ms: 10\n    expect: { Body.level: 42 }\n", cat);
+        ScenarioRun run = scenario_not_run(s);
+        run.file = "plain.yaml";
+        run.status = ScenarioStatus::Incomplete;
+        run.steps[0].status = StepStatus::Unfinished;
+
+        runner::RunOutcome outcome;
+        outcome.end.simulation = runner::SimulationEnd::Aborted;
+        outcome.end.failed_participant = "Body";
+        outcome.end.failure_reason = "exited with code 1";
+        runner::ParticipantRun pr;
+        pr.name = "Body";
+        pr.required = true;
+        pr.ending = runner::Ending::Exited;
+        pr.exit = process::ExitStatus{1, std::nullopt};
+        outcome.participants.push_back(pr);
+        outcome.scenario.result = run;
+
+        const std::vector<config::Finding> findings = runner::assess_run(outcome);
+        const bool has_fault = std::any_of(findings.begin(), findings.end(), [](const config::Finding& f) {
+            return f.code == "participant-failed" && f.severity == config::Severity::Error;
+        });
+        const bool has_incomplete = std::any_of(findings.begin(), findings.end(), [](const config::Finding& f) {
+            return f.code == "scenario-incomplete";
+        });
+        CHECK(has_fault);
+        CHECK(has_incomplete);
+    }
 }

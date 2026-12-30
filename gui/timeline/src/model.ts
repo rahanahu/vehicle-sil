@@ -8,7 +8,7 @@ import {
 import { conditionText, fmtValue, stepDisplayLine, stepFile } from './format.ts';
 import { t } from './i18n.ts';
 import type { Translator } from './i18n.ts';
-import { sameStartGroups } from './layout.ts';
+import { isBlockedBySeriesGaps, sameStartGroups } from './layout.ts';
 import {
   availabilityGapsOf,
   gapOf,
@@ -218,6 +218,9 @@ export function appliedBefore(v: VariableModel, tl: RawTimeline): boolean {
   const naf = series.notAppliedFrom;
   if (naf === null || naf < 1 || naf > series.t.length) return false;
   const i = naf - 1;
+  if (naf < series.t.length && isBlockedBySeriesGaps(series.gaps, series.t[i], series.t[naf])) {
+    return false;
+  }
   if (series.applied && series.applied.get(i) === true) return true;
   if (tl.scenario?.status === 'passed') return true;
   if (series.dithered || v.lines.some((l) => l.kind === 'dither')) return false;
@@ -295,11 +298,23 @@ export function buildModel(tl: RawTimeline, tr: Translator = t): TimelineModel {
     .filter((l): l is IndexedLine => l !== null);
   for (const line of lines)
     if (typeof line.variable === 'string') varOf(line.variable).lines.push(line);
-  // A dither lasts until the next dither line of the same variable.
+  // A dither lasts until the earlier of the next dither line of the same variable
+  // or the first applicable written ecu_stopped boundary (after_ms >= from_ms).
   for (const v of vars) {
     const dithers = v.lines.filter((l) => l.kind === 'dither');
+    const stopBoundaries = (v.written?.gaps ?? [])
+      .filter((g) => g.kind === 'ecu_stopped' && isNum(g.after_ms))
+      .map((g) => g.after_ms)
+      .sort((a, b) => a - b);
     dithers.forEach((l, i) => {
-      l.until = i + 1 < dithers.length ? (dithers[i + 1].from_ms ?? null) : null;
+      let until: number | null = i + 1 < dithers.length ? (dithers[i + 1].from_ms ?? null) : null;
+      if (isNum(l.from_ms) && stopBoundaries.length > 0) {
+        const stopAt = stopBoundaries.find((tStop) => tStop >= (l.from_ms as number));
+        if (stopAt !== undefined && (until === null || stopAt < until)) {
+          until = stopAt;
+        }
+      }
+      l.until = until;
     });
   }
 

@@ -758,32 +758,6 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
     std::vector<detail::PreparedIndividualPeer> starts;
     report.check = detail::check_file_with_starts(
         request, check, [&controls](const config::TimeLock& lock) { controls.set_time_lock(lock); }, &starts);
-    if (report.check.passed() && report.check.scenario && report.check.scenario->scenario &&
-        report.check.scenario->scenario->has_peer_actions)
-    {
-        const scenario::Scenario& sc = *report.check.scenario->scenario;
-        const auto first = std::ranges::find_if(sc.steps, [](const scenario::ScenarioStep& step) {
-            return step.kind == scenario::StepKind::Start || step.kind == scenario::StepKind::Stop;
-        });
-        config::Finding refusal;
-        refusal.severity = config::Severity::Error;
-        refusal.code = "scenario-peer";
-        refusal.message = "scenario peer actions (start/stop) execution is not yet available";
-        if (first != sc.steps.end())
-        {
-            refusal.line = first->line;
-            refusal.participant = first->ecu;
-            refusal.detail = config::format_call_stack_text(first->call_stack);
-            refusal.file = first->file.empty() ? report.check.scenario->file : first->file;
-            refusal.call_stack = first->call_stack;
-        }
-        else
-        {
-            refusal.file = report.check.scenario->file;
-        }
-        report.check.findings.push_back(std::move(refusal));
-        config::sort_findings(report.check.findings);
-    }
     event([&report](RunEventSink& e) { e.check(report.check); });
     const auto maybe_write_control_metrics = [&request, &report]() {
         if (request.host.control_metrics.empty() || report.check.usage)

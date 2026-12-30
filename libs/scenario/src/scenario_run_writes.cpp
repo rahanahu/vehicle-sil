@@ -1132,7 +1132,10 @@ bool ScenarioEngine::submit_one(Write write, std::size_t unchecked)
         const ScenarioWrite& w = write.writes[i];
         write.sent.push_back(record_ != nullptr
                                  ? record_->written(write.grid ? TimelineRecord::kNoStep : write.step, w.variable, write.at, w.value,
-                                                    write.motion.has_value() || write.grid, write.bases[i])
+                                                    write.motion.has_value() || write.grid, write.bases[i],
+                                                    scenario_.has_peer_actions
+                                                        ? std::optional<SimTime>(variable_applied_step(write.at, w.variable))
+                                                        : std::nullopt)
                                  : std::nullopt);
     }
     if (!write.grid && write.step < run_.steps.size())

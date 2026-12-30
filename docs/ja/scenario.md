@@ -182,8 +182,8 @@ steps:
 | `wait_until` | `wait_until: { <変数>: <条件>, ... }` | 条件が成り立つまで待ちます。 |
 | `expect` | `expect: { <変数>: <条件>, ... }` | 手順の時刻に、条件が成り立つことを確認します。 |
 | `expect_can` | `expect_can: { network: <net>, j1939\|raw: { ... }, match: first\|any, expect?: { ... } }` | CAN ネットワークを監視し、`within_ms` の間に一致する J1939 または Raw CAN メッセージ（および任意のデコード済み信号の期待値）を確認します。[CAN・J1939 のアサーション（`codecs`、`expect_can`）](#canj1939-のアサーションcodecsexpect_can)を参照。 |
-| `start` | `start: <ecu>` | 静的シナリオで登録済みの停止中 SIL ECU を起動します（リテラル ECU 名のみ。`check` で検証され、実行はまだ利用できません）。 |
-| `stop` | `stop: <ecu>` | 静的シナリオで稼働中の SIL ECU を停止します（リテラル ECU 名のみ。`check` で検証され、実行はまだ利用できません）。 |
+| `start` | `start: <participant>` | 停止中または待機中（`enabled: false`）の管理下仮想時間 ECU を新しい世代として起動します。登録済み participant のリテラル名のみ指定できます（[ECU の個別起動と停止（`start`、`stop`）](#ecu-の個別起動と停止startstop)）。 |
+| `stop` | `stop: <participant>` | 稼働中の管理下仮想時間 ECU を正常停止し、その ECU に対するシナリオの操作状態を終了します。登録済み participant のリテラル名のみ指定できます（[ECU の個別起動と停止（`start`、`stop`）](#ecu-の個別起動と停止startstop)）。 |
 | `parallel` | `parallel: { branches: [ { steps: [ ... ] }, ... ] }` | 固定長の枝を同じ開始時刻から同時に実行します（[固定時間の並列枝（`parallel`）](#固定時間の並列枝parallel)を参照）。 |
 | `template` | `template: <パス>` | シナリオテンプレートファイル（`vehicle_sil_scenario_template: 2`）の手順を展開します。[手順テンプレート](#手順テンプレートtemplatevehicle_sil_scenario_template)にあります。 |
 
@@ -200,7 +200,7 @@ steps:
 | `expect: { <変数>: <条件>, ... }` | `ramp`、`wave` | 動かしている間ずっと（手順の時刻から終わりまで）、条件が成り立つことを確認します。 |
 | `undersampled: ok` | `wave`、`dither` | その手順の波形が ECU のステップより細かくても、照合で指摘しません。 |
 
-`at_ms`、`after_ms`、`after_steps` のいずれもない手順は、`after_ms: 0` と同じです。`at_ms`、`after_ms`、`after_steps` は同時指定できません。待つ手順（`wait_until`、`within_ms` つきの `expect`、`expect_can`）より後ろには `at_ms` を書けません（`check` が `[scenario-time]` で拒否するため、`after_ms` または `after_steps` を使ってください。[時刻](#時刻) を参照）。
+`at_ms`、`after_ms`、`after_steps` のいずれもない手順は、`after_ms: 0` と同じです。`at_ms`、`after_ms`、`after_steps` は同時指定できません。待つ手順（`wait_until`、`within_ms` つきの `expect`、`expect_can`、`start`、`stop`）より後ろには `at_ms` を書けません（`check` が `[scenario-time]` で拒否するため、`after_ms` または `after_steps` を使ってください。[時刻](#時刻) を参照）。
 
 `within_ms` の区間は、その手順の時刻 `T` を起点とする `[T, T + within_ms]` です。`at_ms` のない連続した手順は前の手順の終了時刻（`after_ms: 0`）から始まるため、待ち区間は同じ `T` を起点にせず直列に積み上がります。
 
@@ -394,6 +394,67 @@ vehicle_sil_launch run simulation.yaml --scenario scenarios/variable_recovery_wa
 PYTHONPATH=python python3 -S examples/first_cycle_recovery/check_first_active_sample.py \
   run.timeline.json --var Receiver.receiver.oil_temp --expected 40
 ```
+
+### ECU の個別起動と停止（`start`、`stop`）
+
+静的 YAML シナリオでは、`stop` と `start` を使って管理下の仮想時間 ECU を 1 台ずつ直列に停止・再起動できます（実行できる例は [examples/ecu_main/scenarios/engine_restart.yaml](../../examples/ecu_main/scenarios/engine_restart.yaml)）。ECU を停止すると、その ECU に対するシナリオ上の操作状態（有効な入力線、`dither` などの overlay、標本キャッシュ、availability、初回ステップ追跡）がすべて終了します。再起動すると新しい世代の ECU として扱われ、試験履歴、確定済みの成否、別 ECU への操作は保持され、ECU 自身が保存した永続データには影響しません。YAML に個体番号や世代番号を書く必要はありません。
+
+```yaml
+# yaml-language-server: $schema=../../../schema/scenario.schema.json
+vehicle_sil_scenario: 2
+name: engine stop and restart
+steps:
+  - at_ms: 100
+    set: { Engine.engine.throttle: 60 }
+  - at_ms: 1000
+    expect:
+      Engine.engine.speed: 2000
+      Dashboard.dashboard.engine_speed: 2000
+      Dashboard.dashboard.engine_lost: false
+  - at_ms: 5000
+    stop: Engine
+  - expect: { Dashboard.dashboard.engine_lost: true }
+    within_ms: 1200
+  - after_ms: 3000
+    start: Engine
+  - expect: { Engine.engine.throttle: 20, Engine.engine.speed: 1200 }
+    within_ms: 1400
+  - after_ms: 50
+    set: { Engine.engine.throttle: 80 }
+  - after_ms: 700
+    expect:
+      Engine.engine.speed: 2400
+      Dashboard.dashboard.engine_lost: false
+      Dashboard.dashboard.engine_speed: 2400
+```
+
+#### 規則と時刻
+
+- **リテラル participant 名のみ:** `start` と `stop` の値は登録済み ECU のリテラル名に限ります。`${name}` パラメーター置換、空白のみ、制御文字、DEL は拒否します。
+- **単独の直列操作:** `start` と `stop` は他の操作と併記できず（横の `expect` も不可）、`parallel` 内および動的 `run_scenario` では使えません。`restart` 糖衣構文や未来予約キューはありません。
+- **待つ手順としての扱い:** `start` と `stop` は待つ手順です。後続の手順に絶対時刻 `at_ms` は使えません（`[scenario-time]` で拒否します）。`after_ms`（または `after_ms: 0` と同じ省略）を使ってください。`start` と `stop` には `after_steps` は使えません。
+- **停止に関する時刻の区別:** 正常停止の確認には、プロセスの正常終了、SIL Kit Shutdown、子孫プロセスの回収、出力ストリームの終端、旧 Control Hub / watch 切断のすべてが必要です。別 ECU が検知した通信断（例: `Dashboard.dashboard.engine_lost: true`）、停止確認、シナリオが完了を観測した時刻は互いに別です。通信断期待が先に成立しても未完了の `stop` 手順を追い越すことはありません。上の例では `after_ms: 3000` は `Dashboard` の通信断期待手順が完了した後（待つ手順を挟まない場合は `stop` 手順の完了後）から数えます。
+- **正常停止と異常終了:** 確認済みの意図的な正常停止だけが対象 ECU の操作状態を終了し、`--timeline` に `ecu_stopped` ギャップを出力します。強制終了や異常終了は手順失敗となり、`ecu_stopped` は出力しません。
+- **新世代の観測:** `start` 後の判定は新世代の標本のみを使います。起動確認だけでは点 `expect` を通過しません。再起動後の ECU に停止前の値キャッシュ・overlay・availability は引き継がれません。
+
+#### 稼働中アクセス・停止中アクセス・待機 ECU
+
+- **稼働中（`stop` 前および `start` 後）:** 変数の権限に従って `set`、`ramp`、`wave`、`dither`、`expect`、`wait_until`、`hold_for_ms`、`within_ms`、右辺 `{ variable: ... }`、`availability` を通常どおり使えます。再起動後の `parameter` 書込と任意初期値の注入には対応していません。
+- **停止中（および待機 ECU の `start` 前）:** 当該 ECU を対象とする直接操作や参照（`dither: none`、motion 付随の `expect`、右辺 `{ variable: ... }`、`availability` を含む）は、`check` の事前検査と実行時検査の双方で `scenario-peer` として拒否され、次の `start` へ繰り越されません。
+- **受動記録（`--record`）:** `--record` / `"record"` による受動的な記録選択は、待機区間・停止区間を含めて許可されます。
+- **待機 ECU（`enabled: false`）:** 設定ファイルで `enabled: false` の ECU は初期起動では無効のまま保たれ、シナリオにその ECU への `start` 手順がある場合だけ事前準備されます。
+- **明示的に無効化された ECU（`--disable` / request `disable`）:** 明示的に無効化された ECU への `start` / `stop`（ネストしたテンプレート内を含む）は、describe や起動を行わずに `scenario-peer` で拒否されます。
+- **実行時の競合:** 最後の有効な仮想時間 ECU の停止、二重 `stop`、稼働中 ECU への `start`、待機 ECU の J1939 NAME 衝突は、受理前に `scenario-peer` で拒否されます。
+
+#### 対象範囲と制限
+
+- 対象はローカルの単純仮想 CAN、管理下の登録済み必須 SIL ECU（`ecu_main` 作成）、静的 YAML の直列シナリオに限ります。
+- 外部 Registry、外部接続、実時間固定、詳細 CAN、`faults`、手動・任意 peer、非互換の管理下 peer、`--after-scenario pause` 引き継ぎは拒否され、先頭の該当 `start` / `stop` 手順に由来（テンプレート展開時の `file`、`line`、`call_stack` を保持）が帰属されます。
+- **単体 JSON Schema と `check`:** `schema/scenario.schema.json`（Draft-07）が検証するのは表現可能な構文（単一アクション、時間キー排他、リテラル名形式、`parallel` 直下除外）だけです。手順順、テンプレート展開、ECU の存在、待機適格性、実行モード規則は `vehicle_sil_launch check` が検証します。
+- **サンプリング（`samples: every_step`）と `--record` のみ:** `samples: every_step` では、`--record` のみ・未購読・待機 ECU を含むすべての再起動対象を検査済みスキーマおよび正の仮想周期と照合し、周期ドリフトや不正な wire period はフェイルクローズします。`--record` のみ対象 ECU の再起動初回ステップが未観測でも、`peer_generations[].first_step_ms` は `null` を維持し、それだけで通常成功の合否を変えません。
+- **仮想時刻の決定性:** `start` / `stop` 手順を含むシナリオは実行間の厳密な仮想時刻決定性の保証対象外です。`start` / `stop` を含まない通常シナリオの決定性保証は維持されます。
+- **失敗後の余韻記録（`--record-after-fail-ms`）:** `scenario-peer` 失敗は `--record-after-fail-ms` の対象外です。
+- **未観測初回グリッドへの書き込み:** 再起動後の書き込みで、実際の送信期限までに初回ステップグリッドが確定できない場合は `scenario-write` で明示失敗します（0 グリッド仮定や自動繰越はしません）。
 
 ### 終了時刻（`end_ms`）
 
@@ -1375,6 +1436,7 @@ error: s.yaml:4: wait_until Body.ticks ge 10; Body.level eq 6 (timeout 100 ms): 
 | `scenario-failed` | `expect`（`ramp` と `wave` の横の `expect` も）または `expect_can` が成り立たなかった。または、読む変数の participant がこの実行で接続していない。 |
 | `scenario-timeout` | `wait_until` が `timeout_ms` の間に成り立たなかった。 |
 | `scenario-write` | `set`、`ramp`、`wave`、`dither` の書き込みを送信前に停止した（導出した波形値や `dither` 合成値が範囲または `int32_t` の外、`dither` 有効時の直接 `set` が `int32_t` 外、継承した基準が `int32_t` 外または型不一致、enum の値が宣言項目にない、全手順の成功後 `end_ms` までの単独 `dither` 書き込みが失敗した、など）、`ramp` の始まりの値や `wave` の中心の値がない、または送信した書き込みを ECU/Agent が反映しなかった。 |
+| `scenario-peer` | `start` / `stop` ライフサイクル手順の事前検査または実行が失敗した（不正または非対応の対象、明示無効化 ECU、`--after-scenario pause` 等の非互換モード、停止中 ECU へのアクセス、二重 stop、既稼働 start、J1939 NAME 衝突、最後の有効な仮想時間 ECU の停止、異常終了・起動失敗など）。`--record-after-fail-ms` の対象外。 |
 | `scenario-incomplete` | シナリオが終わる前に、ほかの理由でシミュレーションが終わった。 |
 | `scenario-missing-sample` | `samples: every_step` で、監視対象の participant に期待されるステップごとのサンプルが欠落または飛び（ステップ格子の不足、判定時刻での古いサンプル、またはサンプル連番の飛び）していた。シナリオは `passed` でも `failed` でもなく `incomplete`（手順は `unfinished`）で終わる。 |
 | `scenario-first-step-unobserved` | `samples: every_step` で、監視対象の participant の最初のステップ時刻（`sequence == 1`）が未観測のままだったため、`0 ms` 起点へフォールバックせず全周期の網羅を確認できなかった。シナリオは `incomplete`（手順は `unfinished`）で終わる。 |

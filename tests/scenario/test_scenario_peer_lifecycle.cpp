@@ -1285,8 +1285,8 @@ TEST_CASE(scenario_peer_lifecycle_first_step_latching_is_arrival_order_invariant
         CHECK(engine.run().status == ScenarioStatus::Passed);
     }
 
-    // 4. retire_peer() flushes queued availabilities_[p] with time <= now_ to TimelineRecord
-    //    (dropping time > now_) when uses_availability_ is true.
+    // 4. retire_peer() flushes queued availabilities_[p] with time < now_ to TimelineRecord,
+    //    explicitly clears effective availability to nullopt at now_ via ecu_stopped, and drops time > now_.
     {
         const ScenarioCatalog cat = lifecycle_catalog();
         const Scenario sc = read(kHead +
@@ -1300,8 +1300,10 @@ TEST_CASE(scenario_peer_lifecycle_first_step_latching_is_arrival_order_invariant
         ScenarioEngine engine(sc, 10ms, port, {}, &record);
         engine.begin({EnginePeer{true, model_variables_with_availability(), at(0ms)}});
         engine.availability(0, make_availability(at(0ms), control::Availability::Active));
-        // Queued at t == 10ms (== now_ at stop) and t == 20ms (> now_ at stop).
-        engine.availability(0, make_availability(at(10ms), control::Availability::Inactive));
+        // Queued at t == 5ms (< now_), t == 10ms (== now_ at stop, superseded by explicit stop clear),
+        // and t == 20ms (> now_ at stop, dropped).
+        engine.availability(0, make_availability(at(5ms), control::Availability::Inactive));
+        engine.availability(0, make_availability(at(10ms), control::Availability::Active));
         engine.availability(0, make_availability(at(20ms), control::Availability::Active));
         CHECK(!engine.tick(at(0ms)));
         CHECK(engine.tick(at(10ms)));
@@ -1317,10 +1319,12 @@ TEST_CASE(scenario_peer_lifecycle_first_step_latching_is_arrival_order_invariant
             }
         }
         CHECK(body_sampled != nullptr);
-        CHECK_EQ(body_sampled->availability.size(), std::size_t{2});
+        CHECK_EQ(body_sampled->availability.size(), std::size_t{3});
         CHECK(body_sampled->availability[0].at == at(0ms));
         CHECK(body_sampled->availability[0].state == control::Availability::Active);
-        CHECK(body_sampled->availability[1].at == at(10ms));
+        CHECK(body_sampled->availability[1].at == at(5ms));
         CHECK(body_sampled->availability[1].state == control::Availability::Inactive);
+        CHECK(body_sampled->availability[2].at == at(10ms));
+        CHECK(!body_sampled->availability[2].state.has_value());
     }
 }
