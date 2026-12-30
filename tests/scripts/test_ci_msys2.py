@@ -195,7 +195,7 @@ class OfflineLockfileTests(unittest.TestCase):
     def test_initial_settings_and_package_contract(self):
         config = self.cli("read-config")
         self.assertIs(config["schedule_enabled"], False)
-        self.assertIs(config["publish_enabled"], False)
+        self.assertIs(config["publish_enabled"], True)
         self.assertEqual(config["ci_source"], "cache")
         self.assertEqual(config["lock_branch"], "ci-data/msys2-lock")
         self.assertEqual(config["retention_count"], 3)
@@ -742,8 +742,10 @@ class OfflineLockfileTests(unittest.TestCase):
             )
         g1_path = self.write("g1.json", g1)
         h1_path = self.write("h1.json", h1)
+        disabled_cfg_path = self.write("disabled-msys2-ci.json", disabled_cfg)
         enabled_cfg_path = self.write("enabled-msys2-ci.json", enabled_cfg)
-        self.cli("validate-adopt-guard", "--expected-main-sha", SHA_A, "--live-main-sha", SHA_A,
+        self.cli("--config", str(disabled_cfg_path), "validate-adopt-guard",
+                 "--expected-main-sha", SHA_A, "--live-main-sha", SHA_A,
                  "--base-sequence", "0", "--candidate-lock", str(g1_path),
                  "--candidate-history", str(h1_path), "--bootstrap", fails=True)
         allowed = self.cli("--config", str(enabled_cfg_path), "validate-adopt-guard",
