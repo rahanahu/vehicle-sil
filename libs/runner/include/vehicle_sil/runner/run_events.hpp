@@ -277,6 +277,8 @@ struct RunObservers
     /// Internal test synchronization hook invoked once in `RunStart` after initial control
     /// connection, Ready, and the 0 ns initial sample are observed and right before final commit.
     std::function<void()> before_startup_commit{};
+    /// Registered start definitions validated by the launcher before a static scenario run.
+    std::vector<PeerStartRequest> scenario_starts{};
 };
 
 } // namespace vehicle_sil::runner

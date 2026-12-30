@@ -7,6 +7,8 @@ endif()
 vehicle_sil_add_harness_tests(vehicle_sil_runner_tests
   REGISTRATION launch.registration.vehicle_sil_runner_tests
   PREFIX launch LABELS unit launch runner TIMEOUT 60 BATCHABLE TSAN_BATCHABLE
+  NO_BATCH_SOURCES
+    test_run_scenario_peer.cpp
   NO_TSAN_BATCH_SOURCES
     test_control_rules.cpp
     test_run.cpp
@@ -17,6 +19,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_runner_tests
     test_run_late_join_wiring.cpp
     test_run_participants_parallel.cpp
     test_run_recorder.cpp
+    test_run_scenario_peer.cpp
     test_run_watch_wiring.cpp
     test_stop_requests.cpp
     test_traffic.cpp
@@ -32,6 +35,7 @@ vehicle_sil_add_harness_tests(vehicle_sil_runner_tests
     test_run_participants_parallel.cpp
     test_run_plan.cpp
     test_run_recorder.cpp
+    test_run_scenario_peer.cpp
     test_run_scenario_stop.cpp
     test_run_watch_wiring.cpp
     test_stop_requests.cpp

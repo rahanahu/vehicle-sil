@@ -662,7 +662,7 @@ RunOutcome RunnerImpl::run(const ControlServerStart& server)
         const bool tap_events = !ctx_.plan.timeline.empty() && ctx_.plan.record_events;
         samples_.tap(control_.hub(), std::chrono::milliseconds(ctx_.plan.timing.time_step_ms),
                      [c = connection->controller.get()] { return c->runtime().now(); }, tap_events,
-                     recorder_.active());
+                     recorder_.active(), ctx_.scenario != nullptr && ctx_.scenario->has_peer_actions);
         const bool want_live_can = ctx_.plan.live_can;
         const bool want_scenario_can =
             (ctx_.scenario != nullptr && ctx_.scenario->uses_can_assertions()) || plan_.allow_scenarios;
