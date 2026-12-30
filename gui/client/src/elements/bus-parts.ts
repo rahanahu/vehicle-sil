@@ -291,9 +291,11 @@ export class VsilBusGatesElement extends Part {
             tracker,
             alive,
             peer: row.gate.peer,
-            onInvoke: (target) => {
+            captureExtra: () => controller.captureTarget(row.gate.peer),
+            isExtraValid: (busPin) => controller.isTargetCurrent(busPin),
+            onInvoke: (_target, _runPin, _peerTarget, busPin) => {
               if (!alive() || btn.getAttribute('aria-disabled') === 'true') return;
-              controller.selectMode(row.gate.peer, row.gate.network, mode, { target });
+              controller.selectMode(row.gate.peer, row.gate.network, mode, { pin: busPin });
             },
           }),
         );
@@ -385,7 +387,12 @@ export class VsilBusGatesElement extends Part {
       setData(this, 'writeStatus', null);
     });
 
-    this.own(controller.state.subscribe((snap) => render(snap)));
+    this.own(
+      controller.state.subscribe((snap) => {
+        tracker.notify();
+        render(snap);
+      }),
+    );
     this.own(onReasonTextChange(() => render()));
     this.own(onUiTextChange(() => render()));
     render();

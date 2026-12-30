@@ -27,16 +27,22 @@ import {
   readQueuedOnSettled,
   readWriteBridge,
   rowKeyOf,
+  sameOptionalRunTarget,
   sameSnapshot,
   toActionError,
   watchKeyOf,
   watchRefsFor,
   writeStatusFromError,
   type BusGateRowState,
+  type BusGateSelectOptions,
   type BusGateTargetPin,
   type BusGateWriteOutcome,
   type BusGateWriteQueued,
+  type BusGatesController,
+  type BusGatesOptions,
   type BusGatesSnapshot,
+  type PinMeta,
+  type RowWriteEntry,
 } from './bus-gate-control-helpers';
 import { clientErrorSink } from './client';
 import { isFrontClosed, tryGetLowClient } from './front-low';
@@ -46,12 +52,10 @@ import {
   type FrontQueuedOperation,
   type FrontWriteOptions,
   type Link,
-  type Reason,
   type RunState,
 } from './front-types';
 import type { RunTarget } from './run-target';
-import { sameRunTarget } from './session';
-import { Writable, validateSubscribeOptions, type Readable } from './values';
+import { Writable, validateSubscribeOptions } from './values';
 import { IDLE_WRITE_STATUS, type WriteOutcomePhase, type WriteStatus } from './variable-state';
 import {
   WATCH_PERIODS_MS,
@@ -67,82 +71,17 @@ import { failedOutcome, formatFailedOperationMessage } from './write-outcome';
 
 export type {
   BusGateRowState,
+  BusGateSelectOptions,
   BusGateTargetPin,
   BusGateWriteOutcome,
   BusGateWriteQueued,
+  BusGatesController,
+  BusGatesOptions,
   BusGatesSnapshot,
 };
 
 const WATCH_PERIOD_MS_MIN = WATCH_PERIODS_MS[0];
 const WATCH_PERIOD_MS_MAX = WATCH_PERIODS_MS[WATCH_PERIODS_MS.length - 1];
-
-/** Options accepted by `createBusGates()`. */
-export interface BusGatesOptions {
-  readonly peer?: string | null | undefined;
-  readonly network?: string | null | undefined;
-  readonly gates?: readonly BusGateNetwork[] | null | undefined;
-  readonly periodMs?: number | undefined;
-  /** Whether the view is currently visible and allowed to hold a live variable watch (default `true`). */
-  readonly visible?: boolean | undefined;
-  readonly onWriteQueued?: ((detail: BusGateWriteQueued) => void) | undefined;
-  readonly onWriteResult?: ((detail: BusGateWriteOutcome) => void) | undefined;
-}
-
-/** Execution-time target pinning options for `BusGatesController.selectMode()`. */
-export interface BusGateSelectOptions {
-  /** Target pin captured earlier (for example on `pointerdown` / `keydown` via `captureTarget()`). */
-  readonly pin?: BusGateTargetPin | null | undefined;
-  /** Explicit `RunTarget` pin when callers manage run pinning externally. */
-  readonly target?: RunTarget | null | undefined;
-}
-
-/** Headless controller managing bus-gate watches, target pinning, and atomic 3-variable writes. */
-export interface BusGatesController {
-  readonly state: Readable<BusGatesSnapshot>;
-  /** Controls whether the controller holds a live watch while online and running. */
-  setVisible(visible: boolean): void;
-  /** Replaces an explicit gate list (`null` returns to automatic discovery from `peers`). */
-  setGates(gates: readonly BusGateNetwork[] | null): void;
-  /** Captures the current run and peer generation target at gesture start. */
-  captureTarget(peer: string): BusGateTargetPin | null;
-  /** Returns `true` only while `pin` still belongs to the uninterrupted target of this controller. */
-  isTargetCurrent(pin: BusGateTargetPin | null | undefined): boolean;
-  /**
-   * Switches `(peer, network)` to `targetMode` with one atomic 3-variable `POST api/write` batch.
-   * Returns `true` if a write was started, or `false` if blocked, busy, stale, or already matching.
-   */
-  selectMode(
-    peer: string,
-    network: string,
-    targetMode: BusGateTargetMode,
-    options?: BusGateSelectOptions,
-  ): boolean;
-  /** Unsubscribes all listeners, closes active watches, and invalidates captured pins. */
-  close(): void;
-}
-
-interface PendingWrite {
-  readonly token: number;
-  readonly mode: BusGateTargetMode;
-}
-
-interface RowWriteEntry {
-  peer: string;
-  targetSig: string;
-  generation: number;
-  sending: PendingWrite | null;
-  queued: PendingWrite[];
-  shownToken: number;
-  writePhase: WriteOutcomePhase;
-  writeStatus: WriteStatus;
-  problem: Reason | null;
-}
-
-interface PinMeta {
-  readonly boundaryGen: number;
-  readonly peerEpoch: number;
-  readonly targetSig: string;
-}
 
 /**
  * Creates a DOM-free reactive controller for per-bus directional gates (`ecu.connected` and
@@ -198,6 +137,7 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
   let latestValues: WatchValues | null = null;
 
   let boundaryGen = 0;
+  let pinEpoch = 0;
   let peerEpochSeq = 0;
   let nextToken = 0;
   let hostShownToken = 0;
@@ -297,15 +237,16 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
     }
   };
 
-  const inspectVariablesMessage = (vars: unknown): void => {
+  const inspectVariablesMessage = (vars: unknown): boolean => {
     const rec = rawRecordOf(vars);
-    if (!rec) return;
+    if (!rec) return false;
+    let mutated = false;
     if (typeof rec['state'] === 'string' && rec['state'] !== 'ready') {
-      boundaryGen += 1;
-      peerPins.clear();
+      resetPendingAndDisplayed();
+      mutated = true;
     }
     const peers = rec['peers'];
-    if (!Array.isArray(peers)) return;
+    if (!Array.isArray(peers)) return mutated;
     const seen = new Set<string>();
     for (const item of peers) {
       const peerRec = rawRecordOf(item);
@@ -323,13 +264,16 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
         peerTargetSigs.set(name, nextSig);
       } else if (prevSig !== nextSig) {
         bumpPeerEpoch(name, nextSig);
+        mutated = true;
       }
     }
     for (const [name, prevSig] of [...peerTargetSigs]) {
       if (!seen.has(name) && prevSig !== '') {
         bumpPeerEpoch(name, '');
+        mutated = true;
       }
     }
+    return mutated;
   };
 
   const closeWatch = (): void => {
@@ -346,6 +290,7 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
   const resetPendingAndDisplayed = (): void => {
     if (latestValues !== null) staleWatchValues = latestValues;
     boundaryGen += 1;
+    pinEpoch += 1;
     hostShownToken = 0;
     hostWritePhase = 'idle';
     watchNeedsSeed = true;
@@ -355,9 +300,15 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
     rowWrites.clear();
   };
 
+  const invalidatePins = (): void => {
+    pinEpoch += 1;
+    peerPins.clear();
+  };
+
   const markDisconnectedUnknown = (): void => {
     if (latestValues !== null) staleWatchValues = latestValues;
     boundaryGen += 1;
+    pinEpoch += 1;
     watchNeedsSeed = true;
     latestValues = null;
     peerPins.clear();
@@ -421,6 +372,7 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
     if (!live || closed || isFrontClosed(front)) return null;
     const runTarget = currentRunTarget();
     const peerEntry = varsState.peers.find((p) => p.name === peer);
+    if (varsState.status === 'ready' && !peerEntry) return null;
     if (peerEntry && !peerEntry.connected) return null;
     const pTarget = peerTargetOf(peerEntry);
     const sig = peerConnTargetSig(peerEntry);
@@ -430,10 +382,10 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
       const meta = pinMeta.get(existing);
       if (
         meta &&
-        meta.boundaryGen === boundaryGen &&
+        meta.boundaryGen === pinEpoch &&
         meta.peerEpoch === epoch &&
         meta.targetSig === sig &&
-        sameRunTarget(existing.target, runTarget)
+        sameOptionalRunTarget(existing.target, runTarget)
       ) {
         return existing;
       }
@@ -446,7 +398,7 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
       target: frozenRunTarget,
       peerTarget: pTarget,
     });
-    pinMeta.set(pin, { boundaryGen, peerEpoch: epoch, targetSig: sig });
+    pinMeta.set(pin, { boundaryGen: pinEpoch, peerEpoch: epoch, targetSig: sig });
     peerPins.set(peer, pin);
     return pin;
   };
@@ -464,6 +416,7 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
       status.run !== lastRun && (RUN_STOP_STATES.has(status.run) || RUN_STOP_STATES.has(lastRun));
     const sessionBoundary = sessionStopped !== lastSessionStopped;
     const disconnected = status.link !== lastLink && OFFLINE_LINKS.has(status.link);
+    const linkLeftOnline = lastLink === 'online' && status.link !== 'online';
     const varsInactive =
       varsState.status !== lastVarsStatus && !ACTIVE_VAR_STATUSES.has(varsState.status);
 
@@ -471,6 +424,11 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
       resetPendingAndDisplayed();
     } else if (disconnected) {
       markDisconnectedUnknown();
+    } else if (linkLeftOnline) {
+      if (latestValues !== null) staleWatchValues = latestValues;
+      watchNeedsSeed = true;
+      latestValues = null;
+      invalidatePins();
     }
     lastInstance = instance;
     lastSession = varsState.run_id;
@@ -503,7 +461,10 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
 
     const rows: BusGateRowState[] = gates.map((gate) => {
       const key = rowKeyOf(gate.peer, gate.network);
-      const livePeerConnected = peerConnectedByName.get(gate.peer) ?? gate.peerConnected;
+      const livePeerConnected =
+        varsState.status === 'ready'
+          ? (peerConnectedByName.get(gate.peer) ?? false)
+          : (peerConnectedByName.get(gate.peer) ?? gate.peerConnected);
       const ecuConnected = gate.hasEcuConnected
         ? readBoolValue(values, gate.peer, ECU_CONNECTED_VARIABLE)
         : true;
@@ -618,10 +579,11 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
     const status = front.status.get();
     const sessionView = sessionReadable?.get() ?? null;
     if (!isDisplayLive(status, varsState, sessionView)) return false;
-    if (meta.boundaryGen !== boundaryGen) return false;
+    if (meta.boundaryGen !== pinEpoch) return false;
     if (meta.peerEpoch !== (peerEpochs.get(pin.peer) ?? 0)) return false;
-    if (!sameRunTarget(pin.target, currentRunTarget())) return false;
+    if (!sameOptionalRunTarget(pin.target, currentRunTarget())) return false;
     const peerEntry = varsState.peers.find((p) => p.name === pin.peer);
+    if (varsState.status === 'ready' && !peerEntry) return false;
     if (peerEntry && !peerEntry.connected) return false;
     if (peerConnTargetSig(peerEntry) !== meta.targetSig) return false;
     return true;
@@ -633,11 +595,29 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
       sessionApi.onMessages((batch) => {
         if (closed) return;
         const activeRunId = sessionApi.session.get()?.id ?? null;
+        let mutated = false;
         for (const msg of batch) {
+          if (msg.type === 'hello') {
+            invalidatePins();
+            mutated = true;
+            continue;
+          }
           if (msg.type === 'variables' && (activeRunId === null || msg.run_id === activeRunId)) {
-            inspectVariablesMessage(msg.variables);
+            if (inspectVariablesMessage(msg.variables)) {
+              mutated = true;
+            }
           }
         }
+        if (mutated) refresh();
+      }),
+    );
+  }
+  if (low?.connection?.epoch) {
+    unsubs.push(
+      low.connection.epoch.subscribe(() => {
+        if (closed) return;
+        invalidatePins();
+        refresh();
       }),
     );
   }
@@ -716,6 +696,11 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
         const pin = selectOptions.pin;
         if (!pin || pin.peer !== peer || !isTargetCurrent(pin)) return false;
       }
+      if (selectOptions && 'target' in selectOptions && selectOptions.target !== undefined) {
+        if (!sameOptionalRunTarget(selectOptions.target, currentRunTarget())) {
+          return false;
+        }
+      }
 
       const key = rowKeyOf(peer, network);
       const net = currentRows.find((r) => rowKeyOf(r.peer, r.network) === key);
@@ -725,7 +710,12 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
       const varsState = readVariablesState();
       const sessionView = sessionReadable?.get() ?? null;
       const peerEntry = varsState.peers.find((p) => p.name === peer);
-      const livePeerConnected = peerEntry ? peerEntry.connected : net.peerConnected;
+      const livePeerConnected =
+        varsState.status === 'ready'
+          ? (peerEntry?.connected ?? false)
+          : peerEntry
+            ? peerEntry.connected
+            : net.peerConnected;
       if (
         evaluateBlock(
           net,

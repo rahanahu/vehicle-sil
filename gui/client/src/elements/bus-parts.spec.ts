@@ -459,6 +459,42 @@ describe('<vsil-bus-gates>', () => {
     expect(results).toMatchObject([{ ok: true, seq: 7, peer: 'Engine' }]);
   });
 
+  it('invalidates a held press on <vsil-bus-gates> across connected: true -> false -> true with identical incarnation/connection_id', async () => {
+    const front = fakeFront();
+    const engine = { ...busPeer('Engine', ['CAN1']), incarnation: 'inc-1', connection_id: 1 };
+    startRunning(front, [engine], {
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(true),
+      },
+    });
+    const part = await mount(front);
+    const btn = part.querySelector<HTMLButtonElement>('button[data-mode="rx-cut"]')!;
+    btn.dispatchEvent(
+      new PointerEvent('pointerdown', { bubbles: true, composed: true, button: 0, pointerId: 1 }),
+    );
+    front.cells.variablesState.patch({ peers: [{ ...engine, connected: false }] });
+    front.cells.variablesState.patch({ peers: [{ ...engine, connected: true }] });
+    btn.dispatchEvent(
+      new MouseEvent('click', { bubbles: true, composed: true, button: 0, detail: 1 }),
+    );
+    await settle();
+    expect(front.enqueueBatch).toHaveBeenCalledTimes(0);
+
+    // Fresh press after reconnect succeeds normally.
+    btn.dispatchEvent(
+      new PointerEvent('pointerdown', { bubbles: true, composed: true, button: 0, pointerId: 2 }),
+    );
+    btn.dispatchEvent(
+      new MouseEvent('click', { bubbles: true, composed: true, button: 0, detail: 1 }),
+    );
+    await settle();
+    expect(front.enqueueBatch).toHaveBeenCalledTimes(1);
+    part.remove();
+  });
+
   it('cleanly resets pending and displayed state on run stop, run_id change, and disconnect', async () => {
     const front = fakeFront();
     startRunning(front, [busPeer('Engine', ['CAN1'])], {

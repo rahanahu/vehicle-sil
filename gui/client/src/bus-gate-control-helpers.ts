@@ -13,7 +13,9 @@ import {
   type RunState,
 } from './front-types';
 import type { RunTarget } from './run-target';
+import { sameRunTarget } from './session';
 import { launcherAnswer, type SessionView } from './session-state';
+import type { Readable } from './values';
 import { FRONT_ELEMENT_WRITE_SYMBOL, QUEUED_ON_SETTLED_SYMBOL } from './variable-binding-types';
 import type { WriteBlock, WriteOutcomePhase, WriteStatus, WriteValue } from './variable-state';
 import {
@@ -133,6 +135,78 @@ export interface BusGatesSnapshot {
   readonly rows: readonly BusGateRowState[];
   readonly canWrite: boolean;
   readonly writePhase: WriteOutcomePhase;
+}
+
+/** Options accepted by `createBusGates()`. */
+export interface BusGatesOptions {
+  readonly peer?: string | null | undefined;
+  readonly network?: string | null | undefined;
+  readonly gates?: readonly BusGateNetwork[] | null | undefined;
+  readonly periodMs?: number | undefined;
+  /** Whether the view is currently visible and allowed to hold a live variable watch (default `true`). */
+  readonly visible?: boolean | undefined;
+  readonly onWriteQueued?: ((detail: BusGateWriteQueued) => void) | undefined;
+  readonly onWriteResult?: ((detail: BusGateWriteOutcome) => void) | undefined;
+}
+
+/** Execution-time target pinning options for `BusGatesController.selectMode()`. */
+export interface BusGateSelectOptions {
+  /** Target pin captured earlier (for example on `pointerdown` / `keydown` via `captureTarget()`). */
+  readonly pin?: BusGateTargetPin | null | undefined;
+  /** Explicit `RunTarget` pin when callers manage run pinning externally. */
+  readonly target?: RunTarget | null | undefined;
+}
+
+/** Headless controller managing bus-gate watches, target pinning, and atomic 3-variable writes. */
+export interface BusGatesController {
+  readonly state: Readable<BusGatesSnapshot>;
+  /** Controls whether the controller holds a live watch while online and running. */
+  setVisible(visible: boolean): void;
+  /** Replaces an explicit gate list (`null` returns to automatic discovery from `peers`). */
+  setGates(gates: readonly BusGateNetwork[] | null): void;
+  /** Captures the current run and peer generation target at gesture start. */
+  captureTarget(peer: string): BusGateTargetPin | null;
+  /** Returns `true` only while `pin` still belongs to the uninterrupted target of this controller. */
+  isTargetCurrent(pin: BusGateTargetPin | null | undefined): boolean;
+  /**
+   * Switches `(peer, network)` to `targetMode` with one atomic 3-variable `POST api/write` batch.
+   * Returns `true` if a write was started, or `false` if blocked, busy, stale, or already matching.
+   */
+  selectMode(
+    peer: string,
+    network: string,
+    targetMode: BusGateTargetMode,
+    options?: BusGateSelectOptions,
+  ): boolean;
+  /** Unsubscribes all listeners, closes active watches, and invalidates captured pins. */
+  close(): void;
+}
+
+export function sameOptionalRunTarget(a: RunTarget | null, b: RunTarget | null): boolean {
+  return (a === null && b === null) || sameRunTarget(a, b);
+}
+
+export interface PendingWrite {
+  readonly token: number;
+  readonly mode: BusGateTargetMode;
+}
+
+export interface RowWriteEntry {
+  peer: string;
+  targetSig: string;
+  generation: number;
+  sending: PendingWrite | null;
+  queued: PendingWrite[];
+  shownToken: number;
+  writePhase: WriteOutcomePhase;
+  writeStatus: WriteStatus;
+  problem: Reason | null;
+}
+
+export interface PinMeta {
+  readonly boundaryGen: number;
+  readonly peerEpoch: number;
+  readonly targetSig: string;
 }
 
 export function readWriteBridge(front: Front): FrontElementWriteBridge | null {

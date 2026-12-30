@@ -533,4 +533,163 @@ describe('createBusGates (@vehicle-sil/gui-client/ui)', () => {
     gates.close();
     rig.front.close();
   });
+
+  it('republishes valid row.target after same-batch fast ECU restart, resets wedged writes on same-batch connecting->ready, invalidates pins across online->connecting->online resync, rejects stale explicit target, and blocks vanished explicit peer', async () => {
+    vi.useFakeTimers();
+    const sockets = new FakeWebSockets();
+    const http = new FakeHttp();
+    let streamSeq = 0;
+    const nextSeq = () => ++streamSeq;
+
+    // Use default BATCH_MS so multi-message WS batches exercise real batch coalescing.
+    const front = createFrontWithTransport({
+      baseUrl: 'http://127.0.0.1:8765/',
+      http: http.transport,
+      socket: sockets.factory,
+      batchMs: BATCH_MS,
+    });
+    http.expectOne('api/app').flush(buildProtocolExample('app'));
+    const flushBatch = async () => {
+      await vi.advanceTimersByTimeAsync(BATCH_MS);
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+    const makeVars = (peers: ReturnType<typeof peerSchema>[], state = 'ready') => ({
+      state,
+      reason: null,
+      initial: { state: state === 'ready' ? 'ready' : 'pending' },
+      peers,
+      peers_omitted: 0,
+      variables_omitted: 0,
+      operations: [],
+      operations_from_seq: 0,
+    });
+
+    const gates = createBusGates(front);
+    const sock = sockets.sockets[0]!;
+    sock.open();
+    sock.send({
+      ...helloMsg({
+        instance: 'inst-1',
+        allowed: serverAllowed(1, alreadyRunning),
+        session: summary(
+          { launcher_state: stateEvent(1), variables: makeVars([peerSchema('Engine')]) },
+          'r1',
+        ),
+      }),
+      stream_seq: nextSeq(),
+    });
+    sock.send({ type: 'synced', run_id: 'r1', last_seq: null, stream_seq: nextSeq() });
+    await flushBatch();
+
+    // B1: Ordinary fast ECU restart (connected:false -> connected:true new incarnation) in one BATCH_MS batch.
+    const pinBeforeRestart = gates.captureTarget('Engine');
+    sock.send({
+      type: 'variables',
+      run_id: 'r1',
+      stream_seq: nextSeq(),
+      variables: makeVars([
+        peerSchema('Engine', { connected: false, incarnation: 'inc-Engine-1', connection_id: 1 }),
+      ]),
+    });
+    sock.send({
+      type: 'variables',
+      run_id: 'r1',
+      stream_seq: nextSeq(),
+      variables: makeVars([
+        peerSchema('Engine', { connected: true, incarnation: 'inc-Engine-2', connection_id: 2 }),
+      ]),
+    });
+    await flushBatch();
+    expect(gates.isTargetCurrent(pinBeforeRestart)).toBe(false);
+    const rowAfterRestart = gates.state.get().rows[0]!;
+    expect(gates.isTargetCurrent(rowAfterRestart.target)).toBe(true);
+    expect(gates.selectMode('Engine', 'CAN1', 'rx-cut', { pin: rowAfterRestart.target })).toBe(
+      true,
+    );
+    const req1 = http.expectOne('api/write');
+    expect(req1.request.body).toMatchObject({
+      targets: { Engine: { incarnation: 'inc-Engine-2', connection_id: 2 } },
+    });
+
+    // B2: Same-batch variables.state ready -> connecting -> ready while sending resets row cleanly (never wedges).
+    sock.send({
+      type: 'variables',
+      run_id: 'r1',
+      stream_seq: nextSeq(),
+      variables: makeVars([], 'connecting'),
+    });
+    sock.send({
+      type: 'variables',
+      run_id: 'r1',
+      stream_seq: nextSeq(),
+      variables: makeVars(
+        [peerSchema('Engine', { incarnation: 'inc-Engine-2', connection_id: 2 })],
+        'ready',
+      ),
+    });
+    await flushBatch();
+    expect(gates.state.get().rows[0]!.writePhase).toBe('idle');
+    expect(gates.state.get().rows[0]!.busy).toBe(false);
+    expect(gates.state.get().rows[0]!.disabled).toBe(false);
+    expect(gates.isTargetCurrent(gates.state.get().rows[0]!.target)).toBe(true);
+    req1.flush({ run_id: 'r1', operation: 30 });
+    await flushBatch();
+    expect(gates.state.get().rows[0]!.writePhase).toBe('idle');
+
+    // B5: Link resync (online -> connecting -> online via hello + synced without offline) invalidates old pin.
+    const pinBeforeResync = gates.captureTarget('Engine');
+    sock.send({
+      ...helloMsg({
+        instance: 'inst-1',
+        allowed: serverAllowed(2, alreadyRunning),
+        session: summary(
+          {
+            launcher_state: stateEvent(2),
+            variables: makeVars([
+              peerSchema('Engine', { incarnation: 'inc-Engine-2', connection_id: 2 }),
+            ]),
+          },
+          'r1',
+        ),
+      }),
+      stream_seq: nextSeq(),
+    });
+    await flushBatch();
+    expect(front.status.get().link).toBe('connecting');
+    sock.send({ type: 'synced', run_id: 'r1', last_seq: null, stream_seq: nextSeq() });
+    await flushBatch();
+    expect(front.status.get().link).toBe('online');
+    expect(gates.isTargetCurrent(pinBeforeResync)).toBe(false);
+    expect(gates.isTargetCurrent(gates.state.get().rows[0]!.target)).toBe(true);
+
+    // B4: Stale explicit selectOptions.target is rejected synchronously with 0 writes and 0 state mutation.
+    expect(
+      gates.selectMode('Engine', 'CAN1', 'tx-cut', {
+        target: { instance: 'inst-1', run_id: 'r-old' },
+      }),
+    ).toBe(false);
+    http.expectNone('api/write');
+    expect(gates.state.get().rows[0]!.writePhase).toBe('idle');
+    expect(gates.state.get().rows[0]!.problem).toBeNull();
+
+    // Note 1: Explicit setGates() whose peer disappeared under ready variables reports peer-disconnected.
+    const explicitGate = gates.state.get().rows[0]!.gate;
+    gates.setGates([explicitGate]);
+    sock.send({
+      type: 'variables',
+      run_id: 'r1',
+      stream_seq: nextSeq(),
+      variables: makeVars([]),
+    });
+    await flushBatch();
+    expect(gates.state.get().rows[0]!.block).toBe('peer-disconnected');
+    expect(gates.state.get().rows[0]!.canWrite).toBe(false);
+    expect(gates.state.get().rows[0]!.target).toBeNull();
+    expect(gates.selectMode('Engine', 'CAN1', 'disconnected')).toBe(false);
+    http.expectNone('api/write');
+
+    gates.close();
+    front.close();
+  });
 });
