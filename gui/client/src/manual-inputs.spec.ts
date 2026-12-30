@@ -594,4 +594,547 @@ describe('screen manual inputs', () => {
     rig.http.verify();
     manual.close();
   });
+
+  it('tracks pendingTarget across match, disconnect/unknown, incarnation or connection mismatch, and single-var re-edit', async () => {
+    const rig = await start();
+    const manual = rig.front.createManualInputs();
+    let changeEvents = 0;
+    const stopChanges = manual.changes.subscribe(() => {
+      changeEvents += 1;
+    });
+
+    expect(manual.pendingTarget(throttle)).toBe('none');
+    expect(manual.pendingTarget({ peer: 'Engine', name: 'input.throttle' })).toBe('none');
+
+    // Idle peer updates must not trigger manual.changes.
+    const idleChangesBefore = changeEvents;
+    await rig.deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVariablesSummary([
+        {
+          name: 'Engine',
+          connected: true,
+          incarnation: 'inc-Engine',
+          connection_id: 1,
+          variables: [makeVarDef('input.throttle', { min: 0, max: 100 })],
+        },
+        {
+          name: 'Brake',
+          connected: true,
+          incarnation: 'inc-Brake',
+          connection_id: 1,
+          variables: [makeVarDef('input.on', { type: 'bool' })],
+        },
+      ]),
+    });
+    expect(changeEvents).toBe(idleChangesBefore);
+
+    // Stage throttle under (inc-Engine, 1).
+    expect(manual.write(throttle, 40)).toBe(true);
+    expect(manual.pendingTarget(throttle)).toBe('match');
+    expect(manual.pendingTarget({ peer: 'Engine', name: 'input.throttle' })).toBe('match');
+    expect(manual.pendingTarget(brake)).toBe('none');
+
+    // Unrelated peer (Brake) changing while only Engine is staged must not fire manual.changes.
+    const beforeUnrelated = changeEvents;
+    await rig.deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVariablesSummary([
+        {
+          name: 'Engine',
+          connected: true,
+          incarnation: 'inc-Engine',
+          connection_id: 1,
+          variables: [makeVarDef('input.throttle', { min: 0, max: 100 })],
+        },
+        {
+          name: 'Brake',
+          connected: true,
+          incarnation: 'inc-Brake-2',
+          connection_id: 2,
+          variables: [makeVarDef('input.on', { type: 'bool' })],
+        },
+      ]),
+    });
+    expect(changeEvents).toBe(beforeUnrelated);
+    expect(manual.pendingTarget(throttle)).toBe('match');
+
+    // Engine disconnects -> unknown (notifies changes).
+    const beforeDisconnect = changeEvents;
+    await rig.deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVariablesSummary([
+        {
+          name: 'Engine',
+          connected: false,
+          incarnation: 'inc-Engine',
+          connection_id: 1,
+          variables: [makeVarDef('input.throttle', { min: 0, max: 100 })],
+        },
+        {
+          name: 'Brake',
+          connected: true,
+          incarnation: 'inc-Brake-2',
+          connection_id: 2,
+          variables: [makeVarDef('input.on', { type: 'bool' })],
+        },
+      ]),
+    });
+    expect(manual.pendingTarget(throttle)).toBe('unknown');
+    expect(changeEvents).toBe(beforeDisconnect + 1);
+
+    // Engine reconnects with same incarnation but new connection_id (2) -> mismatch (notifies changes).
+    const beforeConnChange = changeEvents;
+    await rig.deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVariablesSummary([
+        {
+          name: 'Engine',
+          connected: true,
+          incarnation: 'inc-Engine',
+          connection_id: 2,
+          variables: [makeVarDef('input.throttle', { min: 0, max: 100 })],
+        },
+        {
+          name: 'Brake',
+          connected: true,
+          incarnation: 'inc-Brake-2',
+          connection_id: 2,
+          variables: [makeVarDef('input.on', { type: 'bool' })],
+        },
+      ]),
+    });
+    expect(manual.pendingTarget(throttle)).toBe('mismatch');
+    expect(changeEvents).toBe(beforeConnChange + 1);
+
+    // Single staged variable on Engine: explicit same-value re-edit re-pins to (inc-Engine, 2) -> match.
+    expect(manual.write(throttle, 40)).toBe(true);
+    expect(manual.pendingTarget(throttle)).toBe('match');
+
+    // Direct connection_id jump (2 -> 3) without disconnect -> mismatch.
+    const beforeDirectJump = changeEvents;
+    await rig.deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVariablesSummary([
+        {
+          name: 'Engine',
+          connected: true,
+          incarnation: 'inc-Engine',
+          connection_id: 3,
+          variables: [makeVarDef('input.throttle', { min: 0, max: 100 })],
+        },
+      ]),
+    });
+    expect(manual.pendingTarget(throttle)).toBe('mismatch');
+    expect(changeEvents).toBe(beforeDirectJump + 1);
+
+    // Same connection_id (2) after re-edit, but incarnation changes -> mismatch.
+    expect(manual.write(throttle, 45)).toBe(true);
+    expect(manual.pendingTarget(throttle)).toBe('match');
+    await rig.deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVariablesSummary([
+        {
+          name: 'Engine',
+          connected: true,
+          incarnation: 'inc-Engine-2',
+          connection_id: 3,
+          variables: [makeVarDef('input.throttle', { min: 0, max: 100 })],
+        },
+      ]),
+    });
+    expect(manual.pendingTarget(throttle)).toBe('mismatch');
+
+    // Peer absent from roster -> unknown.
+    await rig.deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVariablesSummary([
+        {
+          name: 'Brake',
+          connected: true,
+          incarnation: 'inc-Brake-2',
+          connection_id: 2,
+          variables: [makeVarDef('input.on', { type: 'bool' })],
+        },
+      ]),
+    });
+    expect(manual.pendingTarget(throttle)).toBe('unknown');
+
+    // Non-ready catalog -> unknown.
+    await rig.deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVariablesSummary(
+        [
+          {
+            name: 'Engine',
+            connected: true,
+            incarnation: 'inc-Engine',
+            connection_id: 3,
+            variables: [makeVarDef('input.throttle', { min: 0, max: 100 })],
+          },
+        ],
+        'connecting',
+      ),
+    });
+    expect(manual.pendingTarget(throttle)).toBe('unknown');
+
+    // Leaving the pause clears staged edits -> none.
+    await rig.deliver(event(pausedAt(2, 2, 110)));
+    expect(manual.pendingTarget(throttle)).toBe('none');
+    stopChanges();
+    manual.close();
+    expect(manual.pendingTarget(throttle)).toBe('none');
+    rig.http.verify();
+  });
+
+  it('identifies stale targets across 2 vars on one ECU + 1 var on another, discards all unsent without sending, re-edits at the same pause, applies once, and keeps another screen independent', async () => {
+    const aux = 'Engine.input.aux';
+    const initialVars = makeVariablesSummary([
+      {
+        name: 'Engine',
+        connected: true,
+        incarnation: 'inc-Engine-1',
+        connection_id: 1,
+        variables: [
+          makeVarDef('input.throttle', { min: 0, max: 100 }),
+          makeVarDef('input.aux', { min: 0, max: 100 }),
+        ],
+      },
+      {
+        name: 'Brake',
+        connected: true,
+        incarnation: 'inc-Brake-1',
+        connection_id: 1,
+        variables: [makeVarDef('input.on', { type: 'bool' })],
+      },
+    ]);
+    const rig = await open();
+    await rig.deliver(
+      helloMsg({ session: summary({ variables: initialVars }) }),
+      event(pausedAt(1, 1, 100)),
+      makeSynced(),
+    );
+
+    const screenA = rig.front.createManualInputs();
+    const screenB = rig.front.createManualInputs();
+    const slider = Object.assign(new EventTarget(), {
+      valueAsNumber: 0,
+      value: '0',
+      min: '0',
+      max: '100',
+      step: '1',
+      disabled: false,
+    });
+    const unbindSlider = rig.front.variable(throttle).bindRange(slider, { manual: screenA });
+
+    // Stage 2 variables on Engine + 1 variable on Brake in screenA, and 1 variable in screenB.
+    expect(screenA.write(throttle, 80)).toBe(true);
+    expect(screenA.write(aux, 25)).toBe(true);
+    expect(screenA.write(brake, true)).toBe(true);
+    expect(screenB.write(brake, false)).toBe(true);
+    expect(slider.value).toBe('80');
+    expect(screenA.pendingTarget(throttle)).toBe('match');
+    expect(screenA.pendingTarget(aux)).toBe('match');
+    expect(screenA.pendingTarget(brake)).toBe('match');
+    expect(screenB.pendingTarget(brake)).toBe('match');
+
+    // Restart ONLY Engine (new incarnation + connection_id); Brake keeps its original target.
+    const restartedEngineVars = makeVariablesSummary([
+      {
+        name: 'Engine',
+        connected: true,
+        incarnation: 'inc-Engine-2',
+        connection_id: 2,
+        variables: [
+          makeVarDef('input.throttle', { min: 0, max: 100 }),
+          makeVarDef('input.aux', { min: 0, max: 100 }),
+        ],
+      },
+      {
+        name: 'Brake',
+        connected: true,
+        incarnation: 'inc-Brake-1',
+        connection_id: 1,
+        variables: [makeVarDef('input.on', { type: 'bool' })],
+      },
+    ]);
+    await rig.deliver({ type: 'variables', run_id: '1', variables: restartedEngineVars });
+
+    // Old targets on Engine are identified as mismatch; Brake remains match.
+    expect(screenA.pendingTarget(throttle)).toBe('mismatch');
+    expect(screenA.pendingTarget(aux)).toBe('mismatch');
+    expect(screenA.pendingTarget(brake)).toBe('match');
+    expect(screenB.pendingTarget(brake)).toBe('match');
+
+    // Neither Engine variable can be silently rebound or partially deleted while the other old Engine edit remains.
+    expect(screenA.write(throttle, 75)).toBe(false);
+    expect(screenA.write(aux, 30)).toBe(false);
+    expect(screenA.pending(throttle)).toBe(80);
+    expect(screenA.pending(aux)).toBe(25);
+    rig.http.verify();
+
+    // Explicit batch discard clears all unsent edits in screenA (including Brake in the same scope)
+    // with zero network requests, no time advance, no signal abort, and no effect on screenB.
+    expect(screenA.discardPending()).toBe(true);
+    expect(screenA.discardPending()).toBe(false);
+    expect(screenA.discarded).toBe(false);
+    expect(screenA.signal.aborted).toBe(false);
+    expect(screenA.pending(throttle)).toBeNull();
+    expect(screenA.pending(aux)).toBeNull();
+    expect(screenA.pending(brake)).toBeNull();
+    expect(screenA.pendingTarget(throttle)).toBe('none');
+    expect(screenA.pendingTarget(aux)).toBe('none');
+    expect(screenA.pendingTarget(brake)).toBe('none');
+    expect(screenB.pending(brake)).toBe(false);
+    expect(screenB.pendingTarget(brake)).toBe('match');
+    expect(rig.front.clock.get().sim_ms).toBe(100);
+    rig.http.verify();
+
+    // Re-edit at the exact same pause point (including through the still-bound range slider, with no re-bind).
+    slider.valueAsNumber = 75;
+    slider.value = '75';
+    slider.dispatchEvent(new Event('input'));
+    expect(screenA.pending(throttle)).toBe(75);
+    expect(screenA.write(aux, 30)).toBe(true);
+    expect(screenA.write(brake, true)).toBe(true);
+    expect(screenA.pendingTarget(throttle)).toBe('match');
+    expect(screenA.pendingTarget(aux)).toBe('match');
+    expect(screenA.pendingTarget(brake)).toBe('match');
+
+    // Step sends ONE write batch targeting Engine's new incarnation/connection and Brake's original target, then ONE step.
+    const advance = screenA.step(10);
+    const write = rig.http.expectOne('api/write');
+    expect(write.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: {
+        Engine: { 'input.throttle': 75, 'input.aux': 30 },
+        Brake: { 'input.on': true },
+      },
+      targets: {
+        Engine: { incarnation: 'inc-Engine-2', connection_id: 2 },
+        Brake: { incarnation: 'inc-Brake-1', connection_id: 1 },
+      },
+    });
+    expect(screenA.pendingTarget(throttle)).toBe('none');
+    write.flush({ run_id: '1', operation: 21, all_queued: true });
+    await rig.turn();
+
+    const time = rig.http.expectOne('api/time');
+    expect(time.request.body).toMatchObject({ command: 'step', run_id: '1', instance: 'x' });
+    time.flush(decision('step', 2, 110));
+    await rig.deliver(event(pausedAt(2, 2, 110)));
+    await advance;
+    rig.http.verify();
+
+    // screenB's independent reservation was only discarded when virtual time actually advanced.
+    expect(screenB.pending(brake)).toBeNull();
+    expect(screenB.discarded).toBe(true);
+
+    unbindSlider();
+    screenA.close();
+    screenB.close();
+  });
+
+  it('does not disrupt in-flight advance, queued writes, applied values, queuedFailure, or running writeLatest when discardPending is called', async () => {
+    const rig = await start();
+    const manual = rig.front.createManualInputs();
+    let changes = 0;
+    const stopChanges = manual.changes.subscribe(() => {
+      changes += 1;
+    });
+
+    // Idle no-op does not fire changes.
+    expect(manual.discardPending()).toBe(false);
+    expect(changes).toBe(0);
+
+    // An explicit already-queued write stays intact when local staged edits are discarded.
+    const explicitQueued = rig.front.variable(brake).enqueue(true);
+    rig.http.expectOne('api/write').flush({ run_id: '1', operation: 31, all_queued: true });
+    await expect(explicitQueued).resolves.toMatchObject({ seq: 31 });
+
+    expect(manual.write(throttle, 60)).toBe(true);
+    expect(manual.discardPending()).toBe(true);
+    expect(rig.front.variable(brake).get().write_status).toMatchObject({
+      kind: 'queued',
+      seq: 31,
+      value: true,
+    });
+    rig.http.verify();
+
+    // Calling discardPending() while advance() is in flight is a no-op and does NOT abort or fail step().
+    expect(manual.write(throttle, 70)).toBe(true);
+    const advance = manual.step(10);
+    const write = rig.http.expectOne('api/write');
+    expect(manual.busy).toBe(true);
+    expect(manual.discardPending()).toBe(false);
+    expect(manual.signal.aborted).toBe(false);
+    write.flush({ run_id: '1', operation: 32, all_queued: true });
+    await rig.turn();
+
+    const time = rig.http.expectOne('api/time');
+    expect(manual.discardPending()).toBe(false);
+    time.flush(
+      { error: { code: 'epoch-mismatch', message: 'another step won' } },
+      { status: 409, statusText: 'Conflict' },
+    );
+    await expect(advance).rejects.toMatchObject({
+      code: 'epoch-mismatch',
+      outcome: 'unknown',
+      operation: { run_id: '1', seq: 32 },
+    });
+
+    // Explicit discardPending() preserves an existing queuedFailure diagnostic for an already-queued op.
+    expect(manual.queuedFailure).not.toBeNull();
+    expect(manual.write(throttle, 50)).toBe(true);
+    expect(manual.discardPending()).toBe(true);
+    expect(manual.queuedFailure).not.toBeNull();
+    rig.http.verify();
+
+    // While running, discardPending() does NOT abort deferred immediate writeLatest writes on manual.signal.
+    await rig.deliver(event(stateEvent(2, { time_epoch: 2 })));
+    expect(manual.write(throttle, 20)).toBe(true);
+    const firstRunningWrite = rig.http.expectOne('api/write');
+    expect(manual.write(throttle, 80)).toBe(true);
+    expect(manual.discardPending()).toBe(false);
+    expect(manual.signal.aborted).toBe(false);
+    firstRunningWrite.flush({ run_id: '1', operation: 33, all_queued: true });
+    await rig.turn();
+    const secondRunningWrite = rig.http.expectOne('api/write');
+    expect(secondRunningWrite.request.body).toMatchObject({
+      writes: { Engine: { 'input.throttle': 80 } },
+    });
+    secondRunningWrite.flush({ run_id: '1', operation: 34, all_queued: true });
+    await rig.turn();
+    rig.http.verify();
+
+    stopChanges();
+    manual.close();
+    expect(manual.discardPending()).toBe(false);
+  });
+
+  it('never advances time on partial receipt when 2 vars on a restarted ECU and 1 var on a healthy ECU are submitted without discardPending', async () => {
+    const aux = 'Engine.input.aux';
+    const initialVars = makeVariablesSummary([
+      {
+        name: 'Engine',
+        connected: true,
+        incarnation: 'inc-Engine-1',
+        connection_id: 1,
+        variables: [
+          makeVarDef('input.throttle', { min: 0, max: 100 }),
+          makeVarDef('input.aux', { min: 0, max: 100 }),
+        ],
+      },
+      {
+        name: 'Brake',
+        connected: true,
+        incarnation: 'inc-Brake-1',
+        connection_id: 1,
+        variables: [makeVarDef('input.on', { type: 'bool' })],
+      },
+    ]);
+    const rig = await open();
+    await rig.deliver(
+      helloMsg({ session: summary({ variables: initialVars }) }),
+      event(pausedAt(1, 1, 100)),
+      makeSynced(),
+    );
+
+    const manual = rig.front.createManualInputs();
+    expect(manual.write(throttle, 80)).toBe(true);
+    expect(manual.write(aux, 25)).toBe(true);
+    expect(manual.write(brake, true)).toBe(true);
+
+    // Engine restarts while Brake stays on its original target.
+    await rig.deliver({
+      type: 'variables',
+      run_id: '1',
+      variables: makeVariablesSummary([
+        {
+          name: 'Engine',
+          connected: true,
+          incarnation: 'inc-Engine-2',
+          connection_id: 2,
+          variables: [
+            makeVarDef('input.throttle', { min: 0, max: 100 }),
+            makeVarDef('input.aux', { min: 0, max: 100 }),
+          ],
+        },
+        {
+          name: 'Brake',
+          connected: true,
+          incarnation: 'inc-Brake-1',
+          connection_id: 1,
+          variables: [makeVarDef('input.on', { type: 'bool' })],
+        },
+      ]),
+    });
+
+    const advance = manual.step(10);
+    const write = rig.http.expectOne('api/write');
+    expect(write.request.body).toEqual({
+      run_id: '1',
+      instance: 'x',
+      writes: {
+        Engine: { 'input.throttle': 80, 'input.aux': 25 },
+        Brake: { 'input.on': true },
+      },
+      targets: {
+        Engine: { incarnation: 'inc-Engine-1', connection_id: 1 },
+        Brake: { incarnation: 'inc-Brake-1', connection_id: 1 },
+      },
+    });
+    write.flush({
+      run_id: '1',
+      operation: 41,
+      all_queued: false,
+      operation_record: {
+        seq: 41,
+        state: 'queued',
+        done: false,
+        peers: {
+          Engine: {
+            state: 'invalid',
+            applied_at_ms: null,
+            late: false,
+            reason: 'stale target',
+            applied_writes: 0,
+            failed_write: null,
+          },
+          Brake: {
+            state: 'queued',
+            applied_at_ms: null,
+            late: false,
+            reason: null,
+            applied_writes: null,
+            failed_write: null,
+          },
+        },
+      },
+    });
+    await expect(advance).rejects.toMatchObject({
+      code: 'write-not-queued',
+      outcome: 'unknown',
+      operation: {
+        run_id: '1',
+        seq: 41,
+        peers: {
+          Engine: { state: 'invalid', applied_writes: 0 },
+          Brake: { state: 'queued' },
+        },
+      },
+    });
+    // Zero /api/time call and zero automatic resend.
+    rig.http.verify();
+    manual.close();
+  });
 });
