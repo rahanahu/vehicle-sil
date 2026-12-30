@@ -1072,7 +1072,7 @@ class WorkflowInvariants(unittest.TestCase):
 
     def test_windows_jobs_share_one_lock_commit_and_preserve_release_and_control_proofs(self):
         self.assertIs(MSYS2_CONFIG["publish_enabled"], True)
-        self.assertIs(MSYS2_CONFIG["schedule_enabled"], False)
+        self.assertIs(MSYS2_CONFIG["schedule_enabled"], True)
         self.assertEqual(MSYS2_CONFIG["ci_source"], "lockfile")
         self.assertEqual(MSYS2_CONFIG["lock_branch"], "ci-data/msys2-lock")
         self.assertNotIn("vehicle-sil-msys2-ci", CI_TEXT)

@@ -194,7 +194,7 @@ class OfflineLockfileTests(unittest.TestCase):
 
     def test_initial_settings_and_package_contract(self):
         config = self.cli("read-config")
-        self.assertIs(config["schedule_enabled"], False)
+        self.assertIs(config["schedule_enabled"], True)
         self.assertIs(config["publish_enabled"], True)
         self.assertEqual(config["ci_source"], "lockfile")
         self.assertEqual(config["lock_branch"], "ci-data/msys2-lock")
