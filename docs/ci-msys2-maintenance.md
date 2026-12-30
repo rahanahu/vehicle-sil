@@ -2,54 +2,58 @@
 
 [Configuration](../.github/msys2-ci.json) · [Weekly workflow](../.github/workflows/msys2-weekly.yml) · [Offline checks](../scripts/ci_msys2.py)
 
-## Validate before enabling publication
+## Overview
 
-The initial settings are `publish_enabled: false`, `schedule_enabled: false` and `ci_source: cache`. Existing CI can run before the first image exists. Start the manual check from the repository root.
+Windows CI pins the full transitive MSYS2 UCRT64 package set directly against official `https://repo.msys2.org` URLs, SHA-256 checksums, and PGP `.sig` signatures—with zero binary redistribution in GHCR and zero GitHub Releases. The adopted lockfile (`lock.json`) and retained generation history (`history.json`) live on the metadata-only orphan branch `ci-data/msys2-lock`.
+
+## Validate before enabling adoption
+
+The initial settings are `publish_enabled: false`, `schedule_enabled: false`, `ci_source: cache`, `lock_branch: ci-data/msys2-lock`, and `retention_count: 3`. Existing CI continues running unchanged before the first lockfile exists. Start the manual validation from the repository root:
 
 ```sh
 gh workflow run msys2-weekly.yml --ref main -f action=validate
 ```
 
-Only read access to repository contents is needed. Each UCRT64 profile gets a full update. Release includes Python jsonschema, Control includes shared gRPC. A second Windows runner checks the pre-build archive hash, paths and installed inventory, then runs the [Windows build checks](../.github/actions/windows-verify/action.yml). A third restores the same archive and the verified compiler cache from one-day artifacts. Check each job summary for successful restoration, then compare ccache hits, misses and build time at the same SHA and after adding a temporary constant to one launcher source file. Validation uses neither GHCR nor the shared Actions cache.
+Only read access to repository contents is needed:
+
+- `plan` validates `.github/msys2-ci.json`, runs offline unit tests, checks live `ci-data/msys2-lock` status, and resolves the latest official `msys2-base-x86_64-*.tar.zst` tarball and SHA-256 once for both profiles.
+- `discover` runs on clean Windows runners for both UCRT64 profiles (`release` with Python `jsonschema`, `control` with shared `gRPC`) strictly against `https://repo.msys2.org`, records base and final `pacman -Q` inventories, computes `removed_base_packages`, verifies every downloaded `.pkg.tar.zst` SHA-256 against the synced pacman databases, and uploads tiny JSON lockfile candidates (zero binaries).
+- `compare` merges both profiles into a candidate `lock.json` and computes `env_id`, `packages_hash`, and `lock_hash`.
+- `verify` runs on fresh clean Windows runners with `cache-restore: false` and `save-cache: false`, proving full cold reproduction from `repo.msys2.org` with `LocalFileSigLevel = Required` and exact `pacman -Q` parity before running the [Windows build checks](../.github/actions/windows-verify/action.yml).
+- `validate-reuse` restores the verified `.ccache` artifact onto another clean cold-reproduced Windows runner and compares ccache hits, misses, and build times at the same SHA and after adding a temporary constant to one launcher source file. Validation writes neither to `ci-data/msys2-lock` nor to the shared Actions Cache.
 
 ## Enable in stages
 
-1. After approval, enable only `publish_enabled` through a reviewed change on main. Update the initial-state assertions in [the MSYS2 tests](../tests/scripts/test_ci_msys2.py) and [workflow tests](../tests/scripts/test_ci_workflow.py) with each approved configuration change. Dispatch `bootstrap` once using the command above with `action=bootstrap`. An existing channel blocks bootstrap. Check both seed restorations and record the channel digest.
-2. Before setting `ci_source` to `ghcr`, verify anonymous GHCR reads of the channel and both archives, including from fork PRs. Normal CI has no package permissions. When either Windows job runs, `changes` resolves `current` once and validates its JSON with `inspect-channel`. It passes both jobs the same environment ID and recipe, with their respective immutable references, archive hashes and package hashes. [The environment action](../.github/actions/msys2-env/action.yml) fails on missing, inaccessible or corrupt pinned content. A missing ccache permits a rebuild with that same environment.
-3. Check main and a small PR for cache reuse, duration and unchanged build proofs. Then enable `schedule_enabled` for Sunday 03:17 JST (Saturday 18:17 UTC). Use `action=update` for an urgent refresh. Both publication and scheduling must be enabled for scheduled updates.
+1. After approval, enable only `publish_enabled` through a reviewed change on `main`. Update the initial-state assertions in [the MSYS2 tests](../tests/scripts/test_ci_msys2.py) and [workflow tests](../tests/scripts/test_ci_workflow.py) with each approved configuration change. Dispatch `bootstrap` once from `main` with `action=bootstrap`. An existing `ci-data/msys2-lock` branch blocks bootstrap. `adopt` pushes ONLY `lock.json` and `history.json` to `refs/heads/ci-data/msys2-lock` after both Release and Control pass cold verification.
+2. Before setting `ci_source` to `lockfile`, verify read-only `git fetch --depth=1 https://github.com/rahanahu/vehicle-sil.git refs/heads/ci-data/msys2-lock` works across `main`, same-repo PRs, and fork PRs. When either Windows job runs in `lockfile` mode, `changes` resolves `ci-data/msys2-lock` ONCE to a fixed commit SHA, validates `lock.json` via `read-lock`, and passes that exact commit SHA to both Windows jobs so Release and Control never mix generations mid-run. [The environment action](../.github/actions/msys2-env/action.yml) restores Actions Cache key `msys64-ucrt64-lock-v1-<profile>-<lock_hash>`, verifies `pacman -Q` parity on hit (discarding corrupt caches), and cold-installs strictly from pinned `repo.msys2.org` URLs on miss without ever falling back to `update: true` or mirrors. It also sets `CCACHE_COMPILERCHECK=content` so compiler caches stay compatible across cache-restored and cold-reproduced runners.
+3. Check `main` and a small PR for MSYS2 cache reuse, ccache reuse, duration, and unchanged build proofs. Then enable `schedule_enabled` for Sunday 03:17 JST (Saturday 18:17 UTC). Use `action=update` for an urgent refresh. Both publication and scheduling must be enabled for scheduled updates.
 
-The comparison hashes sorted `pacman -Q` names and versions including transitive dependencies, the profile, MSYSTEM and recipe. Bump `recipe_version` for changes to environment construction. Action revisions are reviewed separately. Equal inventories skip the builds, cache saves and publication. An unreadable channel fails the update.
+Comparison hashes sorted `pacman -Q` names and versions including transitive dependencies, the profile, `MSYSTEM`, `recipe_version`, and base tarball SHA-256—catching header-only package bumps. Bump `recipe_version` for changes to environment construction. When Release, Control, base SHA-256, and `recipe_version` all match the adopted lockfile, `verify` and `adopt` are skipped cleanly. A network or git error reading `ci-data/msys2-lock` fails closed and is never treated as "no diff" or "absent".
 
 ## Cache capacity and storage
 
-Cache mode preserves `ccache-<preset>-<package_hash>-<compiler_hash>-<cpp_hash>` and the main-only MSYS2 size check. In GHCR mode Windows skips the MSYS2 Actions cache. Its compiler cache key is `ccache-msys2-v2-<preset>-<env_id>-<compiler_hash>-<cpp_hash>`. Use the same Windows runner, compression, workspace `.ccache` and restore prefix through the compiler hash. The pair ID covers both archive hashes and the recipe. Keep it out of Linux keys. Before saving, add the measured compressed sizes of both candidates and the same reserves as main CI for missing caches (such as Node modules) to usage across all refs. A cache on another ref cannot satisfy a main reserve. The decimal 10 GB limit includes 200 MB of headroom. Incomplete or inconsistent API data, active or queued main CI, or insufficient space stops seeding. A separate runner must restore each exact key and find a nonempty main entry in the API.
+Legacy `cache` mode preserves `msys64-ucrt64-v1-<runner_image>-<pkg_hash>` and `ccache-<preset>-<pkg_hash>-<compiler_hash>-<cpp_hash>`. In `lockfile` mode, MSYS2 Actions Cache slots remain budgeted inside the unified 10 GB (`10,000,000,000` B, `200 MB` headroom) budget planner under `msys64-ucrt64-lock-v1-<profile>-<lock_hash>`, and Windows compiler caches use `ccache-msys2-v2-<preset>-<env_id>-<compiler_hash>-<cpp_hash>`. Main CI saves newly built MSYS2 directories on `main` only when granted by the budget planner and within the measured compressed size cap.
 
-Normal main CI plans compiler and MSYS2 uploads against 10,000,000,000 bytes. With publication disabled it reserves no weekly capacity and never queries weekly runs. Once enabled, the planner withholds both upload allowances if a weekly workflow on main is active or its status is uncertain. This includes manual validation. The weekly seed checks main CI again immediately before saving. Both sides check `queued`, `in_progress`, `waiting`, `requested` and `pending`. Neither cancels main CI.
+Disabled schedules skip quietly. Manual `bootstrap`, `update`, and `rollback` requests fail when `publish_enabled` is `false`. The `adopt` job runs only on `refs/heads/main`, re-checks `origin/main == GITHUB_SHA` and live `ci-data/msys2-lock` HEAD via `validate-adopt-guard`, and performs a normal non-force fast-forward push to `refs/heads/ci-data/msys2-lock`.
 
-With publication enabled, main CI always sets aside `weekly_seed_cap_bytes` (300 MB) in addition to its dynamic reserves, even if the API reports zero weekly runs. Seeding stops if the compressed Release and Control caches together exceed that same cap. If both run lists lag, concurrent grants based on the same usage snapshot still fit within 9.8 GB including usage and dynamic reserves. Other writers can increase usage after measurement.
-
-Disabled schedules skip quietly. Manual `bootstrap`, `update` and `rollback` requests fail when publication is disabled. The publishing path checks the run SHA against the main tip at startup, before each cache save, before staging any registry objects and immediately before switching the tag. Bootstrap and update also recheck both exact, nonempty main cache entries before staging and before the switch. If either has expired on a failed-job rerun, start a fresh run to rebuild both.
-
-The pointer retains the previous two generations by default. Budget for three pairs of compressed archives plus staged or failed candidates. History truncation does not delete registry objects. Review unique run tags and references before separately authorized cleanup, preserving current, retained and in-use digests. No cache deletion is automated. SIL Kit still incurs patch, configure and link time plus compilation on cache misses. Compare those timings with download and storage costs before considering another package. Release artifacts, the gRPC package and source builds stay separate.
+`history.json` retains the last `retention_count` (default `3`) complete lockfile generations so rollback is atomic and requires no external archive storage.
 
 ## Failure and rollback
 
-Subscribe to Actions failure notifications and inspect the failed job and publication summary. The workflow serializes writers and checks the live digest and generation immediately before tagging. Keep this workflow the only writer. A registry tag has no conditional update here. If `oras tag` times out, check the actual digest and contents with the commands below. Leave scheduling off while investigating repeated failures. When GHCR is unavailable, retry the pinned digest once service returns.
+Subscribe to Actions failure notifications and inspect the failed job and adoption summary. The workflow serializes writers via `concurrency: { group: msys2-weekly, cancel-in-progress: false }`. Inspect the live metadata branch with:
 
 ```sh
-registry=ghcr.io/rahanahu/vehicle-sil-msys2-ci
-digest=$(oras resolve "$registry:current")
-printf '%s\n' "$digest"
 dir=$(mktemp -d)
-oras pull -o "$dir" "$registry@$digest"
-python3 -S scripts/ci_msys2.py inspect-channel --current-manifest "$dir/channel.json"
-jq '.history[] | {sequence,digest,env_id}' "$dir/channel.json"
+git -C "$dir" init -q
+git -C "$dir" fetch --depth=1 --no-tags https://github.com/rahanahu/vehicle-sil.git refs/heads/ci-data/msys2-lock
+git -C "$dir" show FETCH_HEAD:lock.json > "$dir/lock.json"
+git -C "$dir" show FETCH_HEAD:history.json > "$dir/history.json"
+python3 -S scripts/ci_msys2.py read-lock --lock "$dir/lock.json" --history "$dir/history.json"
+jq '.generations[] | {sequence,generation_id,env_id,published_at}' "$dir/history.json"
 ```
 
-Compare the digest with the publication summary. A match with the candidate means the switch succeeded. Roll back if necessary. If the base is still current, confirm the main tip and both seeds before rerunning. For any other digest or a failed read, pause publication until the live generation is known.
-
-Choose a retained **channel** digest as `TARGET`. With publication enabled, run the following from main. Both archived environments are checked again. The rollback creates a new generation and keeps the displaced pair in history. Confirm the result with the next Windows CI run.
+Choose a retained `generation_id` from `history.json` as `TARGET`. With `publish_enabled: true`, dispatch rollback from `main`. Rollback creates a new monotonic `sequence` and `generation_id` restoring that retained lockfile while keeping the displaced generation in `history.json`:
 
 ```sh
-gh workflow run msys2-weekly.yml --ref main -f action=rollback -f target_digest="$TARGET"
+gh workflow run msys2-weekly.yml --ref main -f action=rollback -f target_generation="$TARGET"
 ```
