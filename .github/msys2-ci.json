@@ -2,7 +2,7 @@
   "schema": 1,
   "schedule_enabled": false,
   "publish_enabled": true,
-  "ci_source": "cache",
+  "ci_source": "lockfile",
   "lock_branch": "ci-data/msys2-lock",
   "retention_count": 3,
   "recipe_version": 2,

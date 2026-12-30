@@ -2053,6 +2053,8 @@ class PlanBudgetTests(unittest.TestCase):
             token="ghs_dummy",
             remote_main_sha=MAIN_SHA,
             now_epoch=NOW_EPOCH,
+            msys2_env_id="a" * 16,
+            msys2_lock_hashes={"release": "1" * 64, "control": "2" * 64},
             http_get=fake_http,
         )
         self.assertEqual(plan.reason, "ok")
@@ -2084,13 +2086,13 @@ class PlanBudgetTests(unittest.TestCase):
                 )
 
             self.assertEqual(plan().reason, "invalid-msys2-config")
-            config.write_text(json.dumps({**settings, "publish_enabled": False}), encoding="utf-8")
+            config.write_text(json.dumps({**settings, "ci_source": "cache", "publish_enabled": False}), encoding="utf-8")
             self.assertTrue(plan().allow_map)
             self.assertFalse(any("/workflows/" in url for url in urls))
             self.assertEqual(plan(msys2_env_id="a" * 16).reason, "unexpected-msys2-env-id")
 
             # Even with publish_enabled=True, never polls msys2-weekly.yml runs.
-            config.write_text(json.dumps({**settings, "publish_enabled": True}), encoding="utf-8")
+            config.write_text(json.dumps({**settings, "ci_source": "cache", "publish_enabled": True}), encoding="utf-8")
             self.assertTrue(plan().allow_map)
             self.assertFalse(any("/workflows/" in u for u in urls))
 
@@ -2120,7 +2122,10 @@ class PlanBudgetTests(unittest.TestCase):
             def plan(**opts):
                 return policy.plan_budget(repo="owner/repo", ref="refs/heads/main", event="push",
                                           sha=MAIN_SHA, token="test", remote_main_sha=MAIN_SHA,
-                                          http_get=fake_http, msys2_config=windows, **opts)
+                                          http_get=fake_http, msys2_config=windows,
+                                          msys2_env_id="a" * 16,
+                                          msys2_lock_hashes={"release": "1" * 64, "control": "2" * 64},
+                                          **opts)
 
             legacy = plan()
             self.assertTrue(legacy.allow_map)
@@ -2173,7 +2178,8 @@ class PlanBudgetTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             p_drift = policy.plan_budget(
                 repo="o/r", ref="refs/heads/main", event="push", sha=MAIN_SHA, token="t",
-                remote_main_sha=MAIN_SHA, http_get=fake_total_drift,
+                remote_main_sha=MAIN_SHA, msys2_env_id="a" * 16,
+                msys2_lock_hashes={"release": "1" * 64, "control": "2" * 64}, http_get=fake_total_drift,
             )
         self.assertEqual((p_drift.allow_map, p_drift.msys2_allow_map, p_drift.reason), ({}, {}, "api-pagination-drift"))
 
@@ -2188,7 +2194,8 @@ class PlanBudgetTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             p_dup = policy.plan_budget(
                 repo="o/r", ref="refs/heads/main", event="push", sha=MAIN_SHA, token="t",
-                remote_main_sha=MAIN_SHA, http_get=fake_dup_id,
+                remote_main_sha=MAIN_SHA, msys2_env_id="a" * 16,
+                msys2_lock_hashes={"release": "1" * 64, "control": "2" * 64}, http_get=fake_dup_id,
             )
         self.assertEqual((p_dup.allow_map, p_dup.reason), ({}, "api-pagination-drift"))
 
@@ -2201,7 +2208,8 @@ class PlanBudgetTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             p_trunc = policy.plan_budget(
                 repo="o/r", ref="refs/heads/main", event="push", sha=MAIN_SHA, token="t",
-                remote_main_sha=MAIN_SHA, http_get=fake_trunc,
+                remote_main_sha=MAIN_SHA, msys2_env_id="a" * 16,
+                msys2_lock_hashes={"release": "1" * 64, "control": "2" * 64}, http_get=fake_trunc,
             )
         self.assertEqual((p_trunc.allow_map, p_trunc.reason), ({}, "api-pagination-drift"))
 
