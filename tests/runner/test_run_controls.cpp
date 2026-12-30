@@ -2575,3 +2575,274 @@ TEST_CASE(run_controls_scenario_and_individual_peer_ops_are_mutually_exclusive_w
         peer->stop("done");
     }
 }
+
+TEST_CASE(run_controls_waiting_phase_gates_wait_paused_and_inspect_time_until_running_or_detach)
+{
+    using vehicle_sil::runner::PeerStartDecision;
+    using vehicle_sil::runner::PeerStartIntake;
+    using vehicle_sil::runner::PeerStartOutcome;
+    using vehicle_sil::runner::PeerStartRejection;
+    using vehicle_sil::runner::PeerStartRequest;
+    using vehicle_sil::runner::PeerStopDecision;
+    using vehicle_sil::runner::PeerStopIntake;
+    using vehicle_sil::runner::PeerStopOutcome;
+    using vehicle_sil::runner::PeerStopRejection;
+    using vehicle_sil::runner::PeerStopRequest;
+    using vehicle_sil::runner::detail::RunControlsAccess;
+    using vehicle_sil::test::scaled_timeout;
+    namespace reason = vehicle_sil::runner::reason;
+
+    // 1. Normal startup transition: Phase::Waiting + guard_from(0) + hold_before_start().
+    {
+        vehicle_sil::unit::InProcessRegistry registry;
+        vehicle_sil::SimulationControllerOptions options;
+        options.registry_uri = registry.uri;
+        options.required_participants = {"Member"};
+        options.time_control = vehicle_sil::TimeControlOptions{.step = 10ms, .start_paused = true};
+        vehicle_sil::SimulationController controller(options);
+        auto peer = std::make_unique<vehicle_sil::ParticipantRuntime>(vehicle_sil::unit::coordinated_options(
+            "Member", registry.uri, vehicle_sil::VirtualTimeOptions{10ms, std::nullopt}));
+        peer->set_step_handler([](vehicle_sil::SimTime, vehicle_sil::SimDuration) {});
+
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/true);
+        controls.set_time_lock({});
+        vehicle_sil::runner::detail::attach_controller(controls.time(), controller, 10, std::nullopt);
+        controller.guard_from(vehicle_sil::SimTime{});
+        controls.set_phase(Phase::Waiting);
+
+        std::promise<void> hold_entered;
+        auto hold_entered_future = hold_entered.get_future();
+        TimeCommands::Hold hold_result = TimeCommands::Hold::None;
+        controller.set_start_window([&](const vehicle_sil::StartWindow&) {
+            hold_result = controls.time().hold_before_start([&] { return stops.count() > 0; }, 50ms,
+                                                            [&] { hold_entered.set_value(); });
+        });
+
+        std::thread peer_thread([&] { peer->start(scaled_timeout(30s)); });
+        std::thread controller_thread([&] { controller.start(scaled_timeout(30s)); });
+        struct StartCleanup
+        {
+            StopRequests& stops;
+            RunControls& controls;
+            vehicle_sil::SimulationController& controller;
+            vehicle_sil::ParticipantRuntime& peer;
+            std::thread& controller_thread;
+            std::thread& peer_thread;
+            ~StartCleanup()
+            {
+                stops.request(1);
+                controls.time().wake_hold();
+                controls.time().detach("cleanup");
+                controller.stop("cleanup");
+                peer.stop("cleanup");
+                if (controller_thread.joinable())
+                {
+                    controller_thread.join();
+                }
+                if (peer_thread.joinable())
+                {
+                    peer_thread.join();
+                }
+            }
+        } cleanup{stops, controls, controller, *peer, controller_thread, peer_thread};
+
+        CHECK(hold_entered_future.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+
+        // Initial hold contract preserved: wait_paused() returns 0 ms and inspect_time() reports
+        // holding=true, paused=true, running=false.
+        CHECK(controls.time().wait_paused(scaled_timeout(5s)) == std::optional(vehicle_sil::SimTime{}));
+        vehicle_sil::TimeView hold_view;
+        CHECK(controls.time().inspect_time([&](const vehicle_sil::TimeView& v) { hold_view = v; }) ==
+              TimeCommands::Stage::Attached);
+        CHECK(hold_view.holding);
+        CHECK(hold_view.paused);
+        CHECK(!hold_view.running);
+
+        // Leave initial hold with run_until(0) while still in Phase::Waiting.
+        Command run_until_zero = Command::make("run_until");
+        run_until_zero.at_ms = 0;
+        CHECK(controls.time().apply(run_until_zero, "control_server").accepted);
+
+        controller_thread.join();
+        peer_thread.join();
+        CHECK(hold_result == TimeCommands::Hold::Released);
+
+        // Wait deterministically for SIL Kit step 0 to hit the guard/pause so the underlying
+        // controller is settled paused at 0 ms while RunControls is still Phase::Waiting.
+        CHECK(controller.wait_until_paused(scaled_timeout(10s)) == std::optional(vehicle_sil::SimTime{}));
+
+        // While still Phase::Waiting (post-hold): inspect_time() masks paused/running,
+        // wait_paused(unscaled 30ms) does not wake early, and peer stop/start reject NotRunning.
+        vehicle_sil::TimeView waiting_view;
+        CHECK(controls.time().inspect_time([&](const vehicle_sil::TimeView& v) { waiting_view = v; }) ==
+              TimeCommands::Stage::Attached);
+        CHECK(!waiting_view.holding);
+        CHECK(!waiting_view.paused);
+        CHECK(!waiting_view.running);
+        CHECK(!controls.time().wait_paused(30ms).has_value());
+
+        {
+            PeerStopRequest sreq;
+            sreq.participant = "Member";
+            sreq.connection_id = 1;
+            const PeerStopIntake sr = controls.request_peer_stop(std::move(sreq));
+            CHECK(!sr.accepted_for_watch && sr.rejection == PeerStopRejection::NotRunning);
+
+            PeerStartRequest breq;
+            breq.participant = "Standby";
+            const PeerStartIntake br = controls.request_peer_start(std::move(breq));
+            CHECK(!br.accepted_for_watch && br.rejection == PeerStartRejection::NotRunning);
+            CHECK(!controls.peer_start_available());
+        }
+
+        // A waiter thread blocked in wait_paused() stays blocked while Phase::Waiting, then wakes
+        // with 0 ms once open_peer_op_intake() -> set_phase(Phase::Running) -> release_startup_guard().
+        std::promise<void> waiter_started;
+        auto waiter_started_future = waiter_started.get_future();
+        std::promise<std::optional<vehicle_sil::SimTime>> waiter_done;
+        auto waiter_done_future = waiter_done.get_future();
+        std::thread waiter([&] {
+            waiter_started.set_value();
+            waiter_done.set_value(controls.time().wait_paused(scaled_timeout(10s)));
+        });
+        struct WaiterJoin
+        {
+            std::thread& t;
+            ~WaiterJoin()
+            {
+                if (t.joinable())
+                {
+                    t.join();
+                }
+            }
+        } waiter_join{waiter};
+
+        CHECK(waiter_started_future.wait_for(scaled_timeout(5s)) == std::future_status::ready);
+        CHECK(waiter_done_future.wait_for(30ms) == std::future_status::timeout);
+
+        RunControlsAccess::open_peer_op_intake(controls);
+        controls.set_phase(Phase::Running);
+        controller.release_startup_guard();
+
+        CHECK(waiter_done_future.wait_for(scaled_timeout(10s)) == std::future_status::ready);
+        CHECK(waiter_done_future.get() == std::optional(vehicle_sil::SimTime{}));
+        waiter.join();
+
+        vehicle_sil::TimeView running_view;
+        CHECK(controls.time().inspect_time([&](const vehicle_sil::TimeView& v) { running_view = v; }) ==
+              TimeCommands::Stage::Attached);
+        CHECK(!running_view.holding);
+        CHECK(running_view.paused);
+        CHECK(running_view.running);
+
+        PeerStopRequest ok_req;
+        ok_req.participant = "Member";
+        ok_req.connection_id = 1;
+        CHECK(controls.request_peer_stop(std::move(ok_req)).accepted_for_watch);
+        CHECK(RunControlsAccess::take_pending_peer_stop(controls).has_value());
+        RunControlsAccess::finish_peer_op(controls);
+    }
+
+    // 2. Abnormal startup failure: detach("startup aborted") wakes a waiting thread immediately
+    //    with std::nullopt and ended_refusal("wait_paused") reflects the abort reason.
+    {
+        vehicle_sil::unit::InProcessRegistry registry;
+        vehicle_sil::SimulationControllerOptions options;
+        options.registry_uri = registry.uri;
+        options.required_participants = {"Member"};
+        options.time_control = vehicle_sil::TimeControlOptions{.step = 10ms, .start_paused = true};
+        vehicle_sil::SimulationController controller(options);
+        auto peer = std::make_unique<vehicle_sil::ParticipantRuntime>(vehicle_sil::unit::coordinated_options(
+            "Member", registry.uri, vehicle_sil::VirtualTimeOptions{10ms, std::nullopt}));
+        peer->set_step_handler([](vehicle_sil::SimTime, vehicle_sil::SimDuration) {});
+
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/true);
+        controls.set_time_lock({});
+        vehicle_sil::runner::detail::attach_controller(controls.time(), controller, 10, std::nullopt);
+        controller.guard_from(vehicle_sil::SimTime{});
+        controls.set_phase(Phase::Waiting);
+
+        std::promise<void> hold_entered;
+        auto hold_entered_future = hold_entered.get_future();
+        controller.set_start_window([&](const vehicle_sil::StartWindow&) {
+            static_cast<void>(controls.time().hold_before_start([&] { return stops.count() > 0; }, 50ms,
+                                                                [&] { hold_entered.set_value(); }));
+        });
+
+        std::thread peer_thread([&] { peer->start(scaled_timeout(30s)); });
+        std::thread controller_thread([&] { controller.start(scaled_timeout(30s)); });
+        struct AbortCleanup
+        {
+            StopRequests& stops;
+            RunControls& controls;
+            vehicle_sil::SimulationController& controller;
+            vehicle_sil::ParticipantRuntime& peer;
+            std::thread& controller_thread;
+            std::thread& peer_thread;
+            ~AbortCleanup()
+            {
+                stops.request(1);
+                controls.time().wake_hold();
+                controls.time().detach("cleanup");
+                controller.stop("cleanup");
+                peer.stop("cleanup");
+                if (controller_thread.joinable())
+                {
+                    controller_thread.join();
+                }
+                if (peer_thread.joinable())
+                {
+                    peer_thread.join();
+                }
+            }
+        } cleanup{stops, controls, controller, *peer, controller_thread, peer_thread};
+
+        CHECK(hold_entered_future.wait_for(scaled_timeout(30s)) == std::future_status::ready);
+
+        Command run_until_zero = Command::make("run_until");
+        run_until_zero.at_ms = 0;
+        CHECK(controls.time().apply(run_until_zero, "control_server").accepted);
+        controller_thread.join();
+        peer_thread.join();
+        CHECK(controller.wait_until_paused(scaled_timeout(10s)) == std::optional(vehicle_sil::SimTime{}));
+
+        std::promise<void> waiter_started;
+        auto waiter_started_future = waiter_started.get_future();
+        std::promise<std::optional<vehicle_sil::SimTime>> waiter_done;
+        auto waiter_done_future = waiter_done.get_future();
+        std::thread waiter([&] {
+            waiter_started.set_value();
+            waiter_done.set_value(controls.time().wait_paused(scaled_timeout(10s)));
+        });
+        struct WaiterJoin
+        {
+            std::thread& t;
+            ~WaiterJoin()
+            {
+                if (t.joinable())
+                {
+                    t.join();
+                }
+            }
+        } waiter_join{waiter};
+
+        CHECK(waiter_started_future.wait_for(scaled_timeout(5s)) == std::future_status::ready);
+        CHECK(waiter_done_future.wait_for(30ms) == std::future_status::timeout);
+
+        controls.time().detach("startup aborted");
+        CHECK(waiter_done_future.wait_for(scaled_timeout(10s)) == std::future_status::ready);
+        CHECK(!waiter_done_future.get().has_value());
+        waiter.join();
+
+        const auto refusal = controls.time().ended_refusal("wait_paused");
+        CHECK(refusal.has_value());
+        if (refusal.has_value())
+        {
+            CHECK(!refusal->ok);
+            CHECK(refusal->reason == reason::kNotRunning);
+            CHECK(refusal->message.find("startup aborted") != std::string::npos);
+        }
+    }
+}

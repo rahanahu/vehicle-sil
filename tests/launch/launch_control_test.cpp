@@ -3381,45 +3381,98 @@ void run_watch_zero_ms_wake_and_live_can_before_state(const fs::path& ecu, const
         eopts.heartbeat = 0ms;
         launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
         vehicle_sil::runner::StopRequests stops;
-        std::atomic<std::uint64_t> seq_before_step{0};
         std::atomic<bool> step_sent{false};
-        std::mutex step_wake_mu;
-        std::condition_variable step_wake_cv;
-        vehicle_sil::runner::RunControls* controls_ptr = nullptr;
         vehicle_sil::runner::RunControls::Observers cobs;
         cobs.on_command = [&](const vehicle_sil::runner::Command& c, std::string_view s) { stream.command(c, s); };
-        cobs.on_phase = [&](vehicle_sil::runner::Phase p) {
-            if (p == vehicle_sil::runner::Phase::Running && step_sent.load(std::memory_order_acquire))
-            {
-                // Deterministically ensure hold_step(10ms) completes during RunStart (before
-                // RunWatch::watch() enters and installs GateWakeGuard) so any missing initial
-                // check in RunWatch::watch() suffers the full 4s poll delay.
-                struct TempWakeGuard
-                {
-                    vehicle_sil::runner::TimeCommands& cmds;
-                    ~TempWakeGuard() { vehicle_sil::runner::detail::TimeCommandsAccess::set_gate_wake(cmds, {}); }
-                } const guard{controls_ptr->time()};
-                vehicle_sil::runner::detail::TimeCommandsAccess::set_gate_wake(controls_ptr->time(), [&] {
-                    {
-                        const std::lock_guard lk(step_wake_mu);
-                    }
-                    step_wake_cv.notify_all();
-                });
-                const std::uint64_t target_seq = seq_before_step.load(std::memory_order_relaxed) + 1;
-                const auto deadline = std::chrono::steady_clock::now() + scaled_timeout(20s);
-                std::unique_lock lk(step_wake_mu);
-                const bool reached = step_wake_cv.wait_until(lk, deadline, [&] {
-                    return vehicle_sil::runner::detail::TimeCommandsAccess::gate_wake_seq(controls_ptr->time()) >
-                           target_seq;
-                });
-                require(reached, "timed out waiting for hold_step(10ms) wake before RunWatch::watch() entry");
-            }
-            stream.phase(p);
-        };
+        cobs.on_phase = [&](vehicle_sil::runner::Phase p) { stream.phase(p); };
         cobs.on_state = [&](const vehicle_sil::runner::RunState& st) { stream.state(st); };
         vehicle_sil::runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), false);
-        controls_ptr = &controls;
         controls.set_control_server(true);
+
+        // Wait for hold_step(10ms) to settle during RunStart (immediately after
+        // set_phase(Phase::Running) and release_startup_guard(), before notes_.note_time() and
+        // RunWatch::watch() entry) without blocking inside on_phase under TimeCommands::State::mutex.
+        struct PostReleaseLogSink final : launch::RunEventSink
+        {
+            launch::RunEventSink& inner;
+            vehicle_sil::runner::RunControls& controls;
+            std::atomic<bool>& step_sent;
+            bool waited = false;
+
+            PostReleaseLogSink(launch::RunEventSink& i, vehicle_sil::runner::RunControls& c, std::atomic<bool>& s) :
+              inner(i), controls(c), step_sent(s)
+            {
+            }
+            void phase(runner::Phase p) override { inner.phase(p); }
+            void check(const launch::Checked& r) override { inner.check(r); }
+            void command(const runner::Command& c, std::string_view s) override { inner.command(c, s); }
+            void state(const runner::RunState& s) override { inner.state(s); }
+            void enqueue_result(std::string m, bool seal) override { inner.enqueue_result(std::move(m), seal); }
+            bool wait_result(const std::function<bool()>& g, bool seal) override { return inner.wait_result(g, seal); }
+            void registry(const std::string& uri) override { inner.registry(uri); }
+            void control_server(const std::string& a, bool t, bool c) override { inner.control_server(a, t, c); }
+            void participant(const std::string& n, runner::ParticipantState s) override { inner.participant(n, s); }
+            void participant_not_started(const std::string& n, const std::string& m) override
+            {
+                inner.participant_not_started(n, m);
+            }
+            void participant_failed(const std::string& n, std::string_view r, const std::string& m) override
+            {
+                inner.participant_failed(n, r, m);
+            }
+            void participant_started(const std::string& n, long p, const std::vector<std::string>& c,
+                                     const std::string& l) override
+            {
+                inner.participant_started(n, p, c, l);
+            }
+            void participant_ended(const std::string& n, const process::ExitStatus& s) override
+            {
+                inner.participant_ended(n, s);
+            }
+            void participant_manual(const std::string& n, const std::vector<std::string>& c, const std::string& w,
+                                    const std::string& cl,
+                                    const std::vector<std::pair<std::string, std::string>>& e) override
+            {
+                inner.participant_manual(n, c, w, cl, e);
+            }
+            void control_link(const std::string& n, std::string_view s, std::optional<std::size_t> v,
+                              std::optional<int> ver) override
+            {
+                inner.control_link(n, s, v, ver);
+            }
+            void scenario_step(const scenario::ScenarioStepRun& s) override { inner.scenario_step(s); }
+            void log(const std::string& src, const std::string& line) override
+            {
+                if (!waited && src == "vehicle_sil_launch" && line == "simulation running" &&
+                    step_sent.load(std::memory_order_acquire))
+                {
+                    waited = true;
+                    const auto settled = controls.time().wait_paused(scaled_timeout(20s));
+                    require(settled == std::optional(SimTime{} + 10ms),
+                            "timed out waiting for hold_step(10ms) settle before RunWatch::watch() entry");
+                }
+                inner.log(src, line);
+            }
+            void can_status(std::string_view s, const std::vector<std::string>& n) override { inner.can_status(s, n); }
+            void can_status_with_budget(std::string_view s, const std::vector<std::string>& n,
+                                        std::optional<std::uint64_t> b) override
+            {
+                inner.can_status_with_budget(s, n, b);
+            }
+            void can_batch(const std::vector<std::string>& n, std::span<const runner::CapturedCanFrame> f) override
+            {
+                inner.can_batch(n, f);
+            }
+            void can_dropped(const std::vector<std::pair<std::string, std::uint64_t>>& q,
+                             const std::vector<std::pair<std::string, std::uint64_t>>& u) override
+            {
+                inner.can_dropped(q, u);
+            }
+            void outside(const std::string& n, std::uint64_t t, std::uint64_t f) override { inner.outside(n, t, f); }
+            void finding(const std::string& file, const config::Finding& f) override { inner.finding(file, f); }
+            void time(const runner::TimeEvent& t) override { inner.time(t); }
+            [[nodiscard]] std::size_t waiting_events() const override { return inner.waiting_events(); }
+        } sink(stream, controls, step_sent);
 
         struct NoServer final : launch::ControlEndpoint
         {
@@ -3443,9 +3496,6 @@ void run_watch_zero_ms_wake_and_live_can_before_state(const fs::path& ecu, const
                                                        "\"holding\":true,", "\"paused\":true,", "\"paused_at_ns\":0,"});
             auto stp = vehicle_sil::runner::Command::make("step");
             stp.ms = 10;
-            seq_before_step.store(
-                vehicle_sil::runner::detail::TimeCommandsAccess::gate_wake_seq(controls.time()),
-                std::memory_order_relaxed);
             step_sent.store(true, std::memory_order_release);
             const auto t0 = std::chrono::steady_clock::now();
             require(controls.time().apply(stp, "stdin").accepted, "holding step(10ms) accepted");
@@ -3465,7 +3515,7 @@ void run_watch_zero_ms_wake_and_live_can_before_state(const fs::path& ecu, const
 
         launch::RunLent lent;
         lent.controls = &controls;
-        lent.events = &stream;
+        lent.events = &sink;
         lent.control_endpoint = &endpoint;
         vehicle_sil::runner::RunObservers watching;
         watching.write_line = [](std::string_view) {};
@@ -8524,6 +8574,500 @@ void individual_stop_natural_stop_reaps_frozen_peer(const fs::path& ecu, const f
 #endif
 }
 
+/// Deterministic CV-barrier regression test for the startup Phase::Waiting -> Phase::Running
+/// synchronization boundary across:
+///  - Subtest A (Gap 1 / CI failure): autonomous_batch_start=true, allow_scenarios=false,
+///    start_paused=true, speed=max -> step(10ms) -> barrier inside RunStart::note_control()
+///    -> wait_paused(30ms) stays blocked -> release barrier -> wait_paused() returns 10ms ->
+///    immediate request_peer_stop completes Stopped.
+///  - Subtest B (Gap 2 / run_until(0)): both allow_scenarios=false and allow_scenarios=true ->
+///    run_until(0) -> barrier -> wait_paused(30ms) == nullopt & inspect_time() reports
+///    !paused && !running -> release barrier -> wait_paused() returns 0ms -> immediate
+///    request_peer_stop (and submit_dynamic_scenario when allow_scenarios=true) succeeds.
+///  - Subtest C (Negative control): while holding == true, request_peer_stop is rejected
+///    NotRunning without breaking initial hold.
+void startup_phase_running_barrier_step_run_until_zero_and_hold(const fs::path& ecu, const fs::path&,
+                                                                const fs::path& dir)
+{
+    struct HoldEndpoint final : launch::ControlEndpoint
+    {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::shared_ptr<control::Hub> hub;
+        bool closed = false;
+
+        runner::ControlServerInfo start(std::shared_ptr<control::Hub> served) override
+        {
+            {
+                const std::lock_guard lock(mu);
+                hub = std::move(served);
+            }
+            cv.notify_all();
+            return {"127.0.0.1:0", false, false};
+        }
+        void end() override
+        {
+            {
+                const std::lock_guard lock(mu);
+                closed = true;
+            }
+            cv.notify_all();
+        }
+        std::shared_ptr<control::Hub> wait_hub()
+        {
+            std::unique_lock lock(mu);
+            require(cv.wait_for(lock, scaled_timeout(30s), [&] { return hub != nullptr || closed; }) && hub != nullptr,
+                    "HoldEndpoint::start was not called");
+            return hub;
+        }
+    };
+
+    struct ControlLinkBarrierSink final : launch::RunEventSink
+    {
+        explicit ControlLinkBarrierSink(launch::RunEventSink& inner) : inner_(inner) {}
+
+        void phase(runner::Phase p) override { inner_.phase(p); }
+        void check(const launch::Checked& r) override { inner_.check(r); }
+        void command(const runner::Command& c, std::string_view s) override { inner_.command(c, s); }
+        void state(const runner::RunState& st) override
+        {
+            inner_.state(st);
+            if (st.holding)
+            {
+                {
+                    const std::lock_guard lock(mu_);
+                    holding_seen_ = true;
+                }
+                cv_.notify_all();
+            }
+        }
+        void enqueue_result(std::string members, bool seal) override { inner_.enqueue_result(std::move(members), seal); }
+        bool wait_result(const std::function<bool()>& give_up, bool seal) override
+        {
+            return inner_.wait_result(give_up, seal);
+        }
+        void registry(const std::string& uri) override { inner_.registry(uri); }
+        void control_server(const std::string& a, bool t, bool c) override { inner_.control_server(a, t, c); }
+        void participant(const std::string& n, runner::ParticipantState s) override { inner_.participant(n, s); }
+        void participant_not_started(const std::string& n, const std::string& m) override
+        {
+            inner_.participant_not_started(n, m);
+        }
+        void participant_failed(const std::string& n, std::string_view r, const std::string& m) override
+        {
+            inner_.participant_failed(n, r, m);
+        }
+        void participant_started(const std::string& n, long p, const std::vector<std::string>& c,
+                                 const std::string& l) override
+        {
+            inner_.participant_started(n, p, c, l);
+        }
+        void participant_ended(const std::string& n, const process::ExitStatus& s) override
+        {
+            inner_.participant_ended(n, s);
+        }
+        void participant_manual(const std::string& n, const std::vector<std::string>& c, const std::string& w,
+                                const std::string& cl,
+                                const std::vector<std::pair<std::string, std::string>>& e) override
+        {
+            inner_.participant_manual(n, c, w, cl, e);
+        }
+        void control_link(const std::string& n, std::string_view s, std::optional<std::size_t> v,
+                          std::optional<int> ver) override
+        {
+            inner_.control_link(n, s, v, ver);
+            std::unique_lock lock(mu_);
+            if (!barrier_triggered_)
+            {
+                barrier_triggered_ = true;
+                cv_.notify_all();
+                cv_.wait(lock, [&] { return barrier_released_; });
+            }
+        }
+        void scenario_step(const scenario::ScenarioStepRun& s) override { inner_.scenario_step(s); }
+        void dynamic_scenario_start(const runner::DynamicScenarioStart& s) override
+        {
+            inner_.dynamic_scenario_start(s);
+        }
+        void dynamic_scenario_step(std::uint64_t id, const scenario::ScenarioStepRun& s) override
+        {
+            inner_.dynamic_scenario_step(id, s);
+        }
+        void dynamic_scenario_result(std::uint64_t id, const scenario::ScenarioRun& r) override
+        {
+            inner_.dynamic_scenario_result(id, r);
+            {
+                const std::lock_guard lock(mu_);
+                ++dynamic_results_;
+            }
+            cv_.notify_all();
+        }
+        void log(const std::string& src, const std::string& line) override { inner_.log(src, line); }
+        void can_status(std::string_view s, const std::vector<std::string>& n) override { inner_.can_status(s, n); }
+        void can_status_with_budget(std::string_view s, const std::vector<std::string>& n,
+                                    std::optional<std::uint64_t> b) override
+        {
+            inner_.can_status_with_budget(s, n, b);
+        }
+        void can_batch(const std::vector<std::string>& n, std::span<const runner::CapturedCanFrame> f) override
+        {
+            inner_.can_batch(n, f);
+        }
+        void can_dropped(const std::vector<std::pair<std::string, std::uint64_t>>& q,
+                         const std::vector<std::pair<std::string, std::uint64_t>>& u) override
+        {
+            inner_.can_dropped(q, u);
+        }
+        void outside(const std::string& n, std::uint64_t t, std::uint64_t f) override { inner_.outside(n, t, f); }
+        void fault(const runner::FaultRun& f) override { inner_.fault(f); }
+        void finding(const std::string& file, const config::Finding& f) override { inner_.finding(file, f); }
+        void time(const runner::TimeEvent& t) override { inner_.time(t); }
+        [[nodiscard]] std::size_t waiting_events() const override { return inner_.waiting_events(); }
+
+        void wait_holding(const std::string& tag)
+        {
+            std::unique_lock lock(mu_);
+            require(cv_.wait_for(lock, scaled_timeout(30s), [&] { return holding_seen_; }),
+                    tag + ": never entered pre-start holding");
+        }
+        void wait_barrier_entered(const std::string& tag)
+        {
+            std::unique_lock lock(mu_);
+            require(cv_.wait_for(lock, scaled_timeout(30s), [&] { return barrier_triggered_; }),
+                    tag + ": control_link barrier was not entered");
+        }
+        void release_barrier()
+        {
+            {
+                const std::lock_guard lock(mu_);
+                barrier_released_ = true;
+            }
+            cv_.notify_all();
+        }
+        void wait_dynamic_result(const std::string& tag, std::size_t expected_count = 1)
+        {
+            std::unique_lock lock(mu_);
+            require(cv_.wait_for(lock, scaled_timeout(30s), [&] { return dynamic_results_ >= expected_count; }),
+                    tag + ": dynamic_scenario_result did not arrive");
+        }
+
+    private:
+        launch::RunEventSink& inner_;
+        std::mutex mu_;
+        std::condition_variable cv_;
+        bool holding_seen_ = false;
+        bool barrier_triggered_ = false;
+        bool barrier_released_ = false;
+        std::size_t dynamic_results_ = 0;
+    };
+
+    const auto find_peer_info = [](const control::Hub& hub, const std::string& name, const std::string& tag) {
+        for (const auto& pi : hub.peers())
+        {
+            if (pi.participant == name && pi.connected && pi.connection_id != 0)
+            {
+                return pi;
+            }
+        }
+        throw std::runtime_error(tag + ": connected peer '" + name + "' not found in hub.peers()");
+    };
+
+    const auto stop_run = [](runner::RunControls& controls, runner::StopRequests& stops, const std::string& tag) {
+        const runner::Command cmd = controls.time().apply(
+            runner::Command::make("stop"), "control_server",
+            [&] { stops.request(runner::stop_source::kStopCommand); });
+        require(cmd.accepted, tag + ": stop command refused (" + cmd.reason + ": " + cmd.message + ")");
+    };
+
+    // Subtest A (Gap 1 / CI failure) + Subtest C (Negative control while holding == true).
+    {
+        const std::string tag = "subtest_a_gap1_step10_and_hold_negative_control";
+        const fs::path sub = dir / tag;
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "step-ms 5\nvariables\n";
+        std::ofstream(sub / "B.behaviour") << "step-ms 10\nvariables\n";
+        write_abc_sim_yaml(sub, ecu, {"A", "B"});
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        ControlLinkBarrierSink sink(stream);
+        HoldEndpoint endpoint;
+
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { sink.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) { sink.phase(p); };
+        cobs.on_state = [&](const runner::RunState& st) { sink.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), /*scenario=*/false,
+                                     /*allow_scenarios=*/false);
+        controls.set_control_server(true);
+
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+        asked.intent.allow_scenarios = false;
+        asked.intent.speed = std::optional<double>{}; // speed: max
+
+        std::exception_ptr driver_err;
+        std::thread driver([&] {
+            bool stop_sent = false;
+            struct Guard
+            {
+                ControlLinkBarrierSink& sink;
+                runner::StopRequests& stops;
+                runner::RunControls& controls;
+                bool& stop_sent;
+                ~Guard()
+                {
+                    sink.release_barrier();
+                    if (!stop_sent)
+                    {
+                        stops.request(runner::stop_source::kStopCommand);
+                        controls.publish();
+                    }
+                }
+            } guard{sink, stops, controls, stop_sent};
+            try
+            {
+                const auto hub = endpoint.wait_hub();
+                sink.wait_holding(tag);
+
+                // Subtest C (Negative control): while holding == true, request_peer_stop is
+                // rejected NotRunning without breaking initial hold.
+                const auto peerA_hold = find_peer_info(*hub, "A", tag);
+                {
+                    int dec_calls = 0;
+                    int done_calls = 0;
+                    runner::PeerStopRequest hold_req;
+                    hold_req.participant = "A";
+                    hold_req.connection_id = peerA_hold.connection_id;
+                    hold_req.incarnation = peerA_hold.incarnation;
+                    hold_req.on_decision = [&](const runner::PeerStopDecision& d) {
+                        ++dec_calls;
+                        require(!d.accepted && d.rejection == runner::PeerStopRejection::NotRunning,
+                                tag + ": expected NotRunning decision while holding");
+                    };
+                    hold_req.on_complete = [&](const runner::PeerStopOutcome& o) {
+                        ++done_calls;
+                        require(o.completion == runner::PeerStopCompletion::Rejected,
+                                tag + ": expected Rejected completion while holding");
+                    };
+                    const runner::PeerStopIntake intake = controls.request_peer_stop(std::move(hold_req));
+                    require(!intake.accepted_for_watch && intake.rejection == runner::PeerStopRejection::NotRunning,
+                            tag + ": expected NotRunning intake while holding");
+                    require(dec_calls == 1 && done_calls == 1, tag + ": expected rejection callbacks once");
+                }
+                require(controls.state().holding, tag + ": initial hold broke after rejected request_peer_stop");
+                TimeView hold_view;
+                require(controls.time().inspect_time([&](const TimeView& v) { hold_view = v; }) ==
+                            runner::TimeCommands::Stage::Attached,
+                        tag + ": inspect_time not attached during hold");
+                require(hold_view.holding && hold_view.paused && !hold_view.running,
+                        tag + ": inspect_time changed during hold");
+                require(controls.time().wait_paused(scaled_timeout(5s)) == std::optional(SimTime{}),
+                        tag + ": wait_paused during hold did not return 0 ms");
+
+                // Subtest A (Gap 1): step(10 ms) releases hold; while main thread is paused at
+                // RunStart::note_control() before Phase::Running, wait_paused(30ms) MUST return nullopt.
+                runner::Command stp = runner::Command::make("step");
+                stp.ms = 10;
+                require(controls.time().apply(stp, "control_server").accepted, tag + ": step(10ms) refused");
+                sink.wait_barrier_entered(tag);
+
+                const auto early = controls.time().wait_paused(30ms); // unscaled negative wait
+                require(!early.has_value(),
+                        tag + ": wait_paused returned early before Phase::Running at " +
+                            std::to_string(early ? to_ns(*early) : -1) + " ns");
+
+                sink.release_barrier();
+
+                const auto settled = controls.time().wait_paused(scaled_timeout(10s));
+                require(settled == std::optional(SimTime{} + 10ms),
+                        tag + ": wait_paused after barrier did not return 10 ms");
+
+                // Immediate request_peer_stop with no extra phase polling must succeed.
+                const auto peerA = find_peer_info(*hub, "A", tag);
+                std::optional<runner::PeerStopDecision> decision;
+                const runner::PeerStopOutcome outcome =
+                    stop_peer_and_wait(controls, "A", peerA.connection_id, peerA.incarnation, &decision);
+                require(decision.has_value() && decision->accepted,
+                        tag + ": immediate request_peer_stop after step(10ms) was rejected: " +
+                            (decision ? decision->detail : std::string("no decision")));
+                require(outcome.completion == runner::PeerStopCompletion::Stopped,
+                        tag + ": expected Stopped completion, got " + outcome.detail);
+
+                stop_run(controls, stops, tag);
+                stop_sent = true;
+            }
+            catch (...)
+            {
+                driver_err = std::current_exception();
+            }
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &sink;
+        lent.control_endpoint = &endpoint;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        endpoint.end();
+        driver.join();
+        if (driver_err)
+        {
+            std::rethrow_exception(driver_err);
+        }
+        require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0,
+                tag + ": expected Stopped (0):\n" + launch::format_run_text(report));
+    }
+
+    // Subtest B (Gap 2 / run_until(0)) for both allow_scenarios=false and allow_scenarios=true.
+    for (const bool allow_scenarios : {false, true})
+    {
+        const std::string tag = allow_scenarios ? "subtest_b_gap2_run_until0_allow_scenarios_true"
+                                                : "subtest_b_gap2_run_until0_allow_scenarios_false";
+        const fs::path sub = dir / tag;
+        fs::create_directories(sub);
+        std::ofstream(sub / "A.behaviour") << "step-ms 5\nvariables\n";
+        std::ofstream(sub / "B.behaviour") << "step-ms 10\nvariables\n";
+        write_abc_sim_yaml(sub, ecu, {"A", "B"});
+
+        EventCapture cap;
+        launch::EventStreamOptions eopts;
+        eopts.heartbeat = 0ms;
+        launch::EventStream stream([&](std::string_view b) { return cap.write(b); }, {}, eopts);
+        ControlLinkBarrierSink sink(stream);
+        HoldEndpoint endpoint;
+
+        runner::StopRequests stops;
+        runner::RunControls::Observers cobs;
+        cobs.on_command = [&](const runner::Command& c, std::string_view s) { sink.command(c, s); };
+        cobs.on_phase = [&](runner::Phase p) { sink.phase(p); };
+        cobs.on_state = [&](const runner::RunState& st) { sink.state(st); };
+        runner::RunControls controls(stops, /*start_paused=*/true, std::move(cobs), /*scenario=*/false,
+                                     /*allow_scenarios=*/allow_scenarios);
+        controls.set_control_server(true);
+
+        launch::RunRequest asked = sim_of(sub);
+        asked.intent.start_paused = true;
+        asked.intent.allow_scenarios = allow_scenarios;
+        asked.intent.speed = std::optional<double>{}; // speed: max
+
+        std::exception_ptr driver_err;
+        std::thread driver([&] {
+            bool stop_sent = false;
+            struct Guard
+            {
+                ControlLinkBarrierSink& sink;
+                runner::StopRequests& stops;
+                runner::RunControls& controls;
+                bool& stop_sent;
+                ~Guard()
+                {
+                    sink.release_barrier();
+                    if (!stop_sent)
+                    {
+                        stops.request(runner::stop_source::kStopCommand);
+                        controls.publish();
+                    }
+                }
+            } guard{sink, stops, controls, stop_sent};
+            try
+            {
+                const auto hub = endpoint.wait_hub();
+                sink.wait_holding(tag);
+
+                runner::Command ru = runner::Command::make("run_until");
+                ru.at_ms = 0;
+                require(controls.time().apply(ru, "control_server").accepted, tag + ": run_until(0) refused");
+                sink.wait_barrier_entered(tag);
+
+                // While held at the barrier before Phase::Running, wait_paused(30ms) MUST return
+                // nullopt and inspect_time() MUST mask paused=false, running=false.
+                const auto early = controls.time().wait_paused(30ms); // unscaled negative wait
+                require(!early.has_value(),
+                        tag + ": wait_paused returned early before Phase::Running at " +
+                            std::to_string(early ? to_ns(*early) : -1) + " ns");
+                TimeView mid_view;
+                require(controls.time().inspect_time([&](const TimeView& v) { mid_view = v; }) ==
+                            runner::TimeCommands::Stage::Attached,
+                        tag + ": inspect_time not attached at barrier");
+                require(!mid_view.holding && !mid_view.paused && !mid_view.running,
+                        tag + ": inspect_time leaked paused=" + std::to_string(mid_view.paused) +
+                            " running=" + std::to_string(mid_view.running) + " before Phase::Running");
+
+                sink.release_barrier();
+
+                const auto settled = controls.time().wait_paused(scaled_timeout(10s));
+                require(settled == std::optional(SimTime{}),
+                        tag + ": wait_paused after barrier did not return 0 ms");
+
+                if (allow_scenarios)
+                {
+                    // Immediate submit_dynamic_scenario after wait_paused(0ms) must succeed.
+                    runner::DynamicScenarioRequest dreq;
+                    dreq.command_id = 1;
+                    dreq.yaml =
+                        "vehicle_sil_scenario: 2\n"
+                        "name: barrier_dyn_check\n"
+                        "steps:\n"
+                        "  - at_ms: 10\n"
+                        "    set: { A.level: 2 }\n";
+                    const runner::Command sub_res = controls.submit_dynamic_scenario(dreq, "api");
+                    require(sub_res.accepted,
+                            tag + ": immediate submit_dynamic_scenario rejected: " + sub_res.reason + " " +
+                                sub_res.message);
+
+                    runner::Command stp = runner::Command::make("step");
+                    stp.ms = 20;
+                    require(controls.time().apply(stp, "control_server").accepted,
+                            tag + ": step(20ms) for dynamic scenario refused");
+                    sink.wait_dynamic_result(tag);
+                    require(controls.time().wait_paused(scaled_timeout(10s)) == std::optional(SimTime{} + 20ms),
+                            tag + ": wait_paused after dynamic scenario did not return 20 ms");
+                }
+
+                // Immediate request_peer_stop (directly after 0ms for allow_scenarios=false, and
+                // after dynamic scenario completion for allow_scenarios=true) must succeed.
+                const auto peerA = find_peer_info(*hub, "A", tag);
+                std::optional<runner::PeerStopDecision> decision;
+                const runner::PeerStopOutcome outcome =
+                    stop_peer_and_wait(controls, "A", peerA.connection_id, peerA.incarnation, &decision);
+                require(decision.has_value() && decision->accepted,
+                        tag + ": immediate request_peer_stop was rejected: " +
+                            (decision ? decision->detail : std::string("no decision")));
+                require(outcome.completion == runner::PeerStopCompletion::Stopped,
+                        tag + ": expected Stopped completion, got " + outcome.detail);
+
+                stop_run(controls, stops, tag);
+                stop_sent = true;
+            }
+            catch (...)
+            {
+                driver_err = std::current_exception();
+            }
+        });
+
+        launch::RunLent lent;
+        lent.controls = &controls;
+        lent.events = &sink;
+        lent.control_endpoint = &endpoint;
+        runner::RunObservers watching;
+        watching.write_line = [](std::string_view) {};
+        const launch::RunReport report = launch::run_file(asked, watching, lent);
+        endpoint.end();
+        driver.join();
+        if (driver_err)
+        {
+            std::rethrow_exception(driver_err);
+        }
+        require(report.result() == launch::RunResult::Stopped && report.exit_code() == 0,
+                tag + ": expected Stopped (0):\n" + launch::format_run_text(report));
+    }
+}
+
 } // namespace
 
 static int run_case(int argc, char** argv)
@@ -8614,6 +9158,8 @@ static int run_case(int argc, char** argv)
          launch::test_individual_start::individual_initial_start_post_running_optional_and_scenario_exits},
         {"individual_initial_start_stop_reaping_and_ordinary_stdin",
          launch::test_individual_start::individual_initial_start_stop_reaping_and_ordinary_stdin},
+        {"startup_phase_running_barrier_step_run_until_zero_and_hold",
+         startup_phase_running_barrier_step_run_until_zero_and_hold},
     };
     std::string names;
     for (const auto& [name, part] : parts)
