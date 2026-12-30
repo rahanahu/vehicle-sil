@@ -123,7 +123,18 @@ test.describe('examples/gui_custom served via --web', () => {
     await expect(page.locator('#run-state')).toHaveText('running', { timeout: RUN_TIMEOUT });
     await expect(page.locator('#throttle-slider')).toBeEnabled({ timeout: RUN_TIMEOUT });
 
-    // Rapid 15% -> 85% ends at 85%
+    // Rapid 15% -> 85% via bindRange slider ends at 85%
+    const slider = page.locator('#throttle-slider');
+    await slider.evaluate((el: HTMLInputElement) => {
+      el.value = '15';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.value = '85';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await expect(page.locator('#throttle-measured')).toHaveText(/^85\b/, { timeout: RUN_TIMEOUT });
+
+    // Rapid 15% -> 85% via presets also ends at 85%
     await page.locator('#preset-15').click();
     await page.locator('#preset-85').click();
     await expect(page.locator('#throttle-measured')).toHaveText(/^85\b/, { timeout: RUN_TIMEOUT });
@@ -152,6 +163,18 @@ test.describe('examples/gui_custom served via --web', () => {
     await expect.poll(() => writeBodies.length, { timeout: RUN_TIMEOUT }).toBe(countAtPause + 1);
     await expect(page.locator('#throttle-measured')).toHaveText(/^75\b/, { timeout: RUN_TIMEOUT });
 
+    // Pause -> edit 10% -> 75% via bindRange slider, then Resume: 0 write POSTs during edit, 1 write POST on Resume
+    const countBeforeResumeEdit = writeBodies.length;
+    await slider.evaluate((el: HTMLInputElement) => {
+      el.value = '10';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.value = '75';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await expect(page.locator('#draft-status')).toContainText('unsent 75 %');
+    expect(writeBodies.length).toBe(countBeforeResumeEdit);
+
     // Explicit immediate enqueue while paused shows queued #seq (not applied)
     await page.locator('#btn-enqueue-50').click();
     await expect(page.locator('#explicit-status')).toContainText(/queued #\d+/, {
@@ -159,21 +182,43 @@ test.describe('examples/gui_custom served via --web', () => {
     });
     await expect(page.locator('#explicit-status')).not.toContainText(/applied #\d+/);
 
-    // Resume -> momentary hold/release + waveform points accumulate
+    // Resume flushes the paused 75% draft in one write POST
+    const countBeforeResume = writeBodies.length;
     await page.locator('#btn-resume').click();
     await expect(page.locator('#run-state')).toHaveText('running', { timeout: RUN_TIMEOUT });
+    await expect
+      .poll(() => writeBodies.length, { timeout: RUN_TIMEOUT })
+      .toBe(countBeforeResume + 1);
+
+    // Momentary pointer + Space keyboard hold/release (and Space on another button does not trigger momentary)
     const mom = page.locator('#btn-momentary');
     await mom.dispatchEvent('pointerdown', { button: 0, pointerId: 1 });
     await expect(page.locator('#momentary-status')).toContainText('pressed');
     await mom.dispatchEvent('pointerup', { button: 0, pointerId: 1 });
     await expect(page.locator('#momentary-status')).toContainText('released');
+
+    await mom.focus();
+    await page.keyboard.down('Space');
+    await expect(page.locator('#momentary-status')).toContainText('pressed');
+    await page.keyboard.up('Space');
+    await expect(page.locator('#momentary-status')).toContainText('released');
+
+    // Space on another button (Pause) must not misfire momentary 80%
+    const countBeforeSpacePause = writeBodies.length;
+    await page.locator('#btn-pause').focus();
+    await page.keyboard.press('Space');
+    await expect(page.locator('#run-state')).toHaveText('paused', { timeout: RUN_TIMEOUT });
+    await expect(page.locator('#momentary-status')).toHaveText('released');
+    expect(writeBodies.length).toBe(countBeforeSpacePause);
+
     await expect(page.locator('#wave-meta')).toContainText(/^[1-9]\d* pts/, {
       timeout: RUN_TIMEOUT,
     });
 
-    // Stop cleanly
+    // Stop cleanly and verify explicit-status resets on run end
     await page.locator('#btn-stop').click();
     await expect(page.locator('#run-state')).toHaveText('ended', { timeout: RUN_TIMEOUT });
+    await expect(page.locator('#explicit-status')).toHaveText('idle');
     expect(errors).toEqual([]);
   });
 });

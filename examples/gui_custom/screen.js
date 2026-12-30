@@ -231,20 +231,34 @@ export function mountCustomScreen(front, doc, deps) {
 
   let disposed = false;
   let opBusy = false;
+  let stopBusy = false;
   let explicitBusy = false;
   let explicitRunKey = '';
+  let explicitRunActive = false;
   let explicitAttempt = 0;
+  let lastMomentaryOutcome = null;
+  let actionMessageFromStatus = false;
+  let formPin = null;
+  let applyPointerActive = false;
+
+  const setActionMessage = (text, fromStatus) => {
+    actionMessageFromStatus = fromStatus;
+    if (els.actionMessage) els.actionMessage.textContent = text;
+  };
+  const clearActionMessage = () => {
+    actionMessageFromStatus = false;
+    if (els.actionMessage) els.actionMessage.textContent = '';
+  };
 
   const momentary = createMomentary(front, throttleRef, {
     on: 80,
     off: 20,
     periodMs: 50,
     onError: (err) => {
-      if (disposed || !els.momentaryStatus) return;
-      els.momentaryStatus.textContent =
-        err instanceof ActionError
-          ? `momentary error (${err.outcome}/${err.code}): ${err.message}`
-          : String(err);
+      if (disposed) return;
+      lastMomentaryOutcome =
+        err instanceof ActionError ? { outcome: err.outcome, code: err.code } : null;
+      render();
     },
   });
 
@@ -265,7 +279,8 @@ export function mountCustomScreen(front, doc, deps) {
     cleanups.push(
       bindMomentary(momentary, els.btnMomentary, {
         activeClass: 'active',
-        keys: [' '],
+        keys: ['Space'],
+        keyTarget: els.btnMomentary,
       }),
     );
   }
@@ -283,11 +298,20 @@ export function mountCustomScreen(front, doc, deps) {
     const momState = momentary.state.get();
 
     const runKey = status.target ? `${status.target.instance}:${status.target.run_id}` : '';
-    if (runKey !== explicitRunKey) {
+    const runTerminalOrAbsent =
+      status.run === 'ended' || status.run === 'crashed' || status.run === 'none';
+    if (runKey !== explicitRunKey || (runTerminalOrAbsent && explicitRunActive)) {
       explicitRunKey = runKey;
+      explicitRunActive = !runTerminalOrAbsent;
       explicitAttempt += 1;
       explicitBusy = false;
       if (els.explicitStatus) els.explicitStatus.textContent = 'idle';
+    } else if (!runTerminalOrAbsent) {
+      explicitRunActive = true;
+    }
+    if (runTerminalOrAbsent) {
+      formPin = null;
+      applyPointerActive = false;
     }
 
     const online = status.link === 'online';
@@ -299,8 +323,14 @@ export function mountCustomScreen(front, doc, deps) {
       els.simClock.textContent =
         active && clock.sim_ms !== null ? `${Math.round(clock.sim_ms)} ms` : '—';
     }
-    if (els.actionMessage && status.problem && !els.actionMessage.textContent) {
-      els.actionMessage.textContent = `${status.problem.code}: ${status.problem.message}`;
+    if (els.actionMessage) {
+      if (status.problem) {
+        if (!els.actionMessage.textContent || actionMessageFromStatus) {
+          setActionMessage(`${status.problem.code}: ${status.problem.message}`, true);
+        }
+      } else if (actionMessageFromStatus) {
+        clearActionMessage();
+      }
     }
 
     if (els.rpmValue) {
@@ -334,7 +364,7 @@ export function mountCustomScreen(front, doc, deps) {
       els.btnResume.disabled = !online || opBusy || manual.busy || !controls.resume.ok;
     }
     if (els.btnStop) {
-      els.btnStop.disabled = opBusy || !controls.stop.ok || status.target === null;
+      els.btnStop.disabled = stopBusy || !controls.stop.ok || status.target === null;
     }
 
     const canEditOrdinary = online && inputState.canWrite && !opBusy;
@@ -372,8 +402,18 @@ export function mountCustomScreen(front, doc, deps) {
     }
 
     if (els.momentaryStatus) {
+      if (!momState.problem) lastMomentaryOutcome = null;
+      const problemText = momState.problem
+        ? `${lastMomentaryOutcome?.code === momState.problem.code ? `${lastMomentaryOutcome.outcome}/` : ''}${momState.problem.code}: ${momState.problem.message}`
+        : '';
       if (momState.release_unconfirmed) {
-        els.momentaryStatus.textContent = 'release unconfirmed — inspect readings before continuing';
+        els.momentaryStatus.textContent = problemText
+          ? `release unconfirmed (${problemText}) — inspect readings before continuing`
+          : 'release unconfirmed — inspect readings before continuing';
+      } else if (momState.problem) {
+        els.momentaryStatus.textContent = `momentary error (${problemText})`;
+      } else if (momState.writing) {
+        els.momentaryStatus.textContent = momState.pressed ? 'sending 80 %…' : 'releasing…';
       } else {
         els.momentaryStatus.textContent = momState.pressed ? 'pressed (80 %)' : 'released';
       }
@@ -411,20 +451,25 @@ export function mountCustomScreen(front, doc, deps) {
             : lifetime.isCurrent(pin);
       if (!valid) return;
 
-      opBusy = true;
-      if (els.actionMessage) els.actionMessage.textContent = '';
+      const isStop = mode === 'stop';
+      if (isStop) stopBusy = true;
+      else opBusy = true;
+      clearActionMessage();
       render();
       try {
         await runAction(pin);
       } catch (err) {
-        if (!disposed && els.actionMessage) {
-          els.actionMessage.textContent =
+        if (!disposed) {
+          setActionMessage(
             err instanceof ActionError
               ? `[${err.outcome}/${err.code}] ${err.message}`
-              : String(err);
+              : String(err),
+            false,
+          );
         }
       } finally {
-        opBusy = false;
+        if (isStop) stopBusy = false;
+        else opBusy = false;
         render();
       }
     });
@@ -458,41 +503,68 @@ export function mountCustomScreen(front, doc, deps) {
       const pin = presetPin ?? (e.detail === 0 ? manual.capture() : null);
       presetPin = null;
       if (disposed || presetBtn.disabled || !pin || !Number.isFinite(presetVal)) return;
+      clearActionMessage();
       const accepted = manual.write(throttleRef, presetVal, pin);
-      if (!accepted && els.actionMessage) {
-        els.actionMessage.textContent = `refused: could not accept ${presetVal} % at current state`;
+      if (!accepted) {
+        setActionMessage(`refused: could not accept ${presetVal} % at current state`, false);
       }
       render();
     });
   }
 
   // Ordinary numeric form: submit-only (no duplicate Enter + change write), permits intentional same-value re-apply.
-  let formPin = null;
-  const captureFormPin = () => {
-    if (!els.numericInput?.disabled) formPin = manual.capture();
+  // Capture the edit pin once when editing starts (never overwrite mid-edit on subsequent keystrokes),
+  // and clear it when focus leaves the form without activating Apply, on Escape, on submit, or on run end.
+  const captureFormPinIfUnset = () => {
+    if (!formPin && !els.numericInput?.disabled) formPin = manual.capture();
   };
-  listen(els.numericInput, 'focus', captureFormPin);
+  listen(els.numericInput, 'focus', captureFormPinIfUnset);
   listen(els.numericInput, 'keydown', (e) => {
-    if (!e.repeat && e.key !== 'Enter') captureFormPin();
+    if (e.key === 'Escape') {
+      formPin = null;
+      return;
+    }
+    if (!e.repeat && e.key !== 'Enter') captureFormPinIfUnset();
+  });
+  listen(els.numericInput, 'input', captureFormPinIfUnset);
+  listen(els.numericInput, 'blur', (e) => {
+    const movingToApply = e?.relatedTarget === els.applyBtn || applyPointerActive;
+    applyPointerActive = false;
+    if (!movingToApply) formPin = null;
   });
   listen(els.applyBtn, 'pointerdown', () => {
-    if (!formPin && !els.applyBtn?.disabled) formPin = manual.capture();
+    if (els.applyBtn?.disabled) return;
+    applyPointerActive = true;
+    if (!formPin) formPin = manual.capture();
+  });
+  listen(els.applyBtn, 'pointercancel', () => {
+    applyPointerActive = false;
+  });
+  listen(els.applyBtn, 'blur', (e) => {
+    applyPointerActive = false;
+    if (e?.relatedTarget !== els.numericInput) formPin = null;
+  });
+  listen(els.applyBtn, 'keydown', (e) => {
+    if (!e.repeat && (e.key === 'Enter' || e.key === ' ') && !formPin && !els.applyBtn?.disabled) {
+      formPin = manual.capture();
+    }
   });
   listen(els.form, 'submit', (e) => {
     e.preventDefault();
+    applyPointerActive = false;
     if (disposed || els.applyBtn?.disabled || !els.numericInput) return;
     const raw = els.numericInput.value.trim();
     const parsed = Number(raw);
     const pin = formPin ?? manual.capture();
     formPin = null;
     if (raw === '' || !Number.isFinite(parsed)) {
-      if (els.actionMessage) els.actionMessage.textContent = 'invalid-argument: enter a finite number';
+      setActionMessage('invalid-argument: enter a finite number', false);
       return;
     }
-    if (els.actionMessage) els.actionMessage.textContent = '';
+    clearActionMessage();
     const accepted = manual.write(throttleRef, parsed, pin);
-    if (!accepted && els.actionMessage) {
-      els.actionMessage.textContent = `refused: ${parsed} % was not accepted`;
+    if (!accepted) {
+      setActionMessage(`refused: ${parsed} % was not accepted`, false);
     }
     render();
   });

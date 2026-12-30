@@ -131,9 +131,33 @@ class FakeElement {
 class FakeDocument {
   readonly elements = new Map<string, FakeElement>();
   readonly visibilityState = 'visible';
+  readonly windowListeners = new Map<string, Set<Listener>>();
   readonly defaultView = {
-    addEventListener: () => undefined,
-    removeEventListener: () => undefined,
+    addEventListener: (type: string, fn: Listener) => {
+      let set = this.windowListeners.get(type);
+      if (!set) {
+        set = new Set();
+        this.windowListeners.set(type, set);
+      }
+      set.add(fn);
+    },
+    removeEventListener: (type: string, fn: Listener) => {
+      this.windowListeners.get(type)?.delete(fn);
+    },
+    dispatch: (type: string, event: Record<string, unknown> = {}) => {
+      const payload = {
+        type,
+        repeat: false,
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        preventDefault: () => undefined,
+        ...event,
+      };
+      for (const fn of [...(this.windowListeners.get(type) ?? [])]) {
+        fn(payload);
+      }
+    },
   };
 
   constructor() {
@@ -818,5 +842,426 @@ describe('custom HTML/CSS screen example and contracts', () => {
     disposeOwned();
     expect(closeSpy).toHaveBeenCalledTimes(1);
     expect(launcherAllowed().stop.ok).toBe(true);
+  });
+
+  it('bindRange slider 15% -> 85% rapid input coalesces to final value 85%', async () => {
+    const rig = await startRig(stateEvent(1));
+    const doc = new FakeDocument();
+    const dispose = screenMod.mountCustomScreen(rig.front, doc, {
+      watch,
+      ActionError,
+      createWaveforms,
+      createMomentary,
+      bindMomentary,
+    });
+    try {
+      await sendValues(rig, { simMs: 100, paused: false, throttle: 20, speed: 1200 });
+
+      const slider = doc.el('throttle-slider');
+      slider.dispatch('pointerdown');
+      slider.value = '15';
+      slider.dispatch('input');
+      const w1 = rig.http.expectOne('api/write');
+      expect(w1.request.body).toMatchObject({ writes: { Engine: { 'engine.throttle': 15 } } });
+
+      slider.value = '85';
+      slider.dispatch('input');
+      slider.dispatch('change');
+      expect(doc.el('coalesced-status').textContent).toBe('85 %');
+      expect(rig.http.requests.filter((r) => r.request.path.endsWith('api/write'))).toHaveLength(0);
+
+      w1.flush({ run_id: '1', operation: 1, all_queued: true });
+      await rig.turn();
+      const w2 = rig.http.expectOne('api/write');
+      expect(w2.request.body).toMatchObject({ writes: { Engine: { 'engine.throttle': 85 } } });
+      w2.flush({ run_id: '1', operation: 2, all_queued: true });
+      await rig.turn();
+    } finally {
+      dispose();
+    }
+  });
+
+  it('normal Pause 10% -> 75% via bindRange slider sends 0 writes on edit and 1 write on Resume', async () => {
+    const pausedAt200 = {
+      ...pausedState(2, 200),
+      paused_at_ns: 200_000_000,
+      time_epoch: 2,
+      holding: false,
+    };
+    const rig = await startRig(pausedAt200);
+    const doc = new FakeDocument();
+    const dispose = screenMod.mountCustomScreen(rig.front, doc, {
+      watch,
+      ActionError,
+      createWaveforms,
+      createMomentary,
+      bindMomentary,
+    });
+    try {
+      await sendValues(rig, {
+        simMs: 200,
+        paused: true,
+        holding: false,
+        throttle: 10,
+        speed: 1000,
+      });
+
+      const slider = doc.el('throttle-slider');
+      slider.dispatch('pointerdown');
+      slider.value = '10';
+      slider.dispatch('input');
+      slider.value = '75';
+      slider.dispatch('input');
+      slider.dispatch('change');
+      expect(rig.http.requests.filter((r) => r.request.path.endsWith('api/write'))).toHaveLength(0);
+      expect(doc.el('draft-status').textContent).toContain('unsent 75 %');
+
+      const resumeBtn = doc.el('btn-resume');
+      resumeBtn.dispatch('pointerdown');
+      resumeBtn.dispatch('click');
+      const batchWrite = rig.http.expectOne('api/write');
+      expect(batchWrite.request.body).toMatchObject({
+        writes: { Engine: { 'engine.throttle': 75 } },
+      });
+      batchWrite.flush({ run_id: '1', operation: 5, all_queued: true });
+      await rig.turn();
+
+      const timeReq = rig.http.expectOne('api/time');
+      expect(timeReq.request.body).toMatchObject({ command: 'resume' });
+      timeReq.flush(decision('resume', 3, 3));
+      await rig.deliver(
+        h.event(commandEvent(70, 'resume', 3, { time_epoch: 3 })),
+        h.event(stateEvent(3, { paused: false, holding: false, time_epoch: 3 })),
+      );
+      expect(rig.http.requests.filter((r) => r.request.path.endsWith('api/write'))).toHaveLength(0);
+    } finally {
+      dispose();
+    }
+  });
+
+  it('momentary write rejection stays visible across subsequent renders and never shows pressed', async () => {
+    const rig = await startRig(stateEvent(1));
+    const doc = new FakeDocument();
+    const dispose = screenMod.mountCustomScreen(rig.front, doc, {
+      watch,
+      ActionError,
+      createWaveforms,
+      createMomentary,
+      bindMomentary,
+    });
+    try {
+      await sendValues(rig, { simMs: 100, paused: false, throttle: 20, speed: 1200 });
+
+      const momBtn = doc.el('btn-momentary');
+      momBtn.dispatch('pointerdown');
+      const onReq = rig.http.expectOne('api/write');
+      expect(onReq.request.body).toMatchObject({ writes: { Engine: { 'engine.throttle': 80 } } });
+      onReq.flush(
+        { error: { code: 'peer-busy', message: 'busy right now' } },
+        { status: 409, statusText: 'Conflict' },
+      );
+      await rig.turn();
+
+      expect(doc.el('momentary-status').textContent).toContain('momentary error');
+      expect(doc.el('momentary-status').textContent).toContain('peer-busy');
+      expect(doc.el('momentary-status').textContent).not.toContain('pressed (80 %)');
+
+      // Subsequent values frames trigger render() but must NOT overwrite the failure with pressed.
+      await sendValues(rig, { simMs: 150, paused: false, throttle: 20, speed: 1200 });
+      await sendValues(rig, { simMs: 200, paused: false, throttle: 20, speed: 1200 });
+      expect(doc.el('momentary-status').textContent).toContain('momentary error');
+      expect(doc.el('momentary-status').textContent).toContain('peer-busy');
+      expect(doc.el('momentary-status').textContent).not.toContain('pressed (80 %)');
+    } finally {
+      dispose();
+    }
+  });
+
+  it('numeric form preserves edit-start pause pin across epoch change and clears stale pin on blur', async () => {
+    const pausedAt200 = {
+      ...pausedState(2, 200),
+      paused_at_ns: 200_000_000,
+      time_epoch: 2,
+      holding: false,
+    };
+    const rig = await startRig(pausedAt200);
+    const doc = new FakeDocument();
+    const dispose = screenMod.mountCustomScreen(rig.front, doc, {
+      watch,
+      ActionError,
+      createWaveforms,
+      createMomentary,
+      bindMomentary,
+    });
+    const otherManual = rig.front.createManualInputs();
+    try {
+      await sendValues(rig, {
+        simMs: 200,
+        paused: true,
+        holding: false,
+        throttle: 10,
+        speed: 1000,
+        timeEpoch: 2,
+      });
+
+      const input = doc.el('throttle-input');
+      const applyBtn = doc.el('throttle-apply');
+      const form = doc.el('throttle-form');
+
+      // Begin editing at pause epoch 2, then advance to epoch 3 from another screen before 2nd digit.
+      input.dispatch('focus');
+      input.dispatch('keydown', { key: '7' });
+      input.value = '7';
+      input.dispatch('input');
+
+      const otherStep = otherManual.step(10);
+      rig.http.expectOne('api/time').flush(decision('step', 1, 3, 210));
+      await rig.deliver(
+        h.event(commandEvent(50, 'step', 1, { at_ms: 210, time_epoch: 3 })),
+        h.event({
+          ...pausedState(3, 210),
+          paused_at_ns: 210_000_000,
+          time_epoch: 3,
+          holding: false,
+        }),
+      );
+      await otherStep;
+
+      // Second digit + submit must NOT overwrite the epoch-2 pin and must be refused.
+      input.dispatch('keydown', { key: '5' });
+      input.value = '75';
+      input.dispatch('input');
+      form.dispatch('submit');
+      expect(doc.el('action-message').textContent).toContain('refused');
+      expect(doc.el('draft-status').textContent).toBe('none');
+      expect(rig.http.requests.filter((r) => r.request.path.endsWith('api/write'))).toHaveLength(0);
+
+      // Start an edit while running, abandon via blur, then pause and click Apply: fresh pause pin succeeds.
+      await rig.deliver(h.event(stateEvent(4, { paused: false, holding: false, time_epoch: 4 })));
+      await sendValues(rig, {
+        simMs: 250,
+        paused: false,
+        holding: false,
+        throttle: 10,
+        speed: 1000,
+        timeEpoch: 4,
+      });
+      input.dispatch('focus');
+      input.dispatch('keydown', { key: '7' });
+      input.value = '75';
+      input.dispatch('blur', { relatedTarget: null });
+
+      await rig.deliver(
+        h.event({
+          ...pausedState(5, 300),
+          paused_at_ns: 300_000_000,
+          time_epoch: 5,
+          holding: false,
+        }),
+      );
+      await sendValues(rig, {
+        simMs: 300,
+        paused: true,
+        holding: false,
+        throttle: 10,
+        speed: 1000,
+        timeEpoch: 5,
+      });
+      applyBtn.dispatch('pointerdown');
+      form.dispatch('submit');
+      expect(doc.el('draft-status').textContent).toContain('unsent 75 %');
+      expect(doc.el('action-message').textContent).toBe('');
+      expect(rig.http.requests.filter((r) => r.request.path.endsWith('api/write'))).toHaveLength(0);
+    } finally {
+      otherManual.close();
+      dispose();
+    }
+  });
+
+  it('bindMomentary activates on Space at btn-momentary and ignores Space on window or other buttons', async () => {
+    const rig = await startRig(stateEvent(1));
+    const doc = new FakeDocument();
+    const dispose = screenMod.mountCustomScreen(rig.front, doc, {
+      watch,
+      ActionError,
+      createWaveforms,
+      createMomentary,
+      bindMomentary,
+    });
+    try {
+      await sendValues(rig, { simMs: 100, paused: false, throttle: 20, speed: 1200 });
+
+      // Space on window or another button must NOT trigger momentary.
+      doc.defaultView.dispatch('keydown', { key: ' ', code: 'Space', target: doc.el('btn-pause') });
+      doc.el('btn-pause').dispatch('keydown', { key: ' ', code: 'Space' });
+      expect(rig.http.requests.filter((r) => r.request.path.endsWith('api/write'))).toHaveLength(0);
+      expect(doc.el('momentary-status').textContent).toBe('released');
+
+      // Space on btn-momentary triggers ON (80%) and keyup releases to OFF (20%).
+      const momBtn = doc.el('btn-momentary');
+      momBtn.dispatch('keydown', { key: ' ', code: 'Space' });
+      const onReq = rig.http.expectOne('api/write');
+      expect(onReq.request.body).toMatchObject({ writes: { Engine: { 'engine.throttle': 80 } } });
+      onReq.flush({ run_id: '1', operation: 1, all_queued: true });
+      await rig.turn();
+      expect(doc.el('momentary-status').textContent).toBe('pressed (80 %)');
+
+      momBtn.dispatch('keyup', { key: ' ', code: 'Space' });
+      const offReq = rig.http.expectOne('api/write');
+      expect(offReq.request.body).toMatchObject({ writes: { Engine: { 'engine.throttle': 20 } } });
+      offReq.flush({ run_id: '1', operation: 2, all_queued: true });
+      await rig.turn();
+      expect(doc.el('momentary-status').textContent).toBe('released');
+    } finally {
+      dispose();
+    }
+  });
+
+  it('keeps allowed Stop enabled during in-flight Step, resets explicit status on run end, and clears status problem on recovery', async () => {
+    const pausedAt200 = {
+      ...pausedState(2, 200),
+      paused_at_ns: 200_000_000,
+      time_epoch: 2,
+      holding: false,
+    };
+    const rig = await startRig(pausedAt200);
+    const doc = new FakeDocument();
+    const dispose = screenMod.mountCustomScreen(rig.front, doc, {
+      watch,
+      ActionError,
+      createWaveforms,
+      createMomentary,
+      bindMomentary,
+    });
+    try {
+      await sendValues(rig, {
+        simMs: 200,
+        paused: true,
+        holding: false,
+        throttle: 20,
+        speed: 1000,
+        timeEpoch: 2,
+      });
+
+      // Allowed Stop stays enabled while Step is in flight.
+      const stepBtn = doc.el('btn-step-10');
+      stepBtn.dispatch('pointerdown');
+      stepBtn.dispatch('click');
+      const timeReq = rig.http.expectOne('api/time');
+      expect(stepBtn.disabled).toBe(true);
+      expect(doc.el('btn-stop').disabled).toBe(false);
+      timeReq.flush(decision('step', 1, 3, 210));
+      await rig.deliver(
+        h.event(commandEvent(50, 'step', 1, { at_ms: 210, time_epoch: 3 })),
+        h.event({
+          ...pausedState(3, 210),
+          paused_at_ns: 210_000_000,
+          time_epoch: 3,
+          holding: false,
+        }),
+      );
+      await rig.turn();
+
+      // Explicit status resets to idle when the run ends.
+      const enqBtn = doc.el('btn-enqueue-50');
+      enqBtn.dispatch('pointerdown');
+      enqBtn.dispatch('click');
+      rig.http.expectOne('api/write').flush({ run_id: '1', operation: 9, all_queued: true });
+      await rig.turn();
+      expect(doc.el('explicit-status').textContent).toContain('queued #9');
+
+      await rig.deliver(
+        h.event({
+          event: 'result',
+          seq: 60,
+          t_ms: 220,
+          result: {
+            vehicle_sil_run: 3,
+            result: 'passed',
+            end: 'completed',
+            ok: true,
+          },
+        }),
+        {
+          type: 'session',
+          session: summary({
+            state: 'ended',
+            phase: 'ended',
+            launcher: {
+              pid: 1,
+              running: false,
+              mode: 'cold',
+              process_alive: false,
+              exit_code: 0,
+              signal: null,
+              silent_s: null,
+            },
+            variables: ENGINE_VARIABLES,
+          }),
+        },
+      );
+      expect(rig.front.status.get().run).toBe('ended');
+      expect(doc.el('explicit-status').textContent).toBe('idle');
+
+      // Status problem clears automatically from action-message once the link recovers.
+      const fake = new FakeWebSockets();
+      const http = new FakeHttp();
+      const p = connectWithTransport({
+        baseUrl: 'http://127.0.0.1:1/',
+        token: 'secret',
+        waitForSync: false,
+        http: http.transport,
+        socket: fake.factory,
+        answerTimeoutMs: 1000,
+      });
+      http.expectOne('api/app').flush(h.app());
+      const recoverFront = await p;
+      const firstSocket = fake.last();
+      firstSocket.open();
+      firstSocket.send(
+        helloMsg({
+          stream_seq: 1,
+          session: summary({ launcher_state: stateEvent(1), variables: ENGINE_VARIABLES }),
+          allowed: serverAllowed(1, alreadyRunning),
+          runtime: defaultRuntime,
+        }),
+      );
+      firstSocket.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 10 });
+      await vi.advanceTimersByTimeAsync(100);
+
+      const recoverDoc = new FakeDocument();
+      const disposeRecover = screenMod.mountCustomScreen(recoverFront, recoverDoc, {
+        watch,
+        ActionError,
+        createWaveforms,
+        createMomentary,
+        bindMomentary,
+        ownsFront: true,
+      });
+      try {
+        firstSocket.close();
+        await vi.advanceTimersByTimeAsync(100);
+        expect(recoverDoc.el('action-message').textContent).not.toBe('');
+
+        await vi.advanceTimersByTimeAsync(1000);
+        const reconnected = fake.last();
+        reconnected.open();
+        reconnected.send(
+          helloMsg({
+            stream_seq: 1,
+            session: summary({ launcher_state: stateEvent(2), variables: ENGINE_VARIABLES }),
+            allowed: serverAllowed(2, alreadyRunning),
+            runtime: defaultRuntime,
+          }),
+        );
+        reconnected.send({ type: 'synced', stream_seq: 2, run_id: '1', last_seq: 11 });
+        await vi.advanceTimersByTimeAsync(100);
+        expect(recoverDoc.el('action-message').textContent).toBe('');
+      } finally {
+        disposeRecover();
+      }
+    } finally {
+      dispose();
+    }
   });
 });
