@@ -286,6 +286,7 @@ export class SessionFeed implements ClientSession {
       ) => () => void;
       stageBatch?: (rawToDeliver: readonly unknown[], sessionId: string | null) => () => void;
       runInBatch?: <T>(fn: () => T) => T;
+      runWithImmediateStatus?: <T>(fn: () => T) => T;
     },
   ) {
     this.current = new Writable<SessionView | null>(null, Object.is, onError);
@@ -756,7 +757,13 @@ export class SessionFeed implements ClientSession {
       (this.current.get()?.id ?? null) === sessionId;
     const instanceChanged =
       instance !== null && beforeInstance !== null && instance !== beforeInstance;
-    const committed = runInBatch(() => {
+    const droppedReady = this.syncedFlag && (!synced || syncReset);
+    const liveRunSwitch = !droppedReady && before !== null && batchRunSwitches > 0;
+    const rawToDeliver =
+      this.hooks?.beforeRunSwitch && lastSwitchRawIndex >= 0
+        ? selectedRaw.slice(lastSwitchRawIndex)
+        : selectedRaw;
+    const runHeader = (): boolean => {
       const notifyTimelines = this.timelinesValue.setDeferred(timelinesNow);
       const notifySession = this.current.setDeferred(session);
       const notifyAllowed = this.allowedValue.setDeferred(allowedNow);
@@ -775,10 +782,6 @@ export class SessionFeed implements ClientSession {
         this.onInstance?.(instance);
         if (!sameStream()) return false;
       }
-      const rawToDeliver =
-        this.hooks?.beforeRunSwitch && lastSwitchRawIndex >= 0
-          ? selectedRaw.slice(lastSwitchRawIndex)
-          : selectedRaw;
       const notifyBatchStage = this.hooks?.stageBatch?.(rawToDeliver, sessionId);
       const transitionNotifiers: (() => void)[] = [];
       if (this.transitionStagers.size > 0) {
@@ -822,6 +825,9 @@ export class SessionFeed implements ClientSession {
       if (!sameStream()) return false;
       if (stale > 0) this.notify(STALE_EVENTS_NOTICE, stale);
       if (!sameStream()) return false;
+      return true;
+    };
+    const runTail = (): boolean => {
       if (rawToDeliver.length > 0) {
         callEach(this.rawListeners, [rawToDeliver, sameStream], this.onError, sameStream);
       }
@@ -840,7 +846,14 @@ export class SessionFeed implements ClientSession {
         this.syncingInstance = prevSyncingInstance;
       }
       return true;
-    });
+    };
+    const runHeaderNow = (): boolean =>
+      liveRunSwitch && this.hooks?.runWithImmediateStatus
+        ? this.hooks.runWithImmediateStatus(runHeader)
+        : runHeader();
+    const committed = droppedReady
+      ? runInBatch(runHeader) && sameStream() && runInBatch(runTail)
+      : runInBatch(() => runHeaderNow() && runTail());
     if (!committed || !sameStream()) return;
     if (selectedBatch.length > 0) {
       callEach(this.messageListeners, [selectedBatch], this.onError, sameStream);

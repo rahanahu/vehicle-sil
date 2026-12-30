@@ -3,6 +3,7 @@ import {
   clientErrorSink,
   clientVariableBinder,
   isClientVariableStale,
+  registerObservableBatch,
 } from './client';
 import { tryGetLowClient } from './front-low';
 import { sameData } from './front-compose';
@@ -10,6 +11,7 @@ import {
   ActionError,
   type Control,
   type Front,
+  type FrontStatus,
   type VariableGroupSnapshot,
   type VariableRefMap,
   type VariableSubscribeOptions,
@@ -129,6 +131,7 @@ export function createVariableGroup<const M extends VariableRefMap>(
   front: Front,
   refs: M,
   options?: Pick<VariableSubscribeOptions, 'periodMs'>,
+  rawStatus?: Readable<FrontStatus>,
 ): Readable<VariableGroupSnapshot<M>> {
   const low = tryGetLowClient(front);
   if (
@@ -193,7 +196,7 @@ export function createVariableGroup<const M extends VariableRefMap>(
     const varsState = low.variables.state.get();
     lookUp(varsState.peers);
     const session = low.session?.session?.get() ?? null;
-    const status = front.status.get();
+    const status = (rawStatus ?? front.status).get();
     const connected = low.session?.ready ? low.session.ready.get() : status.link === 'online';
     const beforeStart = isHolding(session);
     const launcherAns = launcherAnswer(session?.launcherState ?? null, 'write');
@@ -360,8 +363,9 @@ export function createVariableGroup<const M extends VariableRefMap>(
 
   const refresh = (): void => {
     if (activeCount === 0) return;
-    if (batch?.isBatching()) {
+    if (batch?.isDeferring()) {
       dirty = true;
+      batch.markFlush();
       return;
     }
     dirty = false;
@@ -387,9 +391,10 @@ export function createVariableGroup<const M extends VariableRefMap>(
         periodMs !== undefined ? { periodMs } : undefined,
       );
       stops = [
+        ...(batch ? [batch.trackSubscriber()] : []),
         groupWatch.values.subscribe(refresh),
         low.variables.state.subscribe(refresh),
-        front.status.subscribe(refresh),
+        (rawStatus ?? front.status).subscribe(refresh),
       ];
       if (front.clock?.subscribe) {
         stops.push(front.clock.subscribe(refresh));
@@ -471,5 +476,7 @@ export function createVariableGroup<const M extends VariableRefMap>(
     );
   };
 
-  return { get, subscribe };
+  const group: Readable<VariableGroupSnapshot<M>> = { get, subscribe };
+  if (batch) registerObservableBatch(group, batch);
+  return group;
 }
