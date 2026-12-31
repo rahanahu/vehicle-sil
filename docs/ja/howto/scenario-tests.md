@@ -28,7 +28,7 @@ cd build/linux-gcc-control/examples/ecu_main
 |---|---|
 | ほかのプリセットでビルドした | 上の 2 行の `linux-gcc-control` を、そのプリセットの名前にします。シナリオは Control API のないビルドでも動きます。 |
 | Windows | MSYS2 UCRT64 のシェルで、同じコマンドを実行します。ビルドの手順は [build.md](../build.md) にあります。 |
-| テンプレートのプロジェクト | `simulation.yaml` のあるディレクトリで実行します。ツールの `bin` を、[最初の ECU を作る](first-ecu.md#手順-1-テンプレートをビルドして動かす) の手順 1 のとおりに `PATH` に追加します。`scenarios/` にあるのは `throttle_step.yaml` だけなので、`engine_disconnect.yaml`・`engine_restart.yaml`・`throttle_repeat.yaml` はこの文書のブロックから作ります。 |
+| テンプレートのプロジェクト | `simulation.yaml` のあるディレクトリで実行します。ツールの `bin` を、[最初の ECU を作る](first-ecu.md#手順-1-テンプレートをビルドして動かす) の手順 1 のとおりに `PATH` に追加します。`scenarios/` にあるのは `throttle_step.yaml` だけなので、`engine_disconnect.yaml`・`engine_restart.yaml`・`throttle_repeat.yaml`・`edge_transitions.yaml`・`speed_bounds_any.yaml` はこの文書のブロックから作ります。 |
 
 ## 全体の流れ
 
@@ -43,7 +43,7 @@ cd build/linux-gcc-control/examples/ecu_main
 | 7 | ディレクトリのシナリオをまとめて実行する | 機種とシナリオの組ごとの結果の表 |
 | 8 | CI で実行する | 終了コードと JSON |
 
-手順 1〜8 は順に進めます。手順 3〜6 で作るファイルの完成形は、[examples/scenario_tests](../../../examples/scenario_tests) にあります。その後の「ECU をバスから切断する」「ECU を停止・再起動する」「手順を繰り返す」「待ち・保持・欠測とスキップ手順」「注意点」は、必要になったときに読みます。
+手順 1〜8 は順に進めます。手順 3〜6 で作るファイルの完成形は、[examples/scenario_tests](../../../examples/scenario_tests) にあります。その後の「ECU をバスから切断する」「ECU を停止・再起動する」「手順を繰り返す」「条件付きで書き込む（`set` の `if:`）」「直前 1 標本からの変化を検出する（`transition:`）」「いずれかの条件に一致させる（単層 `any:`）」「派生変数プラグインを使う（`--derived`）」「待ち・保持・欠測とスキップ手順」「注意点」は、必要になったときに読みます。
 
 ## 手順 1: 付属のシナリオを実行する
 
@@ -976,6 +976,384 @@ failed: 1 error, 0 warnings, 0 notes
 
 失敗の読み方: 1 周目の 4 行目（`line 15`）が `420 ms` で失敗しています。`Engine.engine.speed le 1000` に対し、観測値が `1250` rpm（`its sample of 420 ms`）だったためで、2 周目・3 周目（残り 8 手順）は `not run` のまま終了します。
 
+## 条件付きで書き込む（`set` の `if:`）
+
+実行中の ECU 変数がすでに条件を満たしているときだけ値を書き込みたい場合は、`set` 手順に任意の `if:` ガードを付けます。
+
+> [!NOTE]
+> `set` の `if:` は `v0.16.0-rc.1` より後に追加されました。先に「[補足](#補足)」の手順で対象バイナリの対応を確認してください。
+
+次の内容で `conditional_set.yaml` を作ります。`100 ms` 時点では `Engine.engine.speed` がまだ `1700` rpm 未満のため条件は偽となり（書き込まれずスロットルは `50` % のまま）、`500 ms` 時点では `1800` rpm に達しているため条件が真となってスロットルを `10` % に下げます。
+
+<!-- scenario guide: conditional_set.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: conditional throttle guard
+steps:
+  - at_ms: 0
+    set: { Engine.engine.throttle: 50 }
+  - at_ms: 100
+    if: { Engine.engine.speed: { ge: 1700 } }
+    set: { Engine.engine.throttle: 10 }
+  - at_ms: 500
+    if: { Engine.engine.speed: { ge: 1700 } }
+    set: { Engine.engine.throttle: 10 }
+  - after_ms: 500
+    expect: { Engine.engine.speed: 1000 }
+```
+
+```sh
+vehicle_sil_launch check simulation.yaml --scenario conditional_set.yaml
+vehicle_sil_launch run simulation.yaml --scenario conditional_set.yaml
+```
+
+### 条件付き書き込みの確認
+
+どちらも終了コードは 0 です。結果表は両方の条件付き `set` を `ok` と記録し、6 行目が偽だった理由（送信境界 `95 ms` より厳密に前の最新サンプル `90 ms` で `500` rpm だったこと）を表の直下に表示します。
+
+<!-- scenario guide: run simulation.yaml --scenario conditional_set.yaml, the result -->
+```text
+scenario conditional_set.yaml (conditional throttle guard): passed, 4 of 4 steps passed
+
+line  step                                                            result  at
+4     set Engine.engine.throttle = 50                                 ok      0 ms
+6     set Engine.engine.throttle = 10 if Engine.engine.speed ge 1700  ok      100 ms
+9     set Engine.engine.throttle = 10 if Engine.engine.speed ge 1700  ok      500 ms
+12    expect Engine.engine.speed eq 1000                              ok      1000 ms
+line 6 condition false (boundary 95 ms): condition not met: Engine.engine.speed was 500 at 90 ms (expected Engine.engine.speed ge 1700)
+```
+
+`set` の `if:` の主な規則は次のとおりです。
+
+- **`set` 専用（`else:` なし）**: `if:` は `set` 手順（`template`・`repeat`・`parallel` 枝内の `set` を含む）にだけ書けます。`template` 呼出しや `set` 以外の動作（`expect`、`wait_until`、`ramp`、`wave`、`repeat`、`parallel`、`start`、`stop`）への付与、および `if:` 内での `any:`・`transition:` は `check` で拒否されます。
+- **厳密 `< P` 読取境界と `at_ms > 0`**: `if:` は送信境界 `P` より厳密に前の最新サンプルを 1 回だけ読むため、`at_ms: 0` は拒否されます。
+- **欠測・未観測は fail-closed**: 未観測変数、`every_step` サンプル欠落、切断・停止中 ECU、再起動直後の未観測は偽扱いにならず失敗します。
+- **偽のときの挙動**: 書き込みを送らず、予定長（0 ms）を維持し、入力の基準値も更新しません（後続の `from` / `around` なし `ramp`・`wave` は前の基準値を引き継ぎます）。詳細は [scenario.md](../scenario.md#条件付き-setif) の「条件付き `set`（`if`）」を参照してください。
+
+### 失敗の例: 時刻 0 ms に `if:` を書く
+
+`at_ms: 0` に `if:` を置いた `conditional_set_at0.yaml` を照合してみます。
+
+<!-- scenario guide: conditional_set_at0.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: conditional at zero
+steps:
+  - at_ms: 0
+    if: { Engine.engine.speed: { ge: 1000 } }
+    set: { Engine.engine.throttle: 10 }
+```
+
+```sh
+vehicle_sil_launch check simulation.yaml --scenario conditional_set_at0.yaml
+```
+
+`check` はシミュレーションを起動せず、終了コード 1 で拒否します。
+
+<!-- scenario guide: check simulation.yaml --scenario conditional_set_at0.yaml, the end -->
+```text
+error: conditional_set_at0.yaml:5:9: if cannot be used at virtual time 0 ms: no earlier ECU sample exists before time 0; move the conditional set to a later time (at_ms or after_ms > 0) [scenario-time]
+
+failed: 1 error, 0 warnings, 0 notes
+```
+
+## 直前 1 標本からの変化を検出する（`transition:`）
+
+同じ実 ECU の連続する 2 標本（途中に欠落のない `prev` と `curr`）の変化を検出するときは、単独の `expect` または `wait_until` に `{ transition: changed | rising | falling }` を書きます。
+
+> [!NOTE]
+> `transition:` は `v0.16.0-rc.1` より後に追加されました。先に「[補足](#補足)」の手順で対象バイナリの対応を確認してください。
+
+[examples/ecu_main/scenarios/edge_transitions.yaml](../../../examples/ecu_main/scenarios/edge_transitions.yaml) の、コメントを除いた内容です。`Engine` をバスから切断して `Dashboard.dashboard.engine_lost` の立ち上がり（`rising`）を待ち、再接続後に立ち下がり（`falling`）を確認し、スロットル変更後に `Dashboard.dashboard.engine_speed` の変化（`changed`）を待ちます。
+
+<!-- examples/ecu_main/scenarios/edge_transitions.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: edge transitions
+steps:
+  - at_ms: 300
+    set: { Engine.ecu.connected: false }
+  - wait_until:
+      Dashboard.dashboard.engine_lost: { transition: rising }
+    timeout_ms: 450
+  - set: { Engine.ecu.connected: true }
+  - expect:
+      Dashboard.dashboard.engine_lost: { transition: falling }
+    within_ms: 250
+  - set: { Engine.engine.throttle: 60 }
+  - wait_until:
+      Dashboard.dashboard.engine_speed: { transition: changed }
+    timeout_ms: 300
+```
+
+```sh
+vehicle_sil_launch check simulation.yaml --scenario scenarios/edge_transitions.yaml
+vehicle_sil_launch run simulation.yaml --scenario scenarios/edge_transitions.yaml
+```
+
+### 変化検出の確認
+
+どちらも終了コードは 0 で、`run` は 6 手順すべての成功を報告します。
+
+<!-- scenario guide: run simulation.yaml --scenario scenarios/edge_transitions.yaml, the result -->
+```text
+scenario scenarios/edge_transitions.yaml (edge transitions): passed, 6 of 6 steps passed
+
+line  step                                                                             result  at
+7     set Engine.ecu.connected = false                                                 ok      300 ms
+9     wait_until Dashboard.dashboard.engine_lost transition rising (timeout 450 ms)    ok      505 ms
+12    set Engine.ecu.connected = true                                                  ok      520 ms
+13    expect Dashboard.dashboard.engine_lost transition falling (within 250 ms)        ok      605 ms
+16    set Engine.engine.throttle = 60                                                  ok      620 ms
+17    wait_until Dashboard.dashboard.engine_speed transition changed (timeout 300 ms)  ok      705 ms
+```
+
+`transition:` の主な規則は次のとおりです。
+
+- **型と演算子**: `rising`（`false -> true`）と `falling`（`true -> false`）は `bool` 変数限定、`changed` は実 ECU 変数の有限値どうしの厳密不一致（`curr != prev`）を検査します。`unchanged` は提供していません。一定期間の安定を確認するときは、値比較（`eq` / `near`）と `hold_for_ms` を使います。
+- **厳密な適用範囲**: 既定の `samples: every_step`、かつ単独の `expect` / `wait_until` に実 ECU 変数を 1 つだけ書く必要があります（`ecu.connected` などの組み込み変数、`--derived` 変数、`hold_for_ms`、`ramp` / `wave` の横の `expect`、`any:`、`if:` は不可）。
+- **点 `expect` 対 `within_ms` / `wait_until`**: 点 `expect` はその ECU ステップ時刻ちょうどに新標本が届き、かつ直前標本が存在する必要があります。特定の 1 ステップでの変化を厳密に検査する場合以外は `within_ms` または `wait_until` を使います。詳細は [scenario.md](../scenario.md#条件) の「条件」を参照してください。
+
+### 失敗の例: 型不一致と直前標本なし
+
+まず `transition_fail.yaml` は、整数変数 `Engine.engine.speed` に `rising` を指定しています。
+
+<!-- scenario guide: transition_fail.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: transition type mismatch
+steps:
+  - at_ms: 0
+    set: { Engine.engine.throttle: 50 }
+  - wait_until:
+      Engine.engine.speed: { transition: rising }
+    timeout_ms: 500
+```
+
+```sh
+vehicle_sil_launch check simulation.yaml --scenario transition_fail.yaml
+```
+
+`check` は終了コード 1 で拒否します。
+
+<!-- scenario guide: check simulation.yaml --scenario transition_fail.yaml, the end -->
+```text
+error: transition_fail.yaml:7:42: transition 'rising' requires a bool variable, and Engine.engine.speed is integer: use 'changed' or a value comparison [scenario-value]
+
+failed: 1 error, 0 warnings, 0 notes
+```
+
+次に `transition_point_fail.yaml` は、直前標本がまだ存在しない `at_ms: 0` で点 `expect` の遷移を検査しています。
+
+<!-- scenario guide: transition_point_fail.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: transition point miss
+steps:
+  - at_ms: 0
+    expect:
+      Dashboard.dashboard.engine_lost: { transition: rising }
+```
+
+```sh
+vehicle_sil_launch run simulation.yaml --scenario transition_point_fail.yaml
+```
+
+`run` は `0 ms` で直ちに失敗（終了コード 1）し、直前標本がないことを報告します。
+
+<!-- scenario guide: run simulation.yaml --scenario transition_point_fail.yaml, the error -->
+```text
+error: transition_point_fail.yaml:4: expect Dashboard.dashboard.engine_lost transition rising: not true at 0 ms: Dashboard.dashboard.engine_lost transition rising, but there was no prior sample yet (first sample was false at 0 ms) [scenario-failed]
+```
+
+## いずれかの条件に一致させる（単層 `any:`）
+
+単独の `expect` または `wait_until` で複数の単一比較のうち **少なくとも 1 つ** が成り立てば合格としたいとき（不感帯の外側にあることの確認や、2 台の ECU のどちらかが閾値に達する待ちなど）は、単層の `any:` を使います。
+
+> [!NOTE]
+> `any:` は `v0.16.0-rc.1` より後に追加されました。先に「[補足](#補足)」の手順で対象バイナリの対応を確認してください。
+
+[examples/ecu_main/scenarios/speed_bounds_any.yaml](../../../examples/ecu_main/scenarios/speed_bounds_any.yaml) の、コメントを除いた内容です。`Engine` または `Dashboard` の回転数が `1700` rpm 以上になるのを待ち、`[1000, 1700]` の外側を `100 ms` 維持したあと、スロットルを下げて `le 1000`（または `ge 2500`）を確認します。
+
+<!-- examples/ecu_main/scenarios/speed_bounds_any.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: speed bounds any
+steps:
+  - at_ms: 0
+    set: { Engine.engine.throttle: 50 }
+  - wait_until:
+      any:
+        - Engine.engine.speed: { ge: 1700 }
+        - Dashboard.dashboard.engine_speed: { ge: 1700 }
+    timeout_ms: 500
+  - after_ms: 50
+    expect:
+      any:
+        - Engine.engine.speed: { lt: 1000 }
+        - Engine.engine.speed: { gt: 1700 }
+    hold_for_ms: 100
+  - ramp: { Engine.engine.throttle: { to: 0, over_ms: 200 } }
+  - expect:
+      any:
+        - Engine.engine.speed: { le: 1000 }
+        - Engine.engine.speed: { ge: 2500 }
+    within_ms: 200
+```
+
+```sh
+vehicle_sil_launch check simulation.yaml --scenario scenarios/speed_bounds_any.yaml
+vehicle_sil_launch run simulation.yaml --scenario scenarios/speed_bounds_any.yaml
+```
+
+### 単層 `any:` の確認
+
+どちらも終了コードは 0 で、`run` は次の表を出力します。
+
+<!-- scenario guide: run simulation.yaml --scenario scenarios/speed_bounds_any.yaml, the result -->
+```text
+scenario scenarios/speed_bounds_any.yaml (speed bounds any): passed, 5 of 5 steps passed
+
+line  step                                                                                                      result  at
+9     set Engine.engine.throttle = 50                                                                           ok      0 ms
+11    wait_until any(Engine.engine.speed ge 1700 or Dashboard.dashboard.engine_speed ge 1700) (timeout 500 ms)  ok      330 ms
+16    expect any(Engine.engine.speed lt 1000 or Engine.engine.speed gt 1700) (for 100 ms)                       ok      490 ms
+22    ramp Engine.engine.throttle to 0 over 200 ms                                                              ok      690 ms
+23    expect any(Engine.engine.speed le 1000 or Engine.engine.speed ge 2500) (within 200 ms)                    ok      690 ms
+```
+
+`any:` の主な規則は次のとおりです。
+
+- **単層・各枝 1 変数 1 比較**: `any:` は単独の `expect:` / `wait_until:` の唯一のキーとして書き、空でないリストの各要素に 1 変数・1 比較だけを書きます。入れ子の `any:` / `all:` / `not:`、兄弟キーとの混在、1 要素内の複数演算子（`{ ge: 10, le: 20 }`）、`transition:`、`availability:`、`{ variable: ... }`、`if:`、`ramp` / `wave` の横の `expect`、`samples: as_sent` は `check` で拒否されます。
+- **全枝が健全に観測されていること**: 真の枝が 1 つあっても、別の枝の切断・停止中 ECU、`every_step` 欠測、`NaN`/`Inf`、無効な `--derived` 値を隠すことは**ありません**。詳細は [scenario.md](../scenario.md#条件) の「条件」を参照してください。
+
+### 失敗の例: `any:` のすべての枝が偽になる
+
+`500 ms` 時点で回転数が `1800` rpm（`< 1000` でも `> 2000` でもない）になる `any_fail.yaml` を作ります。
+
+<!-- scenario guide: any_fail.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: speed bounds any failure
+steps:
+  - at_ms: 0
+    set: { Engine.engine.throttle: 50 }
+  - at_ms: 500
+    expect:
+      any:
+        - Engine.engine.speed: { lt: 1000 }
+        - Engine.engine.speed: { gt: 2000 }
+```
+
+```sh
+vehicle_sil_launch run simulation.yaml --scenario any_fail.yaml
+```
+
+終了コードは 1 で、`error:` の行にすべての枝の行番号と観測値が表示されます。
+
+<!-- scenario guide: run simulation.yaml --scenario any_fail.yaml, the error -->
+```text
+error: any_fail.yaml:6: expect any(Engine.engine.speed lt 1000 or Engine.engine.speed gt 2000): not true at 500 ms: none of the any: conditions held: Engine.engine.speed lt 1000 (line 9), but it was 1800 (its sample of 500 ms); Engine.engine.speed gt 2000 (line 10), but it was 1800 (its sample of 500 ms) [scenario-failed]
+```
+
+## 派生変数プラグインを使う（`--derived`）
+
+`vehicle-sil` 本体を改造・再ビルドせずに、静的シナリオの中で状態付き計算・複数ステップ計算・ヒステリシス・複数 ECU 横断計算を行いたい場合は、`--derived <manifest.json>` で読取専用の `real` 仮想 participant を宣言し、`run` 実行時に `--allow-derived-plugin <name>=<abs-path>` で C99 共有ライブラリを明示許可します。
+
+プラグインを書く前に、適切な手段を選びます。
+
+| 目的 | 推奨手段 |
+|---|---|
+| 通常の変数比較、`any:`、`transition:`、`repeat`、`set` の `if:` | 素の YAML シナリオ |
+| 静的 `run --scenario` と `--timeline` の中で再利用する状態付き・算術・ヒステリシス読取専用 `real` 信号 | 派生変数プラグイン（`--derived` + `--allow-derived-plugin`） |
+| 適応制御ループ、任意の実行時分岐、複数 Run 横断スイープ | Python Control SDK（`vehicle_sil_control`、[信号を外から操作する](operate-signals.md)） |
+
+### 最小の宣言チェックと実行時明示許可の境界
+
+宣言とネイティブコード許可は厳密に分離されています。`check --derived` は**共有ライブラリを一切ロードせず**にマニフェストとシナリオを ECU スキーマと照合し、`run --derived` は宣言されたすべてのプラグイン名が `--allow-derived-plugin <name>=<abs-path>` で明示許可されていなければ起動を拒否します。
+
+`derived_demo.json` と `derived_check.yaml` を作ります。
+
+<!-- scenario guide: derived_demo.json -->
+```json
+{
+  "vehicle_sil_derived": 1,
+  "plugins": [
+    {
+      "plugin": "speed_gap",
+      "participant": "Derived",
+      "step_ms": 10,
+      "trigger": "Engine.engine.speed",
+      "inputs": ["Engine.engine.speed", "Dashboard.dashboard.engine_speed"],
+      "outputs": ["gap.rpm"]
+    }
+  ]
+}
+```
+
+<!-- scenario guide: derived_check.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: derived check
+steps:
+  - at_ms: 0
+    set: { Engine.engine.throttle: 50 }
+  - wait_until: { Engine.engine.speed: { ge: 1700 } }
+    timeout_ms: 500
+  - expect: { Derived.gap.rpm: { le: 50 } }
+    within_ms: 200
+```
+
+共有ライブラリをロードせずに宣言だけを検証します（終了コード 0）。
+
+```sh
+vehicle_sil_launch check simulation.yaml --scenario derived_check.yaml --derived derived_demo.json
+```
+
+<!-- scenario guide: check simulation.yaml --scenario derived_check.yaml --derived derived_demo.json, the end -->
+```text
+scenario derived_check.yaml (derived check): 3 steps
+
+passed: 0 errors, 0 warnings, 0 notes
+```
+
+### 失敗の例: `--allow-derived-plugin` なしの実行と `transition:` の併用
+
+`--allow-derived-plugin` を付けずに `run --derived` を実行すると、ECU を起動する前に安全側で失敗します（終了コード 3）。
+
+```sh
+vehicle_sil_launch run simulation.yaml --scenario derived_check.yaml --derived derived_demo.json
+```
+
+<!-- scenario guide: run simulation.yaml --scenario derived_check.yaml --derived derived_demo.json, the error -->
+```text
+error: simulation.yaml: cannot set up the simulation: derived plugin 'speed_gap' (instance 'speed_gap') is not authorized: pass --allow-derived-plugin speed_gap=<abs-path> [derived-unpermitted]
+```
+
+派生出力は読取専用の `real` 変数です。`expect`・`wait_until`・`any:`・`if:`・`--record` では読めますが、書き込み（`[scenario-not-writable]`）や `transition:`（`[scenario-transition-unsupported]`）は使えません。`derived_transition.yaml` を照合してみます。
+
+<!-- scenario guide: derived_transition.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: derived transition
+steps:
+  - wait_until: { Derived.gap.rpm: { transition: changed } }
+    timeout_ms: 200
+```
+
+```sh
+vehicle_sil_launch check simulation.yaml --scenario derived_transition.yaml --derived derived_demo.json
+```
+
+<!-- scenario guide: check simulation.yaml --scenario derived_transition.yaml --derived derived_demo.json, the end -->
+```text
+error: derived_transition.yaml:4:50: Derived.gap.rpm is a derived variable and cannot be used with transition (transition requires a real ECU variable) [scenario-transition-unsupported]
+
+failed: 1 error, 0 warnings, 0 notes
+```
+
+C99 プラグイン本体のビルドと `--allow-derived-plugin <name>=<abs-path>` を付けた実行手順は、[derived-plugins.md](../derived-plugins.md) と [examples/derived_plugin](../../../examples/derived_plugin) を参照してください。
+
 ## 待ち・保持・欠測とスキップ手順
 
 ### `wait_until`・`within_ms`・`hold_for_ms` の使い分け
@@ -1174,14 +1552,20 @@ vehicle_sil_launch run simulation.yaml --request replay.request.json --control 0
 | `scenario-handover` | `"after_scenario": "pause"` による手動引き継ぎ |
 | `check-scenario-only` | `simulation.yaml` なしで単体構文確認する `check --scenario-only` |
 
-`v0.16.0-rc.1` より後に追加された `repeat` などの一部の新しい YAML キーは、`version --json` の `features` に独立した名前を追加しません。新しい構文や CLI オプションを使う前に手元のバイナリの対応を確認するには、`vehicle_sil_launch check --help` を確認し、`check --scenario-only` でキーワードを直接試します。
+`v0.16.0-rc.1` より後に追加された `repeat`・`set` の `if:`・`transition:`・単層 `any:` などの一部の新しい YAML キーは、`version --json` の `features` に独立した名前を追加しません。新しい構文や CLI オプション（`--derived` など）を使う前に手元のバイナリの対応を確認するには、`vehicle_sil_launch check --help` を確認し、`check --scenario-only` でキーワードを直接試します。
 
 ```sh
 printf 'vehicle_sil_scenario: 2\nsteps:\n  - repeat: 2\n    steps:\n      - set: { A.x: 1 }\n' \
   | vehicle_sil_launch check --scenario-only --text-from-stdin probe.yaml
+printf 'vehicle_sil_scenario: 2\nsteps:\n  - at_ms: 10\n    if: { A.x: 1 }\n    set: { A.y: 2 }\n' \
+  | vehicle_sil_launch check --scenario-only --text-from-stdin probe_if.yaml
+printf 'vehicle_sil_scenario: 2\nsteps:\n  - expect: { A.x: { transition: rising } }\n    within_ms: 100\n' \
+  | vehicle_sil_launch check --scenario-only --text-from-stdin probe_tr.yaml
+printf 'vehicle_sil_scenario: 2\nsteps:\n  - expect:\n      any:\n        - A.x: { lt: 10 }\n        - A.x: { gt: 20 }\n' \
+  | vehicle_sil_launch check --scenario-only --text-from-stdin probe_any.yaml
 ```
 
-終了コード `0` なら `repeat` に対応しており、`unknown-key` で終了コード `1` なら `repeat` 導入前のバイナリです。詳細は [scenario.md](../scenario.md#ランチャーの機能の名前features) の「ランチャーの機能の名前（`features`）」を参照してください。
+終了コード `0` なら対象構文に対応しており、`unknown-key` や `scenario-variable` で終了コード `1` ならその機能導入前のバイナリです。詳細は [scenario.md](../scenario.md#ランチャーの機能の名前features) の「ランチャーの機能の名前（`features`）」を参照してください。
 
 ### 失敗の再実行・連続試験・比較結果の読み方
 

@@ -28,7 +28,7 @@ Some things differ in other environments:
 |---|---|
 | You built another preset | Replace `linux-gcc-control` in the 2 lines above with the name of that preset. Scenarios also work in a build without the Control API. |
 | Windows | Run the same commands in the MSYS2 UCRT64 shell. For how to build, see [build.md](../build.md). |
-| Template project | Run the commands in the directory that contains `simulation.yaml`. Add the tools' `bin` directory to `PATH` as in step 1 of [Create your first ECU](first-ecu.md#step-1-build-and-run-the-template). `scenarios/` contains only `throttle_step.yaml`, so create `engine_disconnect.yaml`, `engine_restart.yaml`, and `throttle_repeat.yaml` from the blocks in this guide. |
+| Template project | Run the commands in the directory that contains `simulation.yaml`. Add the tools' `bin` directory to `PATH` as in step 1 of [Create your first ECU](first-ecu.md#step-1-build-and-run-the-template). `scenarios/` contains only `throttle_step.yaml`, so create `engine_disconnect.yaml`, `engine_restart.yaml`, `throttle_repeat.yaml`, `edge_transitions.yaml`, and `speed_bounds_any.yaml` from the blocks in this guide. |
 
 ## Overview
 
@@ -43,7 +43,7 @@ Some things differ in other environments:
 | 7 | Run all scenarios in a directory at once | A table with the result of each run (variant and scenario) |
 | 8 | Run in CI | An exit code and JSON |
 
-Do Steps 1–8 in order. [examples/scenario_tests](../../examples/scenario_tests) contains the finished files of Steps 3–6. Read the sections that follow — "Disconnect an ECU from the bus", "Stop and restart an ECU", "Repeat a cycle of steps", "Wait, hold, missing values, and skipped steps", and "Pitfalls" — when you need them.
+Do Steps 1–8 in order. [examples/scenario_tests](../../examples/scenario_tests) contains the finished files of Steps 3–6. Read the sections that follow — "Disconnect an ECU from the bus", "Stop and restart an ECU", "Repeat a cycle of steps", "Conditional writes (`if:` on `set`)", "Detect single-step transitions (`transition:`)", "Match any one of several conditions (`any:`)", "Use derived variable plugins (`--derived`)", "Wait, hold, missing values, and skipped steps", and "Pitfalls" — when you need them.
 
 ## Step 1: Run the bundled scenario
 
@@ -976,6 +976,384 @@ failed: 1 error, 0 warnings, 0 notes
 
 Reading the failure: row 4 (`line 15` in cycle 1) failed at `420 ms` because speed was still `1250` rpm (`its sample of 420 ms`) instead of `le 1000`; cycles 2 and 3 (the remaining 8 expanded steps) stayed `not run`.
 
+## Conditional writes (`if:` on `set`)
+
+Use an optional `if:` guard on a `set` step when you want to write a value only if an ECU variable already meets a condition at that point in the run.
+
+> [!NOTE]
+> `if:` on `set` was added after `v0.16.0-rc.1`. Probe binary support first as described in [Notes](#notes).
+
+Create `conditional_set.yaml`. At `100 ms`, `Engine.engine.speed` is still below `1700` rpm so the guard evaluates to `false` (no write is sent and throttle stays `50` %). At `500 ms`, speed has reached `1800` rpm so the guard evaluates to `true` and lowers throttle to `10` %:
+
+<!-- scenario guide: conditional_set.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: conditional throttle guard
+steps:
+  - at_ms: 0
+    set: { Engine.engine.throttle: 50 }
+  - at_ms: 100
+    if: { Engine.engine.speed: { ge: 1700 } }
+    set: { Engine.engine.throttle: 10 }
+  - at_ms: 500
+    if: { Engine.engine.speed: { ge: 1700 } }
+    set: { Engine.engine.throttle: 10 }
+  - after_ms: 500
+    expect: { Engine.engine.speed: 1000 }
+```
+
+```sh
+vehicle_sil_launch check simulation.yaml --scenario conditional_set.yaml
+vehicle_sil_launch run simulation.yaml --scenario conditional_set.yaml
+```
+
+### Verify the conditional write
+
+Both commands exit with code 0. The result table records `ok` for both conditional steps and prints why line 6 was `false` right below the table (evaluated once against the latest sample strictly before boundary `95 ms`, namely `500` rpm at `90 ms`):
+
+<!-- scenario guide: run simulation.yaml --scenario conditional_set.yaml, the result -->
+```text
+scenario conditional_set.yaml (conditional throttle guard): passed, 4 of 4 steps passed
+
+line  step                                                            result  at
+4     set Engine.engine.throttle = 50                                 ok      0 ms
+6     set Engine.engine.throttle = 10 if Engine.engine.speed ge 1700  ok      100 ms
+9     set Engine.engine.throttle = 10 if Engine.engine.speed ge 1700  ok      500 ms
+12    expect Engine.engine.speed eq 1000                              ok      1000 ms
+line 6 condition false (boundary 95 ms): condition not met: Engine.engine.speed was 500 at 90 ms (expected Engine.engine.speed ge 1700)
+```
+
+Key rules for `if:` on `set`:
+
+- **`set` only (no `else:`)**: `if:` is allowed only on `set` steps (including inside `template`, `repeat`, or `parallel` branches). Attaching `if:` to a `template` call step or any non-`set` action (`expect`, `wait_until`, `ramp`, `wave`, `repeat`, `parallel`, `start`, `stop`), or using `any:` / `transition:` inside `if:`, is rejected by `check`.
+- **Strict `< P` boundary and `at_ms > 0`**: `if:` reads the latest sample strictly before send boundary `P`, so `at_ms: 0` is rejected.
+- **Fail-closed on missing evidence**: unobserved variables, missing `every_step` samples, disconnected/stopped ECUs, or post-restart gaps fail the step instead of silently evaluating to `false`.
+- **When `false`**: no write is sent, the planned 0 ms duration is preserved, and the input's previous base value stays unchanged (so a later `ramp` or `wave` without `from`/`around` continues from the prior base). See "Conditional `set` (`if`)" in [scenario.md](../scenario.md#conditional-set-if).
+
+### Failure contrast: `if:` at virtual time 0 ms
+
+Try checking `conditional_set_at0.yaml`, which puts `if:` at `at_ms: 0`:
+
+<!-- scenario guide: conditional_set_at0.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: conditional at zero
+steps:
+  - at_ms: 0
+    if: { Engine.engine.speed: { ge: 1000 } }
+    set: { Engine.engine.throttle: 10 }
+```
+
+```sh
+vehicle_sil_launch check simulation.yaml --scenario conditional_set_at0.yaml
+```
+
+`check` rejects it with exit code 1 before starting anything:
+
+<!-- scenario guide: check simulation.yaml --scenario conditional_set_at0.yaml, the end -->
+```text
+error: conditional_set_at0.yaml:5:9: if cannot be used at virtual time 0 ms: no earlier ECU sample exists before time 0; move the conditional set to a later time (at_ms or after_ms > 0) [scenario-time]
+
+failed: 1 error, 0 warnings, 0 notes
+```
+
+## Detect single-step transitions (`transition:`)
+
+Use `{ transition: changed | rising | falling }` in a standalone `expect` or `wait_until` step to detect a change between two consecutive real ECU samples (`prev` and `curr`, with no missing step between them).
+
+> [!NOTE]
+> `transition:` was added after `v0.16.0-rc.1`. Probe binary support first as described in [Notes](#notes).
+
+Here is [examples/ecu_main/scenarios/edge_transitions.yaml](../../examples/ecu_main/scenarios/edge_transitions.yaml) without its comments. It disconnects `Engine`, waits for `Dashboard.dashboard.engine_lost` to transition `false -> true` (`rising`), reconnects `Engine`, checks `true -> false` (`falling`), raises throttle, and waits for `Dashboard.dashboard.engine_speed` to change (`changed`):
+
+<!-- examples/ecu_main/scenarios/edge_transitions.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: edge transitions
+steps:
+  - at_ms: 300
+    set: { Engine.ecu.connected: false }
+  - wait_until:
+      Dashboard.dashboard.engine_lost: { transition: rising }
+    timeout_ms: 450
+  - set: { Engine.ecu.connected: true }
+  - expect:
+      Dashboard.dashboard.engine_lost: { transition: falling }
+    within_ms: 250
+  - set: { Engine.engine.throttle: 60 }
+  - wait_until:
+      Dashboard.dashboard.engine_speed: { transition: changed }
+    timeout_ms: 300
+```
+
+```sh
+vehicle_sil_launch check simulation.yaml --scenario scenarios/edge_transitions.yaml
+vehicle_sil_launch run simulation.yaml --scenario scenarios/edge_transitions.yaml
+```
+
+### Verify edge transitions
+
+Both commands exit with code 0, and `run` reports all 6 steps passed:
+
+<!-- scenario guide: run simulation.yaml --scenario scenarios/edge_transitions.yaml, the result -->
+```text
+scenario scenarios/edge_transitions.yaml (edge transitions): passed, 6 of 6 steps passed
+
+line  step                                                                             result  at
+7     set Engine.ecu.connected = false                                                 ok      300 ms
+9     wait_until Dashboard.dashboard.engine_lost transition rising (timeout 450 ms)    ok      505 ms
+12    set Engine.ecu.connected = true                                                  ok      520 ms
+13    expect Dashboard.dashboard.engine_lost transition falling (within 250 ms)        ok      605 ms
+16    set Engine.engine.throttle = 60                                                  ok      620 ms
+17    wait_until Dashboard.dashboard.engine_speed transition changed (timeout 300 ms)  ok      705 ms
+```
+
+Key rules for `transition:`:
+
+- **Types and operators**: `rising` (`false -> true`) and `falling` (`true -> false`) require a `bool` variable; `changed` checks exact `curr != prev` on finite values of any real ECU variable. There is no `unchanged` operator — to verify stability over a duration, use a value comparison (`eq` / `near`) with `hold_for_ms`.
+- **Strict scope**: requires default `samples: every_step`, a single real ECU variable alone in a standalone `expect` or `wait_until` step (no built-in variables like `ecu.connected`, no `--derived` variables, no `hold_for_ms`, no `expect` beside `ramp`/`wave`, no `any:`, no `if:`).
+- **Point `expect` vs `within_ms` / `wait_until`**: point `expect` requires a new sample at that exact ECU step timestamp and a prior sample; prefer `within_ms` or `wait_until` unless you intentionally assert a transition on one exact ECU step. See "Conditions" in [scenario.md](../scenario.md#conditions).
+
+### Failure contrast: wrong type and missing prior sample
+
+First, `transition_fail.yaml` applies `rising` to the integer variable `Engine.engine.speed`:
+
+<!-- scenario guide: transition_fail.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: transition type mismatch
+steps:
+  - at_ms: 0
+    set: { Engine.engine.throttle: 50 }
+  - wait_until:
+      Engine.engine.speed: { transition: rising }
+    timeout_ms: 500
+```
+
+```sh
+vehicle_sil_launch check simulation.yaml --scenario transition_fail.yaml
+```
+
+`check` rejects it with exit code 1:
+
+<!-- scenario guide: check simulation.yaml --scenario transition_fail.yaml, the end -->
+```text
+error: transition_fail.yaml:7:42: transition 'rising' requires a bool variable, and Engine.engine.speed is integer: use 'changed' or a value comparison [scenario-value]
+
+failed: 1 error, 0 warnings, 0 notes
+```
+
+Second, `transition_point_fail.yaml` checks a point `expect` transition at `at_ms: 0`, where no prior sample exists yet:
+
+<!-- scenario guide: transition_point_fail.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: transition point miss
+steps:
+  - at_ms: 0
+    expect:
+      Dashboard.dashboard.engine_lost: { transition: rising }
+```
+
+```sh
+vehicle_sil_launch run simulation.yaml --scenario transition_point_fail.yaml
+```
+
+`run` fails immediately at `0 ms` (exit code 1) with `no prior sample yet`:
+
+<!-- scenario guide: run simulation.yaml --scenario transition_point_fail.yaml, the error -->
+```text
+error: transition_point_fail.yaml:4: expect Dashboard.dashboard.engine_lost transition rising: not true at 0 ms: Dashboard.dashboard.engine_lost transition rising, but there was no prior sample yet (first sample was false at 0 ms) [scenario-failed]
+```
+
+## Match any one of several conditions (`any:`)
+
+Use single-layer `any:` in a standalone `expect` or `wait_until` step when a step should pass if **at least one** branch holds (for example, checking that a signal stays outside a deadband, or waiting for either of two ECUs to reach a threshold).
+
+> [!NOTE]
+> `any:` was added after `v0.16.0-rc.1`. Probe binary support first as described in [Notes](#notes).
+
+Here is [examples/ecu_main/scenarios/speed_bounds_any.yaml](../../examples/ecu_main/scenarios/speed_bounds_any.yaml) without its comments. It waits until either `Engine` or `Dashboard` reaches `1700` rpm, holds outside `[1000, 1700]` for `100 ms`, ramps throttle down, and checks that speed falls to `le 1000` (or exceeds `2500`):
+
+<!-- examples/ecu_main/scenarios/speed_bounds_any.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: speed bounds any
+steps:
+  - at_ms: 0
+    set: { Engine.engine.throttle: 50 }
+  - wait_until:
+      any:
+        - Engine.engine.speed: { ge: 1700 }
+        - Dashboard.dashboard.engine_speed: { ge: 1700 }
+    timeout_ms: 500
+  - after_ms: 50
+    expect:
+      any:
+        - Engine.engine.speed: { lt: 1000 }
+        - Engine.engine.speed: { gt: 1700 }
+    hold_for_ms: 100
+  - ramp: { Engine.engine.throttle: { to: 0, over_ms: 200 } }
+  - expect:
+      any:
+        - Engine.engine.speed: { le: 1000 }
+        - Engine.engine.speed: { ge: 2500 }
+    within_ms: 200
+```
+
+```sh
+vehicle_sil_launch check simulation.yaml --scenario scenarios/speed_bounds_any.yaml
+vehicle_sil_launch run simulation.yaml --scenario scenarios/speed_bounds_any.yaml
+```
+
+### Verify single-layer `any:`
+
+Both commands exit with code 0, and `run` prints:
+
+<!-- scenario guide: run simulation.yaml --scenario scenarios/speed_bounds_any.yaml, the result -->
+```text
+scenario scenarios/speed_bounds_any.yaml (speed bounds any): passed, 5 of 5 steps passed
+
+line  step                                                                                                      result  at
+9     set Engine.engine.throttle = 50                                                                           ok      0 ms
+11    wait_until any(Engine.engine.speed ge 1700 or Dashboard.dashboard.engine_speed ge 1700) (timeout 500 ms)  ok      330 ms
+16    expect any(Engine.engine.speed lt 1000 or Engine.engine.speed gt 1700) (for 100 ms)                       ok      490 ms
+22    ramp Engine.engine.throttle to 0 over 200 ms                                                              ok      690 ms
+23    expect any(Engine.engine.speed le 1000 or Engine.engine.speed ge 2500) (within 200 ms)                    ok      690 ms
+```
+
+Key rules for `any:`:
+
+- **Single-layer, one comparison per branch**: `any:` must be the only key in standalone `expect:` or `wait_until:`, with a non-empty list where each item maps one variable to a constant or one comparison operator. Nested `any:`/`all:`/`not:`, sibling variable keys, multi-operator items (`{ ge: 10, le: 20 }`), `transition:`, `availability:`, `{ variable: ... }`, `if:`, `expect` beside `ramp`/`wave`, and `samples: as_sent` are rejected by `check`.
+- **Every branch must be healthy**: a `true` branch **never** hides a disconnected/stopped ECU, missing `every_step` sample, `NaN`/`Inf`, or `Invalid` `--derived` value in another branch. See "Conditions" in [scenario.md](../scenario.md#conditions).
+
+### Failure contrast: all `any:` branches are false
+
+Create `any_fail.yaml`, where speed at `500 ms` is `1800` rpm — neither `< 1000` nor `> 2000`:
+
+<!-- scenario guide: any_fail.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: speed bounds any failure
+steps:
+  - at_ms: 0
+    set: { Engine.engine.throttle: 50 }
+  - at_ms: 500
+    expect:
+      any:
+        - Engine.engine.speed: { lt: 1000 }
+        - Engine.engine.speed: { gt: 2000 }
+```
+
+```sh
+vehicle_sil_launch run simulation.yaml --scenario any_fail.yaml
+```
+
+The exit code is 1, and the `error:` line lists every branch with its line number and observed sample:
+
+<!-- scenario guide: run simulation.yaml --scenario any_fail.yaml, the error -->
+```text
+error: any_fail.yaml:6: expect any(Engine.engine.speed lt 1000 or Engine.engine.speed gt 2000): not true at 500 ms: none of the any: conditions held: Engine.engine.speed lt 1000 (line 9), but it was 1800 (its sample of 500 ms); Engine.engine.speed gt 2000 (line 10), but it was 1800 (its sample of 500 ms) [scenario-failed]
+```
+
+## Use derived variable plugins (`--derived`)
+
+When a static scenario needs stateful, multi-step, hysteresis, or cross-ECU computed signals without rebuilding `vehicle-sil`, declare a read-only `real` virtual participant with `--derived <manifest.json>` and authorize the compiled C99 shared library explicitly at `run` time with `--allow-derived-plugin <name>=<abs-path>`.
+
+Choose the right layer before writing a plugin:
+
+| Need | Preferred approach |
+|---|---|
+| Direct variable comparisons, `any:`, `transition:`, `repeat`, or `if:` on `set` | Plain YAML scenario |
+| Reusable stateful / arithmetic / hysteresis read-only `real` signals inside static `run --scenario` and `--timeline` | Derived variable plugin (`--derived` + `--allow-derived-plugin`) |
+| Adaptive control loops, arbitrary runtime branching, or cross-run sweeps | Python Control SDK (`vehicle_sil_control`, see [Read and write signals from outside](operate-signals.md)) |
+
+### Minimal declarative check and authorization boundary
+
+Declaration and native execution are strictly separated: `check --derived` validates the manifest and scenario against ECU schemas **without loading any shared library**, while `run --derived` refuses to start unless every declared plugin name is explicitly authorized via `--allow-derived-plugin <name>=<abs-path>`.
+
+Create `derived_demo.json` and `derived_check.yaml`:
+
+<!-- scenario guide: derived_demo.json -->
+```json
+{
+  "vehicle_sil_derived": 1,
+  "plugins": [
+    {
+      "plugin": "speed_gap",
+      "participant": "Derived",
+      "step_ms": 10,
+      "trigger": "Engine.engine.speed",
+      "inputs": ["Engine.engine.speed", "Dashboard.dashboard.engine_speed"],
+      "outputs": ["gap.rpm"]
+    }
+  ]
+}
+```
+
+<!-- scenario guide: derived_check.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: derived check
+steps:
+  - at_ms: 0
+    set: { Engine.engine.throttle: 50 }
+  - wait_until: { Engine.engine.speed: { ge: 1700 } }
+    timeout_ms: 500
+  - expect: { Derived.gap.rpm: { le: 50 } }
+    within_ms: 200
+```
+
+Validate declaratively without loading native code (exit code 0):
+
+```sh
+vehicle_sil_launch check simulation.yaml --scenario derived_check.yaml --derived derived_demo.json
+```
+
+<!-- scenario guide: check simulation.yaml --scenario derived_check.yaml --derived derived_demo.json, the end -->
+```text
+scenario derived_check.yaml (derived check): 3 steps
+
+passed: 0 errors, 0 warnings, 0 notes
+```
+
+### Failure contrast: running without `--allow-derived-plugin` or using `transition:`
+
+Running `run --derived` without `--allow-derived-plugin` fails closed before starting any ECU (exit code 3):
+
+```sh
+vehicle_sil_launch run simulation.yaml --scenario derived_check.yaml --derived derived_demo.json
+```
+
+<!-- scenario guide: run simulation.yaml --scenario derived_check.yaml --derived derived_demo.json, the error -->
+```text
+error: simulation.yaml: cannot set up the simulation: derived plugin 'speed_gap' (instance 'speed_gap') is not authorized: pass --allow-derived-plugin speed_gap=<abs-path> [derived-unpermitted]
+```
+
+Derived outputs are read-only `real` variables: you can read them in `expect`, `wait_until`, `any:`, `if:`, and `--record`, but you cannot write to them (`[scenario-not-writable]`) or use them with `transition:` (`[scenario-transition-unsupported]`). Try checking `derived_transition.yaml`:
+
+<!-- scenario guide: derived_transition.yaml -->
+```yaml
+vehicle_sil_scenario: 2
+name: derived transition
+steps:
+  - wait_until: { Derived.gap.rpm: { transition: changed } }
+    timeout_ms: 200
+```
+
+```sh
+vehicle_sil_launch check simulation.yaml --scenario derived_transition.yaml --derived derived_demo.json
+```
+
+<!-- scenario guide: check simulation.yaml --scenario derived_transition.yaml --derived derived_demo.json, the end -->
+```text
+error: derived_transition.yaml:4:50: Derived.gap.rpm is a derived variable and cannot be used with transition (transition requires a real ECU variable) [scenario-transition-unsupported]
+
+failed: 1 error, 0 warnings, 0 notes
+```
+
+For building and running a full C99 plugin with `--allow-derived-plugin <name>=<abs-path>`, see [derived-plugins.md](../derived-plugins.md) and [examples/derived_plugin](../../examples/derived_plugin).
+
 ## Wait, hold, missing values, and skipped steps
 
 ### Choosing `wait_until`, `within_ms`, and `hold_for_ms`
@@ -1174,14 +1552,20 @@ If you use a different version of `vehicle_sil_launch`, the `features` in the ou
 | `scenario-handover` | `"after_scenario": "pause"` manual handover |
 | `check-scenario-only` | `check --scenario-only` standalone syntax probe without `simulation.yaml` |
 
-Some newer YAML keys — such as `repeat`, added after `v0.16.0-rc.1` — do not add a separate `features` entry in `version --json`. To confirm what an installed binary accepts before using newer syntax or CLI options, check `vehicle_sil_launch check --help` and probe the keyword directly with `check --scenario-only`:
+Some newer YAML keys — such as `repeat`, `if:` on `set`, `transition:`, and single-layer `any:` added after `v0.16.0-rc.1` — do not add a separate `features` entry in `version --json`. To confirm what an installed binary accepts before using newer syntax or CLI options (such as `--derived`), check `vehicle_sil_launch check --help` and probe the keyword directly with `check --scenario-only`:
 
 ```sh
 printf 'vehicle_sil_scenario: 2\nsteps:\n  - repeat: 2\n    steps:\n      - set: { A.x: 1 }\n' \
   | vehicle_sil_launch check --scenario-only --text-from-stdin probe.yaml
+printf 'vehicle_sil_scenario: 2\nsteps:\n  - at_ms: 10\n    if: { A.x: 1 }\n    set: { A.y: 2 }\n' \
+  | vehicle_sil_launch check --scenario-only --text-from-stdin probe_if.yaml
+printf 'vehicle_sil_scenario: 2\nsteps:\n  - expect: { A.x: { transition: rising } }\n    within_ms: 100\n' \
+  | vehicle_sil_launch check --scenario-only --text-from-stdin probe_tr.yaml
+printf 'vehicle_sil_scenario: 2\nsteps:\n  - expect:\n      any:\n        - A.x: { lt: 10 }\n        - A.x: { gt: 20 }\n' \
+  | vehicle_sil_launch check --scenario-only --text-from-stdin probe_any.yaml
 ```
 
-Exit code `0` confirms `repeat` is supported; exit code `1` with `unknown-key` means the binary predates `repeat`. See "Launcher feature names (`features`)" in [scenario.md](../scenario.md#launcher-feature-names-features).
+Exit code `0` confirms the syntax is supported; exit code `1` with `unknown-key` or `scenario-variable` means the binary predates that feature. See "Launcher feature names (`features`)" in [scenario.md](../scenario.md#launcher-feature-names-features).
 
 ### Rerunning failures, continuous runs, and reading comparisons
 

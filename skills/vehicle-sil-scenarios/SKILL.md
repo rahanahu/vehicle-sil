@@ -3,12 +3,13 @@ name: vehicle-sil-scenarios
 description: >-
   Author, validate, and run vehicle-sil simulation configurations (vehicle_sil_simulation: 3)
   and YAML test scenarios (vehicle_sil_scenario: 2), including ECU process stop/start,
-  load-time repeat cycles, wait_until/within_ms/hold_for_ms assertions, Raw CAN and J1939
-  assertions (expect_can, codecs / vehicle_sil_codec: 1, can_evidence), selective CAN
-  faults, and per-bus ECU gates (ecu.bus.<net>.{connected,tx,rx}). Use when creating or
-  editing scenarios, probing target binary capabilities or ECU/built-in variables via check,
-  running single scenarios or batch test suites, or choosing between YAML scenarios,
-  Control CLI, and Python Code Mode.
+  load-time repeat cycles, conditional set (if:), single-step transitions (transition:),
+  single-layer OR (any:), derived variable plugins (--derived / --allow-derived-plugin),
+  wait_until/within_ms/hold_for_ms assertions, Raw CAN and J1939 assertions (expect_can,
+  codecs / vehicle_sil_codec: 1, can_evidence), selective CAN faults, and per-bus ECU gates
+  (ecu.bus.<net>.{connected,tx,rx}). Use when creating or editing scenarios, probing target
+  binary capabilities or ECU/built-in variables via check, running single scenarios or batch
+  test suites, or choosing between YAML scenarios, derived plugins, Control CLI, and Python Code Mode.
 ---
 
 # Vehicle-SIL Scenarios and Configuration
@@ -20,36 +21,44 @@ Write and verify deterministic `vehicle-sil` simulations and YAML scenarios usin
 | Task | Preferred surface | Why |
 |---|---|---|
 | Deterministic regression tests, CI suites, multi-variant / multi-case matrices | YAML scenario (`vehicle_sil_launch run --scenario` / `test`) | Checked statically against ECU `--describe`, reproducible, works with `--timeline`. |
+| Reusable stateful, hysteresis, or cross-ECU computed read-only `real` signals inside static `run --scenario` | Derived variable plugin (`--derived <manifest.json>` + `--allow-derived-plugin <name>=<abs-path>`) | Declarative `check` loads no library; explicit `run` authorization; outputs work in `expect`, `wait_until`, `any:`, `if:`, and `--timeline`. |
 | Quick one-off inspection or manual nudge on a live `--control` run | Control CLI (`tools/current/bin/vehicle-sil-control ... --json`; in a source checkout without packaged tools, `PYTHONPATH=python python3 -S -m vehicle_sil_control` for offline commands or `uv run python -m vehicle_sil_control` for live gRPC) | Zero boilerplate for ad-hoc `peers`, `show`, `snapshot`, `set`, `step`, and live `can` / `j1939` (`--codec`) inspection. |
-| Adaptive loops, branching logic, sweeps, or custom assertions across runs | Python SDK Code Mode (`Launch` / `Serve` + `Control`, see `vehicle-sil-probe`) | Full control over `SimTime`, `c.write(updates=..., step=...)`, `c.sim.*`, `step_until`, and offline `Timeline`. |
+| Adaptive loops, general branching (`else:`, conditional non-`set` actions), sweeps, or custom cross-run assertions | Python SDK Code Mode (`Launch` / `Serve` + `Control`, see `vehicle-sil-probe`) | Full control over `SimTime`, `c.write(updates=..., step=...)`, `c.sim.*`, `step_until`, and offline `Timeline`. |
 | Custom browser operator panels, screens, or Node.js GUI client tools | `vehicle-sil-gui` + `@vehicle-sil/gui-client` (see `vehicle-sil-gui`) | Reuses `<vsil-*>` parts, `Front`, `ManualInputs`, and `stepAndRead` with CSP-safe delivery. |
 
 **YAML scenario scope & hard limits (never invent unsupported syntax):**
-- **Use plain YAML (`vehicle_sil_scenario: 2`)** for deterministic step sequences (`set`, `ramp`, `wave`, `dither`, `wait_until`, `expect` with `within_ms`/`hold_for_ms`, single-variable consecutive-sample `{ transition: changed | rising | falling }` under `samples: every_step`, `expect_can`), fixed-count relative-time cycles (`repeat`), fixed-time `parallel` branches, parameterized `template`/`cases`/`only`, ECU power-cycles (`stop`/`start`), and bus cuts (`ecu.connected`, `ecu.bus.<net>.*`, `faults:`).
-- **Previous-sample transitions (`{ transition: changed | rising | falling }`)**: `rising`/`falling` are `bool`-only; `changed` checks exact `curr != prev` on finite values of any real ECU variable (never built-ins). Requires `samples: every_step`, a single variable alone in a standalone `expect` or `wait_until` step (no `hold_for_ms`, no `expect` beside `ramp`/`wave`, no `any:`, no mixing with value comparisons or `availability:`), and aligns point `expect` to an exact ECU step timestamp (use `within_ms`/`wait_until` otherwise; use value comparisons with `hold_for_ms` for duration stability).
-- **Switch to Python SDK Code Mode (`vehicle-sil-probe`)** when you need runtime conditional branching (`if` on observed values), arithmetic/derived expressions, unbounded `while` loops, dynamic ECU/variable names, or cross-run adaptive sweeps. YAML scenarios have **no** `if:` key (including on `set` or `template` calls), no expressions, and no dynamic `${param}` in step keys or `start`/`stop` ECU names — never invent them.
+- **Use plain YAML (`vehicle_sil_scenario: 2`)** for deterministic step sequences (`set` with optional `if:` guard, `ramp`, `wave`, `dither`, `wait_until`, `expect` with `within_ms`/`hold_for_ms`, single-variable consecutive-sample `{ transition: changed | rising | falling }`, single-layer `{ any: [...] }`, `expect_can`), fixed-count relative-time cycles (`repeat`), fixed-time `parallel` branches, parameterized `template`/`cases`/`only`, ECU power-cycles (`stop`/`start`), and bus cuts (`ecu.connected`, `ecu.bus.<net>.*`, `faults:`).
+- **Explicitly unsupported boundaries (rejected by `check` — never emit):**
+  - `if:` is supported **only** on `set` steps (including `set` inside `template`, `repeat`, or `parallel` branches). Never attach `if:` to a `template:` call step, `repeat`, `parallel`, `ramp`, `wave`, `expect`, `wait_until`, `dither`, `expect_can`, `start`, or `stop`; there is **no `else:`** key, **no `at_ms: 0`** on conditional `set`, and **no `any:` or `transition:`** inside `if:`.
+  - `transition:` supports only `changed | rising | falling` — there is **no `unchanged`** operator (use value comparisons + `hold_for_ms` for duration stability). Never combine `transition:` with `any:`, `hold_for_ms`, `expect` beside `ramp`/`wave`, `if:`, built-in variables (`ecu.connected`), `--derived` variables, `samples: as_sent`, or `rising`/`falling` on non-`bool`.
+  - `any:` is single-layer only in standalone `expect`/`wait_until` under `samples: every_step`: no nested `any:`/`all:`/`not:`, no sibling variable keys, no empty `any: []`, no multi-operator items (`{ ge: 10, le: 20 }`), no `{ variable: ... }` or `availability:` or `transition:` inside `any:`, and no `any:` inside `if:` or beside `ramp`/`wave`.
+  - No inline arithmetic/expressions in YAML (use a `--derived` plugin for reusable static read-only `real` signals, or Python SDK Code Mode for arbitrary expressions, unbounded `while` loops, `else:` branching, or dynamic `${param}` in step keys / `start`/`stop` ECU names).
 
 ## 2. Probe binary capabilities and discover schemas before writing YAML
 
 ### Pre-flight target binary capability check
 
-Before generating `repeat`, single-layer `any:`, or any post-`v0.16.0-rc.1` feature/flag against an installed binary, verify what that binary actually supports. **`v0.16.0-rc.1` does NOT support `repeat` or `any:` (or newer post-`rc.1` syntax/flags)**, and `version --json`'s `features[]` array alone does not distinguish them from `v0.16.0-rc.1`:
+Before generating `repeat`, `if:` on `set`, `transition:`, single-layer `any:`, or `--derived` against an installed binary, verify what that binary actually supports. **`v0.16.0-rc.1` does NOT support `repeat`, `if:` on `set`, `transition:`, `any:`, or `--derived`**, and `version --json`'s `features[]` array alone does not distinguish those post-`rc.1` YAML keywords from `v0.16.0-rc.1`:
 
 ```sh
 # 1. Inspect version and named features[] (e.g., check-scenario-only, faults, scenario-availability)
 vehicle_sil_launch version --json
 
-# 2. Confirm accepted CLI options before passing optional flags
+# 2. Confirm accepted CLI options (e.g., --derived, --scenario-only) before passing optional flags
 vehicle_sil_launch check --help
 
-# 3. Probe newer YAML keywords directly without simulation.yaml (exit 0 = supported; exit 1 unknown-key/value = unsupported)
+# 3. Probe post-rc.1 YAML keywords directly without simulation.yaml (exit 0 = supported; exit 1 unknown-key/scenario-variable = unsupported)
 printf 'vehicle_sil_scenario: 2\nsteps:\n  - repeat: 2\n    steps:\n      - set: { A.x: 1 }\n' \
-  | vehicle_sil_launch check --scenario-only --text-from-stdin probe.yaml
+  | vehicle_sil_launch check --scenario-only --text-from-stdin probe_repeat.yaml
+printf 'vehicle_sil_scenario: 2\nsteps:\n  - at_ms: 10\n    if: { A.x: 1 }\n    set: { A.y: 2 }\n' \
+  | vehicle_sil_launch check --scenario-only --text-from-stdin probe_if.yaml
+printf 'vehicle_sil_scenario: 2\nsteps:\n  - expect: { A.x: { transition: rising } }\n    within_ms: 100\n' \
+  | vehicle_sil_launch check --scenario-only --text-from-stdin probe_transition.yaml
 printf 'vehicle_sil_scenario: 2\nsteps:\n  - expect:\n      any:\n        - A.x: { lt: 10 }\n        - A.x: { gt: 20 }\n' \
   | vehicle_sil_launch check --scenario-only --text-from-stdin probe_any.yaml
 ```
 
-If a probe fails with `unknown-key` / `scenario-variable` (or `check-scenario-only` is absent), do **not** emit that keyword — expand `repeat:` explicitly (or use a `template:`), and fall back to Python Code Mode when OR logic is needed on `v0.16.0-rc.1`.
+If a probe fails with `unknown-key` / `scenario-variable` (or `check-scenario-only` / `--derived` is absent), do **not** emit that feature — expand `repeat:` explicitly (or use a `template:`), and fall back to Python SDK Code Mode when conditional logic, OR matching, edge detection, or derived calculations are needed on `v0.16.0-rc.1`.
 
 ### Discover ECU and built-in variables
 
@@ -137,7 +146,7 @@ steps:
 
 | Step action | Required / common keys | Notes |
 |---|---|---|
-| `set` | `set: { P.v: val }` | Immediate value write at step start time (`set`, `ramp`, and `wave` also accept `after_steps: n` to convert `n × P` into a fixed delay). |
+| `set` | `set: { P.v: val }`, optional `if: { Q.u: cond }` | Immediate value write at step start time (`set`, `ramp`, and `wave` also accept `after_steps: n`). Optional `if:` guard is allowed **only** on `set` at virtual time `> 0` (strict `< P` read boundary; no `else:`, no `any:`/`transition:` inside `if:`). |
 | `ramp` | `ramp: { P.v: { to: val, over_ms: ms, from?: val } }` | Linear sweep (integer/real); may include an `expect` checked over the ramp. |
 | `wave` | `wave: { P.v: { <shape>: {...}, around: val, for_ms: ms } }` | Periodic input waveform; may include an `expect`. |
 | `dither` | `dither: { P.v: { <shape>: {...} } \| none }` | Overlays or removes dither (or declare globally under top-level `inputs:`). |
@@ -150,6 +159,54 @@ steps:
 | `template` | `template: path.yaml`, `params: { ... }` | Expands a `vehicle_sil_scenario_template: 2` file. |
 
 Condition operators: bare value (equality), `eq`, `ne`, `ge`, `le`, `gt`, `lt`, and `near` with `tolerance`. Any operator can compare against another runtime signal via `{ variable: P.other }` (implicit AND only; not inside `any:`).
+
+### Conditional `set` (`if:`)
+
+Probe `if:` support first if the target binary might be `v0.16.0-rc.1` (Section 2). A `set` step may carry an optional `if: { <var>: <cond>, ... }` guard (using standard implicit-AND condition grammar):
+
+```yaml
+steps:
+  - at_ms: 0
+    set: { Engine.engine.throttle: 50 }
+  - at_ms: 100
+    if: { Engine.engine.speed: { ge: 1700 } }     # evaluated once against latest sample strictly < P
+    set: { Engine.engine.throttle: 10 }          # when false: no write, 0 ms duration, base stays 50
+  - at_ms: 500
+    if: { Engine.engine.speed: { ge: 1700 } }
+    set: { Engine.engine.throttle: 10 }          # when true: writes 10
+```
+
+Key `if:` rules:
+- **`set`-only (no `else:`)**: allowed on `set` steps (including `set` inside `template`, `repeat`, or `parallel` branches). Rejected on `template:` call steps, `repeat`, `parallel`, `ramp`, `wave`, `expect`, `wait_until`, `dither`, `expect_can`, `start`, and `stop`.
+- **Strict `< P` read boundary and `at_ms > 0`**: evaluated once against the latest sample strictly before send boundary `P` (`t < P`). Static time `0 ms` (`at_ms: 0`) is rejected (`scenario-time`).
+- **Fail-closed on missing evidence**: `P = 0`, unobserved variables, missing `every_step` samples/gaps before `P`, stopped/disconnected ECUs, post-restart unready generations, or non-finite/`Invalid` values fail the step instead of evaluating to `false`.
+- **When `false`**: sends no write, preserves planned `0 ms` duration, and leaves the input's prior base value unchanged (so a following `ramp`/`wave` without `from`/`around` continues from the prior base). `any:` and `transition:` are rejected inside `if:`.
+
+### Previous-sample transitions (`transition:`)
+
+Probe `transition:` support first if the target binary might be `v0.16.0-rc.1` (Section 2). Use `{ transition: changed | rising | falling }` in a standalone `expect` or `wait_until` step to detect a consecutive-sample edge (`curr.gen == prev.gen` and `curr.seq == prev.seq + 1`; see `examples/ecu_main/scenarios/edge_transitions.yaml`):
+
+```yaml
+steps:
+  - at_ms: 300
+    set: { Engine.ecu.connected: false }
+  - wait_until:
+      Dashboard.dashboard.engine_lost: { transition: rising }   # bool only (false -> true)
+    timeout_ms: 450
+  - set: { Engine.ecu.connected: true }
+  - expect:
+      Dashboard.dashboard.engine_lost: { transition: falling }  # bool only (true -> false)
+    within_ms: 250
+  - set: { Engine.engine.throttle: 60 }
+  - wait_until:
+      Dashboard.dashboard.engine_speed: { transition: changed } # any real ECU var, exact finite curr != prev
+    timeout_ms: 300
+```
+
+Key `transition:` rules:
+- **Types & no `unchanged`**: `rising`/`falling` require a `bool` variable (`scenario-value` on integer/real/enum); `changed` checks exact `curr != prev` on finite values of any real ECU variable. There is **no `unchanged`** operator — for duration stability over a window, use a value comparison (`eq` / `near`) with `hold_for_ms` in its own step.
+- **Strict scope**: requires default `samples: every_step`, a single real ECU variable alone in a standalone `expect` or `wait_until` step. Rejected with `samples: as_sent`, built-in variables (`ecu.connected`, `ecu.bus.<net>.*`), `--derived` variables (`scenario-transition-unsupported`), `hold_for_ms`, `expect` beside `ramp`/`wave`, `any:`, `if:`, or sibling clauses/variables. Keep `transition:` and `any:` in separate steps when both are needed.
+- **Point `expect` vs `within_ms` / `wait_until`**: point `expect` requires a new sample at that exact ECU step timestamp and a prior sample (fails immediately on `no_prior_sample` / `no_new_sample_at_time`); prefer `within_ms` or `wait_until` unless asserting one exact ECU step.
 
 ### Single-layer OR (`any:`)
 
@@ -173,6 +230,29 @@ Key `any:` rules (rejected statically by `check` with `scenario-any` when violat
 - **`any:` must be the sole key** in standalone `expect:` or `wait_until:` (no sibling variable keys, no `expect:` beside `ramp`/`wave`, and no `any:` inside conditional `set` `if:` guards).
 - **Non-empty list of single-variable, single-comparison items**: each item maps one `<participant>.<variable>` to a scalar shorthand or one comparison operator (including `{ near, tolerance }` and `"${param}"`). Rejects empty `any: []`, non-sequence values, nested `any:`/`all:`/`not:`, multi-key items, multiple comparison operators in one item (`{ ge: 10, le: 20 }`), `availability:`, `transition:`, and `{ variable: ... }` (put `transition:` and `any:` in separate steps when both are needed). General `not:` is not supported (use `ne`).
 - **Healthy-observation semantics**: a `true` branch **never** hides an unhealthy branch (disconnected/stopped ECU, missing/stale `every_step` sample, unobserved/pre-restart variable, `NaN`/`Inf`, or `Invalid`/unobserved `--derived` variable). During `hold_for_ms`, switching which branch is `true` across samples is allowed while all branches remain healthy. If any branch references an `absent: true` or variant-disabled variable, the entire step is skipped.
+
+### Derived variable plugins (`--derived`, `--allow-derived-plugin`)
+
+When static scenarios need stateful, multi-step, hysteresis, or cross-ECU computed `real` signals without rebuilding `vehicle-sil`, use a C99 derived variable plugin (`docs/derived-plugins.md`, `examples/derived_plugin/`):
+
+- **Strict trust boundary**:
+  - `--derived <manifest.json>` (`vehicle_sil_derived: 1`, `schema/derived.schema.json`) declares `plugin`, virtual `participant`, `step_ms`, `trigger`, real ECU `inputs` (no derived-to-derived chaining; `trigger` must be in `inputs`), read-only `real` `outputs`, and optional `config`. It **cannot** contain shared-library paths or commands.
+  - `vehicle_sil_launch check <config> --scenario <file> --derived <manifest.json>` validates manifest and scenario **without loading any shared library** (passing `--allow-derived-plugin` to `check` is rejected).
+  - `vehicle_sil_launch run <config> --scenario <file> --derived <manifest.json> --allow-derived-plugin <name>=<abs-path>` loads only explicitly authorized plugin names with absolute library paths (repeatable). Omitting authorization fails closed before starting any ECU with `[derived-unpermitted]` (exit code 3). `--request`, `simulation.yaml`, and environment variables never authorize native plugins.
+  - Unsupported entry points: `serve`, `test`, `check --scenario-only`, `--request` JSON, and `--allow-scenarios` reject `--derived`.
+- **Scenario usage & fail-closed semantics**:
+  - Derived outputs are read-only `real` variables: allowed in `expect`, `wait_until`, `any:`, `if:`, and `--record` / `--timeline`; rejected for writes (`scenario-not-writable`) and rejected with `transition:` (`scenario-transition-unsupported`).
+  - `step()` runs only when all real inputs are healthy and `trigger` emits a genuinely new sample; dependency loss/stop calls `reset()` and publishes `Invalid` (never fabricating a pass, including inside `any:` or `if:`). Non-finite outputs or callback errors fail closed with `derived-error`.
+
+```sh
+# 1. Declarative check (loads no shared library)
+vehicle_sil_launch check simulation.yaml --scenario scenarios/check_eff.yaml --derived derived.json
+
+# 2. Run with explicit per-plugin absolute path authorization
+vehicle_sil_launch run simulation.yaml --scenario scenarios/check_eff.yaml \
+  --derived derived.json \
+  --allow-derived-plugin efficiency_monitor=/abs/path/to/libefficiency_monitor.so
+```
 
 Top-level reuse keys: `only: [variantA, ...]` restricts variants; `cases: { low: { params: {...} }, high: { params: {...} } }` defines named cases; `end_ms` holds until a fixed virtual time after all steps pass.
 
@@ -438,6 +518,8 @@ When a run or test fails, switch to the `vehicle-sil-debug` workflow to inspect 
 - **Avoid `hold_for_ms` + omitted `after_ms` (`= 0`) boundary collision**: `expect` with `hold_for_ms` checks the closed interval `[T, T + hold_for_ms]` and ends at `T + hold_for_ms`. Placing a `set` right after it without `after_ms` (which defaults to `after_ms: 0`) runs that `set` at `T + hold_for_ms` before sampling, so the final hold sample already sees the `set` value. Add `after_ms` of at least one ECU step (for example `after_ms: 10` for a 10 ms ECU) before changing a watched variable after `hold_for_ms`.
 - **Serial chaining of `within_ms` / `after_ms` and wait steps**: A step with neither `at_ms` nor `after_ms` starts at `after_ms: 0` (the end of the previous step), not at `t = 0`. `at_ms` cannot follow a wait step (`wait_until`, `expect` with `within_ms`, `expect_can`, `start`, or `stop`) and cannot appear anywhere inside `repeat` or `parallel`—use `after_ms` instead (`scenario-time`).
 - **Stopped-ECU access (`scenario-peer`)**: Between `stop: <ECU>` and `start: <ECU>` (or before `start` on a standby `enabled: false` ECU), any direct read, write, RHS `{ variable: ... }`, or `availability` on that ECU is rejected with `scenario-peer`. Watch a running peer during the outage, and access the restarted ECU only after `start`.
+- **Conditional `set` (`if:`) boundaries**: `if:` is rejected at `at_ms: 0` (`scenario-time`), on `template:` calls or any non-`set` step, with `else:`, or with `any:`/`transition:` inside `if:`. Remember `< P` read semantics and fail-closed on missing/stopped inputs.
+- **Transitions (`transition:`) and `--derived` constraints**: Never write `transition: unchanged` (use value comparison + `hold_for_ms`), never apply `rising`/`falling` to non-`bool`, never combine `transition:` with `any:` or `--derived` (`scenario-transition-unsupported`), and always pass `--allow-derived-plugin <name>=<abs-path>` on `run --derived` (never on `check`).
 - **Verifying the very first `active` sample after communication recovery (`examples/first_cycle_recovery/`)**: Wait steps (`wait_until`, `expect` with `within_ms`, `expect_can`) record condition-met time `t` as `at_ms` while ending at `end_ms = P + time_step_ms` (`P` = first controller step strictly after `t`; never hardcode an observed offset such as `+20 ms`, because it varies with `time_step_ms` and grid alignment). Consequently, neither `wait_until(active)` followed by an immediate `expect(val)` (runs at `P + time_step_ms`) nor `expect: { availability: active, eq: val }` with `within_ms` (accepts any later sample) catches a stale value published on the first `active` cycle. Use:
   - **Known recovery time**: check at the exact virtual time `at_ms` without `within_ms` (`expect: { <var>: { availability: active, eq: <val> } }`, see `examples/first_cycle_recovery/scenarios/known_recovery_fixed_time.yaml`).
   - **Variable recovery time**: run `wait_until: { <var>: { availability: active } }` with `--timeline <file>`, then inspect `series[].availability` (`inactive -> active`) and `Timeline.value_at()` at that exact transition timestamp with `python3 -S examples/first_cycle_recovery/check_first_active_sample.py <timeline> --var <P.v> --expected <val>` (fails if no `inactive -> active` transition occurred or if the value at `t_active` cannot be proven; see `docs/scenario.md` "Wait steps and checking the first active sample after recovery").
