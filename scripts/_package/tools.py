@@ -380,6 +380,12 @@ def tools_command(args: argparse.Namespace) -> int:
         (stage / "schema").mkdir()
         for dst_rel, src in common.ARCHIVE_SCHEMAS.items():
             shutil.copy2(src, stage / dst_rel)
+        for dst_rel, src in common.ARCHIVE_HEADERS.items():
+            if src.is_symlink() or not src.is_file():
+                raise StepFailed(f"canonical archive header missing or is a symbolic link: {src}")
+            dst = stage / dst_rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
         for rel in common.PROTOCOL_SPECS:
             dst = stage / "protocol" / rel
             dst.parent.mkdir(parents=True, exist_ok=True)

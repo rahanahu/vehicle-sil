@@ -542,6 +542,262 @@ def verify_gui(s: Step, tools: Path, project: Path, entry: list[str], version: s
         stop(p)
 
 
+_DERIVED_VERIFY_SOURCE = r"""#include "vehicle_sil/scenario/derived_plugin_v1.h"
+
+#include <math.h>
+#include <stdint.h>
+
+typedef struct VerifyDerivedState {
+    int dummy;
+} VerifyDerivedState;
+
+static int verify_create(const char* config_json, size_t config_json_len, void** out_handle)
+{
+    static VerifyDerivedState state = {0};
+    (void)config_json;
+    (void)config_json_len;
+    if (!out_handle) {
+        return 1;
+    }
+    *out_handle = &state;
+    return 0;
+}
+
+static void verify_destroy(void* handle)
+{
+    (void)handle;
+}
+
+static int verify_reset(void* handle)
+{
+    (void)handle;
+    return 0;
+}
+
+static int verify_step(void* handle,
+                       int64_t trigger_sample_ns,
+                       uint64_t trigger_gen,
+                       const VsilDerivedInput* inputs,
+                       size_t num_inputs,
+                       VsilDerivedOutput* outputs,
+                       size_t num_outputs,
+                       char* err_buf,
+                       size_t err_buf_len)
+{
+    (void)handle;
+    (void)trigger_sample_ns;
+    (void)trigger_gen;
+    (void)err_buf;
+    (void)err_buf_len;
+    if (num_inputs < 3 || num_outputs < 3) {
+        return 1;
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        if ((inputs[i].flags & VSIL_SAMPLE_VALID) == 0u) {
+            outputs[0].state = VSIL_OUTPUT_INVALID;
+            outputs[1].state = VSIL_OUTPUT_INVALID;
+            outputs[2].state = VSIL_OUTPUT_INVALID;
+            return 0;
+        }
+    }
+    const double target_rpm = 800.0 + 20.0 * inputs[0].value;
+    const double target_error = target_rpm - inputs[1].value;
+    const double dash_lag = inputs[1].value - inputs[2].value;
+    if (!isfinite(target_rpm) || !isfinite(target_error) || !isfinite(dash_lag)) {
+        return 2;
+    }
+    outputs[0].value = target_rpm;
+    outputs[0].state = VSIL_OUTPUT_NEW_SAMPLE;
+    outputs[1].value = target_error;
+    outputs[1].state = VSIL_OUTPUT_NEW_SAMPLE;
+    outputs[2].value = dash_lag;
+    outputs[2].state = VSIL_OUTPUT_NEW_SAMPLE;
+    return 0;
+}
+
+static const VsilDerivedPluginV1 kVerifyDerivedPlugin = {
+    VSIL_DERIVED_ABI_VERSION,
+    "verify_derived",
+    verify_create,
+    verify_destroy,
+    verify_reset,
+    verify_step,
+};
+
+VSIL_DERIVED_EXPORT const VsilDerivedPluginV1* vsil_derived_plugin_v1(void)
+{
+    return &kVerifyDerivedPlugin;
+}
+"""
+
+
+def _verify_control_version_and_derived_plugin(
+    s: Step, project: Path, tools: Path, launch: Path, version: str
+) -> None:
+    """Checks packaged vehicle-sil-control --version and compiles/runs a C99 derived plugin from tools/include only."""
+    wrapper_env = dict(os.environ)
+    wrapper_env.pop("PYTHONPATH", None)
+    wrapper_env.pop("VEHICLE_SIL_PYTHON", None)
+    wrapper_cmd = (
+        [str(project / "tools" / "current" / "bin" / "vehicle-sil-control.cmd")]
+        if common.WINDOWS
+        else ["/bin/sh", str(project / "tools" / "current" / "bin" / "vehicle-sil-control")]
+    )
+    p_ver = s.run(wrapper_cmd + ["--version"], cwd=project, env=wrapper_env, capture=True, timeout=60)
+    expected_ver = f"vehicle-sil-control {version}"
+    if p_ver.stdout.strip() != expected_ver:
+        raise StepFailed(
+            f"{Path(wrapper_cmd[-1]).name} --version printed {p_ver.stdout.strip()!r}, expected {expected_ver!r}"
+        )
+
+    compiler = shutil.which("gcc") if common.WINDOWS else (shutil.which("cc") or shutil.which("gcc"))
+    if not compiler:
+        need_name = "gcc" if common.WINDOWS else "cc or gcc"
+        raise StepFailed(f"no C compiler ({need_name}) found on PATH to compile the derived plugin verification probe")
+
+    isolated = Path(tempfile.mkdtemp(prefix="vsil-derived-verify-"))
+    derived_dir = project / "scenarios_derived"
+    manifest_path = project / "derived.json"
+    try:
+        src_path = isolated / "verify_derived.c"
+        lib_name = "verify_derived.dll" if common.WINDOWS else "libverify_derived.so"
+        lib_path = isolated / lib_name
+        src_path.write_text(_DERIVED_VERIFY_SOURCE, encoding="utf-8", newline="\n")
+        include_dir = tools / "include"
+        compile_cmd = [
+            compiler, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", "-shared",
+            *(["-static-libgcc"] if common.WINDOWS else ["-fPIC"]),
+            f"-I{include_dir}", str(src_path), "-o", str(lib_path),
+        ]
+        s.run(compile_cmd, cwd=isolated, timeout=120)
+        if not lib_path.is_file():
+            raise StepFailed(f"derived plugin compiler did not produce {lib_path}")
+
+        derived_dir.mkdir(parents=True, exist_ok=True)
+        scen_path = derived_dir / "verify_derived.yaml"
+        tl_path = derived_dir / "verify_derived.timeline.json"
+        manifest_path.write_text(
+            json.dumps(
+                {
+                    "$schema": "schema/derived.schema.json",
+                    "vehicle_sil_derived": 1,
+                    "plugins": [
+                        {
+                            "plugin": "verify_derived",
+                            "participant": "Derived",
+                            "step_ms": 10,
+                            "trigger": "Engine.engine.speed",
+                            "inputs": [
+                                "Engine.engine.throttle",
+                                "Engine.engine.speed",
+                                "Dashboard.dashboard.engine_speed",
+                            ],
+                            "outputs": ["target_rpm", "target_error", "dash_lag"],
+                        }
+                    ],
+                },
+                indent=2,
+            ) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        scen_path.write_text(
+            "vehicle_sil_scenario: 2\n"
+            "name: verify derived plugin\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Engine.engine.throttle: 50 }\n"
+            "  - wait_until: { Engine.engine.speed: { ge: 1800 } }\n"
+            "    timeout_ms: 600\n"
+            "  - wait_until: { Dashboard.dashboard.engine_speed: { ge: 1800 } }\n"
+            "    timeout_ms: 300\n"
+            "  - expect:\n"
+            "      Derived.target_rpm: { near: 1800, tolerance: 5 }\n"
+            "      Derived.target_error: { near: 0, tolerance: 5 }\n"
+            "      Derived.dash_lag: { near: 0, tolerance: 5 }\n"
+            "    within_ms: 200\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+        # 1. check validates manifest & scenario without loading the shared library.
+        p_check = s.run(
+            [launch, "check", "--json", "simulation.yaml", "--scenario", "scenarios_derived/verify_derived.yaml",
+             "--derived", "derived.json"],
+            cwd=project, check=False, capture=True, timeout=300,
+        )
+        try:
+            checked = json.loads(p_check.stdout)
+        except json.JSONDecodeError:
+            raise StepFailed(
+                f"check --derived wrote no JSON (exit code {p_check.returncode}): {p_check.stdout[:300]!r}"
+            ) from None
+        check_errors = [
+            f"{f.get('code')}: {f.get('message')}"
+            for f in checked.get("findings", [])
+            if f.get("severity") == "error"
+        ]
+        if p_check.returncode != 0 or check_errors:
+            raise StepFailed(
+                f"check --derived failed (exit {p_check.returncode}): " + "; ".join(check_errors)[:600]
+            )
+
+        # 2. run WITHOUT --allow-derived-plugin must fail with exit 3 and derived-unpermitted.
+        p_unperm = s.run(
+            [launch, "run", "--json", "--speed", "max", "simulation.yaml",
+             "--scenario", "scenarios_derived/verify_derived.yaml", "--derived", "derived.json"],
+            cwd=project, check=False, capture=True, timeout=300,
+        )
+        try:
+            unperm_json = json.loads(p_unperm.stdout)
+        except json.JSONDecodeError:
+            raise StepFailed(
+                f"run --derived without --allow-derived-plugin wrote no JSON (exit {p_unperm.returncode}): "
+                f"{p_unperm.stdout[:300]!r}"
+            ) from None
+        unperm_codes = [f.get("code") for f in unperm_json.get("findings", [])]
+        if p_unperm.returncode != 3 or "derived-unpermitted" not in unperm_codes:
+            raise StepFailed(
+                f"run --derived without --allow-derived-plugin exited {p_unperm.returncode} with codes "
+                f"{unperm_codes!r}, expected exit 3 and 'derived-unpermitted'"
+            )
+
+        # 3. run WITH --allow-derived-plugin computes real ECU values and records derived outputs in timeline.
+        s.run(
+            [launch, "run", "--speed", "max", "simulation.yaml",
+             "--scenario", "scenarios_derived/verify_derived.yaml", "--derived", "derived.json",
+             "--allow-derived-plugin", f"verify_derived={lib_path.resolve()}",
+             "--timeline", str(tl_path)],
+            cwd=project, timeout=300,
+        )
+        py_env = dict(os.environ, PYTHONPATH=str(tools / "python"))
+        p_sum = s.run(
+            [sys.executable, "-S", "-P", "-m", "vehicle_sil_control", "timeline", "summary", str(tl_path), "--json"],
+            cwd=project, env=py_env, capture=True, timeout=60,
+        )
+        try:
+            summary = json.loads(p_sum.stdout)
+        except json.JSONDecodeError:
+            raise StepFailed(
+                f"timeline summary --json for derived run wrote invalid JSON: {p_sum.stdout[:300]!r}"
+            ) from None
+        var_names = {
+            item.get("name")
+            for item in (summary.get("variables") or {}).get("items") or []
+            if isinstance(item, dict)
+        }
+        expected_vars = {"Derived.target_rpm", "Derived.target_error", "Derived.dash_lag"}
+        missing_vars = sorted(expected_vars - var_names)
+        if missing_vars:
+            raise StepFailed(
+                f"derived timeline summary missing expected series {missing_vars}: saw {sorted(n for n in var_names if n)}"
+            )
+    finally:
+        manifest_path.unlink(missing_ok=True)
+        shutil.rmtree(derived_dir, ignore_errors=True)
+        shutil.rmtree(isolated, ignore_errors=True)
+
+
 def verify_command(args: argparse.Namespace) -> int:
     archive = Path(args.archive).resolve()
     if not archive.is_file():
@@ -583,6 +839,7 @@ def verify_command(args: argparse.Namespace) -> int:
                      *(f"client/{name}" for name in common.TIMELINE_ELEMENT),
                      "gui_starter/index.html", "gui_starter/main.js",
                      *common.ARCHIVE_SCHEMAS,
+                     *common.ARCHIVE_HEADERS,
                      *(f"protocol/{rel}" for rel in common.PROTOCOL_SPECS),
                      *(f"skills/{skill}/SKILL.md" for skill in common.USER_SKILLS)] + (
                 ["bin/vehicle-sil-gui.cmd", "bin/vehicle-sil-control.cmd"] if common.WINDOWS else [f"bin/{common.SOCKETCAN_BRIDGE}"]):
@@ -612,6 +869,19 @@ def verify_command(args: argparse.Namespace) -> int:
             raise StepFailed(f"{top}/{native_rel} must be a regular file, not a symbolic link")
         if (tools / "bin" / common.can_log_c_lib()).exists():
             raise StepFailed(f"{top}/bin/{common.can_log_c_lib()} must not exist in bin/")
+        for dst_rel, src in common.ARCHIVE_HEADERS.items():
+            dst = tools / dst_rel
+            if dst.is_symlink() or not dst.is_file():
+                raise StepFailed(f"{top}/{dst_rel} must be a regular file, not a symbolic link")
+            if dst.read_bytes() != src.read_bytes():
+                raise StepFailed(f"{top}/{dst_rel} differs from canonical source {src}")
+        tpl_derived_schema = project / "schema" / "derived.schema.json"
+        if tpl_derived_schema.is_symlink() or not tpl_derived_schema.is_file():
+            raise StepFailed("template project/schema/derived.schema.json is missing or is a symbolic link")
+        if tpl_derived_schema.read_bytes() != (common.ROOT / "schema" / "derived.schema.json").read_bytes():
+            raise StepFailed("template project/schema/derived.schema.json differs from canonical repo source")
+        if (project / "include").exists():
+            raise StepFailed("template project/include/ must not duplicate tools archive headers")
         check_client_package_manifest(tools / "client" / common.client_package_path(version).name, version)
         verify_client_archive_layout(tools)
         verify_external_client_copy_node(s, tools / "client")
@@ -842,6 +1112,7 @@ def verify_command(args: argparse.Namespace) -> int:
                     )
         finally:
             shutil.rmtree(can_expect_dir, ignore_errors=True)
+        _verify_control_version_and_derived_plugin(s, project, tools, launch, version)
 
     def connect(s: Step) -> None:
         # check --connect on the template with an Ethernet network added: the launcher finds the bridge next to it
