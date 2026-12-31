@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -44,10 +45,26 @@ LINE_CHARS = 400
 MAX_ERRORS = 3
 ERROR_CONTEXT = 3
 MAX_SLOWEST_TESTS = 10
+CI_PROGRESS_INTERVAL_S = 60.0
+CI_PROGRESS_POLL_S = 1.0
+CI_PROGRESS_MAX_TESTS = 5
+CI_FAILURE_BATCH_MAX = 3
+CI_FAILURE_TOTAL_MAX = 20
+_CI_SAFE_TOKEN_MAX = 120
+_CI_SAFE_TOKEN_RE = re.compile(r"[^A-Za-z0-9._/+-]")
+_PROGRESS_READ_CHUNK = 65536
+_PROGRESS_MAX_PENDING_CHARS = 65536
 
 # ctest's status line of one test, e.g. "  12/831 Test #823: name ....***Failed  0.00 sec".
 STATUS_LINE = re.compile(r"^\s*(?:\d+/\d+\s+)?Test\s+#\d+:\s+(\S+)\s+\.*\s*(\**)(.*?)\s+(\d+(?:\.\d+)?)\s+sec\s*$")
 START_LINE = re.compile(r"^\s+Start\s+\d+:\s")
+_CTEST_START_RE = re.compile(r"^[ \t]*+Start[ \t]++(\d{1,12}):[ \t]++(\S++)$")
+_CTEST_TEST_HEADER_RE = re.compile(
+    r"^[ \t]*+(?:\d{1,12}/\d{1,12}[ \t]++)?Test[ \t]++#(\d{1,12}):[ \t]++(\S++)"
+    r"[ \t]++(?:\.++[ \t]*+)?+"
+)
+_CTEST_SEC_TAIL_RE = re.compile(r"[ \t]++(\d{1,9}(?:\.\d{1,6})?)[ \t]++sec$")
+_NINJA_PROGRESS_RE = re.compile(r"^[ \t]*+\[(\d{1,12})/(\d{1,12})\][ \t]++")
 # CTest 4.4 and later leave out ", 0 tests failed" when none failed ("100% tests passed out of 12").
 SUMMARY_LINE = re.compile(r"^\d+% tests passed(?:, (\d+) tests? failed)? out of (\d+)")
 LISTED_TEST = re.compile(r"^\s*\d+ - (\S+) \(([^)]*)\)")
@@ -395,14 +412,386 @@ def _required_host(preset: dict, by_name: dict[str, dict], seen: frozenset[str] 
     return None
 
 
-def run_step(cmd: list[str], log: Path) -> tuple[int, float]:
+def _ci_progress_enabled() -> bool:
+    return os.environ.get("GITHUB_ACTIONS") == "true"
+
+
+def _sanitize_ci_token(value: str, *, max_len: int = _CI_SAFE_TOKEN_MAX) -> str:
+    """Restrict a name emitted to CI stderr to safe ASCII characters and bounded length."""
+    cleaned = _CI_SAFE_TOKEN_RE.sub("_", value[:max_len])
+    return cleaned or "unknown"
+
+
+def _classify_ctest_abnormal(status_text: str) -> str | None:
+    """Map a CTest status fragment to a fixed category, or None for pass/skip."""
+    if "***" not in status_text:
+        return None
+    prefix, _, after = status_text.partition("***")
+    if after.startswith("Skipped"):
+        return None
+    if after.startswith("Timeout"):
+        return "Timeout"
+    if after.startswith("Not Run"):
+        return "Not Run"
+    if after.startswith("Exception") or "Subprocess aborted" in prefix:
+        return "Exception"
+    if after.startswith("Failed"):
+        return "Failed"
+    return "Abnormal"
+
+
+class _LineBufferBase:
+    """Shared bounded line-framing buffer for read-only stage log tailers."""
+
+    def __init__(self) -> None:
+        self._pending = ""
+        self._drop_until_newline = False
+        self._unreadable = False
+
+    def mark_unreadable(self) -> None:
+        self._pending = ""
+        self._drop_until_newline = False
+        self._unreadable = True
+
+    def feed(self, chunk: str, now: float | None = None) -> None:
+        if not chunk:
+            return
+        ts = time.monotonic() if now is None else now
+        parts = chunk.split("\n")
+        if len(parts) == 1:
+            if not self._drop_until_newline:
+                self._pending += parts[0]
+                if len(self._pending) > _PROGRESS_MAX_PENDING_CHARS:
+                    self._pending = ""
+                    self._drop_until_newline = True
+            return
+
+        if self._drop_until_newline:
+            self._drop_until_newline = False
+        else:
+            if len(self._pending) + len(parts[0]) <= _PROGRESS_MAX_PENDING_CHARS:
+                self._process_line(self._pending + parts[0], ts)
+            self._pending = ""
+
+        for line in parts[1:-1]:
+            if len(line) <= _PROGRESS_MAX_PENDING_CHARS:
+                self._process_line(line, ts)
+
+        tail = parts[-1]
+        if len(tail) > _PROGRESS_MAX_PENDING_CHARS:
+            self._pending = ""
+            self._drop_until_newline = True
+        else:
+            self._pending = tail
+
+    def _process_line(self, raw_line: str, now: float) -> None:
+        raise NotImplementedError
+
+
+class _CTestLogTracker(_LineBufferBase):
+    """Incrementally tracks active CTest tests and immediate sanitized failure/timeout completions."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._active: dict[int, tuple[str, float, int]] = {}  # num -> (name, first_seen, seq)
+        self._seq = 0
+        self._pending_failures: list[tuple[int, str, str, str | None]] = []
+
+    def mark_unreadable(self) -> None:
+        self._active.clear()
+        super().mark_unreadable()
+
+    def _process_line(self, raw_line: str, now: float) -> None:
+        line = raw_line.rstrip("\r")
+        if "\x1b" in line:
+            line = verify_common.ANSI.sub("", line)
+        stripped = line.rstrip(" \t")
+        if "Start " in stripped:
+            m = _CTEST_START_RE.match(stripped)
+            if m:
+                num = int(m.group(1))
+                name = m.group(2)
+                self._seq += 1
+                self._active[num] = (name, now, self._seq)
+                return
+        if "Test " not in stripped or "#" not in stripped:
+            return
+        m = _CTEST_TEST_HEADER_RE.match(stripped)
+        if not m:
+            return
+        num = int(m.group(1))
+        name = m.group(2)
+        rest = stripped[m.end():]
+        if not rest:
+            return
+        secs: str | None = None
+        if rest.endswith(" sec"):
+            tail_start = max(0, len(rest) - 32)
+            tm = _CTEST_SEC_TAIL_RE.search(rest, tail_start)
+            if tm is not None:
+                status_text = rest[:tm.start()].rstrip(" \t")
+                if not status_text:
+                    return
+                secs = tm.group(1)
+            else:
+                status_text = rest
+        else:
+            status_text = rest
+        if secs is None and "***" not in status_text:
+            return
+        existing = self._active.get(num)
+        if existing is not None and existing[0] == name:
+            del self._active[num]
+        category = _classify_ctest_abnormal(status_text)
+        if category is not None:
+            self._pending_failures.append((num, _sanitize_ci_token(name), category, secs))
+
+    def drain_failures(self) -> list[tuple[int, str, str, str | None]]:
+        if not self._pending_failures:
+            return []
+        drained = self._pending_failures
+        self._pending_failures = []
+        return drained
+
+    def format_active(self, now: float | None = None, *, limit: int = CI_PROGRESS_MAX_TESTS) -> str:
+        if self._unreadable or not self._active:
+            return "unknown"
+        ts = time.monotonic() if now is None else now
+        ordered = sorted(self._active.values(), key=lambda entry: (entry[1], entry[2]))
+        shown = [
+            f"{_sanitize_ci_token(name)} (~{max(0, int(ts - first_seen))}s)"
+            for name, first_seen, _ in ordered[:limit]
+        ]
+        remaining = len(ordered) - len(shown)
+        if remaining > 0:
+            return f"{', '.join(shown)} (+{remaining} more)"
+        return ", ".join(shown)
+
+
+class _BuildLogTracker(_LineBufferBase):
+    """Incrementally tracks Ninja [done/total] build progress without forwarding raw build output."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._done: int | None = None
+        self._total: int | None = None
+        self._last_update: float | None = None
+
+    def mark_unreadable(self) -> None:
+        self._done = None
+        self._total = None
+        self._last_update = None
+        super().mark_unreadable()
+
+    def _process_line(self, raw_line: str, now: float) -> None:
+        line = raw_line.rstrip("\r")
+        if "\x1b" in line:
+            line = verify_common.ANSI.sub("", line)
+        m = _NINJA_PROGRESS_RE.match(line)
+        if not m:
+            return
+        done, total = int(m.group(1)), int(m.group(2))
+        if total > 0 and (done != self._done or total != self._total):
+            self._done = done
+            self._total = total
+            self._last_update = now
+
+    def format_progress(self, now: float | None = None) -> str:
+        if self._unreadable or self._done is None or self._total is None or self._last_update is None:
+            return "unknown"
+        ts = time.monotonic() if now is None else now
+        since = max(0, int(ts - self._last_update))
+        return f"{self._done}/{self._total} (last update {since}s ago)"
+
+
+class _StepProgressMonitor:
+    """CI-only stderr progress monitor for one verify stage, optionally tailing a build/CTest log."""
+
+    def __init__(
+        self,
+        *,
+        preset: str | None,
+        stage: str,
+        log: Path,
+        start_time: float,
+        interval: float = CI_PROGRESS_INTERVAL_S,
+        stream=None,
+    ) -> None:
+        safe_preset = _sanitize_ci_token(preset) if preset else None
+        safe_stage = _sanitize_ci_token(stage)
+        self._label = f"{safe_preset} [{safe_stage}]" if safe_preset else f"[{safe_stage}]"
+        self._stage = stage
+        self._log = log
+        self._start_time = start_time
+        self._interval = interval if interval > 0 else CI_PROGRESS_INTERVAL_S
+        self._stream = sys.stderr if stream is None else stream
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._total_failures = 0
+        self._emitted_failures = 0
+        self._failure_cap_announced = False
+        self._suppressed_since_heartbeat = 0
+
+    def _emit(self, line: str) -> None:
+        try:
+            self._stream.write(line + "\n")
+            self._stream.flush()
+        except (OSError, ValueError):
+            pass
+
+    def start(self) -> None:
+        self._emit(f"verify: {self._label} started")
+        thread = threading.Thread(target=self._run, name=f"verify-progress-{self._stage}", daemon=True)
+        self._thread = thread
+        try:
+            thread.start()
+        except RuntimeError:
+            self._thread = None
+            return
+
+    def stop(self) -> None:
+        self._stop.set()
+        thread = self._thread
+        if thread is not None:
+            try:
+                thread.join()
+            except RuntimeError:
+                pass
+
+    def emit_finished(self, code: int, elapsed: float) -> None:
+        self._emit(f"verify: {self._label} finished (exit {code}, {max(0, int(elapsed))}s)")
+
+    def _emit_failures(self, batch: list[tuple[int, str, str, str | None]]) -> None:
+        if not batch or self._stop.is_set():
+            return
+        self._total_failures += len(batch)
+        remaining_budget = max(0, CI_FAILURE_TOTAL_MAX - self._emitted_failures)
+        to_emit = min(len(batch), CI_FAILURE_BATCH_MAX, remaining_budget)
+        for num, name, category, secs in batch[:to_emit]:
+            if self._stop.is_set():
+                return
+            detail = f"{category}, {secs}s" if secs is not None else category
+            self._emit(f"verify: {self._label} failure: #{num} {name} ({detail})")
+        self._emitted_failures += to_emit
+        omitted = len(batch) - to_emit
+        if omitted <= 0 or self._stop.is_set():
+            return
+        if self._emitted_failures >= CI_FAILURE_TOTAL_MAX:
+            if not self._failure_cap_announced:
+                self._failure_cap_announced = True
+                self._emit(
+                    f"verify: {self._label} failure: +{omitted} more "
+                    f"(further failures aggregated; total {self._total_failures})"
+                )
+            else:
+                self._suppressed_since_heartbeat += omitted
+        else:
+            self._emit(
+                f"verify: {self._label} failure: +{omitted} more in batch (total {self._total_failures})"
+            )
+
+    def _run(self) -> None:
+        fh = None
+        ctest_tracker = _CTestLogTracker() if self._stage == "test" else None
+        build_tracker = _BuildLogTracker() if self._stage == "build" else None
+        tracker: _LineBufferBase | None = ctest_tracker if ctest_tracker is not None else build_tracker
+        try:
+            if self._stop.is_set():
+                return
+            if tracker is not None:
+                try:
+                    fh = open(self._log, "r", encoding="utf-8", errors="replace", newline="")
+                except Exception:
+                    tracker.mark_unreadable()
+                    fh = None
+
+            next_heartbeat = self._start_time + self._interval
+            poll_s = min(CI_PROGRESS_POLL_S, max(0.01, self._interval / 4.0)) if tracker is not None else self._interval
+
+            while not self._stop.is_set():
+                now = time.monotonic()
+                remaining = next_heartbeat - now
+                wait_s = min(poll_s, remaining) if tracker is not None else remaining
+                if wait_s > 0 and self._stop.wait(wait_s):
+                    break
+                if self._stop.is_set():
+                    break
+
+                now = time.monotonic()
+                if tracker is not None and fh is not None:
+                    try:
+                        while not self._stop.is_set():
+                            chunk = fh.read(_PROGRESS_READ_CHUNK)
+                            if not chunk:
+                                break
+                            tracker.feed(chunk, now)
+                    except Exception:
+                        try:
+                            fh.close()
+                        except Exception:
+                            pass
+                        fh = None
+                        tracker.mark_unreadable()
+
+                if ctest_tracker is not None and not self._stop.is_set():
+                    self._emit_failures(ctest_tracker.drain_failures())
+
+                if self._stop.is_set():
+                    break
+                if now >= next_heartbeat:
+                    elapsed = max(0, int(now - self._start_time))
+                    parts = [f"verify: {self._label} running ({elapsed}s)"]
+                    if ctest_tracker is not None:
+                        parts.append(f"unconfirmed in log: {ctest_tracker.format_active(now)}")
+                        if self._suppressed_since_heartbeat > 0:
+                            parts.append(
+                                f"failures observed: {self._total_failures} "
+                                f"(+{self._suppressed_since_heartbeat} aggregated)"
+                            )
+                            self._suppressed_since_heartbeat = 0
+                    elif build_tracker is not None:
+                        parts.append(f"ninja: {build_tracker.format_progress(now)}")
+                    self._emit("; ".join(parts))
+                    next_heartbeat = now + self._interval
+        except Exception:
+            pass
+        finally:
+            if fh is not None:
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+
+
+def run_step(
+    cmd: list[str],
+    log: Path,
+    *,
+    preset: str | None = None,
+    stage: str | None = None,
+    progress_interval: float | None = None,
+) -> tuple[int, float]:
     start = time.monotonic()
+    monitor: _StepProgressMonitor | None = None
+    code: int | None = None
     with open(log, "w", encoding="utf-8", errors="replace") as f:
         f.write("$ " + " ".join(cmd) + "\n")
         f.flush()
-        code = subprocess.run(cmd, cwd=ROOT, env=verify_common.sanitized_python_env(), stdout=f,
-                              stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
-    return code, time.monotonic() - start
+        if stage is not None and _ci_progress_enabled():
+            interval = CI_PROGRESS_INTERVAL_S if progress_interval is None else progress_interval
+            monitor = _StepProgressMonitor(preset=preset, stage=stage, log=log, start_time=start, interval=interval)
+        try:
+            if monitor is not None:
+                monitor.start()
+            code = subprocess.run(cmd, cwd=ROOT, env=verify_common.sanitized_python_env(), stdout=f,
+                                  stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
+        finally:
+            if monitor is not None:
+                monitor.stop()
+    elapsed = time.monotonic() - start
+    if monitor is not None and code is not None:
+        monitor.emit_finished(code, elapsed)
+    return code, elapsed
 
 
 def rel(path: Path) -> str:
@@ -429,7 +818,7 @@ def run_preset(preset: str, args: argparse.Namespace, test_jobs: int | None,
         if not args.no_werror:
             cmd.append("-DVEHICLE_SIL_WARNINGS_AS_ERRORS=ON")
         cmd += args.cmake_arg or []
-        code, result.seconds["configure"] = run_step(cmd, logs["configure"])
+        code, result.seconds["configure"] = run_step(cmd, logs["configure"], preset=preset, stage="configure")
         result.logs["configure"] = rel(logs["configure"])
         if code != 0:
             result.ok, result.stage = False, "configure"
@@ -440,7 +829,7 @@ def run_preset(preset: str, args: argparse.Namespace, test_jobs: int | None,
         cmd = [cmake_bin, "--build", "--preset", preset, "-j", str(args.jobs)]
         if args.targets:
             cmd += ["--target", *args.targets]
-        code, result.seconds["build"] = run_step(cmd, logs["build"])
+        code, result.seconds["build"] = run_step(cmd, logs["build"], preset=preset, stage="build")
         result.logs["build"] = rel(logs["build"])
         if code != 0:
             text = read_text(logs["build"])
@@ -468,7 +857,7 @@ def run_preset(preset: str, args: argparse.Namespace, test_jobs: int | None,
         cmd += ["--repeat", f"until-fail:{args.repeat}"]
     if args.timeout is not None:
         cmd += ["--timeout", str(args.timeout)]
-    code, result.seconds["test"] = run_step(cmd, logs["test"])
+    code, result.seconds["test"] = run_step(cmd, logs["test"], preset=preset, stage="test")
     result.logs["test"] = rel(logs["test"])
     if junit.exists():
         result.logs["junit"] = rel(junit)
