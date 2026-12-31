@@ -2101,35 +2101,86 @@ test('two-tab workbench preserves gap boundaries on detached wave handoff and ne
     await expect(page.locator('app-io-row').filter({ hasText: 'engine.speed' })).toBeVisible();
     await page.locator('app-io-row').filter({ hasText: 'engine.speed' }).hover();
     await page.getByRole('button', { name: 'Add engine.speed to waveforms' }).click();
+    // Also add Dashboard.dashboard.engine_speed to verify alt-trace dot color (#12806d) and ECU isolation.
+    await page.getByRole('combobox', { name: 'ECU', exact: true }).selectOption('Dashboard');
+    await expect(
+      page.locator('app-io-row').filter({ hasText: 'dashboard.engine_speed' }),
+    ).toBeVisible();
+    await page.locator('app-io-row').filter({ hasText: 'dashboard.engine_speed' }).hover();
+    await page.getByRole('button', { name: 'Add dashboard.engine_speed to waveforms' }).click();
     await page.getByRole('button', { name: 'Waveforms', exact: true }).click();
 
-    const tab1Svg = page.getByRole('img', { name: 'engine.speed waveform' });
-    await expect(tab1Svg).toBeVisible();
+    const tab1SpeedSvg = page.getByRole('img', { name: 'engine.speed waveform' });
+    const tab1DashSvg = page.getByRole('img', { name: 'dashboard.engine_speed waveform' });
+    await expect(tab1SpeedSvg).toBeVisible();
+    await expect(tab1DashSvg).toBeVisible();
+
+    // Traces are sorted by refKey: Dashboard (index 0, --blue) and Engine (index 1, .trace-alt #12806d).
+    const checkDotStyle = async (
+      svg: import('@playwright/test').Locator,
+      expectedStroke: string,
+    ) => {
+      const dot = svg.locator('path.trace-dot');
+      await expect(dot).toHaveCount(1);
+      await expect(dot).toHaveAttribute('d', /^M\s+[\d.]+\s+[\d.]+\s+h\s+0$/);
+      await expect(dot).toHaveAttribute('vector-effect', 'non-scaling-stroke');
+      const style = await dot.evaluate((el) => {
+        const cs = getComputedStyle(el);
+        return {
+          fill: cs.fill,
+          stroke: cs.stroke,
+          strokeLinecap: cs.strokeLinecap,
+          strokeWidth: Number.parseFloat(cs.strokeWidth),
+        };
+      });
+      expect(style.fill).toBe('none');
+      expect(style.strokeLinecap).toBe('round');
+      expect(style.strokeWidth).toBeGreaterThanOrEqual(4);
+      expect(style.stroke).toBe(expectedStroke);
+    };
+
+    // Single initial sample renders as non-black round-cap dots with distinct trace/trace-alt strokes.
+    await checkDotStyle(tab1DashSvg, 'rgb(59, 88, 182)');
+    await checkDotStyle(tab1SpeedSvg, 'rgb(18, 128, 109)');
+
     server.simMs = 200;
     server.broadcastValues();
-    await expect(tab1Svg).toHaveAttribute('data-segments', '1');
-    await expect(tab1Svg).toHaveAttribute('data-gaps', '0');
+    await expect(tab1SpeedSvg).toHaveAttribute('data-segments', '1');
+    await expect(tab1SpeedSvg).toHaveAttribute('data-gaps', '0');
+    await expect(tab1SpeedSvg.locator('path.trace-dot')).toHaveCount(0);
 
-    // Run 1: stop Engine -> restart Engine (same value 1200 rpm) -> 2 segments, 1 gap at 200 ms.
+    // Run 1: stop Engine -> restart Engine (same value 1200 rpm); first post-restart point is a dot.
     server.setPeerConnected('Engine', false);
     server.peers[0]!.connectionId = 2;
     server.peers[0]!.incarnation = 'inc-Engine-2';
     server.simMs = 500;
     server.setPeerConnected('Engine', true);
-    server.simMs = 600;
-    server.broadcastValues();
-    await expect(tab1Svg).toHaveAttribute('data-segments', '2');
-    await expect(tab1Svg).toHaveAttribute('data-gaps', '1');
+    await expect(tab1SpeedSvg).toHaveAttribute('data-segments', '2');
+    await expect(tab1SpeedSvg).toHaveAttribute('data-gaps', '1');
+    await checkDotStyle(tab1SpeedSvg, 'rgb(18, 128, 109)');
+    // Healthy Dashboard ECU remains completely continuous (0 gaps).
+    await expect(tab1DashSvg).toHaveAttribute('data-segments', '1');
+    await expect(tab1DashSvg).toHaveAttribute('data-gaps', '0');
 
-    // Open detached Waveforms Tab 2 during Run 1: inherits Run 1 history + gap boundary over BroadcastChannel.
+    // Open detached Waveforms Tab 2 right after the post-restart sample at t=500:
+    // Tab 2 receives its own initial t=500 live sample (without gapBefore) AND inherits Tab 1's
+    // history containing { sampleMs: 500, gapBefore: true } via BroadcastChannel.
     [waveTab] = await Promise.all([
       page.context().waitForEvent('page'),
       page.getByRole('button', { name: 'Open waveforms in new tab' }).click(),
     ]);
     await waveTab.bringToFront();
-    const tab2Svg = waveTab.getByRole('img', { name: 'engine.speed waveform' });
-    await expect(tab2Svg).toHaveAttribute('data-segments', '2');
-    await expect(tab2Svg).toHaveAttribute('data-gaps', '1');
+    const tab2SpeedSvg = waveTab.getByRole('img', { name: 'engine.speed waveform' });
+    await expect(tab2SpeedSvg).toHaveAttribute('data-segments', '2');
+    await expect(tab2SpeedSvg).toHaveAttribute('data-gaps', '1');
+    await checkDotStyle(tab2SpeedSvg, 'rgb(18, 128, 109)');
+
+    // Deliver second post-restart sample (t=600): both tabs show 2 polylines, 1 gap, 0 dots.
+    server.simMs = 600;
+    server.broadcastValues();
+    await expect(tab2SpeedSvg).toHaveAttribute('data-segments', '2');
+    await expect(tab2SpeedSvg).toHaveAttribute('data-gaps', '1');
+    await expect(tab2SpeedSvg.locator('path.trace-dot')).toHaveCount(0);
 
     // Switch to Run 2 and deliver continuous samples crossing Run 1's 200 ms boundary.
     server.peers[0]!.connectionId = 1;
@@ -2140,12 +2191,12 @@ test('two-tab workbench preserves gap boundaries on detached wave handoff and ne
       server.broadcastValues();
     }
 
-    // Neither Tab 1 nor Tab 2 may inherit Run 1's 200 ms gap into Run 2.
-    await expect(tab2Svg).toHaveAttribute('data-segments', '1');
-    await expect(tab2Svg).toHaveAttribute('data-gaps', '0');
+    // Neither Tab 1 nor Tab 2 may inherit Run 1's gap into Run 2.
+    await expect(tab2SpeedSvg).toHaveAttribute('data-segments', '1');
+    await expect(tab2SpeedSvg).toHaveAttribute('data-gaps', '0');
     await page.bringToFront();
-    await expect(tab1Svg).toHaveAttribute('data-segments', '1');
-    await expect(tab1Svg).toHaveAttribute('data-gaps', '0');
+    await expect(tab1SpeedSvg).toHaveAttribute('data-segments', '1');
+    await expect(tab1SpeedSvg).toHaveAttribute('data-gaps', '0');
   } finally {
     await waveTab?.close().catch(() => undefined);
     await server.stop();

@@ -1,22 +1,10 @@
-import {
-  ChangeDetectionStrategy,
-  Component,
-  DestroyRef,
-  computed,
-  inject,
-  input,
-  untracked,
-} from '@angular/core';
+import { ChangeDetectionStrategy, Component, computed, input } from '@angular/core';
 import type { VariableInfo, VariableRef } from '@vehicle-sil/gui-client';
-import type { HistoryPoint } from '@vehicle-sil/gui-client/ui';
+import { toWaveformSegments, type HistoryPoint } from '@vehicle-sil/gui-client/ui';
 import { formatMeasure } from '../core/format/measure-pipe';
-import { EcuVariables } from '../core/session/ecu-variables';
-import { GUI_CLIENT, GUI_FRONT, readableSignal } from '../core/session/gui-client';
-import { ServerConnection } from '../core/session/server-connection';
 import { bindVariable } from './variable-binding';
 import { VariableFrame } from './variable-frame';
 import { hasRange } from './dashboard-spec';
-import { WaveformGapTracker, historyTimeBounds, splitHistorySegments } from './graph-segments';
 
 /** グラフが覚える点の数。 */
 export const GRAPH_POINTS = 600;
@@ -25,10 +13,16 @@ export const GRAPH_POINTS = 600;
 const WIDTH = 300;
 const HEIGHT = 100;
 
-/** グラフの 1 区間（2 点以上は折れ線、1 点孤立は点）。 */
+/** グラフの 1 区間（2 点以上は折れ線、1 点孤立は非スケーリングの丸点パス）。 */
 export type PlottedSegment =
   | { readonly kind: 'line'; readonly points: string; readonly count: number }
-  | { readonly kind: 'point'; readonly cx: string; readonly cy: string; readonly count: 1 };
+  | {
+      readonly kind: 'point';
+      readonly x: string;
+      readonly y: string;
+      readonly d: string;
+      readonly count: 1;
+    };
 
 /** 描画用のセグメント列と軸範囲。 */
 export interface PlottedGraph {
@@ -41,15 +35,15 @@ export interface PlottedGraph {
 }
 
 /**
- * 履歴を欠測境界ごとに区間分割して描画用座標にする（数は数、bool は 0 と 1。欠測値や非単調時刻、
- * `breakAfterMs` 境界では線を繋がない）。縦は範囲があれば範囲、なければ値の幅。
+ * 履歴を上流の連続性境界（`toWaveformSegments`）ごとに区間分割して描画用座標にする（数は数、
+ * bool は 0 と 1。欠測値・非単調時刻・上流の `gapBefore` 境界では線を繋がない）。縦は範囲が
+ * あれば範囲、なければ値の幅。
  */
 export function plot(
   points: readonly HistoryPoint[],
   info: Pick<VariableInfo, 'min' | 'max'> | undefined,
-  breakAfterMs?: ReadonlySet<number>,
 ): PlottedGraph | null {
-  const rawSegments = splitHistorySegments(points, breakAfterMs);
+  const rawSegments = toWaveformSegments(points);
   if (rawSegments.length === 0) return null;
 
   let low = Infinity;
@@ -57,7 +51,7 @@ export function plot(
   let from = Infinity;
   let to = -Infinity;
   for (const seg of rawSegments) {
-    for (const pt of seg) {
+    for (const pt of seg.points) {
       if (pt.value < low) low = pt.value;
       if (pt.value > high) high = pt.value;
       if (pt.sampleMs < from) from = pt.sampleMs;
@@ -77,21 +71,24 @@ export function plot(
   const toY = (val: number) => HEIGHT - ((val - low) / (high - low)) * HEIGHT;
 
   const segments: PlottedSegment[] = rawSegments.map((seg) => {
-    if (seg.length === 1) {
-      const pt = seg[0];
+    if (seg.points.length === 1) {
+      const pt = seg.points[0];
+      const x = toX(pt.sampleMs).toFixed(1);
+      const y = toY(pt.value).toFixed(1);
       return {
         kind: 'point',
-        cx: toX(pt.sampleMs).toFixed(1),
-        cy: toY(pt.value).toFixed(1),
+        x,
+        y,
+        d: `M ${x} ${y} h 0`,
         count: 1,
       };
     }
     return {
       kind: 'line',
-      points: seg
+      points: seg.points
         .map((pt) => `${toX(pt.sampleMs).toFixed(1)},${toY(pt.value).toFixed(1)}`)
         .join(' '),
-      count: seg.length,
+      count: seg.points.length,
     };
   });
 
@@ -138,7 +135,7 @@ export function plot(
               @if (seg.kind === 'line') {
                 <polyline class="line" [attr.points]="seg.points" />
               } @else {
-                <circle class="dot" [attr.cx]="seg.cx" [attr.cy]="seg.cy" r="2.5" />
+                <path class="dot" [attr.d]="seg.d" [attr.vector-effect]="'non-scaling-stroke'" />
               }
             }
           }
@@ -180,8 +177,11 @@ export function plot(
 
     svg {
       display: block;
+      box-sizing: border-box;
       inline-size: 100%;
       block-size: 96px;
+      padding: 4px;
+      overflow: visible;
       border-block-end: 1px solid var(--mat-sys-outline-variant);
       border-inline-start: 1px solid var(--mat-sys-outline-variant);
     }
@@ -194,8 +194,11 @@ export function plot(
     }
 
     .dot {
-      fill: var(--mat-sys-primary);
-      stroke: none;
+      fill: none;
+      stroke: var(--mat-sys-primary);
+      stroke-width: 5px;
+      stroke-linecap: round;
+      vector-effect: non-scaling-stroke;
     }
 
     .axes {
@@ -208,12 +211,6 @@ export function plot(
   `,
 })
 export class GraphWidget {
-  private readonly front = inject(GUI_FRONT);
-  private readonly lowClient = inject(GUI_CLIENT);
-  private readonly ecuVariables = inject(EcuVariables);
-  private readonly server = inject(ServerConnection);
-  private readonly destroyRef = inject(DestroyRef);
-
   readonly ref = input.required<VariableRef>();
   readonly label = input<string | null | undefined>(null);
   readonly options = input<Readonly<Record<string, unknown>> | null | undefined>(null);
@@ -224,23 +221,13 @@ export class GraphWidget {
         ? asked
         : GRAPH_POINTS;
     },
-    onStateChange: () => this.syncGaps(),
   });
-
-  private readonly frontStatus = readableSignal(this.front.status);
-  private readonly connectionEpoch = readableSignal(this.lowClient.connection.epoch);
-  private readonly gapTracker = new WaveformGapTracker();
-  private initialized = false;
 
   protected readonly width = WIDTH;
   protected readonly height = HEIGHT;
   protected readonly unit = computed(() => this.variable.info()?.unit ?? '');
   protected readonly text = computed(() => this.variable.text(this.variable.reading()?.value));
-  protected readonly plotted = computed(() => {
-    const history = this.variable.history();
-    const breaks = this.observeGaps(history);
-    return plot(history, this.variable.info(), breaks);
-  });
+  protected readonly plotted = computed(() => plot(this.variable.history(), this.variable.info()));
   protected readonly range = computed(() => {
     const p = this.plotted();
     return p ? `${this.variable.text(p.low)} – ${this.variable.text(p.high)}` : '';
@@ -258,58 +245,6 @@ export class GraphWidget {
     }
     return $localize`グラフ: 最後の値 ${value}:value:、${count}:count: 点、${from}:from: から ${to}:to: 秒`;
   });
-
-  constructor() {
-    // Observe upstream link/peer transitions synchronously so brief outages completing between
-    // Angular change-detection passes are never missed.
-    const sync = () => this.syncGaps();
-    const stops = [
-      this.front.status.subscribe(sync),
-      this.lowClient.connection.epoch.subscribe(sync),
-      this.lowClient.variables.state.subscribe(sync),
-    ];
-    this.destroyRef.onDestroy(() => {
-      for (const stop of stops) stop();
-    });
-  }
-
-  private syncGaps(): void {
-    if (!this.initialized) return;
-    untracked(() => this.observeGaps(this.variable.liveHistory()));
-  }
-
-  private observeGaps(history: readonly HistoryPoint[]): ReadonlySet<number> {
-    this.initialized = true;
-    const status = this.frontStatus();
-    this.server.session();
-    const target = status.target ?? this.server.currentTarget();
-    const runKey = target ? `${target.instance}:${target.run_id}` : '';
-    const runSeq = this.lowClient.session.runSwitchSeq();
-    const ref = this.variable.ref();
-    const showingOtherConfig = this.ecuVariables.isShowingOtherConfig();
-    const resetKey = `${runSeq}\0${runKey}\0${ref.peer}\0${ref.name}\0${showingOtherConfig ? '1' : '0'}`;
-
-    const peer = this.ecuVariables.peers().find((p) => p.name === ref.peer) ?? null;
-    const { oldestMs, latestMs } = historyTimeBounds(history);
-
-    return this.gapTracker.observe({
-      resetKey,
-      oldestHistoryMs: oldestMs,
-      latestHistoryMs: latestMs,
-      online: status.link === 'online',
-      runState: status.run,
-      connectionEpoch: this.connectionEpoch(),
-      peer: peer
-        ? {
-            connected: peer.connected,
-            connectionId: peer.connection_id ?? null,
-            incarnation: peer.incarnation ?? null,
-          }
-        : null,
-      condition: this.variable.condition(),
-      reading: this.variable.reading(),
-    });
-  }
 
   protected seconds(ms: number): string {
     return formatMeasure(ms / 1000, 1);

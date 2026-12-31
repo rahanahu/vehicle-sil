@@ -434,12 +434,11 @@
               />
             }
             @for (dot of track.dots; track $index) {
-              <circle
+              <path
                 class="trace-dot"
-                [class.trace-dot-alt]="index % 2 === 1"
-                [attr.cx]="dot.x"
-                [attr.cy]="dot.y"
-                r="3"
+                [class.trace-alt]="index % 2 === 1"
+                [attr.d]="dot.d"
+                vector-effect="non-scaling-stroke"
               />
             }
             @for (position of [cursorA(), cursorB()]; track $index) {
