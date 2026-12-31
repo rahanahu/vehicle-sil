@@ -2705,7 +2705,9 @@ class PR853ReviewFixesRegressionTest(unittest.TestCase):
                         self.assertIn("error:", stderr)
                         self.assertFalse(created, f"{label} must fail before mkdir")
                         self.assertFalse(launched, f"{label} must perform zero launcher invocations")
-                self.assertFalse(run_log.exists(), "rejected rerun-only invocations must perform zero launches")
+            # Include side effects deferred until interpreter shutdown.
+            self.assertEqual(list(tmp_dir.glob("out-rej-*")), [])
+            self.assertFalse(run_log.exists(), "rejected rerun-only invocations must perform zero launches")
             self.assertEqual(report_path.read_bytes(), report_bytes_before)
             for p, raw in proof_bytes_before.items():
                 self.assertEqual(p.read_bytes(), raw)
