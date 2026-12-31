@@ -305,6 +305,10 @@ BridgeOptions parse_bridge_options(const std::vector<std::string_view>& args, st
         }
         else if (key == "interface")
         {
+            if (value.empty())
+            {
+                throw BridgeUsageError("--interface must not be empty");
+            }
             options.interface_name = value;
         }
         else if (key == "host-interface")
@@ -382,6 +386,10 @@ BridgeOptions parse_bridge_options(const std::vector<std::string_view>& args, st
         if (options.interface_name == options.host_interface_name)
         {
             throw BridgeUsageError("--interface and --host-interface must name distinct interfaces");
+        }
+        if (!options.interface_name.empty() && options.backend == Backend::Tap)
+        {
+            throw BridgeUsageError("--backend tap already selects a host link: give only one TAP interface");
         }
     }
     const bool restricted = !filter.ether_types.empty() || !filter.silkit_macs.empty();

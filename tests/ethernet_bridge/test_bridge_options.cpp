@@ -185,6 +185,11 @@ TEST_CASE(options_selects_host_only_and_dual_interfaces)
     CHECK_TEXT(dual.interface_name, "vsil0");
     CHECK_TEXT(dual.host_interface_name, "local0");
     CHECK(dual.tap_create);
+    CHECK_TEXT(usage_error(with({"--host-interface", "vsil1"})),
+               "--backend tap already selects a host link: give only one TAP interface");
+    auto emptyPrimary = hostOnly;
+    emptyPrimary.insert(emptyPrimary.end(), {"--interface", ""});
+    CHECK_TEXT(usage_error(emptyPrimary, Backend::Packet), "--interface must not be empty");
     CHECK_TEXT(usage_error(with({"--host-interface", "vsil0"})), "--interface and --host-interface must name distinct interfaces");
 }
 
