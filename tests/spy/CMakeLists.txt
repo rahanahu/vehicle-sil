@@ -27,7 +27,7 @@ elseif(_vehicle_sil_spy_multi_config)
   message(STATUS "vehicle-sil: the test j1939_spy.watch_of_a_signal_named_count_does_not_build is left out: the generator "
                  "${CMAKE_GENERATOR} has several configurations; use a single-configuration generator (Ninja) to run it")
 else()
-  _vehicle_sil_scaled_ctest_timeout(_vehicle_sil_spy_clash_timeout 300)
+  _vehicle_sil_scaled_ctest_timeout(_vehicle_sil_spy_clash_timeout 120)
   add_test(NAME j1939_spy.watch_of_a_signal_named_count_does_not_build
            COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target vehicle_sil_spy_watch_clash)
   set_tests_properties(j1939_spy.watch_of_a_signal_named_count_does_not_build PROPERTIES

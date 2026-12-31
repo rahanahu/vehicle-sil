@@ -53,7 +53,7 @@ set(_serve_common_env
 )
 
 # Pure unit tests for tests/serve helpers were removed (serve_digest/serve_support are test-only).
-_vehicle_sil_scaled_ctest_timeout(_serve_long_timeout 600)
+_vehicle_sil_scaled_ctest_timeout(_serve_long_timeout 300)
 
 # #1 (1-ECU and 10-ECU vt=0 repetitions), #2 (Cold equivalence, protocols, faults, binary swap),
 # #10 (fixed registry refusal, manual refusal, LIN repetitions), #11 (prepare/status/stop/force).
