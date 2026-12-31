@@ -206,6 +206,14 @@ struct PcapConnectionName
     std::vector<std::array<std::uint8_t, 4>> ipv4_addresses{};
 };
 
+/// Invalidates the OS adapter snapshot when address or interface information changes.
+class PcapAddressWatch
+{
+public:
+    virtual ~PcapAddressWatch() = default;
+    [[nodiscard]] virtual std::uint64_t generation() const noexcept = 0;
+};
+
 /// The loaded library. Unloaded with the last owner.
 class PcapLibrary
 {
@@ -231,6 +239,8 @@ public:
     [[nodiscard]] virtual std::unique_ptr<PcapInterfaceWatch> make_watch(const std::string& name) const = 0;
     /// Empty where pcap's device names are the OS's own names (Linux).
     [[nodiscard]] virtual std::vector<PcapConnectionName> connection_names() const = 0;
+    /// Null if the OS cannot provide change notifications.
+    [[nodiscard]] virtual std::unique_ptr<PcapAddressWatch> make_address_watch() const { return nullptr; }
     /// A system setting that makes per-handle receive injection unreliable on this adapter.
     [[nodiscard]] virtual std::string host_delivery_blocker(const std::string&) const { return {}; }
     /// Any function of the library by name, or null (the tests reach the fake library's controls with it).

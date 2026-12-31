@@ -110,10 +110,15 @@ void complete_host_checksums(std::span<std::uint8_t> frame, const PcapConnection
     const auto ip = packet.first<ip_header_size>();
     const auto udp = packet.subspan(ip_header_size, udp_size);
     const auto pseudo = folded_sum(ip.subspan<12, 8>(), udp_protocol + static_cast<std::uint32_t>(udp_size));
-    const auto ip_sum = folded_sum(ip);
     const auto udp_checksum = read_word(udp, 6);
+    const bool possible_ip_offload = read_word(ip, 10) == 0;
+    if (!possible_ip_offload && udp_checksum != pseudo)
+    {
+        return;
+    }
+    const auto ip_sum = folded_sum(ip);
     const bool udp_filled = udp_checksum == 0 || folded_sum(udp, pseudo) == 0xffff;
-    const bool incomplete_ip = ip_sum != 0xffff && read_word(ip, 10) == 0;
+    const bool incomplete_ip = ip_sum != 0xffff && possible_ip_offload;
     const bool incomplete_udp = !udp_filled && udp_checksum == pseudo;
     // Windows initializes offloaded IPv4 to zero and UDP to the uncomplemented pseudo-header
     // sum. Preserve arbitrary bad checksums and IPv4 UDP's legal no-checksum value. The

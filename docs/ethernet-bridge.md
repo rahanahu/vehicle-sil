@@ -683,6 +683,8 @@ Give the SIL ECU its own MAC and IP address. Select an existing Ethernet adapter
 
 With a physical adapter alone, the receive path handles unicast to its MAC and ARP requests for its IPv4 addresses. Other group traffic uses the wire. If Npcap lacks receive injection, a physical-only link warns and retains normal transmission. An explicitly requested host link fails to start without injection support.
 
+Windows address and interface notifications invalidate the adapter information before the next forwarding decision. If notifications or the adapter MAC are unavailable at startup, a physical-only link warns and retains ordinary wire transmission. A dedicated host link refuses to start.
+
 Windows offload completion is limited to unfragmented IPv4 UDP without IP options, consistent lengths, the selected adapter's source MAC and IPv4 address, and recognizable unfinished checksum fields. The bridge does not generally repair damaged frames. Npcap cannot authenticate the sender. Use a trusted test segment with unique IP and MAC addresses.
 
 ### Capture internal frames in Wireshark

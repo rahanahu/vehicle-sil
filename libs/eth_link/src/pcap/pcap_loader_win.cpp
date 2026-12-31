@@ -18,13 +18,16 @@
 #endif
 // clang-format off
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <iphlpapi.h>
+#include <netioapi.h>
 // clang-format on
 
 #include "pcap_api.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstring>
 #include <string_view>
@@ -152,6 +155,46 @@ private:
     const HANDLE stop_;
 };
 
+class WindowsAddressWatch final : public PcapAddressWatch
+{
+public:
+    ~WindowsAddressWatch() override
+    {
+        if (addresses_ != nullptr)
+        {
+            CancelMibChangeNotify2(addresses_);
+        }
+        if (interfaces_ != nullptr)
+        {
+            CancelMibChangeNotify2(interfaces_);
+        }
+    }
+
+    bool start() noexcept
+    {
+        return NotifyUnicastIpAddressChange(AF_INET, address_changed, this, FALSE, &addresses_) == NO_ERROR &&
+               NotifyIpInterfaceChange(AF_UNSPEC, interface_changed, this, FALSE, &interfaces_) == NO_ERROR;
+    }
+
+    [[nodiscard]] std::uint64_t generation() const noexcept override { return generation_.load(); }
+
+private:
+    // Windows owns the row. The callbacks only invalidate the snapshot, so cancellation on
+    // the link's thread cannot wait for any lock held by the caller.
+    static void CALLBACK address_changed(PVOID context, PMIB_UNICASTIPADDRESS_ROW, MIB_NOTIFICATION_TYPE) noexcept
+    {
+        ++static_cast<WindowsAddressWatch*>(context)->generation_;
+    }
+    static void CALLBACK interface_changed(PVOID context, PMIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE) noexcept
+    {
+        ++static_cast<WindowsAddressWatch*>(context)->generation_;
+    }
+
+    std::atomic<std::uint64_t> generation_{0};
+    HANDLE addresses_ = nullptr;
+    HANDLE interfaces_ = nullptr;
+};
+
 class WindowsLibrary final : public PcapLibrary
 {
 public:
@@ -175,6 +218,16 @@ public:
     }
 
     [[nodiscard]] std::unique_ptr<PcapInterfaceWatch> make_watch(const std::string&) const override { return nullptr; }
+
+    [[nodiscard]] std::unique_ptr<PcapAddressWatch> make_address_watch() const override
+    {
+        auto watch = std::make_unique<WindowsAddressWatch>();
+        if (!watch->start())
+        {
+            return nullptr;
+        }
+        return watch;
+    }
 
     [[nodiscard]] std::string host_delivery_blocker(const std::string& device) const override
     {

@@ -45,8 +45,9 @@ struct PcapLinkOptions
     /// Else: the file to load instead (tests give a fake library).
     std::string library;
     /// Npcap only. Combined sends the selected adapter's unicast and IPv4 ARP for its local
-    /// addresses to the Windows receive path. If driver support is unavailable the link warns
-    /// and keeps the normal transmit path. HostOnly requires receive injection (Npcap 1.83+).
+    /// addresses to the Windows receive path. If host delivery is unavailable the link warns
+    /// and keeps the normal transmit path. HostOnly requires receive injection (Npcap 1.83+)
+    /// and the adapter's Windows identity.
     PcapHostMode host_mode = PcapHostMode::Disabled;
 };
 
@@ -55,7 +56,8 @@ struct PcapLinkOptions
 ///
 /// The link receives what arrives at the interface and what this computer sends on it. With
 /// Npcap host delivery, it completes IPv4/UDP offload placeholders for the selected adapter's
-/// source MAC and IPv4 addresses. This assumes unique addresses on a trusted network.
+/// source MAC and IPv4 addresses. Windows address and interface change notifications invalidate
+/// the adapter information. This assumes unique addresses on a trusted network.
 /// LinkEvent::checksum_incomplete is never set. It reports the frames the library dropped
 /// (Overrun). On Linux it also reports the interface's link going up
 /// and down (LinkState) and a Fault once the interface is removed; on Windows it reports no
