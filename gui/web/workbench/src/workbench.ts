@@ -38,6 +38,7 @@ import {
   type GuiClient,
   type SessionView,
   type VariablesState,
+  type WatchValues,
 } from '@vehicle-sil/gui-client/low';
 import {
   buildScenarioParamRows,
@@ -94,12 +95,14 @@ import {
 import {
   PIN_STORAGE,
   WAVE_STORAGE,
+  WorkbenchWaveGapTracker,
   buildWaveTracks,
   computeWaveDomain,
   computeWaveX,
   createWaveHeadPromoter,
   isPin,
   isTrace,
+  mergeInheritedBreaks,
   mergeInheritedHistories,
   mergeWaveEntriesMap,
   mergeWaveHistories,
@@ -258,10 +261,14 @@ export class Workbench {
   readonly traces = signal<WaveSelection[]>([]);
   private readonly waveformFeed = signal<Waveforms | null>(null);
   private readonly waveformSeries = signal<readonly WaveformSeries[]>([]);
+  private readonly waveReadings = signal<WatchValues>({});
+  private readonly connectionEpoch = signal(0);
   readonly liveHistories = computed(
     () => new Map(this.waveformSeries().map(({ ref, points }) => [refKey(ref), points])),
   );
   readonly inheritedHistories = signal(new Map<string, WavePoint[]>());
+  readonly inheritedBreaks = signal(new Map<string, number[]>());
+  private readonly waveGapTracker = new WorkbenchWaveGapTracker();
   private lowClient(): GuiClient | null {
     const front = this.front();
     return front ? getLowClient(front) : null;
@@ -345,8 +352,9 @@ export class Workbench {
       : null,
   );
   readonly waveDomain = computed(() => computeWaveDomain(this.histories()));
+  readonly waveBreaks = computed(() => this.observeWaveBreaks());
   readonly waveTracks = computed(() =>
-    buildWaveTracks(this.traces(), this.histories(), this.waveDomain()),
+    buildWaveTracks(this.traces(), this.histories(), this.waveDomain(), this.waveBreaks()),
   );
 
   private readonly destroy = inject(DestroyRef);
@@ -408,11 +416,13 @@ export class Workbench {
               refKey(trace),
               this.histories()[i],
             ]);
+            const breaks = this.waveGapTracker.exportBreaks(this.traces());
             channel.postMessage({
               kind: 'history',
               instance,
               session: target.run_id,
               histories,
+              ...(breaks.length > 0 ? { breaks } : {}),
             } satisfies WaveMessage);
           }
         } else if (
@@ -425,6 +435,9 @@ export class Workbench {
           this.inheritedHistories.update((histories) =>
             mergeInheritedHistories(histories, data.histories),
           );
+          if (data.breaks && data.breaks.length > 0) {
+            this.inheritedBreaks.update((current) => mergeInheritedBreaks(current, data.breaks));
+          }
         }
       };
       this.destroy.onDestroy(() => channel.close());
@@ -434,6 +447,7 @@ export class Workbench {
       const session = this.waveSession();
       if (instance) this.ensureWaveInstance(instance);
       this.inheritedHistories.set(new Map());
+      this.inheritedBreaks.set(new Map());
       if (channel && instance)
         channel.postMessage({
           kind: 'request',
@@ -456,6 +470,28 @@ export class Workbench {
       });
     });
     effect(() => this.waveformFeed()?.setSignals(this.traces()));
+    effect((cleanup) => {
+      const front = this.front();
+      const traces = this.traces();
+      if (!front || traces.length === 0) {
+        this.waveReadings.set({});
+        return;
+      }
+      const low = getLowClient(front);
+      const readingWatch = low.variables.watch(
+        traces.map(({ peer, name }) => ({ peer, name })),
+        { periodMs: 20 },
+      );
+      this.waveReadings.set(readingWatch.values.get());
+      const release = watch(readingWatch.values, (values) => {
+        this.waveReadings.set(values);
+        this.observeWaveBreaks();
+      });
+      cleanup(() => {
+        release();
+        readingWatch.close();
+      });
+    });
     void this.action(async () => {
       const front = pageToken
         ? await connect({ baseUrl: new URL('/', location.href).href, token: pageToken })
@@ -488,22 +524,31 @@ export class Workbench {
         watch(manual.changes, () => this.advancing.set(manual.busy)),
         watch(front.status, (value) => {
           this.status.set(value);
+          this.observeWaveBreaks();
           refreshPin();
         }),
-        watch(low.connection.epoch, refreshPin),
+        watch(low.connection.epoch, (epoch) => {
+          this.connectionEpoch.set(epoch);
+          this.observeWaveBreaks();
+          refreshPin();
+        }),
         watch(front.clock, (value) => this.clock.set(value)),
         watch(front.controls, (value) => this.controls.set(value)),
         watch(front.scenario, (value) => this.runScenario.set(value)),
         watch(front.timeline_url, (value) => this.timelineUrl.set(value)),
         watch(low.session.session, (value) => {
           this.session.set(value);
+          this.observeWaveBreaks();
           refreshPin();
         }),
         watch(low.session.ready, (value) => {
           this.sessionReady.set(value);
           refreshPin();
         }),
-        watch(low.variables.state, (value) => this.variables.set(value)),
+        watch(low.variables.state, (value) => {
+          this.variables.set(value);
+          this.observeWaveBreaks();
+        }),
         watch(low.app, (value) => {
           // Protocol 7: every GUI-server run has a Control Server, so recording needs only a known server
           this.canRecord.set(value !== null);
@@ -935,6 +980,26 @@ export class Workbench {
     // A selection can arrive through both localStorage and BroadcastChannel. Avoid restarting
     // the history watch when they describe the same signals.
     if (JSON.stringify(this.traces()) !== JSON.stringify(traces)) this.traces.set(traces);
+  }
+
+  private observeWaveBreaks(): Map<string, ReadonlySet<number>> {
+    const status = this.status();
+    const target = status?.target ?? this.runTarget();
+    const runSeq = this.lowClient()?.session.runSwitchSeq() ?? 0;
+    const runKey = target ? `${runSeq}:${target.instance}:${target.run_id}` : `${runSeq}:`;
+    const vars = this.variables();
+    return this.waveGapTracker.observe({
+      runKey,
+      online: status?.link === 'online',
+      runState: status?.run ?? 'none',
+      connectionEpoch: this.connectionEpoch(),
+      variablesStatus: vars?.status ?? 'unknown',
+      peers: vars?.peers ?? [],
+      readings: this.waveReadings(),
+      traces: this.traces(),
+      histories: this.histories(),
+      inheritedBreaks: this.inheritedBreaks(),
+    });
   }
 
   waveX(time: number, domain = this.waveDomain()) {

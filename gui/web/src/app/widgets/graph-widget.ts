@@ -1,10 +1,22 @@
-import { ChangeDetectionStrategy, Component, computed, input } from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  DestroyRef,
+  computed,
+  inject,
+  input,
+  untracked,
+} from '@angular/core';
 import type { VariableInfo, VariableRef } from '@vehicle-sil/gui-client';
 import type { HistoryPoint } from '@vehicle-sil/gui-client/ui';
 import { formatMeasure } from '../core/format/measure-pipe';
+import { EcuVariables } from '../core/session/ecu-variables';
+import { GUI_CLIENT, GUI_FRONT, readableSignal } from '../core/session/gui-client';
+import { ServerConnection } from '../core/session/server-connection';
 import { bindVariable } from './variable-binding';
 import { VariableFrame } from './variable-frame';
 import { hasRange } from './dashboard-spec';
+import { WaveformGapTracker, historyTimeBounds, splitHistorySegments } from './graph-segments';
 
 /** グラフが覚える点の数。 */
 export const GRAPH_POINTS = 600;
@@ -13,22 +25,45 @@ export const GRAPH_POINTS = 600;
 const WIDTH = 300;
 const HEIGHT = 100;
 
-/** 履歴を折れ線の点にする（数は数、bool は 0 と 1。数でない値は飛ばす）。縦は範囲があれば範囲、なければ値の幅。 */
+/** グラフの 1 区間（2 点以上は折れ線、1 点孤立は点）。 */
+export type PlottedSegment =
+  | { readonly kind: 'line'; readonly points: string; readonly count: number }
+  | { readonly kind: 'point'; readonly cx: string; readonly cy: string; readonly count: 1 };
+
+/** 描画用のセグメント列と軸範囲。 */
+export interface PlottedGraph {
+  readonly segments: readonly PlottedSegment[];
+  readonly low: number;
+  readonly high: number;
+  readonly from: number;
+  readonly to: number;
+  readonly gapCount: number;
+}
+
+/**
+ * 履歴を欠測境界ごとに区間分割して描画用座標にする（数は数、bool は 0 と 1。欠測値や非単調時刻、
+ * `breakAfterMs` 境界では線を繋がない）。縦は範囲があれば範囲、なければ値の幅。
+ */
 export function plot(
   points: readonly HistoryPoint[],
   info: Pick<VariableInfo, 'min' | 'max'> | undefined,
-): { line: string; low: number; high: number; from: number; to: number } | null {
-  const xs: number[] = [];
-  const ys: number[] = [];
-  for (const point of points) {
-    const y = typeof point.value === 'boolean' ? Number(point.value) : point.value;
-    if (y === null || !Number.isFinite(y)) continue;
-    xs.push(point.sampleMs);
-    ys.push(y);
+  breakAfterMs?: ReadonlySet<number>,
+): PlottedGraph | null {
+  const rawSegments = splitHistorySegments(points, breakAfterMs);
+  if (rawSegments.length === 0) return null;
+
+  let low = Infinity;
+  let high = -Infinity;
+  let from = Infinity;
+  let to = -Infinity;
+  for (const seg of rawSegments) {
+    for (const pt of seg) {
+      if (pt.value < low) low = pt.value;
+      if (pt.value > high) high = pt.value;
+      if (pt.sampleMs < from) from = pt.sampleMs;
+      if (pt.sampleMs > to) to = pt.sampleMs;
+    }
   }
-  if (xs.length === 0) return null;
-  let low = Math.min(...ys);
-  let high = Math.max(...ys);
   if (info && hasRange(info)) {
     low = Math.min(low, info.min as number);
     high = Math.max(high, info.max as number);
@@ -37,17 +72,37 @@ export function plot(
     low -= 1;
     high += 1;
   }
-  const from = xs[0];
-  const to = xs[xs.length - 1];
   const span = to - from || 1;
-  const line = xs
-    .map((x, i) => {
-      const px = to === from ? WIDTH : ((x - from) / span) * WIDTH;
-      const py = HEIGHT - ((ys[i] - low) / (high - low)) * HEIGHT;
-      return `${px.toFixed(1)},${py.toFixed(1)}`;
-    })
-    .join(' ');
-  return { line, low, high, from, to };
+  const toX = (ms: number) => (to === from ? WIDTH : ((ms - from) / span) * WIDTH);
+  const toY = (val: number) => HEIGHT - ((val - low) / (high - low)) * HEIGHT;
+
+  const segments: PlottedSegment[] = rawSegments.map((seg) => {
+    if (seg.length === 1) {
+      const pt = seg[0];
+      return {
+        kind: 'point',
+        cx: toX(pt.sampleMs).toFixed(1),
+        cy: toY(pt.value).toFixed(1),
+        count: 1,
+      };
+    }
+    return {
+      kind: 'line',
+      points: seg
+        .map((pt) => `${toX(pt.sampleMs).toFixed(1)},${toY(pt.value).toFixed(1)}`)
+        .join(' '),
+      count: seg.length,
+    };
+  });
+
+  return {
+    segments,
+    low,
+    high,
+    from,
+    to,
+    gapCount: Math.max(0, segments.length - 1),
+  };
 }
 
 /**
@@ -75,9 +130,17 @@ export function plot(
           [attr.aria-label]="summary()"
           data-testid="widget-graph"
           [attr.data-points]="variable.history().length"
+          [attr.data-segments]="plotted()?.segments.length ?? 0"
+          [attr.data-gaps]="plotted()?.gapCount ?? 0"
         >
           @if (plotted(); as p) {
-            <polyline class="line" [attr.points]="p.line" />
+            @for (seg of p.segments; track $index) {
+              @if (seg.kind === 'line') {
+                <polyline class="line" [attr.points]="seg.points" />
+              } @else {
+                <circle class="dot" [attr.cx]="seg.cx" [attr.cy]="seg.cy" r="2.5" />
+              }
+            }
           }
         </svg>
         @if (plotted(); as p) {
@@ -130,6 +193,11 @@ export function plot(
       vector-effect: non-scaling-stroke;
     }
 
+    .dot {
+      fill: var(--mat-sys-primary);
+      stroke: none;
+    }
+
     .axes {
       display: flex;
       flex-wrap: wrap;
@@ -140,6 +208,12 @@ export function plot(
   `,
 })
 export class GraphWidget {
+  private readonly front = inject(GUI_FRONT);
+  private readonly lowClient = inject(GUI_CLIENT);
+  private readonly ecuVariables = inject(EcuVariables);
+  private readonly server = inject(ServerConnection);
+  private readonly destroyRef = inject(DestroyRef);
+
   readonly ref = input.required<VariableRef>();
   readonly label = input<string | null | undefined>(null);
   readonly options = input<Readonly<Record<string, unknown>> | null | undefined>(null);
@@ -151,16 +225,26 @@ export class GraphWidget {
         : GRAPH_POINTS;
     },
   });
+
+  private readonly frontStatus = readableSignal(this.front.status);
+  private readonly connectionEpoch = readableSignal(this.lowClient.connection.epoch);
+  private readonly gapTracker = new WaveformGapTracker();
+  private initialized = false;
+
   protected readonly width = WIDTH;
   protected readonly height = HEIGHT;
   protected readonly unit = computed(() => this.variable.info()?.unit ?? '');
   protected readonly text = computed(() => this.variable.text(this.variable.reading()?.value));
-  protected readonly plotted = computed(() => plot(this.variable.history(), this.variable.info()));
+  protected readonly plotted = computed(() => {
+    const history = this.variable.history();
+    const breaks = this.observeGaps(history);
+    return plot(history, this.variable.info(), breaks);
+  });
   protected readonly range = computed(() => {
     const p = this.plotted();
     return p ? `${this.variable.text(p.low)} – ${this.variable.text(p.high)}` : '';
   });
-  /** 読み上げる中身: 最後の値と単位、点の数、時間の範囲。 */
+  /** 読み上げる中身: 最後の値と単位、点の数、欠測区間数（あれば）、時間の範囲。 */
   protected readonly summary = computed(() => {
     const p = this.plotted();
     const value = this.unit() ? `${this.text()} ${this.unit()}` : this.text();
@@ -168,8 +252,61 @@ export class GraphWidget {
     const count = this.variable.history().length;
     const from = this.seconds(p.from);
     const to = this.seconds(p.to);
+    if (p.gapCount > 0) {
+      return $localize`:@@graphSummaryWithGaps:グラフ: 最後の値 ${value}:value:、${count}:count: 点、欠測 ${p.gapCount}:gaps: 区間、${from}:from: から ${to}:to: 秒`;
+    }
     return $localize`グラフ: 最後の値 ${value}:value:、${count}:count: 点、${from}:from: から ${to}:to: 秒`;
   });
+
+  constructor() {
+    // Observe upstream link/peer transitions synchronously so brief outages completing between
+    // Angular change-detection passes are never missed.
+    const sync = () => {
+      if (!this.initialized) return;
+      untracked(() => this.observeGaps(this.variable.history()));
+    };
+    const stops = [
+      this.front.status.subscribe(sync),
+      this.lowClient.connection.epoch.subscribe(sync),
+      this.lowClient.variables.state.subscribe(sync),
+    ];
+    this.destroyRef.onDestroy(() => {
+      for (const stop of stops) stop();
+    });
+  }
+
+  private observeGaps(history: readonly HistoryPoint[]): ReadonlySet<number> {
+    this.initialized = true;
+    const status = this.frontStatus();
+    this.server.session();
+    const target = status.target ?? this.server.currentTarget();
+    const runKey = target ? `${target.instance}:${target.run_id}` : '';
+    const runSeq = this.lowClient.session.runSwitchSeq();
+    const ref = this.variable.ref();
+    const showingOtherConfig = this.ecuVariables.isShowingOtherConfig();
+    const resetKey = `${runSeq}\0${runKey}\0${ref.peer}\0${ref.name}\0${showingOtherConfig ? '1' : '0'}`;
+
+    const peer = this.ecuVariables.peers().find((p) => p.name === ref.peer) ?? null;
+    const { oldestMs, latestMs } = historyTimeBounds(history);
+
+    return this.gapTracker.observe({
+      resetKey,
+      oldestHistoryMs: oldestMs,
+      latestHistoryMs: latestMs,
+      online: status.link === 'online',
+      runState: status.run,
+      connectionEpoch: this.connectionEpoch(),
+      peer: peer
+        ? {
+            connected: peer.connected,
+            connectionId: peer.connection_id ?? null,
+            incarnation: peer.incarnation ?? null,
+          }
+        : null,
+      condition: this.variable.condition(),
+      reading: this.variable.reading(),
+    });
+  }
 
   protected seconds(ms: number): string {
     return formatMeasure(ms / 1000, 1);
