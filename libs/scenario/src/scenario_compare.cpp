@@ -123,6 +123,32 @@ const char* availability_name(control::Availability availability)
     return "unknown";
 }
 
+const char* transition_name(Transition transition)
+{
+    switch (transition)
+    {
+    case Transition::Changed: return "changed";
+    case Transition::Rising: return "rising";
+    case Transition::Falling: return "falling";
+    }
+    return "changed";
+}
+
+const char* transition_reason_name(TransitionReason reason)
+{
+    switch (reason)
+    {
+    case TransitionReason::Mismatch: return "mismatch";
+    case TransitionReason::NoPriorSample: return "no_prior_sample";
+    case TransitionReason::NoNewSampleAtTime: return "no_new_sample_at_time";
+    case TransitionReason::GenerationReset: return "generation_reset";
+    case TransitionReason::SequenceGap: return "sequence_gap";
+    case TransitionReason::Disconnected: return "disconnected";
+    case TransitionReason::NonFinite: return "non_finite";
+    }
+    return "mismatch";
+}
+
 std::string value_text(const control::Value& value, const ScenarioVariable* variable)
 {
     if (const auto* b = std::get_if<bool>(&value))

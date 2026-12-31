@@ -574,6 +574,28 @@ ScenarioEngine::ScenarioEngine(const Scenario& scenario, SimDuration tick, Scena
     participants_read_ = participants_read(scenario);
     any_read_ = std::any_of(participants_read_.begin(), participants_read_.end(), [](bool r) { return r; });
     uses_availability_ = scenario.uses_availability();
+    if (scenario.uses_transitions())
+    {
+        transitions_ = std::make_unique<TransitionState>();
+        for (const ScenarioStep& step : scenario.steps)
+        {
+            if (!step.skipped.empty())
+            {
+                continue;
+            }
+            for (const ScenarioCondition& cond : step.conditions)
+            {
+                if (cond.transition.has_value() && cond.variable < scenario.variables.size() &&
+                    transitions_->find(cond.variable) == nullptr)
+                {
+                    TransitionState::Entry e;
+                    e.variable = cond.variable;
+                    e.participant = scenario.variables[cond.variable].participant;
+                    transitions_->entries.push_back(std::move(e));
+                }
+            }
+        }
+    }
     samples_.resize(scenario.participants.size());
     availabilities_.resize(scenario.participants.size());
     disconnects_.resize(scenario.participants.size());
@@ -859,6 +881,10 @@ void ScenarioEngine::peer_started(std::string_view name, const EnginePeer& peer)
             variables_[v] = {};
             bind_variable(v, &peer);
         }
+        if (transitions_)
+        {
+            transition_on_peer_lifecycle(p, /*restarted=*/true);
+        }
     }
     for (std::size_t ep = 0; ep < extra_participants_.size(); ++ep)
     {
@@ -978,6 +1004,10 @@ void ScenarioEngine::retire_peer(std::string_view name)
             {
                 record_->ecu_stopped(v, now_, stop_requested_at);
             }
+        }
+        if (transitions_)
+        {
+            transition_on_peer_lifecycle(p, /*restarted=*/false);
         }
         for (std::size_t m = 0; m < lines_->placed.size(); ++m)
         {
@@ -1143,6 +1173,15 @@ void ScenarioEngine::begin_at(SimTime p, const std::vector<EnginePeer>& peers,
             {
                 variables_[i].value = snap.values[*variables_[i].index];
                 variables_[i].value_time = snap.time;
+                if (transitions_ && snap.sequence > 0)
+                {
+                    if (TransitionState::Entry* e = transitions_->find(i))
+                    {
+                        e->had_sample = true;
+                        e->curr = TransitionState::SamplePoint{
+                            snap.values[*variables_[i].index], snap.time, snap.sequence, e->generation};
+                    }
+                }
             }
         }
         if (uses_availability_ && participant < seed_availability.size() && seed_availability[participant])

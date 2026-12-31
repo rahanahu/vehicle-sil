@@ -46,6 +46,16 @@ const VALID_AVAILABILITY_REASONS = new Set<string>([
   'no_value_since_availability',
   'disconnected',
 ]);
+const VALID_TRANSITIONS = new Set<string>(['changed', 'rising', 'falling']);
+const VALID_TRANSITION_REASONS = new Set<string>([
+  'mismatch',
+  'no_prior_sample',
+  'no_new_sample_at_time',
+  'generation_reset',
+  'sequence_gap',
+  'disconnected',
+  'non_finite',
+]);
 const CAN_EVIDENCE_TIME_KEYS = ['at_ms', 'started_at_ms', 'observable_at_ms', 'ack_at_ms'] as const;
 const CAN_EVIDENCE_INT_BOUNDS: readonly (readonly [string, number])[] = [
   ['can_id', 0x1fffffff],
@@ -354,6 +364,42 @@ function normalizeFailureObject(
         }
       }
 
+      if (hasOwn(fc, 'expected_transition') && fc['expected_transition'] !== undefined) {
+        const expTr = fc['expected_transition'];
+        if (typeof expTr !== 'string' || !VALID_TRANSITIONS.has(expTr)) {
+          return { errorField: fieldPath(fcPath, 'expected_transition') };
+        }
+      } else if (wc && typeof wc.transition === 'string') {
+        fc['expected_transition'] = wc.transition;
+      }
+
+      if (hasOwn(fc, 'previous') && fc['previous'] !== undefined) {
+        const prevRes = validateNullableScalar(fc['previous']);
+        if (!prevRes.ok) return { errorField: fieldPath(fcPath, 'previous') };
+        fc['previous'] = prevRes.value;
+      }
+
+      if (
+        hasOwn(fc, 'previous_sample_ms') &&
+        fc['previous_sample_ms'] !== null &&
+        fc['previous_sample_ms'] !== undefined
+      ) {
+        const prevMs = validateFiniteNumber(fc['previous_sample_ms']);
+        if (prevMs === null) return { errorField: fieldPath(fcPath, 'previous_sample_ms') };
+        fc['previous_sample_ms'] = prevMs;
+      }
+
+      if (
+        hasOwn(fc, 'transition_reason') &&
+        fc['transition_reason'] !== null &&
+        fc['transition_reason'] !== undefined
+      ) {
+        const trReason = fc['transition_reason'];
+        if (typeof trReason !== 'string' || !VALID_TRANSITION_REASONS.has(trReason)) {
+          return { errorField: fieldPath(fcPath, 'transition_reason') };
+        }
+      }
+
       if (hasOwn(fc, 'compared')) {
         const rawCmp = fc['compared'];
         const cmpPath = fieldPath(fcPath, 'compared');
@@ -536,6 +582,12 @@ function normalizeTimelineDocument(
               const wcAv = wcCopy['availability'];
               if (typeof wcAv !== 'string' || !VALID_AVAILABILITY_STATES.has(wcAv)) {
                 return { errorField: fieldPath(wcPath, 'availability') };
+              }
+            }
+            if (hasOwn(wcCopy, 'transition') && wcCopy['transition'] !== undefined) {
+              const wcTr = wcCopy['transition'];
+              if (typeof wcTr !== 'string' || !VALID_TRANSITIONS.has(wcTr)) {
+                return { errorField: fieldPath(wcPath, 'transition') };
               }
             }
             normWConds.push(wcCopy);

@@ -873,6 +873,15 @@
                     "availability": {
                       "type": "string",
                       "description": "Expected ECU-reported I/O availability (\"active\", \"inactive\", or \"unknown\"); omitted when the condition does not check availability."
+                    },
+                    "transition": {
+                      "type": "string",
+                      "enum": [
+                        "changed",
+                        "rising",
+                        "falling"
+                      ],
+                      "description": "Expected single-step consecutive-sample transition (\"changed\", \"rising\", or \"falling\"); omitted when the condition does not check a transition."
                     }
                   }
                 }
@@ -1042,6 +1051,47 @@
                         "null"
                       ],
                       "description": "Why the availability clause or simultaneous observation failed (\"mismatch\", \"not_reported\", \"no_sample_yet\", \"no_sample_in_window\", \"no_value_since_availability\", or \"disconnected\"); null when availability and simultaneous observation held and only a value comparison failed. Omitted when the condition does not specify availability."
+                    },
+                    "expected_transition": {
+                      "type": "string",
+                      "enum": [
+                        "changed",
+                        "rising",
+                        "falling"
+                      ],
+                      "description": "Expected single-step consecutive-sample transition (\"changed\", \"rising\", or \"falling\") when the condition specifies transition; omitted otherwise."
+                    },
+                    "previous": {
+                      "type": [
+                        "boolean",
+                        "number",
+                        "null"
+                      ],
+                      "description": "Previous consecutive real sample value of the variable; null when no valid prior sample existed or its value was non-finite. Omitted when the condition does not specify transition."
+                    },
+                    "previous_sample_ms": {
+                      "type": [
+                        "number",
+                        "null"
+                      ],
+                      "description": "Virtual time in milliseconds of the previous sample; null when no valid prior sample existed. Omitted when the condition does not specify transition."
+                    },
+                    "transition_reason": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "enum": [
+                        "mismatch",
+                        "no_prior_sample",
+                        "no_new_sample_at_time",
+                        "generation_reset",
+                        "sequence_gap",
+                        "disconnected",
+                        "non_finite",
+                        null
+                      ],
+                      "description": "Why the transition condition failed (\"mismatch\", \"no_prior_sample\", \"no_new_sample_at_time\", \"generation_reset\", \"sequence_gap\", \"disconnected\", or \"non_finite\"); omitted when the condition does not specify transition."
                     }
                   }
                 }

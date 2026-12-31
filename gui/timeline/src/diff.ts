@@ -27,6 +27,8 @@ import type {
   ScalarValue,
   TimelineAvailabilityReason,
   TimelineAvailabilityState,
+  TimelineTransition,
+  TimelineTransitionReason,
   VehicleSilTimelineFault,
 } from './types.ts';
 
@@ -123,6 +125,14 @@ export interface TimelineStepConditionDiff {
   readonly afterAvailabilitySinceMs: number | null;
   readonly beforeAvailabilityReason: TimelineAvailabilityReason | null;
   readonly afterAvailabilityReason: TimelineAvailabilityReason | null;
+  readonly beforeExpectedTransition?: TimelineTransition | null;
+  readonly afterExpectedTransition?: TimelineTransition | null;
+  readonly beforePrevious?: ScalarValue;
+  readonly afterPrevious?: ScalarValue;
+  readonly beforePreviousSampleMs?: number | null;
+  readonly afterPreviousSampleMs?: number | null;
+  readonly beforeTransitionReason?: TimelineTransitionReason | null;
+  readonly afterTransitionReason?: TimelineTransitionReason | null;
   readonly beforeCompared: RawFailedCompared[] | null;
   readonly afterCompared: RawFailedCompared[] | null;
 }
@@ -926,6 +936,23 @@ function diffStepConditions(
         beforeAvailabilityReason: null,
         afterAvailabilityReason:
           typeof cb.availability_reason === 'string' ? cb.availability_reason : null,
+        ...(typeof cb.expected_transition === 'string' ||
+        (cb.previous !== undefined && cb.previous !== null) ||
+        isNum(cb.previous_sample_ms) ||
+        typeof cb.transition_reason === 'string'
+          ? {
+              beforeExpectedTransition: null,
+              afterExpectedTransition:
+                typeof cb.expected_transition === 'string' ? cb.expected_transition : null,
+              beforePrevious: null,
+              afterPrevious: cb.previous === undefined ? null : cb.previous,
+              beforePreviousSampleMs: null,
+              afterPreviousSampleMs: isNum(cb.previous_sample_ms) ? cb.previous_sample_ms : null,
+              beforeTransitionReason: null,
+              afterTransitionReason:
+                typeof cb.transition_reason === 'string' ? cb.transition_reason : null,
+            }
+          : {}),
         beforeCompared: null,
         afterCompared: cmpB,
       });
@@ -959,6 +986,23 @@ function diffStepConditions(
         beforeAvailabilityReason:
           typeof ca.availability_reason === 'string' ? ca.availability_reason : null,
         afterAvailabilityReason: null,
+        ...(typeof ca.expected_transition === 'string' ||
+        (ca.previous !== undefined && ca.previous !== null) ||
+        isNum(ca.previous_sample_ms) ||
+        typeof ca.transition_reason === 'string'
+          ? {
+              beforeExpectedTransition:
+                typeof ca.expected_transition === 'string' ? ca.expected_transition : null,
+              afterExpectedTransition: null,
+              beforePrevious: ca.previous === undefined ? null : ca.previous,
+              afterPrevious: null,
+              beforePreviousSampleMs: isNum(ca.previous_sample_ms) ? ca.previous_sample_ms : null,
+              afterPreviousSampleMs: null,
+              beforeTransitionReason:
+                typeof ca.transition_reason === 'string' ? ca.transition_reason : null,
+              afterTransitionReason: null,
+            }
+          : {}),
         beforeCompared: cmpA,
         afterCompared: null,
       });
@@ -981,6 +1025,14 @@ function diffStepConditions(
       const avSinceB = isNum(cb.availability_since_ms) ? cb.availability_since_ms : null;
       const avReasonA = typeof ca.availability_reason === 'string' ? ca.availability_reason : null;
       const avReasonB = typeof cb.availability_reason === 'string' ? cb.availability_reason : null;
+      const expTrA = typeof ca.expected_transition === 'string' ? ca.expected_transition : null;
+      const expTrB = typeof cb.expected_transition === 'string' ? cb.expected_transition : null;
+      const prevA: ScalarValue = ca.previous === undefined ? null : ca.previous;
+      const prevB: ScalarValue = cb.previous === undefined ? null : cb.previous;
+      const prevMsA = isNum(ca.previous_sample_ms) ? ca.previous_sample_ms : null;
+      const prevMsB = isNum(cb.previous_sample_ms) ? cb.previous_sample_ms : null;
+      const trReasonA = typeof ca.transition_reason === 'string' ? ca.transition_reason : null;
+      const trReasonB = typeof cb.transition_reason === 'string' ? cb.transition_reason : null;
       const cmpA = Array.isArray(ca.compared) && ca.compared.length > 0 ? ca.compared : null;
       const cmpB = Array.isArray(cb.compared) && cb.compared.length > 0 ? cb.compared : null;
 
@@ -994,6 +1046,10 @@ function diffStepConditions(
         !valuesClose(avMsA, avMsB, atol, rtol).isClose ||
         !valuesClose(avSinceA, avSinceB, atol, rtol).isClose ||
         avReasonA !== avReasonB ||
+        expTrA !== expTrB ||
+        !valuesClose(prevA, prevB, atol, rtol).isClose ||
+        !valuesClose(prevMsA, prevMsB, atol, rtol).isClose ||
+        trReasonA !== trReasonB ||
         !comparedEqual(cmpA, cmpB, atol, rtol);
       if (changed) {
         diffs.push({
@@ -1017,6 +1073,25 @@ function diffStepConditions(
           afterAvailabilitySinceMs: avSinceB,
           beforeAvailabilityReason: avReasonA,
           afterAvailabilityReason: avReasonB,
+          ...(expTrA !== null ||
+          expTrB !== null ||
+          prevA !== null ||
+          prevB !== null ||
+          prevMsA !== null ||
+          prevMsB !== null ||
+          trReasonA !== null ||
+          trReasonB !== null
+            ? {
+                beforeExpectedTransition: expTrA,
+                afterExpectedTransition: expTrB,
+                beforePrevious: prevA,
+                afterPrevious: prevB,
+                beforePreviousSampleMs: prevMsA,
+                afterPreviousSampleMs: prevMsB,
+                beforeTransitionReason: trReasonA,
+                afterTransitionReason: trReasonB,
+              }
+            : {}),
           beforeCompared: cmpA !== null ? cloneJson(cmpA) : null,
           afterCompared: cmpB !== null ? cloneJson(cmpB) : null,
         });

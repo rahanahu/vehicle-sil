@@ -1195,6 +1195,20 @@ void write_step_failure_json(vehicle_sil::json::JsonWriter& w, const scenario::S
                 w.null("availability_reason");
             }
         }
+        if (cond.expected_transition)
+        {
+            w.string("expected_transition", scenario::transition_name(*cond.expected_transition));
+            write_control_value(w, "previous", cond.previous);
+            time("previous_sample_ms", cond.previous_sample);
+            if (cond.transition_reason)
+            {
+                w.string("transition_reason", scenario::transition_reason_name(*cond.transition_reason));
+            }
+            else
+            {
+                w.null("transition_reason");
+            }
+        }
         w.end_object();
     }
     w.end_array();

@@ -14,6 +14,7 @@
 #include "vehicle_sil/core/sim_time.hpp"
 #include "vehicle_sil/config/codec_loader.hpp"
 #include "vehicle_sil/config/config.hpp"
+#include "vehicle_sil/scenario/transition.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -114,6 +115,8 @@ struct ScenarioCondition
     std::vector<ScenarioComparison> all;
     /// Expected ECU-reported I/O availability (empty when not checked).
     std::optional<control::Availability> availability{};
+    /// Expected previous-sample transition (empty when not checked).
+    std::optional<Transition> transition{};
     /// As in the messages: "Engine.engine.speed ge 1700, le 1900".
     std::string text;
     std::size_t line = 0; ///< 1-based line of this condition clause (0 if unset)
@@ -490,6 +493,8 @@ struct Scenario
 
     /// True if any non-skipped step has a condition that checks ECU-reported availability.
     [[nodiscard]] bool uses_availability() const noexcept;
+    /// True if any non-skipped step has a condition that checks a previous-sample transition.
+    [[nodiscard]] bool uses_transitions() const noexcept;
     /// True if any non-skipped step is an `expect_can` assertion.
     [[nodiscard]] bool uses_can_assertions() const noexcept;
     /// True if any non-skipped `expect_can` step targets Raw CAN on `network`.

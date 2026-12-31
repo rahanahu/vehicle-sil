@@ -196,7 +196,7 @@ export function renderStepBlock(
                 'li',
                 {},
                 h('code', { text: cond.variable }),
-                ` ${conditionText(cond.compare, cond.availability, m.byName.get(cond.variable)?.info, c.t)}`,
+                ` ${conditionText(cond.compare, cond.availability, m.byName.get(cond.variable)?.info, c.t, cond.transition)}`,
               ),
             ),
           ),

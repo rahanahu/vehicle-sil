@@ -1978,6 +1978,7 @@ void Reader::read_step(const YamlNode& node, std::optional<InheritedTiming> inhe
     case StepKind::Dither: read_dither(*nodes.at("dither"), step, state, undersampledOk); break;
     case StepKind::Expect:
     case StepKind::WaitUntil:
+        state.has_hold_for_ms = (step.kind == StepKind::Expect && nodes.count("hold_for_ms") > 0);
         read_conditions(*nodes.at(action), step, state, action);
         if (step.kind == StepKind::WaitUntil)
         {
@@ -3328,6 +3329,25 @@ bool Scenario::uses_availability() const noexcept
         for (const ScenarioCondition& condition : step.if_conditions)
         {
             if (condition.availability.has_value())
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool Scenario::uses_transitions() const noexcept
+{
+    for (const ScenarioStep& step : steps)
+    {
+        if (!step.skipped.empty())
+        {
+            continue;
+        }
+        for (const ScenarioCondition& condition : step.conditions)
+        {
+            if (condition.transition.has_value())
             {
                 return true;
             }

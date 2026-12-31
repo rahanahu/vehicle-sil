@@ -175,7 +175,7 @@ void ScenarioEngine::evaluate(Watch& watch, SimTime t)
                  std::move(failure), true);
             return;
         }
-        const std::string unmetNow = unmet(step);
+        const std::string unmetNow = unmet(step, std::nullopt, std::nullopt, t);
         if (unmetNow.empty())
         {
             if (every_step)
@@ -276,18 +276,22 @@ void ScenarioEngine::evaluate(Watch& watch, SimTime t)
             base_ = first_tick_after_t + tick_;
             pass(index, t, *base_);
         }
+        else if (transitions_ && step.conditions.size() == 1 && step.conditions[0].transition.has_value())
+        {
+            record_watch_transition_eval(watch.step, step.conditions[0], t);
+        }
         return;
     }
 
     const std::optional<SimTime> auth_at = every_step ? std::optional<SimTime>(t) : std::nullopt;
-    const std::string unmetNow = unmet(step, since, auth_at);
+    const std::string unmetNow = unmet(step, since, auth_at, t);
     const bool ok = unmetNow.empty();
     if (!watch.until)
     {
         const std::size_t index = watch.step;
         if (!ok)
         {
-            TimelineFailure failure = unmet_values(step, since, auth_at);
+            TimelineFailure failure = unmet_values(step, since, auth_at, t);
             const bool independent = !is_disconnect_only_failure(step, failure, since, auth_at);
             watch.step = run_.steps.size(); // decided (before fail() may clear watches_)
             fail(index, t, "scenario-failed", "not true at " + ms_text(t) + " ms: " + unmetNow, std::move(failure),
@@ -653,7 +657,13 @@ void ScenarioEngine::close(Watch& watch, SimTime t, bool final_boundary)
         {
             return;
         }
-        const std::string unmetEnd = unmet(step);
+        std::optional<TransitionEval> close_transition{};
+        if (transitions_ && step.conditions.size() == 1 && step.conditions[0].transition.has_value())
+        {
+            close_transition = resolve_watch_close_transition(step.conditions[0], index, t);
+        }
+        const TransitionEval* trans_ptr = close_transition ? &*close_transition : nullptr;
+        const std::string unmetEnd = unmet(step, std::nullopt, std::nullopt, t, trans_ptr);
         if (every_step && unmetEnd.empty())
         {
             incomplete_observation(
@@ -662,7 +672,7 @@ void ScenarioEngine::close(Watch& watch, SimTime t, bool final_boundary)
                     " ms: condition matched without a fresh on-grid sample for every watched participant");
             return;
         }
-        TimelineFailure failure = unmet_values(step);
+        TimelineFailure failure = unmet_values(step, std::nullopt, std::nullopt, t, trans_ptr);
         const std::optional<SimTime> auth_at =
             (every_step && has_strict_before) ? std::optional<SimTime>(SimTime{SimDuration{hi_ns}}) : std::nullopt;
         const bool independent = !is_disconnect_only_failure(step, failure, std::nullopt, auth_at);
@@ -976,6 +986,10 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary, bool inclusive_p)
                         }
                     }
                     derived_event_at_t = true;
+                    if (transitions_)
+                    {
+                        transition_on_disconnect(taken.participant, t);
+                    }
                     continue;
                 }
                 if (taken.kind == EventKind::Availability)
@@ -1052,6 +1066,17 @@ void ScenarioEngine::observe(SimTime p, bool final_boundary, bool inclusive_p)
                         const std::int64_t period_ns = scenario_.participants[taken.participant].step.count();
                         const bool on_grid = first_ns.has_value() && period_ns > 0 &&
                                              detail::is_on_step_grid_ns(to_ns(t), *first_ns, period_ns);
+                        if (transitions_)
+                        {
+                            const std::uint64_t seq = taken.sample->sequence;
+                            const bool implicit_reset =
+                                !reconnected &&
+                                ((prev_seq > 0 && seq > 0 && seq < prev_seq) ||
+                                 (prev_seq > 0 && seq == prev_seq && prev_time.has_value() && t > *prev_time) ||
+                                 (seq == 1 && prev_time.has_value() && t > *prev_time));
+                            transition_on_sample(taken.participant, t, *taken.sample, reconnected, implicit_reset,
+                                                 on_grid, first_ns, period_ns);
+                        }
                         if (reconnected && scenario_.samples == ScenarioSamples::EveryStep)
                         {
                             const bool off_grid_without_seq1 =

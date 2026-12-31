@@ -313,6 +313,24 @@ A condition is a comparison, nothing more. A bare value means "equal". A mapping
   - **Writes and enums**: writing to an `inactive` variable with `set`, `ramp`, `wave`, `dither`, or `inputs` works identically to an `active` variable, so availability and input-response behavior can be verified independently. On an `enum` variable that happens to have an item named `active` (or `inactive`/`unknown`), a bare value or value-operator operand resolves against the enum items while the `availability` key always checks ECU-reported I/O availability.
   - **`expect` beside `ramp`/`wave`**: once the first step inside the motion window `[from_ms, to_ms]` is observed (via a value sample or an availability report), `availability` is checked immediately (failing immediately on `no_sample_yet` or `mismatch`); if neither arrives during the window, the step fails at window close with `no_sample_in_window`.
   - **Checking the very first `active` sample after recovery**: neither `wait_until` followed by `expect` nor `expect` with `within_ms` guarantees that the value was already updated on the first `active` cycle itself (see [Wait steps and checking the first active sample after recovery](#wait-steps-and-checking-the-first-active-sample-after-recovery) and [examples/first_cycle_recovery](../examples/first_cycle_recovery)).
+- **Previous-sample transitions (`transition`)**: a standalone `expect` or `wait_until` step can check a single-step transition between two consecutive real samples `(prev, curr)` from the same ECU (`curr.gen == prev.gen` and `curr.seq == prev.seq + 1` with no missing step in between) using `transition: changed | rising | falling` (or `"${param}"` expanding to one of those three strings):
+
+```yaml
+  - wait_until:
+      Dashboard.dashboard.engine_lost: { transition: rising }
+    timeout_ms: 450
+  - expect:
+      Dashboard.dashboard.engine_lost: { transition: falling }
+    within_ms: 250
+  - wait_until:
+      Dashboard.dashboard.engine_speed: { transition: changed }
+    timeout_ms: 300
+```
+
+  - **Operators & types**: `changed` holds when `curr != prev` on any real ECU variable (exact comparison on finite values only; no tolerance/epsilon, and `-0.0` equals `+0.0`). `rising` (`false -> true`) and `falling` (`true -> false`) require a `bool` variable (rejected with `scenario-value` on `integer`, `real`, or `enum`).
+  - **Evaluation timing & watch boundary**: transitions evaluate only when a new real sample arrives at `curr.time` inside the step's watch time (`curr.time == at_ms` for point `expect`, or `curr.time` in `[from_ms, to_ms]` for `within_ms` / `wait_until`), comparing it against the immediately preceding sample even if `prev` arrived before `from_ms`—so point `expect` must align to an exact ECU step timestamp (use `within_ms` or `wait_until` otherwise; a held value from an earlier step never fabricates a transition and fails with `no_new_sample_at_time`).
+  - **First sample, gaps, disconnects, restarts, and `NaN`**: on the very first sample (`no_prior_sample`), after a disconnect (`disconnected`), on the first sample after a stop/restart/reconnect (`generation_reset`), across a sequence/grid gap (`sequence_gap`), or when either sample is non-finite (`non_finite`), a transition never matches: point `expect` fails immediately with that structured `transition_reason`, while `within_ms` / `wait_until` keeps waiting for a later valid consecutive pair (missing `every_step` samples still report `Incomplete` / `scenario-missing-sample`).
+  - **Strict scope**: requires `samples: every_step` (`samples: as_sent` and built-in variables such as `ecu.connected` are rejected with `scenario-transition-unsupported`). Must be the only variable in its step and the only clause on that variable (cannot be combined with value comparisons, `availability`, `hold_for_ms`, `expect` beside `ramp`/`wave`, `if` on `set`, or `any`). For duration stability over a window, use a value comparison (`eq` / `near`) with `hold_for_ms` in its own step. See [examples/ecu_main/scenarios/edge_transitions.yaml](../examples/ecu_main/scenarios/edge_transitions.yaml).
 
 ### Schema
 
