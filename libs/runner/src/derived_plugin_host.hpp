@@ -11,7 +11,9 @@
 #include "vehicle_sil/scenario/scenario_run.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -62,8 +64,17 @@ public:
     {
         return watched_variables_;
     }
+    [[nodiscard]] std::vector<std::string> derived_participants_for_source(
+        std::string_view source_participant) const override;
 
     [[nodiscard]] scenario::DerivedEvalResult evaluate(
+        std::int64_t at_ns,
+        std::int64_t tick_ns,
+        const std::vector<scenario::DerivedInputSample>& inputs,
+        std::vector<scenario::DerivedOutputValue>& outputs) override;
+
+    [[nodiscard]] scenario::DerivedEvalResult evaluate_for_source(
+        std::string_view source_participant,
         std::int64_t at_ns,
         std::int64_t tick_ns,
         const std::vector<scenario::DerivedInputSample>& inputs,
@@ -77,6 +88,7 @@ private:
         const VsilDerivedPluginV1* vtbl = nullptr;
         void* handle = nullptr;
         std::vector<std::size_t> input_indices{};
+        std::vector<std::string> source_participants{};
         std::size_t trigger_input_slot = 0;
 
         // Consumed trigger watermark is strictly separated from post-reset gating so a
@@ -86,6 +98,13 @@ private:
         bool need_new_trigger_after_reset = false;
         bool was_healthy = false;
     };
+
+    [[nodiscard]] scenario::DerivedEvalResult evaluate_impl(
+        std::int64_t at_ns,
+        std::int64_t tick_ns,
+        const std::vector<scenario::DerivedInputSample>& inputs,
+        std::vector<scenario::DerivedOutputValue>& outputs,
+        std::optional<std::string_view> source_filter);
 
     std::vector<std::string> derived_participants_{};
     std::vector<std::string> watched_participants_{};

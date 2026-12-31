@@ -360,10 +360,54 @@ public:
     [[nodiscard]] virtual const std::vector<std::string>& derived_participant_names() const = 0;
     [[nodiscard]] virtual const std::vector<std::string>& watched_participants() const = 0;
     [[nodiscard]] virtual const std::vector<std::string>& watched_variables() const = 0;
+    /// Returns the derived participant names that declare at least one input owned by
+    /// `source_participant`. Default returns all `derived_participant_names()`.
+    [[nodiscard]] virtual std::vector<std::string> derived_participants_for_source(
+        std::string_view source_participant) const
+    {
+        (void)source_participant;
+        return derived_participant_names();
+    }
     [[nodiscard]] virtual DerivedEvalResult evaluate(std::int64_t at_ns,
                                                      std::int64_t tick_ns,
                                                      const std::vector<DerivedInputSample>& inputs,
                                                      std::vector<DerivedOutputValue>& outputs) = 0;
+    /// Evaluates only derived plugin instances that depend on `source_participant`, leaving
+    /// unrelated instances' internal state, trigger watermarks, and outputs untouched. Default
+    /// delegates to `evaluate(...)` and filters `outputs` to `derived_participants_for_source()`.
+    [[nodiscard]] virtual DerivedEvalResult evaluate_for_source(
+        std::string_view source_participant,
+        std::int64_t at_ns,
+        std::int64_t tick_ns,
+        const std::vector<DerivedInputSample>& inputs,
+        std::vector<DerivedOutputValue>& outputs)
+    {
+        DerivedEvalResult res = evaluate(at_ns, tick_ns, inputs, outputs);
+        if (res.status == DerivedEvalStatus::Ok)
+        {
+            const std::vector<std::string> allowed = derived_participants_for_source(source_participant);
+            std::vector<DerivedOutputValue> filtered;
+            filtered.reserve(outputs.size());
+            for (DerivedOutputValue& dv : outputs)
+            {
+                bool keep = false;
+                for (const std::string& name : allowed)
+                {
+                    if (dv.participant == name)
+                    {
+                        keep = true;
+                        break;
+                    }
+                }
+                if (keep)
+                {
+                    filtered.push_back(std::move(dv));
+                }
+            }
+            outputs = std::move(filtered);
+        }
+        return res;
+    }
 };
 
 class ScenarioEngine
@@ -623,6 +667,7 @@ private:
     }
     void snapshot_before_p(SimTime p);
     void snapshot_before_p_participant(std::size_t participant);
+    void snapshot_before_p_derived(SimTime p);
     struct ConditionEvalOutcome
     {
         enum class Kind
@@ -857,7 +902,18 @@ private:
     std::vector<std::tuple<std::uint64_t, std::uint64_t, std::int64_t, std::uint8_t>> derived_last_var_keys_{};
     [[nodiscard]] bool is_derived_participant(std::size_t p) const noexcept;
     void resolve_internal_inputs_for_peer(std::size_t p);
-    void evaluate_derived(SimTime t, SimTime p, std::vector<std::size_t>* affected_dps = nullptr);
+    [[nodiscard]] DerivedInputSample build_derived_input_sample(std::string_view full) const;
+    void apply_derived_outputs(SimTime t, const std::vector<DerivedOutputValue>& outs,
+                               const std::vector<bool>* allowed_dp, std::vector<std::size_t>* affected_dps);
+    void evaluate_derived(SimTime t, SimTime p);
+    void evaluate_derived_for_started_peer(std::size_t started_participant, SimTime t, SimTime p,
+                                           bool use_before_p_for_others,
+                                           const std::vector<bool>* protect_healthy_before_p,
+                                           std::vector<std::size_t>* affected_dps);
+    bool before_p_derived_valid_ = false;
+    SimTime before_p_derived_boundary_{};
+    std::vector<DerivedInputSample> before_p_derived_inputs_{};
+    std::vector<bool> before_p_derived_healthy_{};
     std::vector<std::optional<SimTime>> peer_first_step_; ///< per participant: observed first step (nullopt if unobserved)
     std::vector<ParticipantSampling> sampling_;           ///< per participant: accepted sample/sequence tracking
     bool before_p_valid_ = false;

@@ -1685,6 +1685,12 @@ void ScenarioEngine::observe_started_peer_before_p(std::string_view name, SimTim
             continue;
         }
         std::vector<std::size_t> affected_dps;
+        const bool is_derived_source =
+            derived_evaluator_ != nullptr &&
+            std::find(derived_source_participants_.begin(), derived_source_participants_.end(), participant) !=
+                derived_source_participants_.end();
+        const std::vector<bool>* protect_healthy =
+            (before_p_derived_valid_ && before_p_derived_boundary_ == p) ? &before_p_derived_healthy_ : nullptr;
         if (participant >= participants_read_.size() || !participants_read_[participant])
         {
             while (participant < availabilities_.size() && !availabilities_[participant].empty() &&
@@ -1748,10 +1754,6 @@ void ScenarioEngine::observe_started_peer_before_p(std::string_view name, SimTim
             }
             std::stable_sort(batch.begin(), batch.end(), taken_event_before);
 
-            const bool is_derived_source =
-                derived_evaluator_ != nullptr &&
-                std::find(derived_source_participants_.begin(), derived_source_participants_.end(), participant) !=
-                    derived_source_participants_.end();
             std::size_t next = 0;
             while (phase_ == Phase::Running && next < batch.size())
             {
@@ -1777,27 +1779,10 @@ void ScenarioEngine::observe_started_peer_before_p(std::string_view name, SimTim
                 }
                 if (is_derived_source && derived_event_at_t && phase_ == Phase::Running)
                 {
-                    evaluate_derived(t, p, &affected_dps);
+                    evaluate_derived_for_started_peer(participant, t, p, /*use_before_p_for_others=*/true,
+                                                      protect_healthy, &affected_dps);
                     if (phase_ != Phase::Running)
                     {
-                        if (phase_ == Phase::Over && record_ != nullptr && !record_closed_)
-                        {
-                            for (; next < batch.size(); ++next)
-                            {
-                                if (batch[next].kind == EventKind::ValueSample)
-                                {
-                                    left_.emplace_back(batch[next].participant, std::move(batch[next].sample));
-                                }
-                                else if (batch[next].kind == EventKind::Availability && uses_availability_)
-                                {
-                                    avail_left_.emplace_back(batch[next].participant, std::move(batch[next].availability));
-                                }
-                                else if (batch[next].kind == EventKind::Disconnect && uses_availability_)
-                                {
-                                    disconnect_left_.emplace_back(batch[next].participant, batch[next].time);
-                                }
-                            }
-                        }
                         return;
                     }
                 }
@@ -1810,6 +1795,46 @@ void ScenarioEngine::observe_started_peer_before_p(std::string_view name, SimTim
             for (const std::size_t dp : affected_dps)
             {
                 snapshot_before_p_participant(dp);
+            }
+        }
+
+        if (derived_evaluator_ != nullptr && before_p_derived_valid_ && before_p_derived_boundary_ == p)
+        {
+            const auto& wvars = derived_evaluator_->watched_variables();
+            if (before_p_derived_inputs_.size() == wvars.size())
+            {
+                bool other_became_unhealthy = false;
+                const auto is_healthy_input = [](const DerivedInputSample& s) noexcept {
+                    return (s.flags & 1u) != 0 && (s.flags & 2u) == 0 && (s.flags & 4u) != 0 && s.value.has_value() &&
+                           s.sample_ns.has_value();
+                };
+                for (std::size_t wi = 0; wi < wvars.size(); ++wi)
+                {
+                    const std::string& full = wvars[wi];
+                    const auto dot = full.find('.');
+                    const bool is_started_var =
+                        (dot != std::string::npos && std::string_view(full).substr(0, dot) == name);
+                    if (is_started_var)
+                    {
+                        before_p_derived_inputs_[wi] = build_derived_input_sample(full);
+                    }
+                    else if (is_derived_source && settled_at_now_ && is_healthy_input(before_p_derived_inputs_[wi]) &&
+                             !is_healthy_input(build_derived_input_sample(full)))
+                    {
+                        other_became_unhealthy = true;
+                    }
+                }
+                if (other_became_unhealthy && phase_ == Phase::Running)
+                {
+                    // Another source peer became unhealthy at t == p while settling; reconcile live
+                    // dependent derived plugins at t == p without modifying before_p_*.
+                    evaluate_derived_for_started_peer(participant, p, p, /*use_before_p_for_others=*/false,
+                                                      protect_healthy, /*affected_dps=*/nullptr);
+                    if (phase_ != Phase::Running)
+                    {
+                        return;
+                    }
+                }
             }
         }
     }

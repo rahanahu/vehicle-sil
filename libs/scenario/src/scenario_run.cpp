@@ -1082,6 +1082,9 @@ void ScenarioEngine::begin(const std::vector<EnginePeer>& peers)
     }
     begun_ = true;
     before_p_valid_ = false;
+    before_p_derived_valid_ = false;
+    before_p_derived_inputs_.clear();
+    before_p_derived_healthy_.clear();
     bind_peers(peers);
     run_.status = ScenarioStatus::Incomplete;
     if (scenario_.has_peer_actions)
@@ -1198,6 +1201,10 @@ void ScenarioEngine::begin_at(SimTime p, const std::vector<EnginePeer>& peers,
                                                                              : std::optional<SimTime>(snap.time);
             }
         }
+    }
+    if (derived_evaluator_ != nullptr)
+    {
+        snapshot_before_p_derived(p);
     }
     if (scenario_.has_conditional_steps)
     {
@@ -1771,6 +1778,10 @@ bool ScenarioEngine::tick(SimTime p)
     {
         observe(p);
     }
+    if (phase_ == Phase::Running && derived_evaluator_ != nullptr)
+    {
+        snapshot_before_p_derived(p);
+    }
     if (phase_ == Phase::Running && scenario_.has_conditional_steps)
     {
         snapshot_before_p(p);
@@ -1862,6 +1873,34 @@ void ScenarioEngine::snapshot_before_p_participant(std::size_t participant)
     }
 }
 
+void ScenarioEngine::snapshot_before_p_derived(SimTime p)
+{
+    if (derived_evaluator_ == nullptr)
+    {
+        before_p_derived_valid_ = false;
+        before_p_derived_inputs_.clear();
+        before_p_derived_healthy_.clear();
+        return;
+    }
+    before_p_derived_boundary_ = p;
+    before_p_derived_valid_ = true;
+    const auto& wvars = derived_evaluator_->watched_variables();
+    before_p_derived_inputs_.clear();
+    before_p_derived_inputs_.reserve(wvars.size());
+    for (const std::string& full : wvars)
+    {
+        before_p_derived_inputs_.push_back(build_derived_input_sample(full));
+    }
+    before_p_derived_healthy_.assign(scenario_.participants.size(), false);
+    for (const std::size_t dp : derived_participant_indices_)
+    {
+        if (dp < sampling_.size() && sampling_[dp].last_sample_time.has_value())
+        {
+            before_p_derived_healthy_[dp] = true;
+        }
+    }
+}
+
 std::optional<ScenarioEngine::SettleRequest> ScenarioEngine::tick_begin(SimTime p, bool allow_can_settle)
 {
     settled_at_now_ = false;
@@ -1894,6 +1933,10 @@ std::optional<ScenarioEngine::SettleRequest> ScenarioEngine::tick_begin(SimTime 
     if (phase_ == Phase::Running)
     {
         observe(p, /*final_boundary=*/false, /*inclusive_p=*/false);
+    }
+    if (phase_ == Phase::Running && derived_evaluator_ != nullptr)
+    {
+        snapshot_before_p_derived(p);
     }
     if (phase_ == Phase::Running && scenario_.has_conditional_steps)
     {
@@ -2116,6 +2159,9 @@ void ScenarioEngine::set_derived_evaluator(DerivedEvaluator* evaluator)
     derived_source_participants_.clear();
     internal_inputs_.clear();
     derived_last_var_keys_.clear();
+    before_p_derived_valid_ = false;
+    before_p_derived_inputs_.clear();
+    before_p_derived_healthy_.clear();
     if (evaluator == nullptr)
     {
         return;
@@ -2196,16 +2242,8 @@ void ScenarioEngine::fail_derived(SimTime at, std::string code, std::string mess
     close_record();
 }
 
-void ScenarioEngine::evaluate_derived(SimTime t, SimTime p, std::vector<std::size_t>* affected_dps)
+DerivedInputSample ScenarioEngine::build_derived_input_sample(std::string_view full) const
 {
-    if (derived_evaluator_ == nullptr || phase_ != Phase::Running)
-    {
-        return;
-    }
-    const auto& wvars = derived_evaluator_->watched_variables();
-    std::vector<DerivedInputSample> payload;
-    payload.reserve(wvars.size());
-    bool any_change = false;
     const auto to_finite_double = [](const control::Value& cv) -> std::optional<double> {
         if (const auto* d = std::get_if<double>(&cv))
         {
@@ -2221,79 +2259,55 @@ void ScenarioEngine::evaluate_derived(SimTime t, SimTime p, std::vector<std::siz
         }
         return std::nullopt;
     };
-    for (std::size_t wi = 0; wi < wvars.size(); ++wi)
+
+    DerivedInputSample rs;
+    rs.name = std::string(full);
+    for (const InternalInputVar& ii : internal_inputs_)
     {
-        const std::string& full = wvars[wi];
-        DerivedInputSample rs;
-        rs.name = full;
-        bool matched = false;
-        for (const InternalInputVar& ii : internal_inputs_)
+        if (ii.full_name == full)
         {
-            if (ii.full_name == full)
+            const std::size_t pidx = ii.participant;
+            rs.gen = pidx < peer_generation_.size() ? peer_generation_[pidx] : 1;
+            const bool conn = pidx < peer_connected_.size() ? peer_connected_[pidx] : false;
+            const bool stp = pidx < peer_stopped_.size() ? peer_stopped_[pidx] : false;
+            rs.seq = ii.seq;
+            rs.value = ii.value;
+            if (ii.value_time.has_value())
             {
-                const std::size_t pidx = ii.participant;
-                rs.gen = pidx < peer_generation_.size() ? peer_generation_[pidx] : 1;
-                const bool conn = pidx < peer_connected_.size() ? peer_connected_[pidx] : false;
-                const bool stp = pidx < peer_stopped_.size() ? peer_stopped_[pidx] : false;
-                rs.seq = ii.seq;
-                rs.value = ii.value;
-                if (ii.value_time.has_value())
-                {
-                    rs.sample_ns = to_ns(*ii.value_time);
-                }
-                rs.flags = static_cast<std::uint8_t>((conn ? 1u : 0u) | (stp ? 2u : 0u) | (rs.value.has_value() ? 4u : 0u));
-                matched = true;
-                break;
+                rs.sample_ns = to_ns(*ii.value_time);
             }
+            rs.flags = static_cast<std::uint8_t>((conn ? 1u : 0u) | (stp ? 2u : 0u) | (rs.value.has_value() ? 4u : 0u));
+            return rs;
         }
-        if (!matched)
+    }
+    for (std::size_t v = 0; v < scenario_.variables.size(); ++v)
+    {
+        if (scenario_.variables[v].text == full)
         {
-            for (std::size_t v = 0; v < scenario_.variables.size(); ++v)
+            const std::size_t pidx = scenario_.variables[v].participant;
+            rs.gen = pidx < peer_generation_.size() ? peer_generation_[pidx] : 1;
+            const bool conn = pidx < peer_connected_.size() ? peer_connected_[pidx] : false;
+            const bool stp = pidx < peer_stopped_.size() ? peer_stopped_[pidx] : false;
+            rs.seq = pidx < sampling_.size() ? sampling_[pidx].last_sequence : 0;
+            if (variables_[v].value.has_value() && variables_[v].value_time.has_value())
             {
-                if (scenario_.variables[v].text == full)
+                rs.value = to_finite_double(*variables_[v].value);
+                if (rs.value.has_value())
                 {
-                    const std::size_t pidx = scenario_.variables[v].participant;
-                    rs.gen = pidx < peer_generation_.size() ? peer_generation_[pidx] : 1;
-                    const bool conn = pidx < peer_connected_.size() ? peer_connected_[pidx] : false;
-                    const bool stp = pidx < peer_stopped_.size() ? peer_stopped_[pidx] : false;
-                    rs.seq = pidx < sampling_.size() ? sampling_[pidx].last_sequence : 0;
-                    if (variables_[v].value.has_value() && variables_[v].value_time.has_value())
-                    {
-                        rs.value = to_finite_double(*variables_[v].value);
-                        if (rs.value.has_value())
-                        {
-                            rs.sample_ns = to_ns(*variables_[v].value_time);
-                        }
-                    }
-                    rs.flags = static_cast<std::uint8_t>((conn ? 1u : 0u) | (stp ? 2u : 0u) | (rs.value.has_value() ? 4u : 0u));
-                    matched = true;
-                    break;
+                    rs.sample_ns = to_ns(*variables_[v].value_time);
                 }
             }
+            rs.flags = static_cast<std::uint8_t>((conn ? 1u : 0u) | (stp ? 2u : 0u) | (rs.value.has_value() ? 4u : 0u));
+            return rs;
         }
-        const auto cur_key = std::tuple<std::uint64_t, std::uint64_t, std::int64_t, std::uint8_t>{
-            rs.gen, rs.seq, rs.sample_ns.value_or(-1), rs.flags};
-        if (wi < derived_last_var_keys_.size() && cur_key != derived_last_var_keys_[wi])
-        {
-            any_change = true;
-            derived_last_var_keys_[wi] = cur_key;
-        }
-        payload.push_back(std::move(rs));
     }
-    if (!any_change)
-    {
-        return;
-    }
+    return rs;
+}
 
-    std::vector<DerivedOutputValue> outs;
-    const DerivedEvalResult res = derived_evaluator_->evaluate(to_ns(t), to_ns(p), payload, outs);
-    if (res.status != DerivedEvalStatus::Ok)
-    {
-        fail_derived(t, res.code.empty() ? std::string("derived-error") : res.code,
-                     res.plugin_id + ": " + res.reason + (res.detail.empty() ? "" : " (" + res.detail + ")"));
-        return;
-    }
-
+void ScenarioEngine::apply_derived_outputs(SimTime t, const std::vector<DerivedOutputValue>& outs,
+                                           const std::vector<bool>* allowed_dp,
+                                           std::vector<std::size_t>* affected_dps)
+{
     std::vector<std::size_t> stepped_dps;
     std::vector<std::size_t> invalid_dps;
     for (const DerivedOutputValue& dv : outs)
@@ -2312,6 +2326,10 @@ void ScenarioEngine::evaluate_derived(SimTime t, SimTime p, std::vector<std::siz
             continue;
         }
         const std::size_t dp = *dp_opt;
+        if (allowed_dp != nullptr && (dp >= allowed_dp->size() || !(*allowed_dp)[dp]))
+        {
+            continue;
+        }
         if (dv.state == DerivedOutputState::Held)
         {
             continue;
@@ -2440,6 +2458,126 @@ void ScenarioEngine::evaluate_derived(SimTime t, SimTime p, std::vector<std::siz
             }
         }
     }
+}
+
+void ScenarioEngine::evaluate_derived(SimTime t, SimTime p)
+{
+    if (derived_evaluator_ == nullptr || phase_ != Phase::Running)
+    {
+        return;
+    }
+    const auto& wvars = derived_evaluator_->watched_variables();
+    std::vector<DerivedInputSample> payload;
+    payload.reserve(wvars.size());
+    bool any_change = false;
+    for (std::size_t wi = 0; wi < wvars.size(); ++wi)
+    {
+        DerivedInputSample rs = build_derived_input_sample(wvars[wi]);
+        const auto cur_key = std::tuple<std::uint64_t, std::uint64_t, std::int64_t, std::uint8_t>{
+            rs.gen, rs.seq, rs.sample_ns.value_or(-1), rs.flags};
+        if (wi < derived_last_var_keys_.size() && cur_key != derived_last_var_keys_[wi])
+        {
+            any_change = true;
+            derived_last_var_keys_[wi] = cur_key;
+        }
+        payload.push_back(std::move(rs));
+    }
+    if (!any_change)
+    {
+        return;
+    }
+
+    std::vector<DerivedOutputValue> outs;
+    const DerivedEvalResult res = derived_evaluator_->evaluate(to_ns(t), to_ns(p), payload, outs);
+    if (res.status != DerivedEvalStatus::Ok)
+    {
+        fail_derived(t, res.code.empty() ? std::string("derived-error") : res.code,
+                     res.plugin_id + ": " + res.reason + (res.detail.empty() ? "" : " (" + res.detail + ")"));
+        return;
+    }
+    apply_derived_outputs(t, outs, /*allowed_dp=*/nullptr, /*affected_dps=*/nullptr);
+}
+
+void ScenarioEngine::evaluate_derived_for_started_peer(
+    std::size_t started_participant, SimTime t, SimTime p, bool use_before_p_for_others,
+    const std::vector<bool>* protect_healthy_before_p, std::vector<std::size_t>* affected_dps)
+{
+    if (derived_evaluator_ == nullptr || phase_ != Phase::Running ||
+        started_participant >= scenario_.participants.size())
+    {
+        return;
+    }
+    const std::string& started_name = scenario_.participants[started_participant].name;
+    const std::vector<std::string> dep_names = derived_evaluator_->derived_participants_for_source(started_name);
+    std::vector<bool> allowed_dp(scenario_.participants.size(), false);
+    bool any_allowed_dp = false;
+    for (const std::size_t dp : derived_participant_indices_)
+    {
+        if (std::find(dep_names.begin(), dep_names.end(), scenario_.participants[dp].name) == dep_names.end())
+        {
+            continue;
+        }
+        if (protect_healthy_before_p != nullptr && dp < protect_healthy_before_p->size() &&
+            (*protect_healthy_before_p)[dp])
+        {
+            continue;
+        }
+        allowed_dp[dp] = true;
+        any_allowed_dp = true;
+    }
+    if (!any_allowed_dp)
+    {
+        return;
+    }
+
+    const auto& wvars = derived_evaluator_->watched_variables();
+    const bool can_use_before_p =
+        use_before_p_for_others && before_p_derived_valid_ && before_p_derived_boundary_ == p &&
+        before_p_derived_inputs_.size() == wvars.size();
+
+    std::vector<DerivedInputSample> payload;
+    payload.reserve(wvars.size());
+    bool any_change = false;
+    for (std::size_t wi = 0; wi < wvars.size(); ++wi)
+    {
+        const std::string& full = wvars[wi];
+        const auto dot = full.find('.');
+        const bool is_started_var =
+            (dot != std::string::npos && std::string_view(full).substr(0, dot) == started_name);
+
+        DerivedInputSample rs =
+            (!is_started_var && can_use_before_p) ? before_p_derived_inputs_[wi] : build_derived_input_sample(full);
+        const auto cur_key = std::tuple<std::uint64_t, std::uint64_t, std::int64_t, std::uint8_t>{
+            rs.gen, rs.seq, rs.sample_ns.value_or(-1), rs.flags};
+        if (is_started_var)
+        {
+            if (wi < derived_last_var_keys_.size() && cur_key != derived_last_var_keys_[wi])
+            {
+                any_change = true;
+                derived_last_var_keys_[wi] = cur_key;
+            }
+        }
+        else if (!use_before_p_for_others)
+        {
+            any_change = true;
+        }
+        payload.push_back(std::move(rs));
+    }
+    if (!any_change)
+    {
+        return;
+    }
+
+    std::vector<DerivedOutputValue> outs;
+    const DerivedEvalResult res =
+        derived_evaluator_->evaluate_for_source(started_name, to_ns(t), to_ns(p), payload, outs);
+    if (res.status != DerivedEvalStatus::Ok)
+    {
+        fail_derived(t, res.code.empty() ? std::string("derived-error") : res.code,
+                     res.plugin_id + ": " + res.reason + (res.detail.empty() ? "" : " (" + res.detail + ")"));
+        return;
+    }
+    apply_derived_outputs(t, outs, &allowed_dp, affected_dps);
 }
 
 void ScenarioEngine::stopped_at(SimTime p)

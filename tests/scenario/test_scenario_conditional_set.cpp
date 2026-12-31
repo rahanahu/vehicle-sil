@@ -4,6 +4,7 @@
 // fail-closed missing/T=0/P=0/post-restart evidence, true/false write & ramp-base preservation,
 // and mandatory explicit `check` rejection on `template` calls and all non-`set` actions.
 #include "scenario_test_support.hpp"
+#include "vehicle_sil/scenario/derived_manifest.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -1399,4 +1400,579 @@ TEST_CASE(scenario_if_after_start_multi_ecu_preserves_other_peer_before_p_single
         CHECK(run.steps[4].condition->samples[1].value == std::optional<control::Value>(std::int64_t{10}));
     }
 }
+
+namespace {
+
+class StatefulTestDerivedEvaluator : public DerivedEvaluator
+{
+public:
+    struct PluginSpec
+    {
+        std::string derived_participant;
+        std::string output_name;
+        std::string trigger_var;
+        std::vector<std::string> input_vars;
+        std::function<double(const std::vector<double>&)> compute;
+        bool has_consumed_trigger = false;
+        std::tuple<std::uint64_t, std::uint64_t, std::int64_t> last_trigger_key{0, 0, -1};
+        bool need_new_trigger_after_reset = false;
+        bool was_healthy = false;
+    };
+
+    std::vector<std::string> derived_names;
+    std::vector<std::string> source_parts;
+    std::vector<std::string> source_vars;
+    std::vector<PluginSpec> plugins;
+
+    const std::vector<std::string>& derived_participant_names() const override { return derived_names; }
+    const std::vector<std::string>& watched_participants() const override { return source_parts; }
+    const std::vector<std::string>& watched_variables() const override { return source_vars; }
+
+    DerivedEvalResult evaluate(std::int64_t, std::int64_t, const std::vector<DerivedInputSample>& inputs,
+                               std::vector<DerivedOutputValue>& outputs) override
+    {
+        outputs.clear();
+        for (PluginSpec& pl : plugins)
+        {
+            eval_plugin(pl, inputs, outputs);
+        }
+        return {};
+    }
+
+private:
+    static void eval_plugin(PluginSpec& pl, const std::vector<DerivedInputSample>& inputs,
+                            std::vector<DerivedOutputValue>& outputs)
+    {
+        const auto find_input = [&](std::string_view name) -> const DerivedInputSample* {
+            for (const auto& s : inputs)
+            {
+                if (s.name == name)
+                {
+                    return &s;
+                }
+            }
+            return nullptr;
+        };
+        bool all_healthy = true;
+        std::vector<double> vals;
+        vals.reserve(pl.input_vars.size());
+        for (const std::string& vname : pl.input_vars)
+        {
+            const DerivedInputSample* s = find_input(vname);
+            const bool ok = s != nullptr && (s->flags & 1u) != 0 && (s->flags & 2u) == 0 && (s->flags & 4u) != 0 &&
+                            s->value.has_value() && s->sample_ns.has_value();
+            if (!ok)
+            {
+                all_healthy = false;
+                break;
+            }
+            vals.push_back(*s->value);
+        }
+        if (!all_healthy)
+        {
+            pl.was_healthy = false;
+            pl.need_new_trigger_after_reset = true;
+            if (const DerivedInputSample* trig = find_input(pl.trigger_var))
+            {
+                const bool trig_ok = (trig->flags & 1u) != 0 && (trig->flags & 2u) == 0 && (trig->flags & 4u) != 0 &&
+                                     trig->value.has_value() && trig->sample_ns.has_value();
+                if (trig_ok)
+                {
+                    pl.has_consumed_trigger = true;
+                    pl.last_trigger_key = {trig->gen, trig->seq, *trig->sample_ns};
+                }
+            }
+            outputs.push_back(DerivedOutputValue{pl.derived_participant, pl.output_name,
+                                                 DerivedOutputState::Invalid, std::nullopt});
+            return;
+        }
+        const DerivedInputSample* trig = find_input(pl.trigger_var);
+        const std::tuple<std::uint64_t, std::uint64_t, std::int64_t> trig_key{
+            trig->gen, trig->seq, trig->sample_ns.value_or(-1)};
+        const bool is_new = !pl.has_consumed_trigger || trig_key != pl.last_trigger_key;
+        if (!is_new)
+        {
+            outputs.push_back(DerivedOutputValue{
+                pl.derived_participant, pl.output_name,
+                pl.need_new_trigger_after_reset ? DerivedOutputState::Invalid : DerivedOutputState::Held,
+                std::nullopt});
+            return;
+        }
+        pl.has_consumed_trigger = true;
+        pl.last_trigger_key = trig_key;
+        pl.need_new_trigger_after_reset = false;
+        pl.was_healthy = true;
+        outputs.push_back(DerivedOutputValue{pl.derived_participant, pl.output_name,
+                                             DerivedOutputState::NewSample, pl.compute(vals)});
+    }
+};
+
+} // namespace
+
+TEST_CASE(scenario_if_after_start_derived_uses_other_peer_before_p_across_tick_after_settle)
+{
+    using control::Causality;
+    using control::ValueType;
+
+    ScenarioCatalog cat = restart_conditional_catalog();
+    control::VariableInfo derivedOut;
+    derivedOut.name = "out";
+    derivedOut.type = ValueType::Real;
+    derivedOut.causality = Causality::Output;
+    cat.push_back(CatalogParticipant{"Derived", "", 10ms, {derivedOut}});
+
+    const auto engineSchema = cat[0].variables;
+    const auto dashSchema = cat[1].variables;
+    const auto derivedSchema = cat[2].variables;
+
+    const DerivedManifestRead mr = read_derived_manifest(
+        R"({
+          "vehicle_sil_derived": 1,
+          "plugins": [{
+            "id": "sum_plugin",
+            "plugin": "sum",
+            "participant": "Derived",
+            "step_ms": 10,
+            "trigger": "Engine.engine.speed",
+            "inputs": ["Engine.engine.speed", "Dashboard.dash.mode"],
+            "outputs": ["out"]
+          }]
+        })",
+        "derived.json");
+    CHECK(mr.findings.empty());
+    CHECK(mr.manifest.has_value());
+    ScenarioContext ctx;
+    ctx.derived_manifest = &*mr.manifest;
+
+    const ScenarioRead sr = read_scenario(
+        "vehicle_sil_scenario: 2\n"
+        "inputs:\n"
+        "  Dashboard.dash.cmd: { dither: { triangle: { amplitude: 1, period_ms: 20 } } }\n"
+        "steps:\n"
+        "  - at_ms: 0\n"
+        "    set: { Dashboard.dash.cmd: 5 }\n"
+        "  - at_ms: 10\n"
+        "    stop: Engine\n"
+        "  - after_ms: 25\n"
+        "    expect: { Dashboard.dash.mode: 99 }\n"
+        "  - after_ms: 0\n"
+        "    start: Engine\n"
+        "  - after_ms: 0\n"
+        "    if: { Derived.out: 110 }\n"
+        "    set: { Dashboard.dash.cmd: 77 }\n"
+        "  - after_ms: 5\n"
+        "    if: { Derived.out: 299 }\n"
+        "    set: { Dashboard.dash.cmd: 88 }\n",
+        cat, ctx);
+    CHECK(sr.scenario.has_value());
+    const Scenario& s = *sr.scenario;
+
+    const std::size_t engIdx = participant_index(s, "Engine");
+    const std::size_t dashIdx = participant_index(s, "Dashboard");
+    const std::size_t derIdx = participant_index(s, "Derived");
+
+    std::vector<EnginePeer> initPeers(s.participants.size());
+    initPeers[engIdx] = EnginePeer{true, engineSchema, SimTime{0ms}};
+    initPeers[dashIdx] = EnginePeer{true, dashSchema, SimTime{0ms}};
+    initPeers[derIdx] = EnginePeer{true, derivedSchema, SimTime{0ms}};
+
+    StatefulTestDerivedEvaluator eval;
+    eval.derived_names = {"Derived"};
+    eval.source_parts = {"Engine", "Dashboard"};
+    eval.source_vars = {"Engine.engine.speed", "Dashboard.dash.mode"};
+    eval.plugins.push_back(StatefulTestDerivedEvaluator::PluginSpec{
+        "Derived",
+        "out",
+        "Engine.engine.speed",
+        {"Engine.engine.speed", "Dashboard.dash.mode"},
+        [](const std::vector<double>& xs) { return xs[0] + xs[1]; },
+    });
+
+    RestartConditionalPort port;
+    ScenarioEngine engine(s, 5ms, port);
+    engine.set_derived_evaluator(&eval);
+
+    port.on_peer_action = [&](const ScenarioStep& step, bool) -> PeerActionResult {
+        if (step.kind == StepKind::Stop)
+        {
+            return PeerActionResult::success();
+        }
+        // Start completes inside tick_after_settle(40 ms) AFTER Dashboard settled mode=99 at 40 ms.
+        engine.peer_started("Engine", EnginePeer{true, engineSchema, SimTime{30ms}});
+        engine.sample(engIdx, make_engine_snap(SimTime{30ms}, 100.0, 0, 1));
+        engine.sample(engIdx, make_engine_snap(SimTime{40ms}, 200.0, 0, 2));
+        return PeerActionResult::success();
+    };
+
+    engine.begin(initPeers);
+    engine.sample(engIdx, make_engine_snap(SimTime{0ms}, 50.0, 0, 1));
+    std::uint64_t dashSeq = 0;
+    bool settledAt40 = false;
+    for (int ms = 0; ms <= 60 && !engine.over(); ms += 5)
+    {
+        const SimTime p{std::chrono::milliseconds(ms)};
+        if (ms < 40)
+        {
+            engine.sample(dashIdx, make_dash_snap(p, 10, 5, ++dashSeq));
+        }
+        else if (ms > 40)
+        {
+            engine.sample(dashIdx, make_dash_snap(p, 99, 77, ++dashSeq));
+        }
+        const auto req = engine.tick_begin(p);
+        if (req)
+        {
+            if (ms == 40)
+            {
+                settledAt40 = true;
+                engine.sample(dashIdx, make_dash_snap(SimTime{40ms}, 99, 5, ++dashSeq));
+            }
+            (void)engine.tick_after_settle(p);
+        }
+    }
+
+    CHECK(settledAt40);
+    const ScenarioRun& run = engine.run();
+    CHECK(run.status == ScenarioStatus::Passed);
+    CHECK(run.steps[4].status == StepStatus::Passed);
+    CHECK(run.steps[4].issued);
+    CHECK(run.steps[4].condition != nullptr);
+    CHECK(run.steps[4].condition->matched);
+    CHECK(run.steps[4].condition->evaluated_at == SimTime{40ms});
+    CHECK_EQ(run.steps[4].condition->samples.size(), std::size_t{1});
+    CHECK(run.steps[4].condition->samples[0].variable == "Derived.out");
+    CHECK(run.steps[4].condition->samples[0].sample == SimTime{30ms});
+    CHECK(run.steps[4].condition->samples[0].value == std::optional<control::Value>(110.0));
+    // Subsequent tick (P' = 45 ms) observes Engine @ 40 ms (200) + live Dashboard @ 40 ms (99) = 299 @ 40 ms.
+    CHECK(run.steps[5].status == StepStatus::Passed);
+    CHECK(run.steps[5].issued);
+    CHECK(run.steps[5].condition != nullptr);
+    CHECK(run.steps[5].condition->matched);
+    CHECK(run.steps[5].condition->evaluated_at == SimTime{45ms});
+    CHECK(run.steps[5].condition->samples[0].sample == SimTime{40ms});
+    CHECK(run.steps[5].condition->samples[0].value == std::optional<control::Value>(299.0));
+}
+
+TEST_CASE(scenario_if_after_start_unrelated_derived_before_p_survives_peer_disconnect_at_p)
+{
+    using control::Causality;
+    using control::ValueType;
+
+    ScenarioCatalog cat = restart_conditional_catalog();
+    control::VariableInfo helperFlag;
+    helperFlag.name = "flag";
+    helperFlag.type = ValueType::Integer;
+    helperFlag.causality = Causality::Output;
+
+    control::VariableInfo helperCmd;
+    helperCmd.name = "cmd";
+    helperCmd.type = ValueType::Integer;
+    helperCmd.causality = Causality::Input;
+
+    control::VariableInfo valVar;
+    valVar.name = "val";
+    valVar.type = ValueType::Real;
+    valVar.causality = Causality::Output;
+
+    cat.push_back(CatalogParticipant{"Helper", "", 5ms, {helperFlag, helperCmd}});
+    cat.push_back(CatalogParticipant{"DerivedA", "", 10ms, {valVar}});
+    cat.push_back(CatalogParticipant{"DerivedB", "", 5ms, {valVar}});
+
+    const auto engineSchema = cat[0].variables;
+    const auto dashSchema = cat[1].variables;
+    const auto helperSchema = cat[2].variables;
+    const auto derASchema = cat[3].variables;
+    const auto derBSchema = cat[4].variables;
+
+    const DerivedManifestRead mr = read_derived_manifest(
+        R"({
+          "vehicle_sil_derived": 1,
+          "plugins": [
+            {
+              "id": "plugin_a",
+              "plugin": "pass_a",
+              "participant": "DerivedA",
+              "step_ms": 10,
+              "trigger": "Engine.engine.speed",
+              "inputs": ["Engine.engine.speed"],
+              "outputs": ["val"]
+            },
+            {
+              "id": "plugin_b",
+              "plugin": "pass_b",
+              "participant": "DerivedB",
+              "step_ms": 5,
+              "trigger": "Dashboard.dash.mode",
+              "inputs": ["Dashboard.dash.mode"],
+              "outputs": ["val"]
+            }
+          ]
+        })",
+        "derived_ab.json");
+    CHECK(mr.findings.empty());
+    CHECK(mr.manifest.has_value());
+    ScenarioContext ctx;
+    ctx.derived_manifest = &*mr.manifest;
+
+    const ScenarioRead sr = read_scenario(
+        "vehicle_sil_scenario: 2\n"
+        "inputs:\n"
+        "  Helper.cmd: { dither: { triangle: { amplitude: 1, period_ms: 20 } } }\n"
+        "steps:\n"
+        "  - at_ms: 0\n"
+        "    set: { Helper.cmd: 5 }\n"
+        "  - at_ms: 10\n"
+        "    stop: Engine\n"
+        "  - after_ms: 25\n"
+        "    expect: { Helper.flag: 1 }\n"
+        "  - after_ms: 0\n"
+        "    start: Engine\n"
+        "  - after_ms: 0\n"
+        "    if:\n"
+        "      Engine.engine.speed: 100\n"
+        "      DerivedB.val: 10\n"
+        "    set: { Helper.cmd: 77 }\n",
+        cat, ctx);
+    CHECK(sr.scenario.has_value());
+    const Scenario& s = *sr.scenario;
+
+    const std::size_t engIdx = participant_index(s, "Engine");
+    const std::size_t dashIdx = participant_index(s, "Dashboard");
+    const std::size_t helperIdx = participant_index(s, "Helper");
+    const std::size_t derAIdx = participant_index(s, "DerivedA");
+    const std::size_t derBIdx = participant_index(s, "DerivedB");
+
+    std::vector<EnginePeer> initPeers(s.participants.size());
+    initPeers[engIdx] = EnginePeer{true, engineSchema, SimTime{0ms}};
+    initPeers[dashIdx] = EnginePeer{true, dashSchema, SimTime{0ms}};
+    initPeers[helperIdx] = EnginePeer{true, helperSchema, SimTime{0ms}};
+    initPeers[derAIdx] = EnginePeer{true, derASchema, SimTime{0ms}};
+    initPeers[derBIdx] = EnginePeer{true, derBSchema, SimTime{0ms}};
+
+    // Deliberately does NOT override derived_participants_for_source() to verify ScenarioEngine
+    // protects unrelated healthy-before-P derived participants even with minimal evaluators.
+    StatefulTestDerivedEvaluator eval;
+    eval.derived_names = {"DerivedA", "DerivedB"};
+    eval.source_parts = {"Engine", "Dashboard"};
+    eval.source_vars = {"Engine.engine.speed", "Dashboard.dash.mode"};
+    eval.plugins.push_back(StatefulTestDerivedEvaluator::PluginSpec{
+        "DerivedA",
+        "val",
+        "Engine.engine.speed",
+        {"Engine.engine.speed"},
+        [](const std::vector<double>& xs) { return xs[0]; },
+    });
+    eval.plugins.push_back(StatefulTestDerivedEvaluator::PluginSpec{
+        "DerivedB",
+        "val",
+        "Dashboard.dash.mode",
+        {"Dashboard.dash.mode"},
+        [](const std::vector<double>& xs) { return xs[0]; },
+    });
+
+    RestartConditionalPort port;
+    ScenarioEngine engine(s, 5ms, port);
+    engine.set_derived_evaluator(&eval);
+
+    port.on_peer_action = [&](const ScenarioStep& step, bool) -> PeerActionResult {
+        if (step.kind == StepKind::Stop)
+        {
+            return PeerActionResult::success();
+        }
+        engine.peer_started("Engine", EnginePeer{true, engineSchema, SimTime{30ms}});
+        engine.sample(engIdx, make_engine_snap(SimTime{30ms}, 100.0, 0, 1));
+        return PeerActionResult::success();
+    };
+
+    auto make_helper_snap = [](SimTime at, std::int64_t flag, std::int64_t cmd, std::uint64_t seq) {
+        auto snap = std::make_shared<control::Snapshot>();
+        snap->time = at;
+        snap->sequence = seq;
+        snap->values = {flag, cmd};
+        return snap;
+    };
+
+    engine.begin(initPeers);
+    engine.sample(engIdx, make_engine_snap(SimTime{0ms}, 50.0, 0, 1));
+    std::uint64_t dashSeq = 0;
+    std::uint64_t helperSeq = 0;
+    bool settledAt40 = false;
+    for (int ms = 0; ms <= 60 && !engine.over(); ms += 5)
+    {
+        const SimTime p{std::chrono::milliseconds(ms)};
+        if (ms < 40)
+        {
+            engine.sample(dashIdx, make_dash_snap(p, 10, 0, ++dashSeq));
+            engine.sample(helperIdx, make_helper_snap(p, 0, 5, ++helperSeq));
+        }
+        else if (ms > 40)
+        {
+            engine.sample(helperIdx, make_helper_snap(p, 1, 77, ++helperSeq));
+        }
+        const auto req = engine.tick_begin(p);
+        if (req)
+        {
+            if (ms == 40)
+            {
+                settledAt40 = true;
+                // Dashboard disconnects at t == 40 ms while Helper settles flag=1 at 40 ms.
+                engine.peer_disconnected(dashIdx, SimTime{40ms});
+                engine.sample(helperIdx, make_helper_snap(SimTime{40ms}, 1, 5, ++helperSeq));
+            }
+            (void)engine.tick_after_settle(p);
+        }
+    }
+
+    CHECK(settledAt40);
+    const ScenarioRun& run = engine.run();
+    CHECK(run.status == ScenarioStatus::Passed);
+    CHECK(run.steps[4].status == StepStatus::Passed);
+    CHECK(run.steps[4].issued);
+    CHECK(run.steps[4].condition != nullptr);
+    CHECK(run.steps[4].condition->matched);
+    CHECK(run.steps[4].condition->evaluated_at == SimTime{40ms});
+    CHECK_EQ(run.steps[4].condition->samples.size(), std::size_t{2});
+    CHECK(run.steps[4].condition->samples[0].variable == "Engine.engine.speed");
+    CHECK_EQ(run.steps[4].condition->samples[0].generation, std::uint64_t{2});
+    CHECK(run.steps[4].condition->samples[0].sample == SimTime{30ms});
+    CHECK(run.steps[4].condition->samples[0].value == std::optional<control::Value>(100.0));
+    CHECK(run.steps[4].condition->samples[1].variable == "DerivedB.val");
+    CHECK(run.steps[4].condition->samples[1].sample == SimTime{35ms});
+    CHECK(run.steps[4].condition->samples[1].value == std::optional<control::Value>(10.0));
+
+    // Subcase: When a dependent derived participant (Derived) reads BOTH Engine and Dashboard,
+    // and Dashboard disconnects at t == 40 ms during tick_after_settle(40 ms), the after_ms: 0
+    // conditional set at P = 40 ms succeeds on < 40 ms state (110 @ 30 ms) while live Derived is
+    // reconciled to invalidated at 40 ms so a subsequent check at P' = 45 ms fails closed.
+    {
+        ScenarioCatalog depCat = restart_conditional_catalog();
+        depCat.push_back(CatalogParticipant{"Helper", "", 5ms, {helperFlag, helperCmd}});
+        depCat.push_back(CatalogParticipant{"Derived", "", 10ms, {valVar}});
+
+        const DerivedManifestRead depMr = read_derived_manifest(
+            R"({
+              "vehicle_sil_derived": 1,
+              "plugins": [{
+                "id": "sum_dep",
+                "plugin": "sum",
+                "participant": "Derived",
+                "step_ms": 10,
+                "trigger": "Engine.engine.speed",
+                "inputs": ["Engine.engine.speed", "Dashboard.dash.mode"],
+                "outputs": ["val"]
+              }]
+            })",
+            "derived_dep_disc.json");
+        CHECK(depMr.findings.empty());
+        CHECK(depMr.manifest.has_value());
+        ScenarioContext depCtx;
+        depCtx.derived_manifest = &*depMr.manifest;
+
+        const ScenarioRead depSr = read_scenario(
+            "vehicle_sil_scenario: 2\n"
+            "inputs:\n"
+            "  Helper.cmd: { dither: { triangle: { amplitude: 1, period_ms: 20 } } }\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Helper.cmd: 5 }\n"
+            "  - at_ms: 10\n"
+            "    stop: Engine\n"
+            "  - after_ms: 25\n"
+            "    expect: { Helper.flag: 1 }\n"
+            "  - after_ms: 0\n"
+            "    start: Engine\n"
+            "  - after_ms: 0\n"
+            "    if: { Derived.val: 110 }\n"
+            "    set: { Helper.cmd: 77 }\n"
+            "  - after_ms: 5\n"
+            "    if: { Derived.val: { ge: 0 } }\n"
+            "    set: { Helper.cmd: 88 }\n",
+            depCat, depCtx);
+        CHECK(depSr.scenario.has_value());
+        const Scenario& depS = *depSr.scenario;
+
+        const std::size_t dEng = participant_index(depS, "Engine");
+        const std::size_t dDash = participant_index(depS, "Dashboard");
+        const std::size_t dHelper = participant_index(depS, "Helper");
+        const std::size_t dDer = participant_index(depS, "Derived");
+
+        std::vector<EnginePeer> dPeers(depS.participants.size());
+        dPeers[dEng] = EnginePeer{true, engineSchema, SimTime{0ms}};
+        dPeers[dDash] = EnginePeer{true, dashSchema, SimTime{0ms}};
+        dPeers[dHelper] = EnginePeer{true, helperSchema, SimTime{0ms}};
+        dPeers[dDer] = EnginePeer{true, derASchema, SimTime{0ms}};
+
+        StatefulTestDerivedEvaluator depEval;
+        depEval.derived_names = {"Derived"};
+        depEval.source_parts = {"Engine", "Dashboard"};
+        depEval.source_vars = {"Engine.engine.speed", "Dashboard.dash.mode"};
+        depEval.plugins.push_back(StatefulTestDerivedEvaluator::PluginSpec{
+            "Derived",
+            "val",
+            "Engine.engine.speed",
+            {"Engine.engine.speed", "Dashboard.dash.mode"},
+            [](const std::vector<double>& xs) { return xs[0] + xs[1]; },
+        });
+
+        RestartConditionalPort depPort;
+        ScenarioEngine depEngine(depS, 5ms, depPort);
+        depEngine.set_derived_evaluator(&depEval);
+
+        depPort.on_peer_action = [&](const ScenarioStep& step, bool) -> PeerActionResult {
+            if (step.kind == StepKind::Stop)
+            {
+                return PeerActionResult::success();
+            }
+            depEngine.peer_started("Engine", EnginePeer{true, engineSchema, SimTime{30ms}});
+            depEngine.sample(dEng, make_engine_snap(SimTime{30ms}, 100.0, 0, 1));
+            return PeerActionResult::success();
+        };
+
+        depEngine.begin(dPeers);
+        depEngine.sample(dEng, make_engine_snap(SimTime{0ms}, 50.0, 0, 1));
+        std::uint64_t dDashSeq = 0;
+        std::uint64_t dHelperSeq = 0;
+        bool dSettledAt40 = false;
+        for (int ms = 0; ms <= 60 && !depEngine.over(); ms += 5)
+        {
+            const SimTime p{std::chrono::milliseconds(ms)};
+            if (ms < 40)
+            {
+                depEngine.sample(dDash, make_dash_snap(p, 10, 0, ++dDashSeq));
+                depEngine.sample(dHelper, make_helper_snap(p, 0, 5, ++dHelperSeq));
+            }
+            else if (ms > 40)
+            {
+                depEngine.sample(dHelper, make_helper_snap(p, 1, 77, ++dHelperSeq));
+            }
+            const auto req = depEngine.tick_begin(p);
+            if (req)
+            {
+                if (ms == 40)
+                {
+                    dSettledAt40 = true;
+                    depEngine.peer_disconnected(dDash, SimTime{40ms});
+                    depEngine.sample(dHelper, make_helper_snap(SimTime{40ms}, 1, 5, ++dHelperSeq));
+                }
+                (void)depEngine.tick_after_settle(p);
+            }
+        }
+
+        CHECK(dSettledAt40);
+        const ScenarioRun& dRun = depEngine.run();
+        CHECK(dRun.status == ScenarioStatus::Failed);
+        CHECK(dRun.steps[4].status == StepStatus::Passed);
+        CHECK(dRun.steps[4].issued);
+        CHECK(dRun.steps[4].condition != nullptr);
+        CHECK(dRun.steps[4].condition->matched);
+        CHECK(dRun.steps[4].condition->samples[0].sample == SimTime{30ms});
+        CHECK(dRun.steps[4].condition->samples[0].value == std::optional<control::Value>(110.0));
+        // Step 5 (P' = 45 ms) MUST fail closed because Dashboard disconnected at 40 ms -> Derived invalidated!
+        CHECK(dRun.steps[5].status == StepStatus::Failed);
+        CHECK(!dRun.steps[5].issued);
+        CHECK(dRun.steps[5].condition != nullptr);
+        CHECK(!dRun.steps[5].condition->matched);
+    }
+}
+
 
