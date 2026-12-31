@@ -474,6 +474,8 @@ TEST_CASE(is_shared_warning_takes_the_warnings_of_the_bridges_about_a_device_in_
     CHECK(vehicle_sil::runner::detail::is_shared_warning("[eth-bridge] warning: interface 'fake0' is also used by another vehicle-sil bridge (process 4321): the frames of both mix there: ..."));
     CHECK(vehicle_sil::runner::detail::is_shared_warning("[bridge] warning: XL 'Virtual Channel 1' is also used by 2 more vehicle-sil bridges (processes 1, 2): ..."));
     CHECK(vehicle_sil::runner::detail::is_shared_warning("warning: x is also used by another vehicle-sil bridge"));
+    CHECK(!vehicle_sil::runner::detail::is_shared_warning(
+        "[eth-bridge] warning: host interface 'vsil0' is also used by another vehicle-sil bridge"));
     CHECK(!vehicle_sil::runner::detail::is_shared_warning("[bridge] warning: --tx-timeout-ms is not used: it needs init access"));
     CHECK(!vehicle_sil::runner::detail::is_shared_warning("[bridge] link link=up device=ab marked=1 shared=1"));
     CHECK(!vehicle_sil::runner::detail::is_shared_warning("[bridge] FAIL: interface is also used by another vehicle-sil bridge"));

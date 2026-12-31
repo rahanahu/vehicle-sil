@@ -55,6 +55,24 @@ std::string hex4(std::uint16_t value)
     return text;
 }
 
+bool is_adapter_guid(std::string_view text)
+{
+    if (text.size() != 36)
+    {
+        return false;
+    }
+    for (std::size_t i = 0; i < text.size(); ++i)
+    {
+        const char c = text[i];
+        const bool separator = i == 8 || i == 13 || i == 18 || i == 23;
+        if (separator ? c != '-' : !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 std::optional<ConnectRequest> parse_connect(std::string_view text)
@@ -480,12 +498,17 @@ std::string connect_device_key(NetworkKind kind, std::string_view target, Os os)
         {
             c = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
         }
-        // Npcap accepts both the device path and the brace-delimited adapter GUID.
+        // Npcap accepts the device path and the adapter GUID with or without braces.
         constexpr std::string_view npf = R"(\device\npf_)";
         if (key.starts_with(npf) && key.size() == npf.size() + 38 &&
-            key[npf.size()] == '{' && key.back() == '}')
+            key[npf.size()] == '{' && key.back() == '}' &&
+            is_adapter_guid(std::string_view(key).substr(npf.size() + 1, 36)))
         {
             key.erase(0, npf.size());
+        }
+        else if (is_adapter_guid(key))
+        {
+            key = "{" + key + "}";
         }
     }
     return key;

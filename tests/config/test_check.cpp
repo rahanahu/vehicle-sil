@@ -2259,6 +2259,8 @@ TEST_CASE(explicit_ethernet_interfaces_refuse_duplicate_selectors_on_both_sides)
     CHECK(alias_queries == 1);
     CHECK(alias.findings.size() == 1 && alias.findings[0].code == "connect-target-shared");
     CHECK(alias.outside.size() == 1 && !alias.outside[0].arguments);
+    CHECK(connect_device_key(NetworkKind::Ethernet, "00112233-4455-6677-8899-AABBCCDDEEFF", Os::Windows) ==
+          "{00112233-4455-6677-8899-aabbccddeeff}");
 }
 
 TEST_CASE(connect_target_shared_compares_the_name_without_the_backend)

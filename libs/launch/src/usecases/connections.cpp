@@ -1117,8 +1117,8 @@ std::map<std::string, std::string> resolve_ethernet_aliases_from_list(const Targ
         {
             continue;
         }
-        const auto key = config::connect_device_key(NetworkKind::Ethernet, target.value, config::Os::Windows);
-        const auto device = config::connect_device_key(NetworkKind::Ethernet, target.pcap_name, config::Os::Windows);
+        const auto key = config::connect_device_key(NetworkKind::Ethernet, "npcap:" + target.value, config::Os::Windows);
+        const auto device = config::connect_device_key(NetworkKind::Ethernet, "npcap:" + target.pcap_name, config::Os::Windows);
         if (!key.empty() && !device.empty() && key != device)
         {
             out.emplace(key, device);
