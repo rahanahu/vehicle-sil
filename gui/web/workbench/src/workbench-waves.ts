@@ -209,6 +209,54 @@ export function mergeInheritedBreaks(
   return result;
 }
 
+export interface ScopedInheritedWaves {
+  readonly ownerKey: string | null;
+  readonly histories: ReadonlyMap<string, WavePoint[]>;
+  readonly breaks: ReadonlyMap<string, number[]>;
+}
+
+const EMPTY_WAVE_HISTORIES: ReadonlyMap<string, WavePoint[]> = new Map();
+const EMPTY_WAVE_BREAKS: ReadonlyMap<string, number[]> = new Map();
+
+export function emptyInheritedWaves(): ScopedInheritedWaves {
+  return {
+    ownerKey: null,
+    histories: EMPTY_WAVE_HISTORIES,
+    breaks: EMPTY_WAVE_BREAKS,
+  };
+}
+
+export function readScopedInheritedWaves(
+  state: ScopedInheritedWaves,
+  ownerKey: string | null,
+): {
+  readonly histories: ReadonlyMap<string, WavePoint[]>;
+  readonly breaks: ReadonlyMap<string, number[]>;
+} {
+  if (ownerKey !== null && state.ownerKey === ownerKey) {
+    return { histories: state.histories, breaks: state.breaks };
+  }
+  return { histories: EMPTY_WAVE_HISTORIES, breaks: EMPTY_WAVE_BREAKS };
+}
+
+export function mergeScopedInheritedWaves(
+  current: ScopedInheritedWaves,
+  ownerKey: string | null,
+  histories: readonly [string, WavePoint[]][],
+  breaks: unknown,
+): ScopedInheritedWaves {
+  if (ownerKey === null) return emptyInheritedWaves();
+  const base = readScopedInheritedWaves(current, ownerKey);
+  return {
+    ownerKey,
+    histories: mergeInheritedHistories(base.histories, histories),
+    breaks:
+      Array.isArray(breaks) && breaks.length > 0
+        ? mergeInheritedBreaks(base.breaks, breaks)
+        : base.breaks,
+  };
+}
+
 export function computeWaveDomain(histories: readonly (readonly WavePoint[])[]): WaveDomain {
   let start = Infinity;
   let end = -Infinity;
@@ -415,12 +463,14 @@ export class WorkbenchWaveGapTracker {
   exportBreaks(
     traces: readonly WaveSelection[],
     inherited?: ReadonlyMap<string, readonly number[]>,
+    expectedRunKey?: string | null,
   ): [string, number[]][] {
+    const trackerMatches = expectedRunKey === undefined || expectedRunKey === this.lastRunKey;
     const out: [string, number[]][] = [];
     for (const trace of traces) {
       const id = refKey(trace);
       const merged = new Set<number>();
-      const tracked = this.trackers.get(id)?.breaks();
+      const tracked = trackerMatches ? this.trackers.get(id)?.breaks() : undefined;
       if (tracked) {
         for (const b of tracked) merged.add(b);
       }

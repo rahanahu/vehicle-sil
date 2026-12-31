@@ -19,7 +19,10 @@ import {
   WorkbenchWaveGapTracker,
   buildWaveTracks,
   computeWaveDomain,
+  emptyInheritedWaves,
   mergeInheritedBreaks,
+  mergeScopedInheritedWaves,
+  readScopedInheritedWaves,
   refKey,
   type WavePoint,
   type WaveSelection,
@@ -1209,5 +1212,95 @@ describe('workbench-waves gap segmentation and tracker', () => {
     // A fresh tab that has inherited breaks but hasn't observed locally still relays them.
     const freshTab = new WorkbenchWaveGapTracker();
     expect(freshTab.exportBreaks(traces, sanitized)).toEqual([[refKey(speedTrace), [100, 300]]]);
+
+    // Scoped inherited waves and expectedRunKey prevent Run 1 breaks/histories from leaking into Run 2.
+    const run1Key = '1:inst:1';
+    const run2Key = '2:inst:2';
+    const inheritedRun1 = mergeScopedInheritedWaves(
+      emptyInheritedWaves(),
+      run1Key,
+      [
+        [
+          refKey(speedTrace),
+          [
+            { sampleMs: 100, value: 1200 },
+            { sampleMs: 200, value: 1200 },
+            { sampleMs: 500, value: 1200 },
+          ],
+        ],
+      ],
+      [[refKey(speedTrace), [200]]],
+    );
+    expect(readScopedInheritedWaves(inheritedRun1, run1Key).breaks.get(refKey(speedTrace))).toEqual(
+      [200],
+    );
+    const scopedForRun2 = readScopedInheritedWaves(inheritedRun1, run2Key);
+    expect(scopedForRun2.histories.size).toBe(0);
+    expect(scopedForRun2.breaks.size).toBe(0);
+
+    // Tab 2 tracker observed Run 1 with a break at 200 ms; when Run 2 starts, exportBreaks
+    // scoped to run2Key must export zero breaks even before observe() runs on Run 2.
+    const tab2Tracker = new WorkbenchWaveGapTracker();
+    tab2Tracker.observe({
+      runKey: run1Key,
+      online: true,
+      runState: 'running',
+      connectionEpoch: 1,
+      variablesStatus: 'ready',
+      peers: [mkPeer(true, 1, 'inc-1')],
+      readings: mkReading(500, 1200, 1),
+      traces,
+      histories: [
+        [
+          { sampleMs: 100, value: 1200 },
+          { sampleMs: 200, value: 1200 },
+          { sampleMs: 500, value: 1200 },
+        ],
+      ],
+      inheritedBreaks: readScopedInheritedWaves(inheritedRun1, run1Key).breaks,
+    });
+    expect(
+      tab2Tracker.exportBreaks(
+        traces,
+        readScopedInheritedWaves(inheritedRun1, run1Key).breaks,
+        run1Key,
+      ),
+    ).toEqual([[refKey(speedTrace), [200]]]);
+    expect(tab2Tracker.exportBreaks(traces, scopedForRun2.breaks, run2Key)).toEqual([]);
+
+    // Synchronous session-switch observe (before variables/readings switch) with scoped empty inputs
+    // resets tracker cleanly for Run 2 without leaking Run 1's 200 ms break.
+    tab2Tracker.observe({
+      runKey: run2Key,
+      online: true,
+      runState: 'running',
+      connectionEpoch: 1,
+      variablesStatus: 'unknown',
+      peers: [],
+      readings: {},
+      traces,
+      histories: [[]],
+      inheritedBreaks: scopedForRun2.breaks,
+    });
+    const run2Hist: WavePoint[] = [
+      { sampleMs: 100, value: 1200 },
+      { sampleMs: 200, value: 1200 },
+      { sampleMs: 300, value: 1200 },
+      { sampleMs: 400, value: 1200 },
+    ];
+    const run2Breaks = tab2Tracker.observe({
+      runKey: run2Key,
+      online: true,
+      runState: 'running',
+      connectionEpoch: 1,
+      variablesStatus: 'ready',
+      peers: [mkPeer(true, 1, 'inc-run2')],
+      readings: mkReading(400, 1200, 1),
+      traces,
+      histories: [run2Hist],
+      inheritedBreaks: scopedForRun2.breaks,
+    });
+    expect(run2Breaks.size).toBe(0);
+    expect(tab2Tracker.exportBreaks(traces, scopedForRun2.breaks, run2Key)).toEqual([]);
   });
 });
