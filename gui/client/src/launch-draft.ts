@@ -7,6 +7,8 @@ import { isRunBusy } from './front-staged';
 // and pre-send vs post-send abort-safe start / disconnectMonitorAndStart orchestration.
 import { parseXlTargetValue } from './front-outside';
 import type { ConnectSelection } from './protocol/connect';
+import { readCheckResult } from './protocol/launcher';
+import { ProtocolError } from './protocol/read';
 import { bindLaunchOwner, launchStartGuard, type LaunchStartGuard } from './launch-owner';
 import { actionError } from './front-actions';
 import { until } from './front-wait';
@@ -544,6 +546,21 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     return next.snapshot;
   };
 
+  const refusedTargetCheck = (error: ActionError, file: string): CheckResult | null => {
+    if (error.code !== 'target-not-listed' || typeof error.detail !== 'object' || !error.detail) {
+      return null;
+    }
+    const detail = error.detail as { check?: unknown };
+    if (!Object.hasOwn(detail, 'check')) return null;
+    try {
+      const result = readCheckResult(detail.check, 'error.detail.check');
+      return result.file === file ? result : null;
+    } catch (error) {
+      if (error instanceof ProtocolError) return null;
+      throw error;
+    }
+  };
+
   const runCheckInternal = (opts: {
     readonly fresh: boolean;
     readonly auto: boolean;
@@ -786,6 +803,38 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         (error: unknown) => {
           if (!acceptCompletion()) return;
           const err = actionError(error);
+          const report = refusedTargetCheck(err, req.file);
+          if (report !== null) {
+            const previousKinds = new Map(
+              checkResult?.networks.map(({ name, kind }) => [name, kind]),
+            );
+            const changed = new Set(
+              report.networks.flatMap(({ name, kind }) => {
+                const previous = previousKinds.get(name);
+                return name !== null && kind !== null && previous != null && previous !== kind
+                  ? [name]
+                  : [];
+              }),
+            );
+            // Publish the current topology without using the refused Check to authorize Start.
+            checkResult = report;
+            checkResultKey = null;
+            checkResultScenario = reqScenario;
+            lastCheckedConnect = reqConnect;
+
+            const retained = Object.entries(reqConnect).filter(([name]) => !changed.has(name));
+            if (retained.length < Object.keys(reqConnect).length) {
+              applyAction({ type: 'update', patch: { connect: Object.fromEntries(retained) } });
+              // Auto mode already schedules the edited draft. An explicit Check can complete
+              // with its recheck, provided no subscriber superseded it during the edit.
+              if (!opts.auto && !disposed && revision === entryRevision + 1 && checking === null) {
+                resolve(runCheckInternal({ ...opts, fresh: true }));
+              } else {
+                reject(err);
+              }
+              return;
+            }
+          }
           checkError = err;
           checkErrorKey = req.key;
           commit();

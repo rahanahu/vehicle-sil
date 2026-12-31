@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 
@@ -49,6 +50,12 @@ def peer_variables(name: str) -> list[dict]:
 
 def version() -> str:
     return os.environ.get("REPLAY_VERSION") or __version__
+
+
+def external_network_kind(text: str) -> str:
+    """Follow the kind of the ETH_EXT fixture when it is edited during a GUI test."""
+    match = re.search(r"(?m)^\s*- name: ETH_EXT\n[ \t]+kind: (can|ethernet)\s*$", text)
+    return match[1] if match else "ethernet"
 
 
 def features() -> list[str]:

@@ -1590,8 +1590,14 @@ class ConfigService:
                 relative, intent.get("connect", {}), network_names(result),
                 checked_version=verified_version,
             )
-        except BaseException:
+        except BaseException as error:
             self._invalidate_inspection_if_version(_intent_inspection_key(relative, intent), verified_version)
+            if (isinstance(error, Refused) and error.code == "target-not-listed" and isinstance(error.detail, dict)
+                    and result.get("result") in ("passed", "failed") and verified_version is not None
+                    and self._result_sha256(result) == verified_version.sha256
+                    and await self._verify_version(verified_version)):
+                # The check still describes the saved file, even though its device targets were refused.
+                error.detail = {**error.detail, "check": result}
             raise
         return code, result
 

@@ -1140,6 +1140,12 @@
             @if (checkDeferredText(); as deferredMsg) {
               <p class="hint" role="status" data-testid="check-card-deferred">{{ deferredMsg }}</p>
             }
+            @if (draftCheck().error; as error) {
+              <div class="error" role="alert">
+                <p i18n>照合できませんでした。</p>
+                <p lang="en">{{ error.message }}</p>
+              </div>
+            }
             @if (shownCheck(); as check) {
               @if (check.scenario; as scenario) {
                 <p class="hint" data-testid="check-scenario">
@@ -1171,9 +1177,7 @@
               />
             } @else if (draftCheck().status === 'loading') {
               <p class="hint" i18n>照合しています。</p>
-            } @else if (draftCheck().status === 'error') {
-              <p class="error" i18n>照合できませんでした。</p>
-            } @else if (!checkDeferredText()) {
+            } @else if (!draftCheck().error && !checkDeferredText()) {
               <p class="hint" i18n>構成ファイルを選ぶと照合します。</p>
             }
           </mat-card-content>

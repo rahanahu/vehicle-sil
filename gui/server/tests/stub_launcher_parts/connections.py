@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import time
 
-from .common import emit, version
+from .common import emit, external_network_kind, version
 
 
 def handle_connections(argv: list[str]) -> int:
@@ -13,6 +14,15 @@ def handle_connections(argv: list[str]) -> int:
         time.sleep(delay_ms / 1000.0)
     cfg = argv[-1]
     net = argv[argv.index("--network") + 1] if "--network" in argv else ""
+    if net == "ETH_EXT" and external_network_kind(Path(cfg).read_text(encoding="utf-8")) == "can":
+        emit({
+            "vehicle_sil_connections": 1, "vehicle_sil": version(), "file": cfg,
+            "result": "listed", "findings": [],
+            "networks": [{"name": net, "kind": "can", "backend": "socketcan", "list": {"targets": [
+                {"value": "fake-can0", "label": "fake-can0", "usable": True},
+            ]}}],
+        })
+        return 0
     if net == "ETH_EXT":
         backend = os.environ.get("REPLAY_ETHERNET_BACKEND", "packet")
         usable = ["fake0", "fake1", "fake-echo", "fake-wifi", "fake-down", *[f"fake{i}" for i in range(2, 12)]]

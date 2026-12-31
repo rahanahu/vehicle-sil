@@ -1,5 +1,9 @@
 // 実行の画面でネットワークを外につなぐ（<vsil-connect> / <vsil-outside> + 1x 実時間固定バッジ）の E2E 試験。
 import { expect, test } from './support/gui-test';
+import { test as browserTest, type Response } from '@playwright/test';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { copyConfigsRoot, launchGuiServer, REPLAY_LAUNCHER } from './support/gui-server';
 import { VIEWPORTS, findLayoutProblems } from './support/layout';
 import {
   RUN_TIMEOUT,
@@ -17,6 +21,122 @@ import {
 } from './support/run-page';
 
 const SHOTS_DIR = process.env['VEHICLE_SIL_GUI_SHOTS'];
+
+browserTest(
+  'Check again replaces the picker after a same-file network kind change',
+  async ({ page }, testInfo) => {
+    browserTest.skip(testInfo.project.name !== 'static', 'only with the built screen');
+    const root = copyConfigsRoot();
+    try {
+      const server = await launchGuiServer({ launcher: REPLAY_LAUNCHER, root, port: 0 });
+      try {
+        await page.goto(server.url);
+        await expect(page.getByRole('heading', { level: 1, name: WORDS.ja.run })).toBeVisible();
+        await choose(page, 'connect.yaml');
+        await openAdvancedOptions(page);
+
+        const file = 'connect.yaml';
+        const network = page.getByTestId('connect-ETH_EXT');
+        const part = network.locator('vsil-connect');
+        const physical = network.getByRole('combobox', { name: 'Physical NIC' });
+        const virtual = network.getByRole('combobox', { name: 'Virtual NIC' });
+        const checkRequest = (response: Response) => {
+          const req = response.request();
+          if (!response.url().endsWith('/api/check') || req.method() !== 'POST') return null;
+          return req.postDataJSON() as { file?: string; connect?: Record<string, unknown> };
+        };
+        const checkedWithSelection = () =>
+          page.waitForResponse((response) => {
+            const request = checkRequest(response);
+            return (
+              response.ok() && request?.file === file && request.connect?.['ETH_EXT'] !== undefined
+            );
+          });
+
+        const ethernet = 'kind: ethernet\n    external: { all_frames: true }';
+        const can = 'kind: can';
+        const changeKindAndRecheck = async (from: string, to: string, nextKind: string) => {
+          await selectRunTab(page, 'diagnostics');
+          const path = join(root, file);
+          const original = readFileSync(path, 'utf8');
+          const before = `name: ETH_EXT
+    ${from}`;
+          expect(original).toContain(before);
+          writeFileSync(
+            path,
+            original.replace(
+              before,
+              `name: ETH_EXT
+    ${to}`,
+            ),
+          );
+
+          const refused = page.waitForResponse(async (response) => {
+            const request = checkRequest(response);
+            if (
+              response.status() !== 400 ||
+              request?.file !== file ||
+              request.connect?.['ETH_EXT'] === undefined
+            ) {
+              return false;
+            }
+            const body = await response.json();
+            return (
+              body.error?.detail?.check?.networks.some(
+                (row: { name: string; kind: string }) =>
+                  row.name === 'ETH_EXT' && row.kind === nextKind,
+              ) === true
+            );
+          });
+          const repaired = page.waitForResponse((response) => {
+            const request = checkRequest(response);
+            return (
+              response.ok() && request?.file === file && request.connect?.['ETH_EXT'] === undefined
+            );
+          });
+          await page.getByRole('button', { name: WORDS.ja.recheck }).click();
+          const refusal = await (await refused).json();
+          expect(refusal.error.code).toBe('target-not-listed');
+          expect(refusal.error.detail.check.networks).toContainEqual(
+            expect.objectContaining({ name: 'ETH_EXT', kind: nextKind }),
+          );
+          await repaired;
+          await selectRunTab(page, 'overview');
+          await openAdvancedOptions(page);
+          await expect(part).toHaveAttribute('network-kind', nextKind);
+          await expect(page.getByTestId('connect-summary')).toHaveCount(0);
+        };
+
+        await physical.press('ArrowDown');
+        await expect(physical.locator('option[value="fake0"]')).toHaveCount(1);
+        await physical.selectOption('fake0');
+        const dualChecked = page.waitForResponse((response) => {
+          const request = checkRequest(response);
+          const selection = request?.connect?.['ETH_EXT'] as { virtual?: string } | undefined;
+          return response.ok() && request?.file === file && selection?.virtual === 'tap:fake-tap';
+        });
+        await virtual.selectOption('tap:fake-tap');
+        await dualChecked;
+        await changeKindAndRecheck(ethernet, can, 'can');
+        const canPicker = network.getByRole('combobox', { name: 'ETH_EXT' });
+        await expect(canPicker).toHaveValue('none');
+
+        await canPicker.press('ArrowDown');
+        await expect(canPicker.locator('option[value="fake-can0"]')).toHaveCount(1);
+        const canChecked = checkedWithSelection();
+        await canPicker.selectOption('fake-can0');
+        await canChecked;
+        await changeKindAndRecheck(can, ethernet, 'ethernet');
+        await expect(physical).toHaveValue('none');
+        await expect(virtual).toHaveValue('none');
+      } finally {
+        await server.stop();
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
 
 test('outside network connection: lazy list on open, 1x real-time lock badge, active row while running, persistence after end, and reset on language switch', async ({
   page,

@@ -169,10 +169,17 @@ def test_a_target_that_the_last_list_did_not_give_as_usable_is_refused(tmp_path:
     shutil.copytree(CONFIGS, root)
     shutil.copy(root / FILE, root / "other.yaml")  # another file with the same networks
 
+    def expect_detail(error: dict, path: str, target: str) -> None:
+        detail = dict(error["detail"])
+        if path == "api/check":
+            check = detail.pop("check")
+            assert check["file"] == FILE and check["networks"][1]["kind"] == "ethernet"
+        assert detail == {"network": "ETH_EXT", "target": target}
+
     async def main(c: Client) -> None:
         for path in ("api/check", "api/run"):  # before any list
             error = refused(*await c.post(path, {"file": FILE, "connect": {"ETH_EXT": "fake0"}}), "target-not-listed")
-            assert error["detail"] == {"network": "ETH_EXT", "target": "fake0"}
+            expect_detail(error, path, "fake0")
             assert "there is no list of where 'ETH_EXT' of connect.yaml can be connected" in error["message"]
             assert 'POST api/connections {"file": "connect.yaml", "network": "ETH_EXT"}' in error["message"]
         status, reply = await c.post("api/check", {"file": FILE, "connect": {"ETH_EXT": "none"}})
@@ -182,7 +189,7 @@ def test_a_target_that_the_last_list_did_not_give_as_usable_is_refused(tmp_path:
             for path in ("api/check", "api/run"):
                 error = refused(*await c.post(path, {"file": FILE, "connect": {"ETH_EXT": target}}),
                                 "target-not-listed")
-                assert error["detail"] == {"network": "ETH_EXT", "target": target}
+                expect_detail(error, path, target)
                 assert (f"the last list of 'ETH_EXT' of connect.yaml does not have {target!r} as usable (the usable "
                         'ones: "fake0", "fake1", "fake-echo", "fake-wifi", "fake-down" and 11 more)') \
                     in error["message"], error

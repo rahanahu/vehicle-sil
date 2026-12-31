@@ -201,6 +201,73 @@ describe('createLaunchDraft', () => {
     },
   );
 
+  it.each(['ethernet', 'can'] as const)(
+    'reconciles a refused Check after a network changes from %s and preserves other selections',
+    async (oldKind) => {
+      const rig = await harness.open();
+      await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
+      const file = 'sim-a.yaml';
+      const name = '__proto__';
+      const draft = createLaunchDraft(rig.front, { mode: 'fixed', file, checkMode: 'on-demand' });
+      const target = oldKind === 'can' ? 'can0' : { physical: 'eth0', virtual: 'tap:host0' };
+      const retained = { OTHER: 'can1' };
+      const initial = { ...retained, [name]: target };
+      draft.update({ connect: initial });
+
+      const report = (kind: string) =>
+        makeCheckResponse(file, {
+          networks: [
+            { name, kind, participants: [] },
+            { name: 'OTHER', kind: 'can', participants: [] },
+          ],
+        });
+      const before = draft.check();
+      rig.http.expectOne('api/check').flush(report(oldKind));
+      await before;
+
+      const current = report(oldKind === 'can' ? 'ethernet' : 'can');
+      const refusal = (network: string) =>
+        new HttpError(400, 'Bad Request', {
+          code: 'target-not-listed',
+          message: 'list the target again',
+          detail: { network, check: current['check'] },
+        });
+      const oldCheck = draft.check({ fresh: true }).catch((error: unknown) => error);
+      const older = rig.http.expectOne('api/check');
+      const after = draft.check({ fresh: true }).catch((error: unknown) => error);
+      older.fail(refusal(name));
+      await expect(oldCheck).resolves.toMatchObject({ code: 'aborted' });
+      await rig.turn();
+      expect(draft.get().selection.connect).toEqual(initial);
+      expect(draft.get().check.result?.networks[0]?.kind).toBe(oldKind);
+
+      const stale = rig.http.expectOne('api/check');
+      expect(stale.request.body).toMatchObject({ connect: initial });
+      stale.fail(refusal(name));
+      await rig.turn();
+      expect(draft.get().selection.connect).toEqual(retained);
+      expect(draft.get().check.result?.networks[0]?.kind).toBe(
+        oldKind === 'can' ? 'ethernet' : 'can',
+      );
+      expect(draft.get().check.matchesCurrent).toBe(false);
+
+      const recheck = rig.http.expectOne('api/check');
+      expect((recheck.request.body as { connect: unknown }).connect).toEqual(retained);
+      // A same-kind target refusal on the follow-up preserves its selection and remains a refusal.
+      recheck.fail(refusal('OTHER'));
+      await expect(after).resolves.toMatchObject({ code: 'target-not-listed' });
+      expect(draft.get().selection.connect).toEqual(retained);
+      expect(draft.get().check.status).toBe('error');
+      expect(draft.get().check.matchesCurrent).toBe(false);
+      await expect(draft.start({ requirePassingCheck: true })).rejects.toMatchObject({
+        code: 'check-stale',
+      });
+      rig.http.expectNone('api/check');
+      rig.http.expectNone('api/run');
+      draft.dispose();
+    },
+  );
+
   it('refuses to reset a run whose Ethernet selection could only be read in part', async () => {
     const rig = await harness.open();
     await rig.deliver(

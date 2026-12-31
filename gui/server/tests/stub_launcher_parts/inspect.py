@@ -6,7 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 
-from .common import fault_of, peer_variables, version
+from .common import external_network_kind, fault_of, peer_variables, version
 
 _SCENARIO_TOP_KEYS = frozenset({
     "vehicle_sil_scenario", "name", "samples", "only", "params", "cases",
@@ -681,7 +681,9 @@ def inspect_config(
     net_parts = [pt["name"] for pt in participants if pt["enabled"] and pt["name"] in ("Engine", "Dashboard", "-name")]
     networks: list[dict] = [{"name": "J1939_CAN", "kind": "can", "participants": net_parts, "outside": None}]
     outside = None
-    if has_eth:
+    if has_eth and external_network_kind(text) == "can":
+        networks.append({"name": "ETH_EXT", "kind": "can", "participants": net_parts, "outside": None})
+    elif has_eth:
         eth_target = connect.get("ETH_EXT")
         if isinstance(eth_target, dict):
             if eth_target:
