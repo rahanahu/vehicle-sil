@@ -69,6 +69,34 @@ def _run_py_s(
     )
 
 
+# Share interpreter startup and imports within each -S / -S -O rejection matrix.
+# Run the real entry point in fresh globals and record side effects before the next case.
+_REPORT_REJECTIONS = r"""
+import contextlib
+import io
+import json
+import os
+import pathlib
+import runpy
+import sys
+
+script, launcher, report = sys.argv[1:]
+log = pathlib.Path(os.environ["MOCK_RUN_LOG"])
+results = []
+for label, extra in json.load(sys.stdin):
+    out = log.parent / f"out-rej-{label}-{sys.flags.optimize}"
+    sys.argv = [script, "--launch", launcher, "--report", report, "--case", "case-020", "--out", str(out), *extra]
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+        try:
+            runpy.run_path(script, run_name="__main__")
+        except SystemExit as exc:
+            results.append((exc.code, err.getvalue(), out.exists(), log.exists()))
+        else:
+            raise RuntimeError(f"{label}: expected SystemExit")
+print(json.dumps(results))
+"""
+
+
 def _make_mock_launcher(directory: pathlib.Path, name: str, python_body: str) -> pathlib.Path:
     """Create a cross-platform executable mock launcher (POSIX shebang / Windows .cmd wrapper)."""
     py_path = directory / f"{name}.py"
@@ -2657,27 +2685,43 @@ class PR853ReviewFixesRegressionTest(unittest.TestCase):
                 ("orig_result", ["--original-result", "failed"]),
                 ("rerun_result", ["--rerun-result", "failed"]),
                 ("signature_var", ["--signature-var", "Hydraulic.pressure"]),
+                # G2: reject every supplied rerun outcome in JSON mode too.
+                ("rerun_failed_json", ["--rerun-result", "failed", "--json"]),
+                ("rerun_error_json", ["--rerun-result", "error", "--json"]),
+                ("rerun_passed_json", ["--rerun-result", "passed", "--json"]),
             ]
             for opt in (False, True):
-                for label, extra in rejected_cases:
+                cmd = [sys.executable, "-S"] + (["-O"] if opt else [])
+                batch = subprocess.run(
+                    [*cmd, "-c", _REPORT_REJECTIONS, str(_RERUN_SCRIPT), str(launcher), str(report_path)],
+                    input=json.dumps(rejected_cases), env=env, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(batch.returncode, 0, batch.stdout + batch.stderr)
+                for (label, _), (code, stderr, created, launched) in zip(
+                    rejected_cases, json.loads(batch.stdout), strict=True,
+                ):
                     with self.subTest(opt=opt, case=label):
-                        out_dir = tmp_dir / f"out-rej-{label}-{'O' if opt else 'S'}"
-                        cmd = [sys.executable, "-S"]
-                        if opt:
-                            cmd.append("-O")
-                        cmd.extend([
-                            str(_RERUN_SCRIPT),
-                            "--launch", str(launcher), "--report", str(report_path), "--case", "case-020",
-                            "--out", str(out_dir), *extra,
-                        ])
-                        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
-                        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-                        self.assertIn("error:", proc.stderr)
-                        self.assertFalse(out_dir.exists(), f"{label} must fail before mkdir")
-                        self.assertFalse(run_log.exists(), f"{label} must perform zero launcher invocations")
+                        self.assertEqual(code, 1, stderr)
+                        self.assertIn("error:", stderr)
+                        self.assertFalse(created, f"{label} must fail before mkdir")
+                        self.assertFalse(launched, f"{label} must perform zero launcher invocations")
+                self.assertFalse(run_log.exists(), "rejected rerun-only invocations must perform zero launches")
             self.assertEqual(report_path.read_bytes(), report_bytes_before)
             for p, raw in proof_bytes_before.items():
                 self.assertEqual(p.read_bytes(), raw)
+
+            # Positive control: rerun-only with --expect (derives required var, no proof flags) -> PASS.
+            p_ok = subprocess.run(
+                [
+                    sys.executable, "-S", "-O", str(_RERUN_SCRIPT),
+                    "--launch", str(launcher), "--report", str(report_path), "--case", "case-020",
+                    "--out", str(tmp_dir / "out-exp-ok"),
+                    "--expect", "Hydraulic.pressure>=150", "--json",
+                ],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+            self.assertEqual(json.loads(p_ok.stdout)["verdict"], "PASS")
 
             # Valid mode 1: normal --report rerun (no proof flags) -> PASS (exit 0).
             p_rerun = subprocess.run(
@@ -3320,53 +3364,6 @@ if mode == "h2_part":
                 )
                 self.assertEqual(p_ok.returncode, 0, f"{label}: {p_ok.stdout}\n{p_ok.stderr}")
                 self.assertEqual(json.loads(p_ok.stdout)["verdict"], "PASS")
-
-    def test_g2_rerun_only_rejects_rerun_result(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="vsil_c2_g2_cli_") as tmp:
-            tmp_dir = pathlib.Path(tmp)
-            launcher = _make_mock_launcher(tmp_dir, "mock_run_launcher", _MOCK_RUN_LAUNCHER_BODY)
-            report_path = tmp_dir / "report.json"
-            report_path.write_text(json.dumps({
-                "result": "failed",
-                "runs": [{
-                    "case": "case-020", "variant": None, "scenario": "cases.yaml", "result": "failed",
-                    "rerun_args": ["run", "sim.yaml", "--scenario=cases.yaml", "--case=case-020"],
-                }],
-            }), encoding="utf-8")
-            run_log = tmp_dir / "run_log.json"
-            env = _subproc_env()
-            env["MOCK_RUN_LOG"] = str(run_log)
-            env["MOCK_RUN_STATUS"] = "passed"
-
-            for opt in (False, True):
-                for val in ("failed", "error", "passed"):
-                    with self.subTest(opt=opt, rerun_result=val):
-                        out_dir = tmp_dir / f"out-rej-{val}-{'O' if opt else 'S'}"
-                        cmd = [sys.executable, "-S"]
-                        if opt:
-                            cmd.append("-O")
-                        cmd.extend([
-                            str(_RERUN_SCRIPT),
-                            "--launch", str(launcher), "--report", str(report_path), "--case", "case-020",
-                            "--out", str(out_dir), "--rerun-result", val, "--json",
-                        ])
-                        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
-                        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-                        self.assertFalse(out_dir.exists(), f"--rerun-result {val} must fail before mkdir")
-            self.assertFalse(run_log.exists(), "rejected rerun-only invocations must perform zero launches")
-
-            # Positive control: rerun-only with --expect (derives required var, no proof flags) -> PASS.
-            p_ok = subprocess.run(
-                [
-                    sys.executable, "-S", "-O", str(_RERUN_SCRIPT),
-                    "--launch", str(launcher), "--report", str(report_path), "--case", "case-020",
-                    "--out", str(tmp_dir / "out-exp-ok"),
-                    "--expect", "Hydraulic.pressure>=150", "--json",
-                ],
-                env=env, capture_output=True, text=True, check=False,
-            )
-            self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
-            self.assertEqual(json.loads(p_ok.stdout)["verdict"], "PASS")
 
     def test_g2_wall_clock_excluded_from_default_failed_signature_comparison(self) -> None:
         with tempfile.TemporaryDirectory(prefix="vsil_c2_g2_sig_") as tmp:
