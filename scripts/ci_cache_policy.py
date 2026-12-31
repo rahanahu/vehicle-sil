@@ -50,6 +50,7 @@ import argparse
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
+import functools
 import hashlib
 import json
 import math
@@ -276,10 +277,8 @@ def parse_msys2_lock_hashes(raw: str) -> dict[str, str] | None:
     return parsed
 
 
-def parse_iso_timestamp(raw: str) -> float | None:
-    """Parse a strict ISO-8601 timestamp with validated UTC or +/-HH:MM[:SS] offset."""
-    if not isinstance(raw, str):
-        return None
+@functools.lru_cache(maxsize=256)
+def _parse_iso_timestamp_cached(raw: str) -> float | None:
     text = raw.strip()
     if not re.fullmatch(
         r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?)",
@@ -294,6 +293,13 @@ def parse_iso_timestamp(raw: str) -> float | None:
     except ValueError:
         return None
     return dt.timestamp()
+
+
+def parse_iso_timestamp(raw: str) -> float | None:
+    """Parse a strict ISO-8601 timestamp with validated UTC or +/-HH:MM[:SS] offset."""
+    if not isinstance(raw, str):
+        return None
+    return _parse_iso_timestamp_cached(raw)
 
 
 def write_github_outputs(path: str | Path | None, values: dict[str, Any]) -> None:
