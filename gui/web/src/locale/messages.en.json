@@ -4120,7 +4120,7 @@
     },
     "busGateStatusPeerDisconnected": {
       "source": "ECU未接続",
-      "target": "ECU disconnected"
+      "target": "ECU not connected"
     },
     "busGateStatusEcuDisconnected": {
       "source": "ECU全体断中",

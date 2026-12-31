@@ -974,4 +974,92 @@ describe('createBusGates (@vehicle-sil/gui-client/ui)', () => {
     gates.close();
     rig.front.close();
   });
+
+  it('never bounces through stale prior-generation values on ECU restart and allows reactive selectMode for the prior mode', async () => {
+    vi.useFakeTimers();
+    const rig = makeRig();
+    const gates = createBusGates(rig.front);
+
+    const sock = rig.sockets.sockets[0]!;
+    sock.open();
+    await rig.startOnline(sock, {
+      peers: [
+        peerSchema('Engine', { incarnation: 'inc-Engine-1', connection_id: 1, connected: true }),
+      ],
+    });
+
+    const watchId = rig.watchMessages(sock)[0]!.id;
+    await rig.sendValues(sock, watchId, 'r1', 'Engine', {
+      'ecu.connected': true,
+      'ecu.bus.CAN1.connected': true,
+      'ecu.bus.CAN1.tx': true,
+      'ecu.bus.CAN1.rx': true,
+    });
+    expect(gates.state.get().rows[0]!.state.mode).toBe('connected');
+
+    // Engine stops while the run continues.
+    sock.send({
+      type: 'variables',
+      run_id: 'r1',
+      stream_seq: rig.nextSeq(),
+      variables: rig.makeVars([
+        peerSchema('Engine', { incarnation: 'inc-Engine-1', connection_id: 1, connected: false }),
+      ]),
+    });
+    await rig.flush();
+    expect(gates.state.get().rows[0]!.state.mode).toBe('unknown');
+
+    // Observe every synchronous emission during restart (before new values arrive) and reactively
+    // select the same mode ('connected') that was active in inc-Engine-1.
+    const observedModesOnRestart: string[] = [];
+    let reactiveSelectResult: boolean | null = null;
+    const stopSub = gates.state.subscribe((snap) => {
+      const row = snap.rows[0];
+      if (!row) return;
+      observedModesOnRestart.push(row.state.mode);
+      if (reactiveSelectResult === null && row.target?.peerTarget?.incarnation === 'inc-Engine-2') {
+        reactiveSelectResult = gates.selectMode('Engine', 'CAN1', 'connected', {
+          pin: row.target,
+        });
+      }
+    });
+
+    sock.send({
+      type: 'variables',
+      run_id: 'r1',
+      stream_seq: rig.nextSeq(),
+      variables: rig.makeVars([
+        peerSchema('Engine', { incarnation: 'inc-Engine-2', connection_id: 2, connected: true }),
+      ]),
+    });
+    await rig.flush();
+    stopSub();
+
+    // Must never transiently emit 'connected' from stale inc-Engine-1 cached values.
+    expect(observedModesOnRestart.length).toBeGreaterThan(0);
+    expect(observedModesOnRestart.every((mode) => mode === 'unknown')).toBe(true);
+
+    // Reactive selectMode for the prior mode must not be falsely suppressed as a no-op.
+    expect(reactiveSelectResult).toBe(true);
+    expect(gates.state.get().rows[0]!.writePhase).toBe('sending');
+    const writeReq = rig.http.expectOne('api/write');
+    expect(writeReq.request.body).toEqual({
+      run_id: 'r1',
+      instance: 'inst-1',
+      writes: {
+        Engine: {
+          'ecu.bus.CAN1.connected': true,
+          'ecu.bus.CAN1.tx': true,
+          'ecu.bus.CAN1.rx': true,
+        },
+      },
+      targets: { Engine: { incarnation: 'inc-Engine-2', connection_id: 2 } },
+    });
+    writeReq.flush({ run_id: 'r1', operation: 91 });
+    await rig.flush();
+    expect(gates.state.get().rows[0]!.writePhase).toBe('queued');
+
+    gates.close();
+    rig.front.close();
+  });
 });

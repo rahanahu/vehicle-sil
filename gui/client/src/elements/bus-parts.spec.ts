@@ -912,6 +912,7 @@ describe('<vsil-bus-gates>', () => {
           get: () => currentWatchValues,
           subscribe: w.values.subscribe,
         },
+        value: (ref) => currentWatchValues[ref.peer]?.[ref.name],
       };
     };
 
