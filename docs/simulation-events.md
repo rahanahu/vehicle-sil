@@ -241,7 +241,7 @@ Unlike every other event, `state` is not history. Only the latest one matters: w
 | `virtual_target` | The explicit virtual target as given. Omitted when unset. |
 | `link` | `"up"`, `"down"` or `"unknown"` as the bridge's link line says; `null` before it has said |
 | `bus` | `"active"`, `"passive"`, `"bus-off"` or `"unknown"`; `null` for a bridge that has no bus state (Ethernet), or before it has said |
-| `nothing_received` | `true` when the bridge sent frames to the bus and none came from a device there for 10 s since the first frame (the condition of the note `connect-nothing-received`) |
+| `nothing_received` | `true` when the bridge sent frames to the bus and none came from a device there for 10 s since the first frame (the condition of the note `connect-nothing-received`). With an explicit virtual interface, the aggregate counters leave this flag `false` and the bridge reports any physical-interface advisory separately. |
 | `condition` | `"ok"`, `"interrupted"` (the link is down or the bus is off; the run goes on) or `"degraded"` (the rest below). When both hold: `"interrupted"` |
 | `reasons` | Why the condition is not `ok` (empty when it is), in this order: `link-down`, `bus-off`, `bus-errors` (the bus is error passive), `frames-dropped` (a count of lost frames grew within the last 5 s), `loop-suspected` (the count of stopped loops grew within the last 5 s), `device-shared` (a bridge that is not this run's uses the device; for as long as it does) |
 

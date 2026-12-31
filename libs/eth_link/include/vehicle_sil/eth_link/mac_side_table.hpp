@@ -20,15 +20,14 @@ namespace vehicle_sil::eth_link {
 
 /// What the table records, applied to the source MAC of every frame the bridge forwards:
 ///  - a frame from SIL Kit teaches that its source is on the SIL Kit side;
-///  - a frame from the outside teaches that its source is on the outside;
+///  - a frame from the outside teaches that its source is on the physical or host port;
 ///  - a frame from SIL Kit whose source was seen on the outside means the address is on both
 ///    sides: it is marked so (NewConflict, once), and from then on frames from it are dropped in
 ///    both directions (Blocked);
-///  - a frame from the outside whose source is on the SIL Kit side is reported as SilKitSide. The
-///    table cannot tell whether that is the bridge's own frame coming back (some interfaces
-///    deliver what was sent on them) or the address on both sides; the caller decides, and marks
-///    the address with mark_both_sides() in the second case.
-/// Group (broadcast, multicast) source addresses are never learned.
+///  - a frame from the outside whose source is on the SIL Kit side conflicts if the external
+///    port excludes its own transmissions. Otherwise it is reported as SilKitSide;
+///  - a frame whose source was learned on a different external port conflicts as well.
+/// Group (broadcast, multicast) and all-zero source addresses are never learned.
 ///
 /// Fixed capacity, allocated in the constructor. When it is full, an address on the SIL Kit side
 /// (or on both) takes the place of the oldest address on the outside; an address on the outside

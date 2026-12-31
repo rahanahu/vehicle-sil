@@ -42,8 +42,8 @@ struct EthernetBridgeOptions
 
 struct EthernetBridgeStatistics
 {
-    std::uint64_t silkit_to_ext = 0;      ///< Frames from SIL Kit sent to the external link.
-    std::uint64_t ext_to_silkit = 0;      ///< Frames from the external link handed to SIL Kit.
+    std::uint64_t silkit_to_ext = 0;      ///< External transmissions, one per link that accepts a frame.
+    std::uint64_t ext_to_silkit = 0;      ///< Frames from external links handed to SIL Kit.
     /// Frames from the external link that this computer did not send: not marked as sent here
     /// (eth_link::LinkEvent::sent_here), not from an address of this computer's adapters
     /// (eth_link::ExternalLink::this_computer_addresses()), and not from an address of the SIL
@@ -136,8 +136,8 @@ inline constexpr std::size_t kMaxNamedConflicts = 8;
 ///    through two bridges started by a device outside may go on. A second bridge is a
 ///    configuration error the rule finds when it can; it does not promise to stop every loop.
 ///
-/// No queue of its own: SIL Kit -> link runs on SIL Kit's receive thread, link -> SIL Kit on the
-/// link's receive thread. Nothing pushes back; lost frames are counted.
+/// No queue of its own: SIL Kit -> links runs on SIL Kit's receive thread. Link -> SIL Kit runs
+/// on each link's receive thread, with SendFrame calls serialized. Lost frames are counted.
 ///
 /// Ownership: the controller and supplied links must outlive the bridge.
 class EthernetBridge
@@ -156,8 +156,8 @@ public:
     EthernetBridge(EthernetBridge&&) = delete;
     EthernetBridge& operator=(EthernetBridge&&) = delete;
 
-    /// Starts the external link and registers the SIL Kit handlers: frames from SIL Kit go to the
-    /// link from here on. Call it before the participant's lifecycle starts. The SIL Kit
+    /// Starts the external links and registers the SIL Kit handlers. Call it before the
+    /// participant's lifecycle starts. The SIL Kit
     /// controller is activated by start_controller(); a start() after start_controller() was
     /// called (a restart) activates the controller as well. Throws on failure (eth_link::LinkError
     /// from the link) and leaves the bridge stopped.
@@ -178,7 +178,7 @@ public:
 
     [[nodiscard]] bool running() const noexcept { return running_.load(); }
     [[nodiscard]] EthernetBridgeStatistics statistics() const noexcept;
-    /// The statistics and the link state the link last reported.
+    /// The statistics and an aggregate of the last reported link states.
     [[nodiscard]] EthernetBridgeHealth health() const;
     /// Set once the link reported eth_link::LinkEventKind::Fault: why it stopped working. The
     /// bridge keeps running; the caller decides to stop. start() clears it.
@@ -229,7 +229,7 @@ private:
     void teardown(bool silkit_activated) noexcept;
     void set_last_error(std::string_view message, std::string_view detail = {});
     void warn(std::string text);
-    /// `seen_first`, `seen_now`: "the external link" or "SIL Kit". `more`: a sentence for the end, or empty.
+    /// `seen_first`, `seen_now`: the names of the conflicting ports. `more`: a sentence for the end, or empty.
     void warn_conflict(const eth_link::MacAddress& address, std::string_view seen_first, std::string_view seen_now,
                        std::string_view more = {});
     void warn_table_full();

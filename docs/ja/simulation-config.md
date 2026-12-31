@@ -632,8 +632,8 @@ vehicle_sil_launch run --connect-virtual ETH_EXT=vsil0 simulation.yaml
 `vehicle_sil_launch connections <file>` は、この PC での各ネットワークの先を、写して使える `--connect` の行で出します（simulation-connect.md の「[つなげる先の一覧](simulation-connect.md#つなげる先の一覧vehicle_sil_launch-connections)」）。
 
 - 先を `none` にすると SIL Kit の中だけで、そのネットワークに `--connect` を書かないのと同じです（スクリプトで「つながない」と書くため）。`none` という名前のインターフェースは、backend を付けて `packet:none` と書きます。
-- 1 台の PC の先を、毎回打たずにファイルに置くには、要求ファイルの `"connect"` に書いて `--request <file>` を渡します。そのとき `--connect` は、1 つのネットワークの先を置き換えるか外します（[simulation-run.md](simulation-run.md#要求ファイル--request) の「要求ファイル（`--request`）」）。
-- 1 つのネットワークは 1 回だけ書きます。ネットワークの名前は最初の `=` までなので、名前に `=` を含むネットワークはつなげません（名前を変えます）。
+- 接続先を PC ごとに保存するには、要求ファイルの `"connect"` に書いて `--request <file>` を渡します。Ethernet は、従来の接続先文字列に加え、任意の `physical` と `virtual` を持つオブジェクトで指定できます。CLI で接続先を指定したネットワークは、ファイル内の選択をまとめて置き換えます。`--connect <network>=none` だけを指定すると両方を外します。[要求ファイル（`--request`）](simulation-run.md#要求ファイル--request)
+- 各オプションで、同じネットワークは 1 回指定できます。ネットワークの名前は最初の `=` までです。名前に `=` を含む場合は、ネットワーク名を変えてください。
 - 先に空白があるときは、引数全体を引用符で囲みます（`--connect "ETH_EXT=vEthernet (A)"`）。
 - ランチャーは、ブリッジを `vehicle_sil_launch` の隣で探し、次に `PATH` の絶対パスのディレクトリで探します。作業ディレクトリと設定ファイルのディレクトリは見ません。探すのは `--connect` で渡したネットワークのブリッジだけなので、`--connect` のない照合の出力は、どの PC でも同じです。ブリッジ（`--describe`、`connections` の一覧、run）は、ブリッジ自身のディレクトリで起動します。設定ファイルのディレクトリでは起動しません。人から受け取ったフォルダーに置かれた DLL を読み込ませないためです。ファイルの participant は、これまでどおり設定ファイルのディレクトリで起動します。
 - ビルド済みのツールのアーカイブでは、`bin/` の `vehicle_sil_launch` の隣に `vehicle_sil_ethernet_bridge` があり、Linux では `vehicle_sil_socketcan_bridge` もあります。Vector XL の CAN のブリッジは入っていません（ビルドします。[bridges.md](bridges.md) の「ビルド」）。

@@ -68,7 +68,10 @@ std::unique_ptr<eth_link::ExternalLink> make_host_link(const BridgeOptions& opti
     }
     if (options.host_backend == Backend::Npcap)
     {
-        tell_if_npcap_asks_for_elevation(Backend::Npcap, stdout);
+        if (options.interface_name.empty())
+        {
+            tell_if_npcap_asks_for_elevation(Backend::Npcap, stdout);
+        }
         return eth_link::make_pcap_link({options.host_interface_name, options.promiscuous, pcap_library(),
                                         eth_link::PcapHostMode::HostOnly});
     }

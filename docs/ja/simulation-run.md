@@ -816,7 +816,7 @@ passed: 0 errors, 1 warning, 1 note
 | `connect-lost` | エラー | 実行中に `--connect` のブリッジが終わったので、シミュレーションを中断した。または、シミュレーションが終わったときに、もう終わっていた。または、リンクやバスが 30 秒落ちていた（[リンクとバスの状態](simulation-connect.md#リンクとバスの状態)） |
 | `outside-time-changed` | 注記 | 外につながる実行を `--time-policy free` で動かし、コマンドがシミュレーションを止めたかステップで進めたか、1 以外の速さにした。その間も、つながっている相手は動いていた（実行に 1 つ。最初のそういうコマンドについて。[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)） |
 | `unsynchronized-time-changed` | 注記 | 実時間で動く participant（ステップがない）のいる実行で、コマンドがシミュレーションを止めたかステップで進めたか、1 以外の速さにした。その間も、その participant は動いていた（実行に 1 つ。最初のそういうコマンドについて） |
-| `connect-nothing-received` | 注意 | `--connect` のある実行で、ネットワークのブリッジが実機のバスへフレームを送ったのに、そこの機器から 1 つも来なかった（そういうネットワークごとに 1 つ。[外のバスとやりとりしたフレームの数](simulation-connect.md#外のバスとやりとりしたフレームの数)） |
+| `connect-nothing-received` | 注意 | ブリッジが実機のバスへフレームを送ったのに、そこの機器から応答がなかったことを示します。仮想 NIC を明示した場合は、物理インターフェースに関する案内をブリッジが直接出します。[外のバスとやりとりしたフレームの数](simulation-connect.md#外のバスとやりとりしたフレームの数) |
 | `outside-link-down`、`outside-bus-off` | 警告 | シミュレーションの実行中に、つないだネットワークのリンクやバスが落ち、ブリッジは動き続けた。回数と合計の時間（[リンクとバスの状態](simulation-connect.md#リンクとバスの状態)） |
 | `outside-bus-errors`、`outside-frames-dropped`、`outside-loop-suspected` | 警告 | つないだネットワークのブリッジが error passive になった、フレームを失った（1 つでも）、MAC アドレスのループを止めた（同じ節） |
 | `outside-device-shared` | 警告（`--strict` が止めた、または始めなかったときは誤り） | つないだネットワークのデバイスを、この実行の外の vehicle-sil のブリッジも使っていた。プロセス ID と、最初に見つけた時刻（[別の実行も使っているデバイス](simulation-connect.md#別の実行も使っているデバイス)） |

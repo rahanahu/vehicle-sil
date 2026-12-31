@@ -241,7 +241,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `virtual_target` | 指定した仮想側の接続先。指定しない場合は省略。 |
 | `link` | ブリッジの link の行が言う `"up"`、`"down"`、`"unknown"`。まだ言っていなければ `null` |
 | `bus` | `"active"`、`"passive"`、`"bus-off"`、`"unknown"`。バスの状態を持たないブリッジ（Ethernet）や、まだ言っていないときは `null` |
-| `nothing_received` | ブリッジがバスへフレームを送り、最初のフレームから 10 秒、そこの機器から何も来ていないとき `true`（注記 `connect-nothing-received` と同じ条件） |
+| `nothing_received` | ブリッジがバスへフレームを送り、最初のフレームから 10 秒、そこの機器から何も来ていないとき `true`（注記 `connect-nothing-received` と同じ条件）。仮想インターフェースを明示した場合は集計値で判定せず `false` となり、物理インターフェースに関する案内はブリッジが別途出します。 |
 | `condition` | `"ok"`、`"interrupted"`（リンクが落ちているか、バスが bus-off。実行は続く）、`"degraded"`（下のそれ以外）。両方なら `"interrupted"` |
 | `reasons` | `condition` が `ok` でない理由（`ok` なら空）。順は `link-down`、`bus-off`、`bus-errors`（バスが error passive）、`frames-dropped`（落としたフレームの数が直近 5 秒に増えた）、`loop-suspected`（止めたループの数が直近 5 秒に増えた）、`device-shared`（この実行のものでないブリッジが同じデバイスを使っている間） |
 
