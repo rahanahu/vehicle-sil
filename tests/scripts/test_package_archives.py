@@ -852,6 +852,23 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout.strip(), f"vehicle-sil-control {version}")
 
+    def test_derived_plugin_docs_reference_packaged_paths(self) -> None:
+        required_tokens = (
+            "include/vehicle_sil/scenario/derived_plugin_v1.h",
+            "schema/derived.schema.json",
+        )
+        doc_paths = (
+            "docs/derived-plugins.md",
+            "docs/ja/derived-plugins.md",
+            "examples/derived_plugin/README.md",
+            "examples/derived_plugin/README.ja.md",
+            "skills/vehicle-sil-scenarios/SKILL.md",
+        )
+        for rel in doc_paths:
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            for token in required_tokens:
+                self.assertIn(token, text, f"{rel} must reference {token}")
+
 
 if __name__ == "__main__":
     unittest.main()

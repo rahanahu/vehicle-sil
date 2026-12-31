@@ -75,7 +75,10 @@ Key rules:
 
 ## C99 ABI (`derived_plugin_v1.h`)
 
-Plugins implement the pure C99 interface in [`libs/scenario/include/vehicle_sil/scenario/derived_plugin_v1.h`](../libs/scenario/include/vehicle_sil/scenario/derived_plugin_v1.h) and export one symbol:
+Plugins implement the pure C99 interface in `vehicle_sil/scenario/derived_plugin_v1.h` and export one symbol:
+
+- **Packaged tools archive**: `include/vehicle_sil/scenario/derived_plugin_v1.h` — compile with `-Itools/current/include` (or `-I<tools>/include`). The manifest schema is bundled as `schema/derived.schema.json` in both the tools and template archives (refreshed by `get_tools.py`).
+- **Source checkout**: [`libs/scenario/include/vehicle_sil/scenario/derived_plugin_v1.h`](../libs/scenario/include/vehicle_sil/scenario/derived_plugin_v1.h) — compile with `-Ilibs/scenario/include`.
 
 ```c
 VSIL_DERIVED_EXPORT const VsilDerivedPluginV1* vsil_derived_plugin_v1(void);
@@ -87,12 +90,14 @@ Mandatory contract checked before starting any ECU or registry:
 - `name` is non-NULL, non-empty, and matches the declared and authorized plugin name exactly.
 - All four callbacks (`create`, `destroy`, `reset`, `step`) are non-NULL.
 - Callbacks must not throw C++ exceptions across the C ABI boundary.
+- **`config_json_len` safety**: `config_json` passed to `create(config_json, config_json_len, out_handle)` is **not** guaranteed to be NUL-terminated. Check bounds and copy exactly `config_json_len` bytes into a NUL-terminated buffer before using string APIs (such as `strstr`/`strtod`).
+- **Input validation**: in `step()`, verify `(inputs[i].flags & VSIL_SAMPLE_VALID) != 0` and `isfinite(inputs[i].value)` as well as finiteness of computed outputs before returning `VSIL_OUTPUT_NEW_SAMPLE`.
 - On partial load failure, already-created instances are destroyed and unloaded in reverse load order before `run` exits with code `3` (`SetupFailed`).
 
 ### Runtime semantics
 
 - **Trigger and 3-state outputs**: `step()` runs only when all declared inputs are healthy (`connected && !stopped && valid`) and the declared `trigger` variable produces a genuinely new real sample (`(gen, seq, sample_ns)`). Outputs report `VSIL_OUTPUT_NEW_SAMPLE` (finite IEEE-754 `double`), `VSIL_OUTPUT_HELD`, or `VSIL_OUTPUT_INVALID`.
-- **Dependency stop/restart**: when any input becomes unhealthy, the host calls `reset()` once and publishes `Invalid` (never fabricating a pass on missing or stopped inputs). After a non-trigger dependency restarts, the plugin stays `Invalid` until the trigger emits a genuinely new sample (an older pre-outage slow trigger is never re-consumed).
+- **Dependency stop/restart and Timeline gaps**: when any input becomes unhealthy, the host calls `reset()` once and publishes `Invalid` (never fabricating a pass on missing or stopped inputs). In `--timeline` recordings, previously observed derived series (including `--record`-only derived variables) record a `series[].gaps` entry with `kind: "derived_invalid"` and break hold interpolation across the outage, closing it on the next `VSIL_OUTPUT_NEW_SAMPLE` (even when the recovered value equals the pre-outage value). After a non-trigger dependency restarts, the plugin stays `Invalid` until the trigger emits a genuinely new sample (an older pre-outage slow trigger is never re-consumed).
 - **Fail closed**: a non-zero return from `step()` or `reset()`, or a non-finite (`NaN`/`Inf`) output, fails the scenario closed with `derived-error` (preserving any prior scenario failure).
 - **Windows DLL resolution**: on Windows, libraries are loaded with `LoadLibraryExW(..., LOAD_WITH_ALTERED_SEARCH_PATH)` using UTF-8-to-UTF-16 conversion, and OS diagnostics use `FormatMessageW` converted to UTF-8. Co-located dependent DLLs beside the plugin resolve without modifying `PATH`.
 

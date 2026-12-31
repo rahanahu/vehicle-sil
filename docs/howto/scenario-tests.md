@@ -755,6 +755,21 @@ The code of the Dashboard ECU does the detection; the scenario only reads its ou
 
 See "Test an ECU" in [j1939-guide.md](../j1939-guide.md#test-an-ecu) and [examples/fault_injection/main.cpp](../../examples/fault_injection/main.cpp).
 
+### Negative self-check: confirm CAN loss fails
+
+A cross-ECU scenario can pass vacuously if it checks only sender-side variables or stops before the receiver timeout window. Verify the test by injecting `Engine.ecu.connected: false` at `at_ms: 0` (for example in `throttle_step.yaml`) — the run **must** fail (`exit 1`) because `Dashboard.dashboard.engine_speed` never receives the rise:
+
+```yaml
+# Negative check: inject Engine.ecu.connected: false at t = 0; MUST fail (exit 1)
+steps:
+  - at_ms: 0
+    set: { Engine.engine.throttle: 50, Engine.ecu.connected: false }
+  - wait_until: { Engine.engine.speed: { ge: 1700 } }
+    timeout_ms: 500
+  - expect: { Dashboard.dashboard.engine_speed: { ge: 1700 } }
+    within_ms: 200
+```
+
 ## Stop and restart an ECU
 
 Use `stop` and `start` when you want to test an ECU power cycle or process restart rather than a cable disconnect. Choose between process lifecycle (`stop`/`start`) and bus cuts (`ecu.connected`, `ecu.bus.<net>.*`, `faults:`) by what the real ECU does:
@@ -832,7 +847,10 @@ line  step                                                                      
 Key rules for `stop` and `start`:
 
 - Both `stop` and `start` take a literal ECU name (no `${param}` substitution) and behave as wait steps, so steps after them must use `after_ms` (or omit the time key), never `at_ms`.
-- After `start`, conditions evaluate strictly against samples from the new generation — pre-stop cached values and `dither` overlays are cleared.
+- After `start`, conditions evaluate strictly against samples from the new generation — pre-stop cached values and `dither` overlays are cleared. Follow the initial-state check with a **new stimulus** (like `throttle: 80`) and verify both sender and receiver variables to prove TX/RX recovered rather than observing cached values.
+- Under `--speed max`, `Dashboard.dashboard.engine_lost` may already be `true` when `stop: Engine` completes; prefer `expect: { Dashboard.dashboard.engine_lost: true } within_ms:` over `{ transition: rising }`.
+- To wait for a restarted ECU to reach a target state before a conditional `set` (`if:`), express the intent with `wait_until` or `expect ... within_ms:` instead of a fixed cycle-dependent `after_ms` delay.
+- `stop`/`start` require auto-assigned ports and advance virtual time across `--autonomous-late-join` while existing ECUs keep running.
 - See "Starting and stopping an ECU (`start`, `stop`)" in [scenario.md](../scenario.md#starting-and-stopping-an-ecu-start-stop) for standby ECUs (`enabled: false`) and scope limits.
 
 ### Failure contrast: accessing a stopped ECU
@@ -1256,6 +1274,10 @@ The exit code is 1, and the `error:` line lists every branch with its line numbe
 error: any_fail.yaml:6: expect any(Engine.engine.speed lt 1000 or Engine.engine.speed gt 2000): not true at 500 ms: none of the any: conditions held: Engine.engine.speed lt 1000 (line 9), but it was 1800 (its sample of 500 ms); Engine.engine.speed gt 2000 (line 10), but it was 1800 (its sample of 500 ms) [scenario-failed]
 ```
 
+**Avoiding false passes with `any:`:**
+- Do not pair a ramp-down `any:` check with a broad window that matches a brief pass-through value, and do not write a tautological `any:` whose branch is already guaranteed by the preceding `wait_until` (for example, `wait_until: { speed: { ge: 1700 } }` followed immediately by `any: [speed: { lt: 1000 }, speed: { gt: 1600 }]`).
+- Confirm with a negative mutation: changing `Engine.engine.throttle: 50` to `30` (steady `1400` rpm, inside `[1000, 1700]`) in `speed_bounds_any.yaml` must exit `1`.
+
 ## Use derived variable plugins (`--derived`)
 
 When a static scenario needs stateful, multi-step, hysteresis, or cross-ECU computed signals without rebuilding `vehicle-sil`, declare a read-only `real` virtual participant with `--derived <manifest.json>` and authorize the compiled C99 shared library explicitly at `run` time with `--allow-derived-plugin <name>=<abs-path>`.
@@ -1352,7 +1374,7 @@ error: derived_transition.yaml:4:50: Derived.gap.rpm is a derived variable and c
 failed: 1 error, 0 warnings, 0 notes
 ```
 
-For building and running a full C99 plugin with `--allow-derived-plugin <name>=<abs-path>`, see [derived-plugins.md](../derived-plugins.md) and [examples/derived_plugin](../../examples/derived_plugin).
+For building and running a full C99 plugin with `--allow-derived-plugin <name>=<abs-path>` (using the packaged header `include/vehicle_sil/scenario/derived_plugin_v1.h` via `-Itools/current/include` and manifest schema `schema/derived.schema.json`), see [derived-plugins.md](../derived-plugins.md) and [examples/derived_plugin](../../examples/derived_plugin). During `--timeline` runs, previously observed derived series record `derived_invalid` in `series[].gaps` whenever a dependency becomes unavailable.
 
 ## Wait, hold, missing values, and skipped steps
 

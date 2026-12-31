@@ -187,7 +187,7 @@ For scripts that start a run, write values before the first step, pause and step
 | `scenarios/throttle_step.yaml` | A scenario that presses the throttle and checks the engine speed and the dashboard. |
 | `simulation.dashboard.yaml` | The layout of the **Variables** screen of the GUI for `simulation.yaml`. |
 | `vehicle-sil.yaml` | Optional project-level GUI defaults (`simulation` and `paths.*` under the project root). |
-| `schema/` | JSON Schemas for the simulation, scenario, scenario-template, dashboard, run-request, project, and CAN/J1939 codec YAML (`vehicle_sil_codec: 1`; canonical JSON codecs use `schema_version: 1`) files (packaged in the release template zip and refreshed by `get_tools.py`; in a git clone, the source files live under repository-root `schema/*.json` plus `gui/protocol/dashboard.schema.json`). |
+| `schema/` | JSON Schemas for the simulation, scenario, scenario-template, dashboard, run-request, project, derived-plugin (`derived.schema.json`, `vehicle_sil_derived: 1`), and CAN/J1939 codec YAML (`vehicle_sil_codec: 1`; canonical JSON codecs use `schema_version: 1`) files (packaged in the release template zip and refreshed by `get_tools.py`; in a git clone, the source files live under repository-root `schema/*.json` plus `gui/protocol/dashboard.schema.json`). |
 | `.agents/skills/` | Official user-facing agent skills (`vehicle-sil-scenarios`, `vehicle-sil-debug`, `vehicle-sil-probe`, `vehicle-sil-ecu`, `vehicle-sil-gui`) for AI coding agents (packaged in the release template zip; in a git clone, these live under repository-root `skills/vehicle-sil-*`, while repository-root `.agents/skills/` is for `vehicle-sil` developers). |
 | `get_tools.py` | Downloads the tools (`vehicle_sil_launch` and the GUI) to `tools/`, maintains `tools/current`, optionally sets up `.venv` (`--setup-venv`), and checks the version and SHA-256. |
 
@@ -279,6 +279,7 @@ Keep the ECUs and the tools on the same version of vehicle-sil. If the versions 
 
 - Add an ECU and read and write its variables from Python: [Create your first ECU](https://github.com/rahanahu/vehicle-sil/blob/v0.16.0-rc.2/docs/howto/first-ecu.md) (also covers J1939 communication and starting an ECU from a debugger)
 - Write J1939 nodes: [Writing J1939 nodes](https://github.com/rahanahu/vehicle-sil/blob/v0.16.0-rc.2/docs/j1939-guide.md), [J1939 typed messages](https://github.com/rahanahu/vehicle-sil/blob/v0.16.0-rc.2/docs/j1939-codec.md)
+- Add read-only derived variable plugins (C99 header in `tools/current/include`): [Derived variable plugins](https://github.com/rahanahu/vehicle-sil/blob/v0.16.0-rc.2/docs/derived-plugins.md)
 - Look up the configuration file and the commands: [Configuration file](https://github.com/rahanahu/vehicle-sil/blob/v0.16.0-rc.2/docs/simulation-config.md), [Checks](https://github.com/rahanahu/vehicle-sil/blob/v0.16.0-rc.2/docs/simulation-check.md), [Running](https://github.com/rahanahu/vehicle-sil/blob/v0.16.0-rc.2/docs/simulation-run.md), [Scenarios](https://github.com/rahanahu/vehicle-sil/blob/v0.16.0-rc.2/docs/scenario.md), [Browser GUI](https://github.com/rahanahu/vehicle-sil/blob/v0.16.0-rc.2/docs/gui.md)
 
 ## License
