@@ -84,6 +84,13 @@ ARCHIVE_SCHEMAS: dict[str, Path] = {
     "schema/run-request.schema.json": ROOT / "schema" / "run-request.schema.json",
     "schema/timeline.schema.json": ROOT / "schema" / "timeline.schema.json",
     "schema/control-metrics.schema.json": ROOT / "schema" / "control-metrics.schema.json",
+    "schema/derived.schema.json": ROOT / "schema" / "derived.schema.json",
+}
+# Public C/C99 ABI headers staged into include/ of the tools archive (never duplicated into template/).
+ARCHIVE_HEADERS: dict[str, Path] = {
+    "include/vehicle_sil/scenario/derived_plugin_v1.h": (
+        ROOT / "libs" / "scenario" / "include" / "vehicle_sil" / "scenario" / "derived_plugin_v1.h"
+    ),
 }
 # Canonical schemas copied into schema/ of the project template archive (and during `package.py verify`).
 TEMPLATE_SCHEMAS: dict[str, Path] = {
@@ -293,6 +300,7 @@ def run_json(s: Step, command: list[Any], env: dict, codes: tuple[int, ...] = (0
 
 
 __all__ = [
+    "ARCHIVE_HEADERS",
     "ARCHIVE_SCHEMAS",
     "CAN_BUS_SIMULATOR",
     "CLIENT_BUNDLES",

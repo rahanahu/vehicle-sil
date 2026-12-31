@@ -271,8 +271,24 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         self.assertIn("python -S your_launcher_script.py", win_readme)
         self.assertNotIn("python3 -S", win_readme)
 
-        # Schemas, protocol specs, client bundles, timeline bundle, and rewritten starter/client README links.
+        # Schemas, headers, protocol specs, client bundles, timeline bundle, and rewritten starter/client README links.
         self.assertEqual(set(pkg_common.TEMPLATE_SCHEMAS), {Path(rel).name for rel in pkg_common.ARCHIVE_SCHEMAS})
+        derived_schema_src = (ROOT / "schema" / "derived.schema.json").read_bytes()
+        derived_header_rel = "include/vehicle_sil/scenario/derived_plugin_v1.h"
+        derived_header_src = (ROOT / "libs" / "scenario" / "include" / "vehicle_sil" / "scenario" / "derived_plugin_v1.h").read_bytes()
+        self.assertIn("schema/derived.schema.json", pkg_common.ARCHIVE_SCHEMAS)
+        self.assertIn("derived.schema.json", pkg_common.TEMPLATE_SCHEMAS)
+        self.assertEqual(getattr(pkg_common, "ARCHIVE_HEADERS", {}).get(derived_header_rel), ROOT / "libs" / "scenario" / "include" / "vehicle_sil" / "scenario" / "derived_plugin_v1.h")
+        for stg in (stage, self.win_stage):
+            staged_schema = stg / "schema" / "derived.schema.json"
+            staged_header = stg / derived_header_rel
+            self.assertTrue(staged_schema.is_file() and not staged_schema.is_symlink(), staged_schema)
+            self.assertEqual(staged_schema.read_bytes(), derived_schema_src)
+            self.assertTrue(staged_header.is_file() and not staged_header.is_symlink(), staged_header)
+            self.assertEqual(staged_header.read_bytes(), derived_header_src)
+            stg_readme = (stg / "README.md").read_text(encoding="utf-8")
+            self.assertIn(derived_header_rel, stg_readme)
+            self.assertIn("derived.schema.json", stg_readme)
         for rel in pkg_common.PROTOCOL_SPECS:
             self.assertTrue((stage / "protocol" / rel).is_file(), rel)
         for rel in (*pkg_common.CLIENT_BUNDLES, pkg_common.CLIENT_MANIFEST, "chunks/chunk-AbCd1234.mjs"):
@@ -306,6 +322,8 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         self.assertIn(f"{top_lin}/python/vehicle_sil_control/_generated/vehicle_sil/control/v1/control_pb2_grpc.py", lin_names)
         self.assertIn(f"{top_lin}/python/vehicle_sil_control/_native/libvehicle_sil_can_log_c.so", lin_names)
         self.assertNotIn(f"{top_lin}/bin/libvehicle_sil_can_log_c.so", lin_names)
+        self.assertIn(f"{top_lin}/schema/derived.schema.json", lin_names)
+        self.assertIn(f"{top_lin}/{derived_header_rel}", lin_names)
 
         top_win = f"vehicle-sil-tools-{version}-windows-x86_64"
         with zipfile.ZipFile(self.win_dist / f"{top_win}.zip") as zf:
@@ -316,6 +334,8 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         self.assertIn(f"{top_win}/python/vehicle_sil_control/_generated/vehicle_sil/control/v1/control_pb2_grpc.py", win_names)
         self.assertIn(f"{top_win}/python/vehicle_sil_control/_native/vehicle_sil_can_log_c.dll", win_names)
         self.assertNotIn(f"{top_win}/bin/vehicle_sil_can_log_c.dll", win_names)
+        self.assertIn(f"{top_win}/schema/derived.schema.json", win_names)
+        self.assertIn(f"{top_win}/{derived_header_rel}", win_names)
         win_sha_raw = (self.win_dist / f"{top_win}.zip.sha256").read_bytes()
         self.assertTrue(b"\r" not in win_sha_raw and win_sha_raw.endswith(b"\n"))
 
@@ -330,6 +350,9 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         staged_tpl = self.dir / "copied-template"
         pkg_tools.copy_template(staged_tpl)
         self.assertEqual({p.name for p in (staged_tpl / "schema").iterdir()}, set(pkg_common.TEMPLATE_SCHEMAS))
+        self.assertEqual((staged_tpl / "schema" / "derived.schema.json").read_bytes(), derived_schema_src)
+        self.assertFalse((staged_tpl / "include").exists())
+        self.assertFalse(any(p.name == "derived_plugin_v1.h" for p in staged_tpl.rglob("*")))
 
     def test_missing_prebuilt_artifacts_raise_usage(self) -> None:
         version = pkg_version.project_version()
@@ -754,6 +777,8 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         with zipfile.ZipFile(out_dir / f"{top}.zip") as zf:
             names = set(zf.namelist())
         self.assertIn(f"{top}/.gitignore", names)
+        self.assertIn(f"{top}/schema/derived.schema.json", names)
+        self.assertFalse(any(n.endswith("derived_plugin_v1.h") or f"{top}/include/" in n for n in names))
         self.assertIn("vehicle-sil-gui", pkg_common.USER_SKILLS)
         for skill in pkg_common.USER_SKILLS:
             self.assertIn(f"{top}/.agents/skills/{skill}/SKILL.md", names)
@@ -815,6 +840,17 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
                 self.assertIn("vehicle_sil_control/_time_plan.py", zf.namelist())
                 self.assertIn("vehicle_sil_control/_write_verify.py", zf.namelist())
                 self.assertIn("vehicle_sil_control/yaml_migrate_check.py", zf.namelist())
+
+    def test_staged_linux_control_wrapper_version(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX wrapper execution check runs on Linux")
+        version = pkg_version.project_version()
+        wrapper = self.linux_stage / "bin" / "vehicle-sil-control"
+        env = dict(os.environ, VEHICLE_SIL_PYTHON=sys.executable)
+        env.pop("PYTHONPATH", None)
+        proc = subprocess.run([str(wrapper), "--version"], cwd=self.dir, env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), f"vehicle-sil-control {version}")
 
 
 if __name__ == "__main__":
