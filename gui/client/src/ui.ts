@@ -4,7 +4,13 @@
 
 export { createWaveforms } from './waveforms';
 export type { WaveformSeries, Waveforms } from './waveforms';
-export type { HistoryPoint, WatchOptions } from './variables';
+export { toWaveformSegments } from './waveform-segments';
+export type {
+  WaveformSegment,
+  WaveformSegmentOptions,
+  WaveformSegmentPoint,
+} from './waveform-segments';
+export type { HistoryPoint, WatchOptions, WaveformGapKind } from './variables';
 
 export { createVariableEditor } from './variable-editor';
 export type { VariableEditor, VariableEditorOptions, VariableEditorState } from './variable-editor';

@@ -19,6 +19,7 @@ import {
   WriteClockSource,
   WriteOptions,
   isObject,
+  keyOf,
   numberOrNull,
   runIdOf,
   text,
@@ -69,6 +70,7 @@ export type {
   WatchOptions,
   WatchProblem,
   WatchValues,
+  WaveformGapKind,
   WriteAppliedWaitOptions,
   WriteClockSource,
   WriteOptions,
@@ -149,6 +151,16 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
       clearProblem: () => this.problemValue.set(null),
       ...(onMinPeriodChange ? { onMinPeriodChange } : {}),
       onSync: () => this.settlementTickValue.set(++this.settlementSeq),
+      isUnavailable: (key) => {
+        const cut = key.indexOf('\u0000');
+        if (cut < 0) return false;
+        return (
+          this.stateValue
+            .get()
+            .availability.get(key.slice(0, cut))
+            ?.get(key.slice(cut + 1)) === 'inactive'
+        );
+      },
     });
     this.writes = new WriteTracker({
       http,
@@ -542,11 +554,21 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
         this.peerEpochMap.set(peer.name, ++this.peerEpochSeq);
         this.peerConnSigs.set(peer.name, sig);
       }
+      const avail = next.availability.get(peer.name);
+      if (avail) {
+        for (const [varName, status] of avail) {
+          this.watches.setAvailability(keyOf(peer.name, varName), status !== 'inactive');
+        }
+      }
+      if (!peer.connected) {
+        this.watches.markPeerDisconnected(peer.name);
+      }
     }
     for (const [name, prev] of [...this.peerConnSigs]) {
       if (!seen.has(name) && prev !== '') {
         this.peerEpochMap.set(name, ++this.peerEpochSeq);
         this.peerConnSigs.set(name, '');
+        this.watches.markPeerDisconnected(name);
       }
     }
   }
@@ -587,6 +609,9 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
         [...states].every(([name, value]) => before.get(name) === value)
       )
         continue;
+      for (const [name, value] of states) {
+        this.watches.setAvailability(keyOf(peer.name, name), value !== 'inactive');
+      }
       next ??= new Map(state.availability);
       next.set(peer.name, states);
     }

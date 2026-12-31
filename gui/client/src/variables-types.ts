@@ -45,10 +45,17 @@ export type {
  */
 export type WatchValues = Readonly<Record<string, Readonly<Record<string, VariableReading>>>>;
 
+/** Reason for a continuity break immediately before a history point. */
+export type WaveformGapKind = 'peer-change' | 'peer-disconnected' | 'resync' | 'unavailable';
+
 /** One point of the history. */
 export interface HistoryPoint {
   sampleMs: number;
   value: VariableValue;
+  /** Present and `true` only when a continuity break occurred immediately before this point. */
+  readonly gapBefore?: true;
+  /** Cause of the continuity break (present only when `gapBefore === true`). */
+  readonly gapKind?: WaveformGapKind;
 }
 
 /** Options of watch. */

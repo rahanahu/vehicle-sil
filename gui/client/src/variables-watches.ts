@@ -1,6 +1,6 @@
 import { nullableBigIntField } from './protocol/read';
 import { ErrorSink, Writable, subscribeReadable } from './values';
-import { HistoryStore } from './variables-history';
+import { GAP_PEER_CHANGE, GAP_PEER_DISCONNECTED, HistoryStore } from './variables-history';
 import {
   Fields,
   HISTORY_MAX,
@@ -131,6 +131,7 @@ export interface WatchRegistryHost {
   clearProblem: () => void;
   onMinPeriodChange?: (minPeriodMs: number | null) => void;
   onSync?: () => void;
+  isUnavailable?: (key: string) => boolean;
 }
 
 /**
@@ -168,13 +169,15 @@ export class WatchRegistry {
   private readonly awaitingRefresh = new Set<string>();
   /** Keys evicted on last close since the previous server subscription sync. */
   private readonly evictedBeforeSync = new Set<string>();
-  private readonly histories = new HistoryStore();
+  private readonly histories: HistoryStore;
   private nextId = 1;
   private frameGen = 0;
   private syncQueued = false;
   private unregisteredBuckets = false;
 
-  constructor(private readonly host: WatchRegistryHost) {}
+  constructor(private readonly host: WatchRegistryHost) {
+    this.histories = new HistoryStore(host.isUnavailable);
+  }
 
   /** Messages sent right after connecting (after authentication): all current subscriptions. */
   resume(): unknown[] {
@@ -227,10 +230,20 @@ export class WatchRegistry {
   markAwaitingRefresh(): void {
     this.pausedByWatchId.clear();
     for (const key of this.readings.keys()) this.awaitingRefresh.add(key);
+    this.histories.markResyncPending();
   }
 
   clearAwaitingRefresh(): void {
     this.awaitingRefresh.clear();
+    this.histories.clearResyncPending();
+  }
+
+  markPeerDisconnected(peer: string): void {
+    this.histories.markPeerBreak(peer, GAP_PEER_DISCONNECTED);
+  }
+
+  setAvailability(key: string, available: boolean): void {
+    this.histories.setAvailability(key, available);
   }
 
   clearReadingsAndHistories(): void {
@@ -280,6 +293,7 @@ export class WatchRegistry {
         changed = true;
       }
     }
+    this.histories.markPeerBreak(peer, GAP_PEER_CHANGE, keepConnectionId);
     return changed;
   }
 
@@ -382,7 +396,10 @@ export class WatchRegistry {
           (before.sampleSeq ?? null) === sampleSeq &&
           Object.is(before.value, value)
         ) {
-          if (refreshed) touched.add(key);
+          if (refreshed) {
+            this.histories.acknowledgeResync(key, sampleMs);
+            touched.add(key);
+          }
           continue;
         }
         this.readings.set(key, {
@@ -398,7 +415,7 @@ export class WatchRegistry {
           ...(sampleConnection !== null ? { sampleConnection } : {}),
         });
         touched.add(key);
-        this.histories.record(key, sampleMs, value);
+        this.histories.record(key, sampleMs, value, sampleConnection);
       }
     }
     return true;

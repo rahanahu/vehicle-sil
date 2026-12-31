@@ -105,6 +105,7 @@ export type {
   WatchOptions,
   WatchProblem,
   WatchValues,
+  WaveformGapKind,
   WriteAppliedWaitOptions,
   WriteOptions,
   WriteTargetRef,

@@ -56,6 +56,7 @@ export const PANEL_DTS_FILENAME = 'panel.d.ts';
 /** Source files that MUST NOT be transitively reachable from root `vehicle-sil-gui-client.mjs`. */
 const FORBIDDEN_ROOT_INPUT_SUFFIXES = [
   'src/waveforms.ts',
+  'src/waveform-segments.ts',
   'src/can-query.ts',
   'src/can-query-engine.ts',
   'src/can-decode-cache.ts',
