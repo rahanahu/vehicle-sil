@@ -12,6 +12,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from urllib.parse import quote
 import zipfile
 
@@ -24,6 +26,8 @@ REPO_API = f"repos/{oci.REPO}"
 API = f"{REPO_API}/actions"
 CHECKS = {"all checks", "linux (linux-clang-tsan)"}
 PREFIX = "ccache-candidate-"
+MAX_WORKERS = 4
+_SUMMARY_BUFFER = threading.local()
 
 
 def repo_api(endpoint, *, accept=None):
@@ -223,8 +227,8 @@ def download(directory, preset, artifact_id, plan):
             "candidate does not match verified source")
     details = oci.verify_archive(archive, entry["archive_sha256"], cap, objects_only=True)
     if plan.get("action") == "inspect-from-run":
-        summary(f"| {preset} | {artifact_id} | {details['objects']} | {entry['size_bytes']} | "
-                f"{details['expanded_bytes']} | `{entry['archive_sha256']}` |")
+        _record_summary(f"| {preset} | {artifact_id} | {details['objects']} | {entry['size_bytes']} | "
+                        f"{details['expanded_bytes']} | `{entry['archive_sha256']}` |")
     return entry
 
 
@@ -258,14 +262,50 @@ def require_adopted_windows(batch):
                 "MSYS2 environment no longer adopted")
 
 
+def _record_summary(message):
+    buf = getattr(_SUMMARY_BUFFER, "lines", None)
+    if buf is not None:
+        buf.append(message)
+    else:
+        summary(message)
+
+
 def verified_batch(plan, root):
-    batch = {p: download(root / p, p, artifact_id, plan) for p, artifact_id in plan["artifacts"].items()}
+    targets = sorted(plan["artifacts"])
+
+    def download_one(preset):
+        lines = []
+        _SUMMARY_BUFFER.lines = lines
+        try:
+            entry = download(root / preset, preset, plan["artifacts"][preset], plan)
+            return preset, entry, lines
+        finally:
+            _SUMMARY_BUFFER.lines = None
+
+    if len(targets) <= 1:
+        outcomes = [download_one(preset) for preset in targets]
+    else:
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(targets)))
+        try:
+            futures = [pool.submit(download_one, preset) for preset in targets]
+            outcomes = [future.result() for future in futures]
+        except BaseException:
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        else:
+            pool.shutdown(wait=True)
+    batch = {}
+    for preset, entry, lines in outcomes:
+        batch[preset] = entry
+        for line in lines:
+            summary(line)
     require(len({e["cpp_hash"] for e in batch.values()}) == 1, "inconsistent C++ inputs")
     require_adopted_windows(batch)
     return batch
 
 
 def publish(registry, config, plan, root, guard, *, check_tip=None):
+    t_total = time.monotonic()
     base = registry.resolve()
     if plan["action"] == "bootstrap":
         require_complete(plan["artifacts"])
@@ -279,16 +319,22 @@ def publish(registry, config, plan, root, guard, *, check_tip=None):
     tag = f"stage-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
     target_digest = plan.get("target", "")
     target = None
+    t_verified = None
+    t_stage = None
     if target_digest:
         require(current and any(g["digest"] == target_digest for g in current["history"]), "target not retained")
         target = registry.channel(target_digest)
         candidate = oci.plan_rollback(config, current, base, target_digest, target)
+        t0 = time.monotonic()
         for preset, entry in candidate["presets"].items():
             registry.snapshot(preset, entry)
+        t_verified = time.monotonic() - t0
     else:
         require(not current or (current["source_run_number"] < plan["number"]
                 and current["publish_epoch"] == plan["epoch"]), "stale source run or epoch")
+        t0 = time.monotonic()
         batch = verified_batch(plan, root)
+        t_verified = time.monotonic() - t0
         targets = sorted(batch)
 
         def stage_one(preset):
@@ -299,13 +345,16 @@ def publish(registry, config, plan, root, guard, *, check_tip=None):
             return preset, entry
 
         guard()
+        t0 = time.monotonic()
         if len(targets) <= 1 or registry.layout is not None:
             staged_entries = [stage_one(preset) for preset in targets]
         else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(targets))) as pool:
                 staged_entries = list(pool.map(stage_one, targets))
+        t_stage = time.monotonic() - t0
         batch = {preset: entry for preset, entry in staged_entries}
         candidate = oci.build_channel_manifest(config, current, base, batch)
+    t0 = time.monotonic()
     path = root / oci.CHANNEL
     path.write_text(encode(candidate), encoding="utf-8")
     guard()
@@ -325,6 +374,16 @@ def publish(registry, config, plan, root, guard, *, check_tip=None):
     if check_tip:
         check_tip()
     registry.run("tag", f"{registry.repo}@{staged}", registry.tag)
+    t_channel_and_tag = time.monotonic() - t0
+    t_all = time.monotonic() - t_total
+    timing_parts = [f"action={plan['action']}", f"presets={len(candidate['presets']) if target_digest else len(batch)}"]
+    if t_verified is not None:
+        timing_parts.append(f"verify_rollback={t_verified:.2f}s" if target_digest else f"verified_batch={t_verified:.2f}s")
+    if t_stage is not None:
+        timing_parts.append(f"stage={t_stage:.2f}s")
+    timing_parts.append(f"channel_and_tag={t_channel_and_tag:.2f}s")
+    timing_parts.append(f"total={t_all:.2f}s")
+    summary("Publish timings: " + ", ".join(timing_parts) + ".")
 
 
 def _replace_relay_archive(source_archive, relay_root, preset):
