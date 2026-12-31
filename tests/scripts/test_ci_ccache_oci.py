@@ -1179,6 +1179,209 @@ class PublisherBoundaries(unittest.TestCase):
             self.assertEqual(channel_pushed, [])
             self.assertEqual(tag_calls, [])
 
+    def test_verified_batch_parallel_determinism_summary_ordering_and_fail_closed(self):
+        presets = ["windows-mingw-release", "linux-gcc-debug", "linux-clang-tsan", "linux-gcc-control"]
+        ordered = sorted(presets)
+        artifact_ids = {p: 100 + idx for idx, p in enumerate(presets)}
+        plan = dict(
+            action="inspect-from-run",
+            sha=SHA,
+            run_id=501,
+            number=15,
+            epoch=1,
+            artifacts=artifact_ids,
+        )
+
+        # 1. Concurrent execution across >=2 workers, isolated root/<preset> dirs, and deterministic
+        #    sorted summary emission even when a later-sorted preset finishes before an earlier one.
+        barrier = threading.Barrier(2, timeout=5)
+        later_done = threading.Event()
+        seen_dirs = {}
+        seen_lock = threading.Lock()
+        main_tid = threading.get_ident()
+        summary_tids = []
+
+        def make_zip_bytes(preset):
+            meta = dict(entry(preset, 15), source_run_id=501, size_bytes=len(preset.encode("utf-8")) + 10)
+            del meta["digest"], meta["published_at"]
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("metadata.json", json.dumps(meta))
+                zf.writestr(oci.ARCHIVE, b"x" * meta["size_bytes"])
+            return buf.getvalue()
+
+        zips = {p: make_zip_bytes(p) for p in presets}
+        id_to_preset = {aid: p for p, aid in artifact_ids.items()}
+
+        def fake_api(endpoint, *, output=subprocess.PIPE):
+            aid = int(endpoint.split("/")[1])
+            preset = id_to_preset[aid]
+            if preset in (ordered[0], ordered[-1]):
+                barrier.wait()
+            if preset == ordered[-1]:
+                later_done.set()
+            elif preset == ordered[0]:
+                self.assertTrue(later_done.wait(timeout=5), "later preset should complete first")
+            output.write(zips[preset])
+            output.seek(0)
+
+        def fake_verify(path, expected_sha, cap, *, objects_only=False):
+            preset = path.parent.name
+            with seen_lock:
+                seen_dirs[preset] = path.parent
+            return dict(objects=10 + ordered.index(preset), expanded_bytes=2000 + ordered.index(preset))
+
+        orig_summary = writer.summary
+
+        def tracking_summary(message):
+            summary_tids.append(threading.get_ident())
+            orig_summary(message)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "batch"
+            root.mkdir()
+            summary_path = Path(tmp) / "step-summary.md"
+            with mock.patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary_path)), \
+                    mock.patch.object(writer, "api", side_effect=fake_api), \
+                    mock.patch.object(oci, "verify_archive", side_effect=fake_verify), \
+                    mock.patch.object(writer, "require_adopted_windows") as adopted, \
+                    mock.patch.object(writer, "summary", side_effect=tracking_summary), \
+                    redirect_stdout(io.StringIO()):
+                batch = writer.verified_batch(plan, root)
+            self.assertEqual(list(batch), ordered)
+            for preset in ordered:
+                self.assertEqual(seen_dirs[preset], root / preset)
+            adopted.assert_called_once_with(batch)
+            self.assertEqual(summary_tids, [main_tid] * len(ordered))
+            lines = summary_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                [line.split("|")[1].strip() for line in lines],
+                ordered,
+            )
+
+        # 2. Any failure in verified_batch fails closed BEFORE guard() or any registry write/stage/tag.
+        fail_barrier = threading.Barrier(2, timeout=5)
+        fail_plan = dict(
+            action="publish-from-run",
+            sha=SHA,
+            run_id=502,
+            number=16,
+            epoch=1,
+            artifacts={p: idx for idx, p in enumerate(presets, 1)},
+        )
+        first = oci.build_channel_manifest(CONFIG, None, "", {p: entry(p) for p in policy.PRESET_SPECS})
+
+        def failing_download(directory, preset, artifact_id, cur_plan):
+            directory.mkdir()
+            if preset in (ordered[0], ordered[2]):
+                fail_barrier.wait()
+            if preset == ordered[2]:
+                raise ValueError("corrupt candidate archive")
+            return entry(preset, 16)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            registry = oci.Registry(CONFIG)
+            registry.resolve = mock.Mock(return_value=D1)
+            registry.channel = mock.Mock(return_value=first)
+            registry.run = mock.Mock()
+            registry.snapshot = mock.Mock()
+            guard = mock.Mock()
+            check_tip = mock.Mock()
+            with mock.patch.dict(os.environ, GITHUB_RUN_ID="502", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
+                    mock.patch.object(writer, "download", side_effect=failing_download), \
+                    mock.patch.object(writer, "summary") as mock_summary:
+                with self.assertRaisesRegex(ValueError, "corrupt candidate archive"):
+                    writer.publish(registry, CONFIG, fail_plan, root, guard, check_tip=check_tip)
+            guard.assert_not_called()
+            check_tip.assert_not_called()
+            registry.run.assert_not_called()
+            registry.snapshot.assert_not_called()
+            mock_summary.assert_not_called()
+
+        # 3. Single-preset batch stays sequential (no ThreadPoolExecutor created).
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(writer, "download", return_value=entry(LINUX, 15)), \
+                mock.patch.object(writer, "require_adopted_windows"), \
+                mock.patch.object(writer.concurrent.futures, "ThreadPoolExecutor") as pool_cls:
+            single = writer.verified_batch(dict(plan, artifacts={LINUX: 7}), Path(tmp))
+            self.assertEqual(list(single), [LINUX])
+            pool_cls.assert_not_called()
+
+    def test_publish_emits_monotonic_stage_timings(self):
+        first = oci.build_channel_manifest(CONFIG, None, "", {p: entry(p) for p in policy.PRESET_SPECS})
+        staged = "sha256:" + "8" * 64
+        batch_presets = ["linux-gcc-debug", "linux-clang-tsan"]
+        plan = dict(
+            action="publish-from-run",
+            sha=SHA,
+            run_id=601,
+            number=18,
+            epoch=1,
+            artifacts={p: idx for idx, p in enumerate(batch_presets, 1)},
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "pub"
+            root.mkdir()
+            summary_path = Path(tmp) / "summary.md"
+            registry = oci.Registry(CONFIG)
+            registry.resolve = mock.Mock(side_effect=[D1, D1])
+            registry.snapshot = mock.Mock()
+            registry.channel = lambda digest: oci.load(root / oci.CHANNEL) if digest == staged else first
+
+            def fake_run(*args, **kwargs):
+                if args[0] == "push":
+                    return json.dumps({"digest": staged if args[1].endswith("-channel") else D2}).encode()
+                self.assertEqual(args, ("tag", f"{registry.repo}@{staged}", "current"))
+                return b""
+
+            registry.run = fake_run
+            # Monotonic sequence: t_total=100, verified(101..104.5), stage(105..112.25), channel_and_tag(113..115.5), t_all=115.5
+            ticks = iter([100.0, 101.0, 104.5, 105.0, 112.25, 113.0, 115.5, 115.5])
+            with mock.patch.dict(os.environ, GITHUB_RUN_ID="601", GITHUB_RUN_ATTEMPT="1",
+                                 GITHUB_STEP_SUMMARY=str(summary_path)), \
+                    mock.patch.object(writer, "download", side_effect=lambda d, p, *a: entry(p, 18)), \
+                    mock.patch.object(writer, "require_adopted_windows"), \
+                    mock.patch.object(writer.time, "monotonic", side_effect=lambda: next(ticks)), \
+                    redirect_stdout(io.StringIO()) as stdout_buf:
+                writer.publish(registry, CONFIG, plan, root, lambda: None, check_tip=lambda: None)
+            expected_line = (
+                "Publish timings: action=publish-from-run, presets=2, "
+                "verified_batch=3.50s, stage=7.25s, channel_and_tag=2.50s, total=15.50s."
+            )
+            self.assertIn(expected_line, stdout_buf.getvalue().splitlines())
+            self.assertIn(expected_line, summary_path.read_text(encoding="utf-8").splitlines())
+
+        # Rollback path emits verify_rollback, channel_and_tag, and total without crashing on absent stage.
+        second = oci.build_channel_manifest(CONFIG, first, D1, {LINUX: dict(entry(LINUX, 12), digest=D2)})
+        rollback_plan = dict(action="rollback", target=D1, epoch=1)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "rb"
+            root.mkdir()
+            summary_path = Path(tmp) / "rb-summary.md"
+            registry = oci.Registry(CONFIG)
+            registry.resolve = mock.Mock(side_effect=[D2, D2])
+            registry.snapshot = mock.Mock()
+            registry.channel = lambda digest: (
+                oci.load(root / oci.CHANNEL) if digest == staged else (first if digest == D1 else second)
+            )
+            registry.run = lambda *args, **kwargs: (
+                json.dumps({"digest": staged}).encode() if args[0] == "push" else b""
+            )
+            rb_ticks = iter([200.0, 201.0, 205.25, 206.0, 208.0, 208.0])
+            with mock.patch.dict(os.environ, GITHUB_RUN_ID="602", GITHUB_RUN_ATTEMPT="1",
+                                 GITHUB_STEP_SUMMARY=str(summary_path)), \
+                    mock.patch.object(writer.time, "monotonic", side_effect=lambda: next(rb_ticks)), \
+                    redirect_stdout(io.StringIO()) as stdout_buf:
+                writer.publish(registry, CONFIG, rollback_plan, root, lambda: None, check_tip=lambda: None)
+            expected_rb = (
+                "Publish timings: action=rollback, presets=9, "
+                "verify_rollback=4.25s, channel_and_tag=2.00s, total=8.00s."
+            )
+            self.assertIn(expected_rb, stdout_buf.getvalue().splitlines())
+            self.assertIn(expected_rb, summary_path.read_text(encoding="utf-8").splitlines())
+
     def test_publish_forward_main_commit_tolerance_and_kill_switch(self):
         sha2 = "b" * 40
         workflow = dict(id=15, path=writer.WORKFLOW)

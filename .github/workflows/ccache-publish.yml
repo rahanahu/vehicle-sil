@@ -51,6 +51,13 @@ jobs:
         with: &main
           ref: refs/heads/main
           fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: |
+            .github/ccache-ci.json
+            .github/msys2-ci.json
+            .github/actions/msys2-env
+            scripts
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Check live policy and source CI proofs
         id: check

@@ -745,6 +745,13 @@ class WorkflowInvariants(unittest.TestCase):
         for job in (preflight, writer, verify):
             checkout = job["steps"][0]["with"]
             self.assertEqual(checkout["ref"], "refs/heads/main")
+            self.assertEqual(checkout["fetch-depth"], 0)
+            self.assertEqual(checkout["filter"], "blob:none")
+            self.assertIs(checkout["sparse-checkout-cone-mode"], False)
+            self.assertEqual(
+                [line.strip() for line in checkout["sparse-checkout"].splitlines() if line.strip()],
+                [".github/ccache-ci.json", ".github/msys2-ci.json", ".github/actions/msys2-env", "scripts"],
+            )
             self.assertFalse(checkout["persist-credentials"])
             for step in job["steps"]:
                 if "uses" in step:
@@ -825,6 +832,101 @@ class WorkflowInvariants(unittest.TestCase):
             self.assertEqual(list((Path(tmp) / ".ccache").iterdir()), [])
             self.assertIn("ccache_restore_corrupt=true", output.read_text().splitlines())
             self.assertIn("snapshot_restored=false", output.read_text().splitlines())
+
+    @unittest.skipUnless(shutil.which("git"), "requires git")
+    def test_ccache_publish_treeless_sparse_checkout_preserves_ancestry(self):
+        wf = yaml.safe_load((ROOT / ".github/workflows/ccache-publish.yml").read_text(encoding="utf-8"))
+        checkout = wf["jobs"]["preflight"]["steps"][0]["with"]
+        patterns = [line.strip() for line in checkout["sparse-checkout"].splitlines() if line.strip()]
+        self.assertEqual(checkout["fetch-depth"], 0)
+        self.assertEqual(checkout["filter"], "blob:none")
+        self.assertIs(checkout["sparse-checkout-cone-mode"], False)
+
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+
+        def run_git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+            proc = subprocess.run(["git", "-C", str(cwd), *args], env=git_env, capture_output=True, text=True)
+            if check:
+                self.assertEqual(proc.returncode, 0, f"git {args} failed: {proc.stderr}")
+            return proc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            bare = base / "origin.git"
+            seed = base / "seed"
+            work = base / "work"
+            bare.mkdir()
+            seed.mkdir()
+            work.mkdir()
+            run_git(bare, "init", "--bare", "-q", "-b", "main")
+            run_git(bare, "config", "uploadpack.allowFilter", "true")
+
+            run_git(seed, "init", "-q", "-b", "main")
+            files = {
+                ".github/ccache-ci.json": '{"schema":1}\n',
+                ".github/msys2-ci.json": '{"schema":1}\n',
+                ".github/actions/msys2-env/action.yml": "name: test\n",
+                "scripts/ci_ccache_publish.py": "# publish\n",
+                "libs/core/heavy.cpp": "int heavy() { return 1; }\n",
+            }
+            for rel, content in files.items():
+                p = seed / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+            run_git(seed, "add", ".")
+            run_git(seed, "commit", "-q", "-m", "chore: initial")
+            old_main_sha = run_git(seed, "rev-parse", "HEAD").stdout.strip()
+
+            # Create a side branch commit that is NOT an ancestor of main.
+            run_git(seed, "checkout", "-q", "-b", "side")
+            (seed / "libs/core/heavy.cpp").write_text("int heavy() { return 999; }\n", encoding="utf-8")
+            run_git(seed, "commit", "-q", "-am", "feat: side branch")
+            side_sha = run_git(seed, "rev-parse", "HEAD").stdout.strip()
+
+            # Advance main by 4 more commits.
+            run_git(seed, "checkout", "-q", "main")
+            for idx in range(2, 6):
+                (seed / "libs/core/heavy.cpp").write_text(f"int heavy() {{ return {idx}; }}\n", encoding="utf-8")
+                run_git(seed, "commit", "-q", "-am", f"feat: main step {idx}")
+            tip_sha = run_git(seed, "rev-parse", "HEAD").stdout.strip()
+            run_git(seed, "remote", "add", "origin", bare.resolve().as_uri())
+            run_git(seed, "push", "-q", "origin", "main", "side")
+
+            # Mirror actions/checkout@v7 with fetch-depth: 0, filter: blob:none, non-cone sparse-checkout.
+            run_git(work, "init", "-q")
+            run_git(work, "remote", "add", "origin", bare.resolve().as_uri())
+            run_git(work, "fetch", "--no-tags", "--prune", "--filter=blob:none",
+                    "origin", "+refs/heads/*:refs/remotes/origin/*")
+            run_git(work, "config", "core.sparseCheckout", "true")
+            sparse_file = work / run_git(work, "rev-parse", "--git-path", "info/sparse-checkout").stdout.strip()
+            sparse_file.parent.mkdir(parents=True, exist_ok=True)
+            sparse_file.write_text("\n".join(patterns) + "\n", encoding="utf-8")
+            run_git(work, "checkout", "--force", "-B", "main", "refs/remotes/origin/main")
+
+            # Required workflow scripts/configs exist; C++ tree is skipped.
+            for rel in (
+                ".github/ccache-ci.json",
+                ".github/msys2-ci.json",
+                ".github/actions/msys2-env/action.yml",
+                "scripts/ci_ccache_publish.py",
+            ):
+                self.assertTrue((work / rel).is_file(), f"missing sparse file: {rel}")
+            self.assertFalse((work / "libs/core/heavy.cpp").exists())
+
+            # All git commands required by scripts/ci_ccache_publish.py work cleanly.
+            self.assertEqual(run_git(work, "rev-parse", "HEAD").stdout.strip(), tip_sha)
+            self.assertEqual(run_git(work, "rev-parse", "origin/main").stdout.strip(), tip_sha)
+            ls_remote = run_git(work, "ls-remote", "origin", "refs/heads/main").stdout.strip()
+            self.assertEqual(ls_remote, f"{tip_sha}\trefs/heads/main")
+            self.assertEqual(run_git(work, "merge-base", "--is-ancestor", old_main_sha, "origin/main", check=False).returncode, 0)
+            self.assertEqual(run_git(work, "merge-base", "--is-ancestor", tip_sha, "origin/main", check=False).returncode, 0)
+            self.assertNotEqual(run_git(work, "merge-base", "--is-ancestor", side_sha, "origin/main", check=False).returncode, 0)
 
     def test_ccache_passed_via_cmake_args_and_control_pr_fetchcontent_alignment(self):
         # None of the 5 C++ CI jobs may export CMAKE_*_COMPILER_LAUNCHER in job env (which forces
