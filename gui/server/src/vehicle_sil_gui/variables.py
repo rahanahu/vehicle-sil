@@ -264,6 +264,34 @@ class Variables:
         if self._schema_timer is not None and not self._closed:
             self._tell_schema()
 
+    def flush_pending_availability(self) -> bool:
+        """Immediately sends any debounced schema or availability update before a `values` frame is sent.
+
+        Returns True when a `variables` or `availability` message was emitted.
+        """
+        if not self.has_values:
+            return False
+        if not self._closed and self.state == READY:
+            if self._schema_timer is not None:
+                self._tell_schema()
+                return True
+            if self._availability_timer is not None or self._availability_changed:
+                return self._tell_availability()
+            return False
+        # When ENDED or closing (e.g. final watch flush before `variables(state='ended')`), emit any unsent
+        # availability diff without prematurely emitting `variables(state='ended')` ahead of final values.
+        if self._availability_timer is not None:
+            self._availability_timer.cancel()
+            self._availability_timer = None
+        if not self._availability_changed:
+            return False
+        changed, self._availability_changed = self._availability_changed, set()
+        peers = build_availability_diff(self.peers, changed)
+        if peers:
+            self._emit([{"type": "availability", "run_id": self.run_id, "peers": peers}])
+            return True
+        return False
+
     def _source_inactive(self, *, allow_ending_lost: bool = False) -> bool:
         """True once variables reached a terminal/fatal state or a previously attached source failed to start."""
         return (
@@ -514,12 +542,15 @@ class Variables:
         if soon and not self._closed:
             self._schema_timer = asyncio.get_running_loop().call_later(TOLD_TOGETHER_S, self._tell_schema)
             return
+        if self._availability_timer is not None:
+            self._availability_timer.cancel()
+            self._availability_timer = None
         self._availability_changed.clear()  # the summary has every variable's availability
         msg = self.message()
         self._last_published_initial = msg["variables"]["initial"]
         self._emit([msg])
 
-    def _tell_availability(self, soon: bool = False) -> None:
+    def _tell_availability(self, soon: bool = False) -> bool:
         """Sends the availability of the peers whose availability changed: of each, the states of all its variables
         that report (by name; it replaces what was sent of the peer before). soon: once for the changes of a short
         time. A summary that is due goes instead (it has the states too, and names the variables they are of)."""
@@ -527,17 +558,19 @@ class Variables:
             if self._availability_timer is None and not self._closed:
                 self._availability_timer = asyncio.get_running_loop().call_later(TOLD_TOGETHER_S,
                                                                                  self._tell_availability)
-            return
+            return False
         if self._availability_timer is not None:
             self._availability_timer.cancel()
             self._availability_timer = None
         if self._schema_timer is not None:
             self._tell_schema()
-            return
+            return True
         changed, self._availability_changed = self._availability_changed, set()
         peers = build_availability_diff(self.peers, changed)
         if peers:
             self._emit([{"type": "availability", "run_id": self.run_id, "peers": peers}])
+            return True
+        return False
 
     # ------------------------------------------------------------ from the source (on the event loop)
 

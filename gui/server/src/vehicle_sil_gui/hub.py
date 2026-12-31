@@ -43,7 +43,10 @@ def encode(message: dict) -> str:
 class Outgoing:
     """One message for the screens, as text, with what a slow screen's queue needs to know about it."""
 
-    __slots__ = ("text", "size", "kind", "run_id", "source", "counts", "variables_of", "session_of", "can_of")
+    __slots__ = (
+        "text", "size", "kind", "run_id", "source", "counts",
+        "variables_of", "availability_of", "session_of", "can_of",
+    )
 
     def __init__(self, message: dict, log_key: Callable[[str], str] | None = None):
         """log_key: the name a log line's source has in the session's summary (where the `dropped` counts of
@@ -64,6 +67,7 @@ class Outgoing:
         # The run whose variables this message tells (a `variables` message): after it, the values of that run
         # may be sent to the screen (Client.variables_of).
         self.variables_of = self.run_id if message.get("type") == "variables" else None
+        self.availability_of = self.run_id if message.get("type") == "availability" else None
         self.session_of = self.run_id if message.get("type") == "session" else None
         self.can_of = self.run_id if message.get("type") == "can_status" else None
         self.source = None
@@ -158,6 +162,13 @@ class Client:
                 self.items.remove(item)
             except ValueError:
                 pass
+
+    def has_pending_variable_meta(self, run_id: str) -> bool:
+        """True when a `variables` or `availability` frame for `run_id` is still queued ahead of being sent."""
+        return any(
+            isinstance(it, Outgoing) and (it.variables_of == run_id or it.availability_of == run_id)
+            for it in self.items
+        )
 
     def _shed(self) -> None:
         """Drops what can be dropped; when that is not enough, everything (resync)."""
