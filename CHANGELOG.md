@@ -4,6 +4,25 @@ Changes of vehicle-sil by version, in the format of [Keep a Changelog 1.1.0](htt
 
 The version comes from `project(vehicle_sil VERSION ...)` and `VEHICLE_SIL_VERSION_PRERELEASE` (`""` for a release) in the root `CMakeLists.txt` (`vehicle_sil_launch version` and `vehicle_sil` in the `--describe` output of an ECU print it). When the version is raised, write the same number in `gui/server/pyproject.toml`, `python/pyproject.toml`, `__version__` in `python/vehicle_sil_control/__init__.py` and in `gui/server/src/vehicle_sil_gui/__init__.py`, `VERSION` in `template/get_tools.py`, `GIT_TAG` in `template/CMakeLists.txt`, `VEHICLE_SIL_GIT_TAG` in `examples/fetchcontent_consumer/CMakeLists.txt`, the version written in `template/README.md` and `template/README.ja.md`, and the heading in this file, `## [<version>] - Unreleased` until the release (`scripts/package.py version --sync` updates the derived files and `uv.lock` from `CMakeLists.txt`). The commit that is tagged `v<version>` replaces `Unreleased` with the release date (`YYYY-MM-DD`). `scripts/package.py version` finds mismatches; with `--expect v<version>`, which the release workflow runs for the tag, it also refuses a heading without the date. The release notes are this version's section.
 
+## [0.16.0-rc.3] - 2027-01-01
+
+This release candidate fixes packaging, scenario, timeline, and GUI issues found during `0.16.0-rc.2` testing and adds shared waveform continuity helpers to `@vehicle-sil/gui-client`. Update the tools, template, GUI server, and Python SDK together and rebuild your ECUs. For custom screens, run `npm install --save-exact @vehicle-sil/gui-client@0.16.0-rc.3`.
+
+### Added
+
+- Bundle `include/vehicle_sil/scenario/derived_plugin_v1.h` in the Linux and Windows tools archives and `schema/derived.schema.json` in both the tools and template archives so derived variable plugins can be built without checking out the repository (#1072).
+- Record waveform continuity boundaries (`gapBefore` / `gapKind`) on `HistoryPoint` and export `toWaveformSegments()` from `@vehicle-sil/gui-client/ui` so custom screens and the built-in GUI share the same non-interpolated gap rendering across ECU restarts, link drops, and invalid samples (#1076, #1077).
+- Add a stdlib-only `--version` flag to `vehicle-sil-control` (`python -S -m vehicle_sil_control --version`) matching the Linux and Windows CLI wrappers (#1068).
+
+### Fixed
+
+- Segment live waveforms across ECU stop/restart, generation changes, WebSocket reconnects, Run switches, and invalid samples in the standard GUI and Workbench while keeping Pause/Resume continuous (#1071, #1077).
+- Flush pending GUI server `availability` and variable schema updates before `values` frames so clients observe availability transitions in causal order (#1074).
+- Record `derived_invalid` timeline gaps when derived variables become invalid due to stopped dependencies and preserve same-value recovery points on save and reload (#1073).
+- Separate `peer-disconnected` from `ecu-disconnected` and active bus-gate states in `createBusGates` and the standard GUI Bus Gates widget (#1069).
+- Observe newly started peer `< P` samples before evaluating a conditional `set` (`if:`) at `after_ms: 0` immediately after `start:` (#1070).
+- Update English/Japanese scenario and derived plugin guides, bundled skills, and `examples/derived_plugin/efficiency_plugin.c` (`config_json_len` handling) with positive and fault-injection example tests (#1075).
+
 ## [0.16.0-rc.2] - 2026-12-31
 
 This candidate adds new ways to write [YAML scenarios](docs/scenario.md). Update the tools, template, GUI server and Python SDK together and rebuild your ECUs. For custom screens, run `npm install --save-exact @vehicle-sil/gui-client@0.16.0-rc.2`. The new scenario syntax requires an updated launcher.
