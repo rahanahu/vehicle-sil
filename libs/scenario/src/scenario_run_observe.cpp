@@ -720,20 +720,19 @@ void ScenarioEngine::close(Watch& watch, SimTime t, bool final_boundary)
             {
                 continue;
             }
-            if (!watch.hold && has_watched_derived_invalid(wp.participant))
-            {
-                if (wp.seq_gap_in_window)
-                {
-                    incomplete_observation(index, t, "scenario-missing-sample",
-                                           format_seq_gap(wp, scenario_.participants[wp.participant].name));
-                    return false;
-                }
-                continue;
-            }
             const std::string& peerName = scenario_.participants[wp.participant].name;
             const auto first_ns = observed_first_step_ns(wp.participant);
             if (!first_ns)
             {
+                if (!watch.hold && has_watched_derived_invalid(wp.participant))
+                {
+                    if (wp.seq_gap_in_window)
+                    {
+                        incomplete_observation(index, t, "scenario-missing-sample", format_seq_gap(wp, peerName));
+                        return false;
+                    }
+                    continue;
+                }
                 incomplete_observation(index, t, "scenario-first-step-unobserved",
                                        "cannot verify every_step coverage for participant '" + peerName + "' at " +
                                            ms_text(t) + " ms: its first step time has not been observed yet");

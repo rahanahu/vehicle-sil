@@ -2457,6 +2457,28 @@ void ScenarioEngine::apply_derived_outputs(SimTime t, const std::vector<DerivedO
                 !sampling_[dp].disconnected_at.has_value())
             {
                 latch_watch_coverage_before_unavailable(dp, t, "invalidation");
+                for (Watch& w : watches_)
+                {
+                    if (w.step >= run_.steps.size() || w.from > t)
+                    {
+                        continue;
+                    }
+                    for (WatchParticipantState& wp : w.participants)
+                    {
+                        if (wp.participant != dp)
+                        {
+                            continue;
+                        }
+                        // Never clear wp.prior_missing_message: pre-invalidation drops stay latched.
+                        wp.grid_samples_in_window = 0;
+                        wp.last_counted_time.reset();
+                        wp.seq_gap_in_window = false;
+                        wp.seq_gap_at.reset();
+                        wp.seq_gap_from = 0;
+                        wp.seq_gap_to = 0;
+                        wp.segment_from.reset();
+                    }
+                }
             }
             sampling_[dp].observed_first_step.reset();
             sampling_[dp].last_sample_time.reset();
@@ -2481,8 +2503,10 @@ void ScenarioEngine::apply_derived_outputs(SimTime t, const std::vector<DerivedO
     const std::int64_t t_ns = to_ns(t);
     for (const std::size_t dp : stepped_dps)
     {
+        bool reactivated = false;
         if (dp < sampling_.size())
         {
+            reactivated = !sampling_[dp].observed_first_step.has_value();
             if (!sampling_[dp].observed_first_step || t < *sampling_[dp].observed_first_step)
             {
                 sampling_[dp].observed_first_step = t;
@@ -2513,6 +2537,22 @@ void ScenarioEngine::apply_derived_outputs(SimTime t, const std::vector<DerivedO
                 if (wp.participant != dp)
                 {
                     continue;
+                }
+                if (affected_peers == nullptr && reactivated && scenario_.samples == ScenarioSamples::EveryStep &&
+                    w.from <= t)
+                {
+                    // Start a fresh coverage segment on re-activation, preserving any prior_missing_message.
+                    wp.grid_samples_in_window = 0;
+                    wp.last_counted_time.reset();
+                    wp.seq_gap_in_window = false;
+                    wp.seq_gap_at.reset();
+                    wp.seq_gap_from = 0;
+                    wp.seq_gap_to = 0;
+                    wp.segment_from = t;
+                    if (t > w.from)
+                    {
+                        wp.has_sample_at_from = true;
+                    }
                 }
                 if (t == w.from)
                 {

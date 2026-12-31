@@ -2398,6 +2398,173 @@ steps:
             CHECK(eng.run().status == ScenarioStatus::Incomplete);
             CHECK(eng.run().steps[0].code == "scenario-first-step-unobserved");
         }
+
+        // Re-activation after Invalid followed by a Held (missing sample) before reaching the target
+        // must NOT falsely pass in wait_until or expect: any: ... within_ms (must be Incomplete).
+        const char* const reactivate_miss_yamls[] = {
+            "vehicle_sil_scenario: 2\n"
+            "samples: every_step\n"
+            "steps:\n"
+            "  - at_ms: 10\n"
+            "    wait_until: { Derived.only: { eq: 99 } }\n"
+            "    timeout_ms: 60\n",
+            "vehicle_sil_scenario: 2\n"
+            "samples: every_step\n"
+            "steps:\n"
+            "  - at_ms: 10\n"
+            "    expect:\n"
+            "      any:\n"
+            "        - EcuB.y: { ge: 50 }\n"
+            "        - Derived.only: { eq: 99 }\n"
+            "    within_ms: 60\n",
+        };
+        for (const char* yaml : reactivate_miss_yamls)
+        {
+            const ScenarioRead sr = read_scenario(yaml, scat, sctx);
+            CHECK(sr.scenario.has_value());
+            NoOpPort port;
+            SingleEval eval;
+            // 0, 10, 20 ms: valid (10); 30 ms: Invalid; 40 ms: reactivated valid (10);
+            // 50 ms: Held (missed sample!); 60 ms: target value (99).
+            eval.mode = [](std::int64_t ms) {
+                if (ms == 30)
+                {
+                    return DerivedOutputState::Invalid;
+                }
+                if (ms == 50)
+                {
+                    return DerivedOutputState::Held;
+                }
+                return DerivedOutputState::NewSample;
+            };
+            ScenarioEngine eng(*sr.scenario, 10ms, port);
+            eng.set_derived_evaluator(&eval);
+            eng.begin(make_single_peers(*sr.scenario));
+            const std::size_t a_idx = find_part(*sr.scenario, "EcuA");
+            const std::size_t b_idx = find_part(*sr.scenario, "EcuB");
+            for (std::int64_t ms = 0; ms <= 70 && !eng.over(); ms += 10)
+            {
+                const std::uint64_t seq = static_cast<std::uint64_t>(ms / 10 + 1);
+                feed_sa(eng, a_idx, ms, seq, ms == 60 ? 99.0 : 10.0);
+                if (b_idx < sr.scenario->participants.size())
+                {
+                    feed_b(eng, b_idx, ms, seq, 5.0);
+                }
+                (void)eng.tick(SimTime{std::chrono::milliseconds(ms + 10)});
+            }
+            CHECK(eng.over());
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+            CHECK(eng.run().steps[0].code == "scenario-missing-sample");
+        }
+
+        // Control: re-activation after Invalid with NO post-reactivation miss passes cleanly.
+        {
+            const std::string sc_ok =
+                "vehicle_sil_scenario: 2\n"
+                "samples: every_step\n"
+                "steps:\n"
+                "  - at_ms: 10\n"
+                "    wait_until: { Derived.only: { eq: 99 } }\n"
+                "    timeout_ms: 60\n";
+            const ScenarioRead sr = read_scenario(sc_ok, scat, sctx);
+            CHECK(sr.scenario.has_value());
+            NoOpPort port;
+            SingleEval eval;
+            eval.mode = [](std::int64_t ms) {
+                return ms == 30 ? DerivedOutputState::Invalid : DerivedOutputState::NewSample;
+            };
+            ScenarioEngine eng(*sr.scenario, 10ms, port);
+            eng.set_derived_evaluator(&eval);
+            eng.begin(make_single_peers(*sr.scenario));
+            const std::size_t a_idx = find_part(*sr.scenario, "EcuA");
+            for (std::int64_t ms = 0; ms <= 70 && !eng.over(); ms += 10)
+            {
+                feed_sa(eng, a_idx, ms, static_cast<std::uint64_t>(ms / 10 + 1), ms == 60 ? 99.0 : 10.0);
+                (void)eng.tick(SimTime{std::chrono::milliseconds(ms + 10)});
+            }
+            CHECK(eng.over());
+            CHECK(eng.run().status == ScenarioStatus::Passed);
+        }
+
+        // Double invalidation: valid -> Invalid (30 ms) -> reactivated (40 ms) -> Held miss (50 ms)
+        // -> second Invalid (60 ms) must latch the post-reactivation drop as Incomplete (scenario-missing-sample).
+        {
+            const std::string sc_double_inv =
+                "vehicle_sil_scenario: 2\n"
+                "samples: every_step\n"
+                "steps:\n"
+                "  - at_ms: 10\n"
+                "    expect: { Derived.only: { eq: 99 } }\n"
+                "    within_ms: 60\n";
+            const ScenarioRead sr = read_scenario(sc_double_inv, scat, sctx);
+            CHECK(sr.scenario.has_value());
+            NoOpPort port;
+            SingleEval eval;
+            eval.mode = [](std::int64_t ms) {
+                if (ms == 30 || ms >= 60)
+                {
+                    return DerivedOutputState::Invalid;
+                }
+                if (ms == 50)
+                {
+                    return DerivedOutputState::Held;
+                }
+                return DerivedOutputState::NewSample;
+            };
+            ScenarioEngine eng(*sr.scenario, 10ms, port);
+            eng.set_derived_evaluator(&eval);
+            eng.begin(make_single_peers(*sr.scenario));
+            const std::size_t a_idx = find_part(*sr.scenario, "EcuA");
+            for (std::int64_t ms = 0; ms <= 80 && !eng.over(); ms += 10)
+            {
+                feed_sa(eng, a_idx, ms, static_cast<std::uint64_t>(ms / 10 + 1), 10.0);
+                (void)eng.tick(SimTime{std::chrono::milliseconds(ms + 10)});
+            }
+            CHECK(eng.over());
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+            CHECK(eng.run().steps[0].code == "scenario-missing-sample");
+        }
+    }
+
+    // 11. Multi-output derived participant (out.a, out.b) under samples: every_step:
+    //     both outputs missing at w.from (10 ms) or mid-window (20 ms) via Held, followed by
+    //     out.a = Invalid while out.b = NewSample (so first_ns stays set), MUST stay Incomplete
+    //     (scenario-missing-sample) instead of bypassing every_step coverage checks.
+    for (const std::int64_t miss_ms : {std::int64_t{10}, std::int64_t{20}})
+    {
+        const std::string sc_multi =
+            "vehicle_sil_scenario: 2\n"
+            "samples: every_step\n"
+            "steps:\n"
+            "  - at_ms: 10\n"
+            "    expect: { Derived.out.a: { eq: 99 } }\n"
+            "    within_ms: 30\n";
+        const ScenarioRead sr = read_scenario(sc_multi, catalog, ctx);
+        CHECK(sr.scenario.has_value());
+        NoOpPort port;
+        DiagEval eval;
+        eval.mode_a = [miss_ms](std::int64_t ms, double) {
+            if (ms == miss_ms)
+            {
+                return DerivedOutputState::Held;
+            }
+            return ms >= 30 ? DerivedOutputState::Invalid : DerivedOutputState::NewSample;
+        };
+        eval.mode_b = [miss_ms](std::int64_t ms, double) {
+            return ms == miss_ms ? DerivedOutputState::Held : DerivedOutputState::NewSample;
+        };
+        ScenarioEngine eng(*sr.scenario, 10ms, port);
+        eng.set_derived_evaluator(&eval);
+        eng.begin(make_peers(*sr.scenario));
+        const std::size_t a_idx = find_part(*sr.scenario, "EcuA");
+        for (std::int64_t ms = 0; ms <= 50 && !eng.over(); ms += 10)
+        {
+            feed_a(eng, a_idx, ms, static_cast<std::uint64_t>(ms / 10 + 1), 10.0);
+            (void)eng.tick(SimTime{std::chrono::milliseconds(ms + 10)});
+        }
+        CHECK(eng.over());
+        CHECK(eng.run().status == ScenarioStatus::Incomplete);
+        CHECK(eng.run().steps[0].code == "scenario-missing-sample");
     }
 }
 
