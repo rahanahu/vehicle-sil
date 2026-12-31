@@ -121,7 +121,8 @@ void refresh_host_identity(const PcapLibrary& library, HostIdentity& identity) n
                 continue;
             }
             const auto* connection = connection_for(connections, identity.device);
-            if (connection != nullptr && connection->hardware_address)
+            if (connection != nullptr && connection->hardware_address && connection->hardware_address->value() != 0 &&
+                !connection->hardware_address->is_group())
             {
                 identity.connection = *connection;
             }
@@ -585,9 +586,9 @@ std::optional<HostIdentity> PcapLink::configure_host_delivery(PcapHandle* handle
     {
         return unavailable(std::string("The library lacks pcap_setmode.") + version_needed);
     }
-    if (auto blocker = library_->host_delivery_blocker(device.name); !blocker.empty())
+    if (const auto blocker = library_->host_delivery_blocker(device.name); !blocker.empty())
     {
-        return unavailable("Npcap reported " + blocker + ".");
+        return unavailable("The per-handle send mode could not be verified (" + blocker + ").");
     }
     HostIdentity identity{device.name, library_->make_address_watch()};
     if (identity.watch == nullptr)
