@@ -50,7 +50,7 @@ runs:
             extra+=(--cmake-arg=-DVEHICLE_SIL_BATCH_UNIT_TESTS=ON)
           fi
         fi
-        python scripts/verify.py windows-mingw-release --tag ci "${extra[@]}" || exit $?
+        python scripts/verify.py windows-mingw-release --tag ci --test-stage-timeout 2700 "${extra[@]}" || exit $?
         # CTest can truncate a passing batch's JUnit output before the last startup records.
         startup_log=build/logs/ci-windows-mingw-release.junit.xml
         last_test=build/windows-mingw-release/Testing/Temporary/LastTest.log

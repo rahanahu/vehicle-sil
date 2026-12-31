@@ -858,6 +858,11 @@ jobs:
               extra+=(--cmake-arg="-DFETCHCONTENT_SOURCE_DIR_GRPC=$GITHUB_WORKSPACE/build/linux-gcc-control/_deps/grpc-src")
             fi
           fi
+          if [ "$PRESET" = "linux-clang-asan" ]; then
+            extra+=(--test-stage-timeout 2700)
+          else
+            extra+=(--test-stage-timeout 1800)
+          fi
           python3 scripts/verify.py "$PRESET" --tag ci "${extra[@]}"
       - name: Populate gRPC source cache
         if: matrix.preset == 'linux-gcc-control' && github.event_name != 'pull_request' && steps.grpc-src.outputs.cache-hit != 'true'
@@ -1121,6 +1126,7 @@ jobs:
       - name: Configure, build and test
         run: >-
           python3 scripts/verify.py linux-clang-tsan --tag ci
+          --test-stage-timeout 2700
           --cmake-arg=-DCMAKE_C_COMPILER_LAUNCHER=ccache
           --cmake-arg=-DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           --cmake-arg="-DCMAKE_C_FLAGS_DEBUG=-O1 -g1"
@@ -1304,7 +1310,7 @@ jobs:
         run: |
           cmake --version | head -n 1
           cmake --version | grep -qxF "cmake version $CMAKE_OLDEST"
-          python3 scripts/verify.py linux-gcc-release --tag ci --cmake-arg=-DCMAKE_C_COMPILER_LAUNCHER=ccache --cmake-arg=-DCMAKE_CXX_COMPILER_LAUNCHER=ccache --cmake-arg=-DVEHICLE_SIL_BATCH_UNIT_TESTS=ON --exclude '^(scripts\.|template\.get_tools$|schema\.files_and_launcher$|can_log\..*python_unit$)'
+          python3 scripts/verify.py linux-gcc-release --tag ci --test-stage-timeout 1800 --cmake-arg=-DCMAKE_C_COMPILER_LAUNCHER=ccache --cmake-arg=-DCMAKE_CXX_COMPILER_LAUNCHER=ccache --cmake-arg=-DVEHICLE_SIL_BATCH_UNIT_TESTS=ON --exclude '^(scripts\.|template\.get_tools$|schema\.files_and_launcher$|can_log\..*python_unit$)'
       - name: Compiler cache statistics
         if: ${{ !cancelled() }}
         run: ccache -s

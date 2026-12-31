@@ -1771,6 +1771,34 @@ class ChangesTruthTable(unittest.TestCase):
         self.assertIn("cmake --preset windows-mingw-release", win_run)
         self.assertIn("extra+=(--no-build)", win_run)
 
+    def test_ci_ctest_stage_timeouts_applied_to_normal_runs_and_omitted_for_fetchcontent(self):
+        linux_run = next(s for s in JOBS["linux"]["steps"] if s.get("name") == "Configure, build and test")["run"]
+        self.assertIn(
+            'if [ "$PRESET" = "linux-clang-asan" ]; then\n'
+            '  extra+=(--test-stage-timeout 2700)\n'
+            'else\n'
+            '  extra+=(--test-stage-timeout 1800)\n'
+            'fi',
+            linux_run,
+        )
+
+        fetchcontent_run = next(
+            s for s in JOBS["linux"]["steps"] if s.get("name") == "The template built with FetchContent"
+        )["run"]
+        self.assertIn("--tag ci-fetchcontent", fetchcontent_run)
+        self.assertNotIn("--test-stage-timeout", fetchcontent_run)
+
+        tsan_run = next(s for s in JOBS["linux-tsan"]["steps"] if s.get("name") == "Configure, build and test")["run"]
+        self.assertIn("--test-stage-timeout 2700", tsan_run)
+
+        oldest_run = next(
+            s for s in JOBS["linux-oldest-cmake"]["steps"] if s.get("name") == "Configure, build and test"
+        )["run"]
+        self.assertIn("--test-stage-timeout 1800", oldest_run)
+
+        win_run = next(s for s in VERIFY_STEPS if s.get("name") == "Configure, build and test")["run"]
+        self.assertIn("--test-stage-timeout 2700", win_run)
+
 
 if __name__ == "__main__":
     unittest.main()
