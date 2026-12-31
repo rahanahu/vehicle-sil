@@ -52,7 +52,7 @@ GUI に自分のコードを足す道は 3 つあります。サンプルの画�
 | SDK からライブまたは保持済み CAN・J1939 履歴を照会する | `createCanQueryController()`（`@vehicle-sil/gui-client/can`）および `getLowClient(front).queryCanFrames()`・`queryCanJ1939Messages()`（`@vehicle-sil/gui-client/low`）（[gui/client/README.ja.md のレシピ 7](../../gui/client/README.ja.md#7-ライブおよび保持済み-canj1939-履歴の照会createcanquerycontrollergetlowclient)） |
 | 操作の `reason.code`・`caution.code` と `--time-policy` | 「[操作の理由コード・注意コードと `--time-policy`](#操作の理由コード注意コードと---time-policy)」 |
 | 入力・Step・再開で `ManualInputs` を共有（Angular サービス例含む） | `gui/client/README.ja.md` の「[操作画面ごとに入力をまとめる](../../gui/client/README.ja.md#操作画面ごとに入力をまとめる)」と「[Angular](../../gui/client/README.ja.md#angular)」 |
-| `0.15.0` への移行、`sample-provenance-v1`、`view.current_value`、主要独自画面 API | 「[`0.15.0` への移行と主要な独自画面 API](#0150-への移行と主要な独自画面-api)」 |
+| `0.16.0` への移行、`sample-provenance-v1`、`view.current_value`、主要独自画面 API | 「[`0.16.0` への移行と主要な独自画面 API](#0160-への移行と主要な独自画面-api)」 |
 | v0.12.0 コードから v0.13.0 への移行 | `gui/client/README.ja.md` の「[v0.12.0 からの移行](../../gui/client/README.ja.md#v0120-からの移行)」 |
 
 ### ライブラリを入手する
@@ -72,15 +72,17 @@ GUI に自分のコードを足す道は 3 つあります。サンプルの画�
   - `--out <dir>` で置き場所を、`--version <version>` でバージョンを変えられます（`node gui/client/pack.mjs --help`）。
 - 低水準の公開 API 全一覧は [docs/ja/gui-client-low-level.md](gui-client-low-level.md#公開-api) の「公開 API」にあります。
 
-### `0.15.0` への移行と主要な独自画面 API
+### `0.16.0` への移行と主要な独自画面 API
 
-- **バージョンを揃える（`0.15.0`）**: `0.15.0` へ上げるとき（`0.14.0` または `0.15.0` プレリリースからの移行を含む）は、GUI サーバー（`vehicle-sil-gui`）、ランチャー（`vehicle_sil_launch`）、クライアント（`@vehicle-sil/gui-client@0.15.0`、または `chunks/` を含む `client/` フォルダ一式）を必ず同じ配布バージョンに揃えて更新してください。
-- **`sample-provenance-v1` 機能要件（プロトコル版は `7` のまま）**: GUI プロトコル版は `7` のままですが、`view.current_value` を使うには `0.15.0` のサーバー／ランチャーが通知する `sample-provenance-v1` 機能が必要です（未対応時は古い値から推測せず `view.current_value` が `null` のままになります）。
+- **バージョンを揃える（`0.16.0`）**: `0.16.0` へ上げるとき（`0.15.0` または `0.16.0` プレリリースからの移行を含む）は、GUI サーバー（`vehicle-sil-gui`）、ランチャー（`vehicle_sil_launch`）、クライアント（`@vehicle-sil/gui-client@0.16.0`、または `chunks/` を含む `client/` フォルダ一式）を必ず同じ配布バージョンに揃えて更新してください。
+- **`sample-provenance-v1` 機能要件（プロトコル版は `7` のまま）**: GUI プロトコル版は `7` のままですが、`view.current_value` を使うには `0.15.0` 以降のサーバー／ランチャーが通知する `sample-provenance-v1` 機能が必要です（未対応時は古い値から推測せず `view.current_value` が `null` のままになります）。
 - **現在値・履歴値・入力同期の役割分担**: ライブメーターやゲージは `view.current_value` で直接駆動し（`0`・`false`・確認済み一時停止中の値を保持し、`null` では数値・単位・ゲージバー/針・`aria-valuenow` をクリア）、`view.value` は直近履歴表示専用、`view.display_value` は入力欄同期専用に保ってください。詳しくは `gui/client/README.ja.md` の「[変数 1 つを扱う（`client.variable(ref)`）](../../gui/client/README.ja.md#変数-1-つを扱うclientvariableref)」を参照してください。
 - **主要な独自画面 API への入口**:
   - 一時停止中の保留入力診断と破棄: `manual.pendingTarget(ref)`、`manual.discardPending()`、`manual.queuedFailure.timeOutcome`（`gui/client/README.ja.md` の「[操作画面ごとに入力をまとめる](../../gui/client/README.ja.md#操作画面ごとに入力をまとめる)」）。
   - 個別 ECU の起動・停止: `@vehicle-sil/gui-client/ui` の `createPeerControlView` と `createPeerOpTracker`、および `front.run.startPeer` / `stopPeer`（`gui/client/README.ja.md` の「[`run`、`time`、`until()`](../../gui/client/README.ja.md#runtimeuntil)」）。
-  - 独自 HTML/CSS バインダー・波形・CAN 複製・リロード復帰: `bindActionButton`、`bindNumberInput`、`copyPublicCanFrame`、非補間 `createWaveforms` セグメント（`buildWaveformSegments`）、および `front.controls` / `front.status` / `front.variable()` / `ManualInputs` による実行中リロード復帰（[examples/gui_custom/README.ja.md](../../examples/gui_custom/README.ja.md) および `gui/client/README.ja.md` の「[再利用可能なビュー補助関数・カスタムパネル・タイムライン解析](../../gui/client/README.ja.md#再利用可能なビュー補助関数カスタムパネルタイムライン解析)」）。
+  - 非補間ライブ波形（`createWaveforms` + `toWaveformSegments`）: `@vehicle-sil/gui-client/ui` の `createWaveforms()` が返す `HistoryPoint[]` では、連続性の区切りが点側に付きます（`gapBefore?: true`、`gapKind?: WaveformGapKind`。`WaveformGapKind` は `'peer-change' | 'peer-disconnected' | 'resync' | 'unavailable'`）。この配列を `toWaveformSegments(points, { fromMs?, toMs?, booleanAsNumber? }?)`（`@vehicle-sil/gui-client/ui`）へ渡すと、**区間**側に `WaveformSegment.gapBefore?: WaveformGapKind` を持つ `WaveformSegment[]` が返ります（スキップされる `null`/非有限値/除外 bool をまたいで区切り原因を引き継ぎ、単独の `null` 分割では `segment.gapBefore` は省略）。停止前と再起動後が同値（例: 停止前 `20`・再起動後 `20` で `gapBefore: true, gapKind: 'peer-change'`）でも、線を結ばず 2 区間に分離します（[docs/ja/gui-client-low-level.md](gui-client-low-level.md#自作画面の波形変数編集シナリオ補助カスタムパネル)）。
+  - バス別ゲートの 3 区分（`createBusGates`）: SDK の `BusGateMode`（`'connected' | 'rx-cut' | 'tx-cut' | 'disconnected' | 'unknown'`）と標準 Angular GUI の表示ラベルを混同しないでください。親 `ecu.connected === false` の全体遮断時は `row.state.overriddenByEcu` が `true`（実効 TX/RX はともに `false`）となり、標準 Angular GUI の表示名は `'ecu-disconnected'`（「ECU全体断中」）になりますが、`row.state.mode` には個別バスの設定がそのまま残ります。ECU の Control 切断時は `row.block === 'peer-disconnected'`（`state.overriddenByEcu` とは別）です。
+  - 独自 HTML/CSS バインダー・波形・CAN 複製・リロード復帰: `bindActionButton`、`bindNumberInput`、`copyPublicCanFrame`、非補間 `createWaveforms` セグメント（`toWaveformSegments`）、および `front.controls` / `front.status` / `front.variable()` / `ManualInputs` による実行中リロード復帰（[examples/gui_custom/README.ja.md](../../examples/gui_custom/README.ja.md) および `gui/client/README.ja.md` の「[再利用可能なビュー補助関数・カスタムパネル・タイムライン解析](../../gui/client/README.ja.md#再利用可能なビュー補助関数カスタムパネルタイムライン解析)」）。
 
 ### `--web` で配信するファイル
 
@@ -457,7 +459,7 @@ React 19 での `createFront()` + `front.variables()` エイリアスマップ +
 
 ### 画面のテンプレート（`gui_starter`）
 
-[examples/gui_starter](../../examples/gui_starter/) は、コピーして変えて使う、部品でできた画面です。HTML に並べた部品（状態、実行と時間の操作、スライダー、値、ランプ、書き込むボタン、次の実行のシナリオとその結果、時間の軸の要素）と、短い自分のスクリプトと、スタイルシートが入っています。ビルドは要らず、ライブラリのコピーも持ちません（部品とライブラリを `vsil/` から読みます）。ビルド済みツールアーカイブには `tools/current/gui_starter/` として同梱されています。一方、`<vsil-*>` を使わない独自 HTML/CSS の作例 [examples/gui_custom](../../examples/gui_custom/README.ja.md) はビルド済みツールアーカイブには**同梱されていません**。リポジトリのチェックアウトまたは GitHub 上の一致するリリースタグ（例: `v0.15.0`）から取得し、`vehicle-sil-gui --web` に渡して使います。
+[examples/gui_starter](../../examples/gui_starter/) は、コピーして変えて使う、部品でできた画面です。HTML に並べた部品（状態、実行と時間の操作、スライダー、値、ランプ、書き込むボタン、次の実行のシナリオとその結果、時間の軸の要素）と、短い自分のスクリプトと、スタイルシートが入っています。ビルドは要らず、ライブラリのコピーも持ちません（部品とライブラリを `vsil/` から読みます）。ビルド済みツールアーカイブには `tools/current/gui_starter/` として同梱されています。一方、`<vsil-*>` を使わない独自 HTML/CSS の作例 [examples/gui_custom](../../examples/gui_custom/README.ja.md) はビルド済みツールアーカイブには**同梱されていません**。リポジトリのチェックアウトまたは GitHub 上の一致するリリースタグ（例: `v0.16.0`）から取得し、`vehicle-sil-gui --web` に渡して使います。
 
 - `examples/ecu_main` の例の ECU に合わせて書いてあります。自分の ECU に使うには、`variable` 属性を書き換えます（やり方はガイドにあります）。
 - `main.js` は、「[自分の画面を作る](#自分の画面を作る)」の「自分のスクリプト」の層です。`view.current_value` で直接駆動するアクセシブルな独自 `role="meter"` ゲージと、`run.target` を固定し `ActionError` を扱う実行中専用の直接書き込みボタンがあります。

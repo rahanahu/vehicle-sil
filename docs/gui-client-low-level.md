@@ -134,7 +134,7 @@ Exported from `@vehicle-sil/gui-client/low` (shared variable data types `Variabl
 | --- | --- |
 | Type | `ClientVariables` (`state`, `operations`, `watchProblem`, `watch`, `enqueue`, `write`, `bind`) |
 | Type | `VariableWatch` (`values`, `value`, `history`, `close`) |
-| Type | `VariablesState`, `VariablesStatus`, `VariablePeer`, `VariableInfo` (includes `builtin`), `VariableRef`, `VariableValue`, `WatchOptions`, `WatchValues`, `VariableReading`, `HistoryPoint` |
+| Type | `VariablesState`, `VariablesStatus`, `VariablePeer`, `VariableInfo` (includes `builtin`), `VariableRef`, `VariableValue`, `WatchOptions`, `WatchValues`, `VariableReading`, `HistoryPoint`, `WaveformGapKind` |
 | Type | `QueuedOperation` (`session`, `seq`, `applied(options?)`), `WriteOptions` (`instance`, `atMs`, `late`, `timeoutMs`, `keepalive`, `signal`), `WriteWaitOptions` (`timeoutMs`, `signal`), `OperationView`, `OperationPeer`, `WatchProblem` |
 | Class | `WriteError` |
 | Constant | `WATCH_PERIOD_MS` (`100`), `WATCH_PERIODS_MS`, `WRITE_TIMEOUT_MS` (`10_000`), `HISTORY_MAX`, `HISTORY_TOTAL_MAX`, `OPERATIONS_KEPT` |
@@ -222,17 +222,41 @@ Widget, momentary, scenario, launch-draft, and bus-gate helpers are exported fro
 
 | Kind | Name |
 | --- | --- |
-| Function (`./ui`) | `createWaveforms(clientOrFront, options?)`, `createVariableEditor(front, ref, options?)`, `createMomentary(front, ref, options?)`, `bindMomentary(control, element, options?)` |
+| Function (`./ui`) | `createWaveforms(clientOrFront, options?)`, `toWaveformSegments(points, options?)`, `createVariableEditor(front, ref, options?)`, `createMomentary(front, ref, options?)`, `bindMomentary(control, element, options?)` |
 | Function (scenario helpers, `./ui`) | `checkSelectionGuidance`, `caseOptionsFor`, `buildScenarioParamRows`, `parseScenarioParamText`, `controlKindFor`, `coerceSelectParamValue`, `normalizeProvenance`, `formatParamValue`, `isParamRecord` |
 | Function (time-validation helpers, `./ui`) | `parseRunUntilMsText`, `validateRunUntilMs` |
 | Constant (time-validation helpers, `./ui`) | `DEFAULT_RUN_UNTIL_MS_MAX` |
 | Function (bus-gate helpers, `./ui`) | `busGateVariableName`, `parseBusGateVariable`, `isBusGateVariableName`, `discoverPeerBusGates`, `discoverBusGateNetworks`, `computeBusGateState`, `busGateWritesForMode`, `createBusGates` |
 | Function (direct diagnostics, `./ui`) | `createDirectDiagnostics` |
 | Constant (bus-gate helpers, `./ui`) | `ECU_CONNECTED_VARIABLE`, `ECU_BUS_PREFIX`, `BUS_GATE_MODES` |
-| Type (`./ui`) | `Waveforms`, `WaveformSeries`, `VariableEditor`, `VariableEditorOptions` (`periodMs`, `visible`), `VariableEditorState`, `MomentaryControl`, `MomentaryOptions`, `MomentaryState`, `BindMomentaryOptions`, `CaseOption`, `ParamControlKind`, `ParamInvalidReason`, `ParamProvenance`, `ParamRow`, `ScenarioParamParseResult`, `SelectionGuidance`, `RunUntilValidationResult`, `BusGateAxis`, `BusGateTargetMode`, `BusGateMode`, `ParsedBusGateVariable`, `BusGateNetwork`, `PeerBusGates`, `BusGateState`, `BusGateFilter`, `BusGatesController`, `BusGatesOptions`, `BusGatesSnapshot`, `BusGateRowState`, `BusGateTargetPin`, `BusGateSelectOptions`, `BusGateWriteQueued`, `BusGateWriteOutcome`, `DirectDiagnosticsController`, `DirectDiagnosticsOptions`, `DirectDiagnosticsSnapshot`, `DirectPreparedChoice`, `DirectRefreshTrigger`, `DirectStartOptions`, `DirectStopAllOptions`, `DirectStopOutcome`, `DirectStopPlan` |
+| Type (`./ui`) | `Waveforms`, `WaveformSeries`, `WaveformSegment`, `WaveformSegmentPoint`, `WaveformSegmentOptions`, `HistoryPoint`, `WaveformGapKind`, `VariableEditor`, `VariableEditorOptions` (`periodMs`, `visible`), `VariableEditorState`, `MomentaryControl`, `MomentaryOptions`, `MomentaryState`, `BindMomentaryOptions`, `CaseOption`, `ParamControlKind`, `ParamInvalidReason`, `ParamProvenance`, `ParamRow`, `ScenarioParamParseResult`, `SelectionGuidance`, `RunUntilValidationResult`, `BusGateAxis`, `BusGateTargetMode`, `BusGateMode`, `ParsedBusGateVariable`, `BusGateNetwork`, `PeerBusGates`, `BusGateState`, `BusGateFilter`, `BusGatesController`, `BusGatesOptions`, `BusGatesSnapshot`, `BusGateRowState`, `BusGateTargetPin`, `BusGateSelectOptions`, `BusGateWriteQueued`, `BusGateWriteOutcome`, `DirectDiagnosticsController`, `DirectDiagnosticsOptions`, `DirectDiagnosticsSnapshot`, `DirectPreparedChoice`, `DirectRefreshTrigger`, `DirectStartOptions`, `DirectStopAllOptions`, `DirectStopOutcome`, `DirectStopPlan` |
 | Function & type (`./panel`) | `definePanel`, `mountPanel`, `createPanelVariableHandle`, `DashboardPanelProps`, `PanelContext`, `PanelVariableHandle`, `PanelVariableSnapshot` |
 
 `createWaveforms` accepts either a `Front` or a `GuiClient` and returns live histories in selection order; `setSignals()` accepts `"ECU.variable"` strings or `VariableRef` objects. Signals shared by two selections keep their history, and a new run clears the histories. It keeps up to 600 points per signal by default. The screen draws the points and handles cross-tab synchronization.
+
+For non-interpolating plots, pass `series.points` (`readonly HistoryPoint[]`) to `toWaveformSegments(points, { fromMs?, toMs?, booleanAsNumber? }?)`. Keep the **point** and **segment** shapes distinct:
+
+- On each point (`HistoryPoint`), continuity breaks use `gapBefore?: true` (boolean flag, present only on a break) and `gapKind?: WaveformGapKind` (`'peer-change' | 'peer-disconnected' | 'resync' | 'unavailable'`).
+- On each returned segment (`WaveformSegment`), `gapBefore?: WaveformGapKind` carries the break reason itself (omitted when there is no break, or when a split is caused solely by a standalone `null`, non-finite number, or excluded boolean without an upstream `gapBefore: true`). If an upstream break lands on a skipped point (`null`/non-finite/excluded boolean), its `gapKind` carries forward to the next valid segment (unless past `toMs`).
+- When an ECU stops and restarts at the same numeric value (for example `20` before stop and `20` after restart), the post-restart point carries `gapBefore: true` and `gapKind: 'peer-change'`, so `toWaveformSegments()` splits it into two segments instead of drawing a line across the outage:
+
+```ts
+import { toWaveformSegments } from '@vehicle-sil/gui-client/ui';
+
+const segments = toWaveformSegments([
+  { sampleMs: 100, value: 20 },
+  { sampleMs: 300, value: 20, gapBefore: true, gapKind: 'peer-change' },
+]);
+// segments.length === 2
+// segments[0] -> { points: [{ sampleMs: 100, value: 20, raw: 20 }] }
+// segments[1] -> { points: [{ sampleMs: 300, value: 20, raw: 20 }], gapBefore: 'peer-change' }
+```
+
+For per-bus gates (`createBusGates` / `computeBusGateState`), keep these 3 states distinct (do not mix UI status labels with `BusGateMode`):
+
+1. **Normal 4 modes (`BusGateMode`)**: `'connected' | 'rx-cut' | 'tx-cut' | 'disconnected'` (plus `'unknown'` before readings arrive).
+2. **Parent ECU override (`row.state.overriddenByEcu === true`)**: when `ecu.connected === false`, effective TX and RX are both `false` while `row.state.mode` keeps the underlying per-bus setting intact; the standard Angular GUI shows status `'ecu-disconnected'` ("ECU disconnected") as a display label, which is not a `BusGateMode` value.
+3. **ECU Control disconnect (`row.block === 'peer-disconnected'`)**: the ECU is disconnected from the Control Server (`canWrite === false`), distinct from `state.overriddenByEcu`.
 
 `createVariableEditor(front, ref, options?)` accepts `"ECU.variable"` or `VariableRef` and optional `VariableEditorOptions` (`{ periodMs?, visible? }`, defaulting `visible` to `false`), exposing the variable definition, display value, and write outcome in `state`. It validates numeric, Boolean, and enum edits against the definition. After a Boolean edit is applied, it waits for readback for up to 500 ms before accepting another edit. Set visibility (`visible: true` or `setVisible(true)`) to subscribe to values, and call `close()` on both parts when done.
 
