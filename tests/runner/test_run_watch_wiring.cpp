@@ -4389,7 +4389,8 @@ TEST_CASE(run_watch_peer_stop_failure_detaches_before_finish_and_preserves_fault
         static_cast<void>(stack.watch.settle(controller, watched));
 
         std::exception_ptr cleanup_error;
-        stack.participants.end_children(true, 0, cleanup_error);
+        // A intentionally sleeps 600s ignoring stdin EOF; skip the voluntary-exit wait during teardown.
+        stack.participants.end_children(false, 0, cleanup_error);
         CHECK(!cleanup_error);
 
         CHECK(watched.result.end == WatchEnd::Interrupted);
@@ -4474,7 +4475,8 @@ TEST_CASE(run_watch_peer_stop_failure_detaches_before_finish_and_preserves_fault
         static_cast<void>(stack.watch.settle(controller, watched));
 
         std::exception_ptr cleanup_error;
-        stack.participants.end_children(true, 0, cleanup_error);
+        // B intentionally sleeps 600s ignoring stdin EOF; skip the voluntary-exit wait during teardown.
+        stack.participants.end_children(false, 0, cleanup_error);
         CHECK(!cleanup_error);
 
         CHECK(watched.result.end == WatchEnd::Failed);
