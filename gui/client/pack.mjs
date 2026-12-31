@@ -141,7 +141,15 @@ async function checkDomFree(): Promise<void> {
   type NoRootDefaultUiText = typeof import('@vehicle-sil/gui-client').DEFAULT_UI_TEXT;
   // @ts-expect-error definePanel is exported only from @vehicle-sil/gui-client/panel
   type NoRootDefinePanel = typeof import('@vehicle-sil/gui-client').definePanel;
-  void (0 as unknown as [NoRootSetUiText?, NoRootSetReasonText?, NoRootDefaultUiText?, NoRootDefinePanel?]);
+  // @ts-expect-error toWaveformSegments is exported only from @vehicle-sil/gui-client/ui
+  type NoRootToWaveformSegments = typeof import('@vehicle-sil/gui-client').toWaveformSegments;
+  void (0 as unknown as [
+    NoRootSetUiText?,
+    NoRootSetReasonText?,
+    NoRootDefaultUiText?,
+    NoRootDefinePanel?,
+    NoRootToWaveformSegments?,
+  ]);
 
   // Transport injection must be rejected on root connect() and createFront()
   // @ts-expect-error http is not allowed on root connect(options)
@@ -235,6 +243,7 @@ import {
   createVariableEditor,
   createWaveforms,
   parseBusGateVariable,
+  toWaveformSegments,
 } from '@vehicle-sil/gui-client/ui';
 import type {
   ActionButtonCommitInfo,
@@ -248,6 +257,10 @@ import type {
   PeerActionPin,
   PeerControlView,
   VariableEditor,
+  WaveformGapKind,
+  WaveformSegment,
+  WaveformSegmentOptions,
+  WaveformSegmentPoint,
   Waveforms,
 } from '@vehicle-sil/gui-client/ui';
 import {
@@ -272,6 +285,14 @@ async function checkDomSubpaths(): Promise<void> {
   const front: Front = await connect();
   const waves: Waveforms = createWaveforms(front);
   waves.setSignals(['Engine.engine.speed']);
+  const segOpts: WaveformSegmentOptions = { fromMs: 0, booleanAsNumber: true };
+  const segs: readonly WaveformSegment[] = toWaveformSegments(
+    waves.series.get()[0]?.points ?? [],
+    segOpts,
+  );
+  const segPt: WaveformSegmentPoint | undefined = segs[0]?.points[0];
+  const segGap: WaveformGapKind | undefined = segs[0]?.gapBefore;
+  void [segPt, segGap];
   const peerTracker = createPeerOpTracker(front);
   const peerView: PeerControlView = createPeerControlView(front, { tracker: peerTracker });
   const peerPin: PeerActionPin | null = peerView.captureAction('Engine');
@@ -1059,7 +1080,7 @@ for (const badUrl of [new URL('http://user:pass@127.0.0.1:8765/#token=secret-url
     throw new Error('parseServerUrl leaked secret in error message: ' + caught.message);
   }
 }
-for (const name of ['createWaveforms', 'createVariableEditor', 'createMomentary', 'bindMomentary', 'caseOptionsFor', 'checkSelectionGuidance', 'buildScenarioParamRows', 'parseScenarioParamText', 'parseBusGateVariable', 'computeBusGateState', 'busGateWritesForMode', 'discoverPeerBusGates', 'discoverBusGateNetworks']) {
+for (const name of ['createWaveforms', 'toWaveformSegments', 'createVariableEditor', 'createMomentary', 'bindMomentary', 'caseOptionsFor', 'checkSelectionGuidance', 'buildScenarioParamRows', 'parseScenarioParamText', 'parseBusGateVariable', 'computeBusGateState', 'busGateWritesForMode', 'discoverPeerBusGates', 'discoverBusGateNetworks']) {
   if (typeof ui[name] !== 'function') throw new Error('./ui missing ' + name);
 }
 for (const name of ['createCanQueryController', 'createCanRowDecodeCache', 'decodeCanBatch', 'exportCan', 'matchesRawCanId', 'matchesJ1939Pgn']) {
