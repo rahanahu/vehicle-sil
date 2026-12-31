@@ -21,9 +21,17 @@ export interface WaveformSegment {
 
 /** Pure data-windowing and conversion options for `toWaveformSegments()`. */
 export interface WaveformSegmentOptions {
-  /** Inclusive lower bound of the virtual-time window (ms). */
+  /**
+   * Inclusive lower bound of the virtual-time window (ms).
+   * `undefined` or `NaN` is treated as unbounded; `+Infinity` produces an empty result and
+   * `-Infinity` is unbounded.
+   */
   readonly fromMs?: number;
-  /** Inclusive upper bound of the virtual-time window (ms). */
+  /**
+   * Inclusive upper bound of the virtual-time window (ms).
+   * `undefined` or `NaN` is treated as unbounded; `-Infinity` produces an empty result and
+   * `+Infinity` is unbounded.
+   */
   readonly toMs?: number;
   /** Convert boolean values to `1` / `0` when true (default: `true`). */
   readonly booleanAsNumber?: boolean;
@@ -36,14 +44,18 @@ export interface WaveformSegmentOptions {
  * - Breaks on upstream `gapBefore: true`, `null`, non-finite numbers or timestamps, booleans (when
  *   `booleanAsNumber` is `false`), non-monotonic `sampleMs` (`<= previous`), and samples outside
  *   the inclusive `[fromMs, toMs]` window.
+ * - `NaN` or `undefined` bounds are ignored (unbounded on that side); `fromMs: +Infinity` and
+ *   `toMs: -Infinity` yield empty results, while `fromMs: -Infinity` and `toMs: +Infinity` are
+ *   unbounded.
  * - When an upstream `gapBefore: true` lands on a skipped point (`null`, non-finite, or excluded
  *   boolean), its `gapKind` is carried forward across any number of consecutive skipped points and
- *   attached to the next valid segment.
+ *   attached to the next valid segment (unless the skipped point lies past `toMs`).
  * - A standalone `null` (or non-finite / excluded boolean) without `gapBefore` splits the curve
  *   without attaching `gapBefore` to the following segment.
  * - Under `[fromMs, toMs]` clipping, a leading in-window point retains its own `gapBefore` (or one
- *   carried across immediately preceding skipped points), while any break already consumed by an
- *   earlier valid out-of-window sample is not leaked into the window.
+ *   carried across immediately preceding skipped points at `<= toMs`), while any break already
+ *   consumed by an earlier valid out-of-window sample or located past `toMs` is not leaked into the
+ *   window.
  */
 export function toWaveformSegments(
   points: readonly HistoryPoint[],
@@ -52,8 +64,8 @@ export function toWaveformSegments(
   if (points.length === 0) return [];
   const fromMs = options.fromMs;
   const toMs = options.toMs;
-  const hasFrom = typeof fromMs === 'number' && Number.isFinite(fromMs);
-  const hasTo = typeof toMs === 'number' && Number.isFinite(toMs);
+  const hasFrom = typeof fromMs === 'number' && !Number.isNaN(fromMs);
+  const hasTo = typeof toMs === 'number' && !Number.isNaN(toMs);
   const booleanAsNumber = options.booleanAsNumber ?? true;
 
   const segments: WaveformSegment[] = [];
@@ -79,13 +91,21 @@ export function toWaveformSegments(
       prevMs = -Infinity;
       continue;
     }
-    if (pt.gapBefore) {
-      pendingGap = pt.gapKind ?? 'peer-change';
-    }
     if (typeof pt.sampleMs !== 'number' || !Number.isFinite(pt.sampleMs)) {
+      if (pt.gapBefore) {
+        pendingGap = pt.gapKind ?? 'peer-change';
+      }
       flush();
       prevMs = -Infinity;
       continue;
+    }
+    if (hasTo && pt.sampleMs > toMs!) {
+      flush();
+      pendingGap = undefined;
+      continue;
+    }
+    if (pt.gapBefore) {
+      pendingGap = pt.gapKind ?? 'peer-change';
     }
     const raw = pt.value;
     if (raw === null || (typeof raw === 'boolean' && !booleanAsNumber)) {
@@ -97,7 +117,7 @@ export function toWaveformSegments(
       flush();
       continue;
     }
-    if ((hasFrom && pt.sampleMs < fromMs!) || (hasTo && pt.sampleMs > toMs!)) {
+    if (hasFrom && pt.sampleMs < fromMs!) {
       flush();
       pendingGap = undefined;
       continue;

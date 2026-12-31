@@ -396,10 +396,11 @@ export class WatchRegistry {
           (before.sampleSeq ?? null) === sampleSeq &&
           Object.is(before.value, value)
         ) {
+          const historyChanged = this.histories.record(key, sampleMs, value, sampleConnection);
           if (refreshed) {
             this.histories.acknowledgeResync(key, sampleMs);
-            touched.add(key);
           }
+          if (refreshed || historyChanged) touched.add(key);
           continue;
         }
         this.readings.set(key, {

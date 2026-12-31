@@ -675,6 +675,236 @@ describe('VariablesFeed and WatchRegistry upstream waveform continuity', () => {
     }
   });
 
+  it('syncs history on identical paused values redelivery after inactive recovery or peer reconnect', async () => {
+    // Pattern (a): pre-existing inactive -> paused values cached in readings -> active -> identical values redelivered.
+    {
+      const { front, deliver, activeWatchId } = makeRig();
+      try {
+        await deliver(
+          makeVarHello(
+            makeVarSession(1, {
+              variables: makePeersSummary([
+                {
+                  name: 'Engine',
+                  incarnation: 'inc-1',
+                  connection_id: 1,
+                  variables: [makeVarDef('engine.speed', { availability: 'inactive' })],
+                },
+              ]),
+            }),
+          ),
+          makeSynced(1),
+        );
+        const waves = createWaveforms(front, { history: 100 });
+        waves.setSignals(['Engine.engine.speed']);
+        await vi.advanceTimersByTimeAsync(0);
+        const wid = activeWatchId();
+
+        const pausedSample = makeValuesMsg(wid, 100, true, {
+          Engine: { sample_ms: 100, sample_connection_id: 1, values: { 'engine.speed': 1200 } },
+        });
+        await deliver(pausedSample);
+        expect(waves.series.get()[0]!.points).toEqual([]);
+
+        await deliver({
+          type: 'availability',
+          run_id: '1',
+          peers: { Engine: { 'engine.speed': 'active' } },
+        });
+        await deliver(pausedSample);
+
+        expect(waves.series.get()[0]!.points).toEqual([{ sampleMs: 100, value: 1200 }]);
+        waves.close();
+      } finally {
+        front.close();
+      }
+    }
+
+    // Pattern (b): recorded point -> inactive -> paused sample at t=200 cached in readings -> WS reconnect -> active -> identical t=200 redelivered.
+    {
+      const { front, sockets, deliver, activeWatchId } = makeRig();
+      try {
+        const activeVars = makePeersSummary([
+          {
+            name: 'Engine',
+            incarnation: 'inc-1',
+            connection_id: 1,
+            variables: [makeVarDef('engine.speed', { availability: 'active' })],
+          },
+        ]);
+        const inactiveVars = makePeersSummary([
+          {
+            name: 'Engine',
+            incarnation: 'inc-1',
+            connection_id: 1,
+            variables: [makeVarDef('engine.speed', { availability: 'inactive' })],
+          },
+        ]);
+        await deliver(makeVarHello(makeVarSession(1, { variables: activeVars })), makeSynced(1));
+        const waves = createWaveforms(front, { history: 100 });
+        waves.setSignals(['Engine.engine.speed']);
+        await vi.advanceTimersByTimeAsync(0);
+        let wid = activeWatchId();
+
+        await deliver(
+          makeValuesMsg(wid, 100, false, {
+            Engine: { sample_ms: 100, sample_connection_id: 1, values: { 'engine.speed': 1000 } },
+          }),
+        );
+        await deliver({
+          type: 'availability',
+          run_id: '1',
+          peers: { Engine: { 'engine.speed': 'inactive' } },
+        });
+        await deliver(
+          makeValuesMsg(wid, 200, true, {
+            Engine: { sample_ms: 200, sample_connection_id: 1, values: { 'engine.speed': 1200 } },
+          }),
+        );
+        expect(waves.series.get()[0]!.points).toEqual([{ sampleMs: 100, value: 1000 }]);
+
+        // WS reconnects while still inactive, then availability becomes active and identical t=200 arrives.
+        sockets.last().fail();
+        await vi.advanceTimersByTimeAsync(500);
+        sockets.last().open();
+        deliver.reset();
+        await deliver(makeVarHello(makeVarSession(1, { variables: inactiveVars })), makeSynced(1));
+        wid = activeWatchId();
+        await deliver({
+          type: 'availability',
+          run_id: '1',
+          peers: { Engine: { 'engine.speed': 'active' } },
+        });
+        await deliver(
+          makeValuesMsg(wid, 200, true, {
+            Engine: { sample_ms: 200, sample_connection_id: 1, values: { 'engine.speed': 1200 } },
+          }),
+        );
+        // Subsequent sample t=300 must stay continuous (no leaked pendingBreak or resyncPending).
+        await deliver(
+          makeValuesMsg(wid, 300, false, {
+            Engine: { sample_ms: 300, sample_connection_id: 1, values: { 'engine.speed': 1300 } },
+          }),
+        );
+
+        expect(waves.series.get()[0]!.points).toEqual([
+          { sampleMs: 100, value: 1000 },
+          { sampleMs: 200, value: 1200, gapBefore: true, gapKind: 'unavailable' },
+          { sampleMs: 300, value: 1300 },
+        ]);
+        waves.close();
+      } finally {
+        front.close();
+      }
+    }
+
+    // Pattern (c): recorded [100, 200 (paused)] -> inactive->active AND peer.connected false->true (no sample_connection_id) -> identical t=200 redelivered.
+    {
+      const { front, deliver, activeWatchId } = makeRig();
+      try {
+        await deliver(
+          makeVarHello(
+            makeVarSession(1, {
+              variables: makePeersSummary([
+                { name: 'Engine', incarnation: 'inc-1', connection_id: 1 },
+                { name: 'Dashboard', incarnation: 'inc-d1', connection_id: 1 },
+              ]),
+            }),
+          ),
+          makeSynced(1),
+        );
+        const waves = createWaveforms(front, { history: 100 });
+        waves.setSignals(['Engine.engine.speed', 'Dashboard.dash.speed']);
+        await vi.advanceTimersByTimeAsync(0);
+        const wid = activeWatchId();
+
+        await deliver(
+          makeValuesMsg(wid, 100, false, {
+            Engine: { sample_ms: 100, values: { 'engine.speed': 1000 } },
+            Dashboard: { sample_ms: 100, values: { 'dash.speed': 40 } },
+          }),
+          makeValuesMsg(wid, 200, true, {
+            Engine: { sample_ms: 200, values: { 'engine.speed': 1200 } },
+            Dashboard: { sample_ms: 200, values: { 'dash.speed': 50 } },
+          }),
+        );
+
+        // Engine goes inactive -> active; Dashboard disconnects -> reconnects (no sample_connection_id).
+        await deliver({
+          type: 'availability',
+          run_id: '1',
+          peers: { Engine: { 'engine.speed': 'inactive' } },
+        });
+        await deliver({
+          type: 'availability',
+          run_id: '1',
+          peers: { Engine: { 'engine.speed': 'active' } },
+        });
+        await deliver({
+          type: 'variables',
+          run_id: '1',
+          variables: makePeersSummary([
+            { name: 'Engine', connected: true, incarnation: 'inc-1', connection_id: 1 },
+            { name: 'Dashboard', connected: false, incarnation: 'inc-d1', connection_id: 0 },
+          ]),
+        });
+        await deliver({
+          type: 'variables',
+          run_id: '1',
+          variables: makePeersSummary([
+            { name: 'Engine', connected: true, incarnation: 'inc-1', connection_id: 1 },
+            { name: 'Dashboard', connected: true, incarnation: 'inc-d1', connection_id: 1 },
+          ]),
+        });
+
+        // Identical paused t=200 frame arrives, followed by t=300.
+        let seriesNotifications = 0;
+        const stopSeries = waves.series.subscribe(() => {
+          seriesNotifications += 1;
+        });
+        await deliver(
+          makeValuesMsg(wid, 200, true, {
+            Engine: { sample_ms: 200, values: { 'engine.speed': 1200 } },
+            Dashboard: { sample_ms: 200, values: { 'dash.speed': 50 } },
+          }),
+        );
+        expect(seriesNotifications).toBe(1);
+
+        // Another identical paused t=200 frame with no new break must NOT trigger extra notifications.
+        await deliver(
+          makeValuesMsg(wid, 200, true, {
+            Engine: { sample_ms: 200, values: { 'engine.speed': 1200 } },
+            Dashboard: { sample_ms: 200, values: { 'dash.speed': 50 } },
+          }),
+        );
+        expect(seriesNotifications).toBe(1);
+        stopSeries();
+
+        await deliver(
+          makeValuesMsg(wid, 300, false, {
+            Engine: { sample_ms: 300, values: { 'engine.speed': 1300 } },
+            Dashboard: { sample_ms: 300, values: { 'dash.speed': 60 } },
+          }),
+        );
+
+        const [engineSeries, dashSeries] = waves.series.get();
+        expect(engineSeries!.points).toEqual([
+          { sampleMs: 100, value: 1000 },
+          { sampleMs: 200, value: 1200, gapBefore: true, gapKind: 'unavailable' },
+          { sampleMs: 300, value: 1300 },
+        ]);
+        expect(dashSeries!.points).toEqual([
+          { sampleMs: 100, value: 40 },
+          { sampleMs: 200, value: 50, gapBefore: true, gapKind: 'peer-disconnected' },
+          { sampleMs: 300, value: 60 },
+        ]);
+        waves.close();
+      } finally {
+        front.close();
+      }
+    }
+  });
+
   it('handles waves.setSignals swaps, Binding.setVisible re-subscription during inactive, and multi-watch sharing', async () => {
     const { front, client, deliver, activeWatchId } = makeRig();
     try {

@@ -398,5 +398,58 @@ describe('History bit-packing, HistoryStore boundaries, and toWaveformSegments',
       // Inverted window returns empty.
       expect(toWaveformSegments(points, { fromMs: 600, toMs: 400 })).toEqual([]);
     });
+
+    it('handles +/-Infinity and NaN window bounds and does not leak gapBefore from points past toMs', () => {
+      const points: HistoryPoint[] = [
+        { sampleMs: 100, value: 10 },
+        { sampleMs: 200, value: 20 },
+        { sampleMs: 300, value: 30 },
+      ];
+
+      // +Infinity lower bound and -Infinity upper bound define empty windows.
+      expect(toWaveformSegments(points, { fromMs: Number.POSITIVE_INFINITY })).toEqual([]);
+      expect(toWaveformSegments(points, { toMs: Number.NEGATIVE_INFINITY })).toEqual([]);
+
+      // -Infinity lower bound, +Infinity upper bound, and NaN bounds are treated as unbounded.
+      const full = toWaveformSegments(points);
+      expect(
+        toWaveformSegments(points, {
+          fromMs: Number.NEGATIVE_INFINITY,
+          toMs: Number.POSITIVE_INFINITY,
+        }),
+      ).toEqual(full);
+      expect(toWaveformSegments(points, { fromMs: Number.NaN, toMs: Number.NaN })).toEqual(full);
+      expect(toWaveformSegments(points, { fromMs: Number.NaN, toMs: 200 })).toEqual([
+        {
+          points: [
+            { sampleMs: 100, value: 10, raw: 10 },
+            { sampleMs: 200, value: 20, raw: 20 },
+          ],
+        },
+      ]);
+      expect(toWaveformSegments(points, { fromMs: 200, toMs: Number.NaN })).toEqual([
+        {
+          points: [
+            { sampleMs: 200, value: 20, raw: 20 },
+            { sampleMs: 300, value: 30, raw: 30 },
+          ],
+        },
+      ]);
+
+      // Invalid/null point beyond toMs with gapBefore must NOT leak gapBefore onto a later non-monotonic in-window point.
+      const nonMonotonicAfterToMs = toWaveformSegments(
+        [
+          { sampleMs: 100, value: 10 },
+          { sampleMs: 500, value: null, gapBefore: true, gapKind: 'peer-disconnected' },
+          { sampleMs: 200, value: 20 },
+        ],
+        { toMs: 300 },
+      );
+      expect(nonMonotonicAfterToMs).toEqual([
+        { points: [{ sampleMs: 100, value: 10, raw: 10 }] },
+        { points: [{ sampleMs: 200, value: 20, raw: 20 }] },
+      ]);
+      expect('gapBefore' in nonMonotonicAfterToMs[1]!).toBe(false);
+    });
   });
 });

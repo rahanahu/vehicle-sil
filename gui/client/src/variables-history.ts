@@ -78,13 +78,26 @@ export class History {
   /**
    * Replaces the value of the last point (when a value of the same step arrives again).
    * Preserves any existing non-zero gap code; applies `gapCode` if the slot currently has none.
+   * Returns `true` iff the stored value, value kind, or gap code changed.
    */
-  replaceLast(value: VariableValue, gapCode = GAP_NONE): void {
-    if (this.length === 0) return;
+  replaceLast(value: VariableValue, gapCode = GAP_NONE): boolean {
+    if (this.length === 0) return false;
     const at = (this.start + this.length - 1) % this.capacity;
-    const existingGap = ((this.kinds[at] ?? 0) >>> 2) & 0x07;
-    const nextGap = existingGap !== GAP_NONE ? existingGap : gapCode;
+    const rawKind = this.kinds[at] ?? 0;
+    const prevValueKind = rawKind & 0x03;
+    const prevGap = (rawKind >>> 2) & 0x07;
+    const nextValueKind = value === null ? 2 : typeof value === 'boolean' ? 1 : 0;
+    const nextNumeric = value === null ? 0 : Number(value);
+    const nextGap = prevGap !== GAP_NONE ? prevGap : gapCode & 0x07;
+    if (
+      prevValueKind === nextValueKind &&
+      prevGap === nextGap &&
+      Object.is(this.values[at] ?? 0, nextNumeric)
+    ) {
+      return false;
+    }
     this.set(at, this.times[at] ?? 0, value, nextGap);
+    return true;
   }
 
   private set(at: number, sampleMs: number, value: VariableValue, gapCode: number): void {
@@ -213,14 +226,18 @@ export class HistoryStore {
     this.unavailableKeys.delete(key);
   }
 
+  /**
+   * Records a sample into the variable's history ring buffer.
+   * Returns `true` iff a point was pushed or the latest point's stored value/gap metadata changed.
+   */
   record(
     key: string,
     sampleMs: number,
     value: VariableValue,
     sampleConnection: number | null = null,
-  ): void {
+  ): boolean {
     const wanted = Math.max(this.namedHistory.get(key) ?? 0, this.allHistory);
-    if (wanted === 0) return;
+    if (wanted === 0) return false;
     const unavailable = this.isUnavailable
       ? this.isUnavailable(key)
       : this.unavailableKeys.has(key);
@@ -228,7 +245,7 @@ export class HistoryStore {
       if (this.histories.get(key)?.lastTime != null) {
         this.pendingBreaks.set(key, GAP_UNAVAILABLE);
       }
-      return;
+      return false;
     }
     const mayGrow = (more: number) => {
       if (this.historyReserved + more > HISTORY_TOTAL_MAX) return false;
@@ -237,7 +254,7 @@ export class HistoryStore {
     };
     let history = this.histories.get(key);
     if (!history) {
-      if (!mayGrow(Math.min(wanted, HISTORY_FIRST))) return;
+      if (!mayGrow(Math.min(wanted, HISTORY_FIRST))) return false;
       history = new History(wanted);
       this.histories.set(key, history);
     } else {
@@ -253,7 +270,7 @@ export class HistoryStore {
       this.resyncPendingKeys.delete(key);
       history.push(sampleMs, value, mayGrow, GAP_NONE);
       if (validConn !== null) this.lastConnectionIds.set(key, validConn);
-      return;
+      return true;
     }
     if (sampleMs > last) {
       const prevConn = this.lastConnectionIds.get(key);
@@ -266,21 +283,26 @@ export class HistoryStore {
       this.resyncPendingKeys.delete(key);
       history.push(sampleMs, value, mayGrow, gapCode);
       if (validConn !== null) this.lastConnectionIds.set(key, validConn);
-    } else if (sampleMs === last) {
+      return true;
+    }
+    if (sampleMs === last) {
       const prevConn = this.lastConnectionIds.get(key);
       const pending = this.pendingBreaks.get(key) ?? GAP_NONE;
       const connChanged = validConn !== null && prevConn !== undefined && validConn !== prevConn;
       let gapCode = pending;
       if (gapCode === GAP_NONE && connChanged) gapCode = GAP_PEER_CHANGE;
       this.resyncPendingKeys.delete(key);
+      let changed: boolean;
       if (gapCode !== GAP_NONE) {
         this.pendingBreaks.delete(key);
-        history.replaceLast(value, history.size > 1 ? gapCode : GAP_NONE);
+        changed = history.replaceLast(value, history.size > 1 ? gapCode : GAP_NONE);
       } else {
-        history.replaceLast(value);
+        changed = history.replaceLast(value);
       }
       if (validConn !== null) this.lastConnectionIds.set(key, validConn);
+      return changed;
     }
+    return false;
   }
 
   last(key: string, count: number): HistoryPoint[] {
