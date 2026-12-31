@@ -519,11 +519,12 @@ void ScenarioEngine::close(Watch& watch, SimTime t, bool final_boundary)
         }
         // A variable whose ECU sent no sample in the time was not looked at: that is no pass.
         const auto seen_in_window = [&](std::size_t v) {
-            return !variables_[v].disconnected_at && variables_[v].value.has_value() && variables_[v].value_time &&
+            return !variables_[v].disconnected_at && !variables_[v].derived_invalid_at &&
+                   variables_[v].value.has_value() && variables_[v].value_time &&
                    *variables_[v].value_time >= watch.from;
         };
         const auto step_seen_in_window = [&](std::size_t v) {
-            return !variables_[v].disconnected_at &&
+            return !variables_[v].disconnected_at && !variables_[v].derived_invalid_at &&
                    ((variables_[v].value_time && *variables_[v].value_time >= watch.from) ||
                     (variables_[v].availability_time && *variables_[v].availability_time >= watch.from));
         };
@@ -676,6 +677,30 @@ void ScenarioEngine::close(Watch& watch, SimTime t, bool final_boundary)
         }
         return;
     }
+    const auto has_watched_derived_invalid = [&](std::size_t participant) noexcept -> bool {
+        if (!is_derived_participant(participant))
+        {
+            return false;
+        }
+        for (const ScenarioCondition& cond : step.conditions)
+        {
+            if (scenario_.variables[cond.variable].participant == participant &&
+                variables_[cond.variable].derived_invalid_at.has_value())
+            {
+                return true;
+            }
+            for (const ScenarioComparison& comp : cond.all)
+            {
+                if (comp.rhs_variable &&
+                    scenario_.variables[*comp.rhs_variable].participant == participant &&
+                    variables_[*comp.rhs_variable].derived_invalid_at.has_value())
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
     const auto check_non_beside_completeness = [&]() -> bool {
         if (!every_step)
         {
@@ -699,6 +724,15 @@ void ScenarioEngine::close(Watch& watch, SimTime t, bool final_boundary)
             const auto first_ns = observed_first_step_ns(wp.participant);
             if (!first_ns)
             {
+                if (!watch.hold && has_watched_derived_invalid(wp.participant))
+                {
+                    if (wp.seq_gap_in_window)
+                    {
+                        incomplete_observation(index, t, "scenario-missing-sample", format_seq_gap(wp, peerName));
+                        return false;
+                    }
+                    continue;
+                }
                 incomplete_observation(index, t, "scenario-first-step-unobserved",
                                        "cannot verify every_step coverage for participant '" + peerName + "' at " +
                                            ms_text(t) + " ms: its first step time has not been observed yet");
@@ -854,9 +888,108 @@ void ScenarioEngine::close(Watch& watch, SimTime t, bool final_boundary)
     }
 }
 
-void ScenarioEngine::apply_observed_disconnect(std::size_t participant, SimTime t, bool update_watches)
+void ScenarioEngine::latch_watch_coverage_before_unavailable(std::size_t participant, SimTime t,
+                                                             std::string_view event_label)
 {
     const auto decided = [this](const Watch& w) { return w.step >= run_.steps.size(); };
+    const ParticipantSampling& ps = sampling_[participant];
+    const std::string& peerName = scenario_.participants[participant].name;
+    const auto first_ns = observed_first_step_ns(participant);
+    const std::int64_t period_ns = scenario_.participants[participant].step.count();
+    const std::int64_t t_ev_ns = to_ns(t);
+    const bool has_strict_before = (t_ev_ns > std::numeric_limits<std::int64_t>::min());
+    const std::int64_t hi_ns = has_strict_before ? (t_ev_ns - 1) : t_ev_ns;
+    for (Watch& w : watches_)
+    {
+        if (decided(w) || !w.opened || t <= w.from)
+        {
+            continue;
+        }
+        for (WatchParticipantState& wp : w.participants)
+        {
+            if (wp.participant != participant || !wp.prior_missing_message.empty())
+            {
+                continue;
+            }
+            const SimTime range_from = wp.segment_from.value_or(w.from);
+            if (wp.seq_gap_in_window)
+            {
+                wp.prior_incomplete_code = "scenario-missing-sample";
+                wp.prior_missing_message = format_seq_gap_message(
+                    peerName, range_from, t, wp.seq_gap_from, wp.seq_gap_to, wp.seq_gap_at);
+            }
+            else if (!first_ns)
+            {
+                if (ps.last_sample_time.has_value())
+                {
+                    wp.prior_incomplete_code = "scenario-first-step-unobserved";
+                    wp.prior_missing_message =
+                        "cannot verify every_step coverage for participant '" + peerName + "' before " +
+                        std::string(event_label) + " at " + ms_text(t) +
+                        " ms: its first step time has not been observed yet";
+                }
+            }
+            else if (has_strict_before && period_ns > 0)
+            {
+                const std::uint64_t observed_before =
+                    (wp.last_counted_time == t && wp.grid_samples_in_window > 0)
+                        ? (wp.grid_samples_in_window - 1)
+                        : wp.grid_samples_in_window;
+                if (!wp.segment_from)
+                {
+                    if (!w.beside)
+                    {
+                        const auto expected_at_from =
+                            detail::step_at_or_before_ns(to_ns(w.from), *first_ns, period_ns);
+                        if (expected_at_from && *expected_at_from <= hi_ns && !wp.has_sample_at_from)
+                        {
+                            wp.prior_incomplete_code = "scenario-missing-sample";
+                            wp.prior_missing_message = format_missing_from_message(
+                                peerName, *expected_at_from, w.from, ps.last_sample_time);
+                            continue;
+                        }
+                        const std::uint64_t expected =
+                            (hi_ns > to_ns(w.from))
+                                ? detail::expected_steps_in_half_open_range(
+                                      to_ns(w.from), hi_ns, *first_ns, period_ns)
+                                : std::uint64_t{0};
+                        if (observed_before < expected)
+                        {
+                            wp.prior_incomplete_code = "scenario-missing-sample";
+                            wp.prior_missing_message = format_missing_count_message(
+                                peerName, w.from, t, observed_before, expected);
+                        }
+                    }
+                    else
+                    {
+                        const std::uint64_t expected = detail::expected_steps_in_closed_range(
+                            to_ns(w.from), hi_ns, *first_ns, period_ns);
+                        if (observed_before < expected)
+                        {
+                            wp.prior_incomplete_code = "scenario-missing-sample";
+                            wp.prior_missing_message = format_missing_count_message(
+                                peerName, w.from, t, observed_before, expected);
+                        }
+                    }
+                }
+                else
+                {
+                    const std::uint64_t expected = detail::expected_steps_in_closed_range(
+                        to_ns(*wp.segment_from), hi_ns, *first_ns, period_ns);
+                    if (observed_before < expected)
+                    {
+                        wp.prior_incomplete_code = "scenario-missing-sample";
+                        wp.prior_missing_message = format_missing_count_message(
+                            peerName, *wp.segment_from, t, observed_before, expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void ScenarioEngine::apply_observed_disconnect(std::size_t participant, SimTime t, bool update_watches)
+{
     if (participant < sampling_.size())
     {
         ParticipantSampling& ps = sampling_[participant];
@@ -864,99 +997,7 @@ void ScenarioEngine::apply_observed_disconnect(std::size_t participant, SimTime 
         {
             if (update_watches && !ps.disconnected_at.has_value() && scenario_.samples == ScenarioSamples::EveryStep)
             {
-                const std::string& peerName = scenario_.participants[participant].name;
-                const auto first_ns = observed_first_step_ns(participant);
-                const std::int64_t period_ns = scenario_.participants[participant].step.count();
-                const std::int64_t t_disc_ns = to_ns(t);
-                const bool has_strict_before = (t_disc_ns > std::numeric_limits<std::int64_t>::min());
-                const std::int64_t hi_ns = has_strict_before ? (t_disc_ns - 1) : t_disc_ns;
-                for (Watch& w : watches_)
-                {
-                    if (decided(w) || !w.opened || t <= w.from)
-                    {
-                        continue;
-                    }
-                    for (WatchParticipantState& wp : w.participants)
-                    {
-                        if (wp.participant != participant || !wp.prior_missing_message.empty())
-                        {
-                            continue;
-                        }
-                        const SimTime range_from = wp.segment_from.value_or(w.from);
-                        if (wp.seq_gap_in_window)
-                        {
-                            wp.prior_incomplete_code = "scenario-missing-sample";
-                            wp.prior_missing_message = format_seq_gap_message(
-                                peerName, range_from, t, wp.seq_gap_from, wp.seq_gap_to, wp.seq_gap_at);
-                        }
-                        else if (!first_ns)
-                        {
-                            if (ps.last_sample_time.has_value())
-                            {
-                                wp.prior_incomplete_code = "scenario-first-step-unobserved";
-                                wp.prior_missing_message =
-                                    "cannot verify every_step coverage for participant '" + peerName +
-                                    "' before disconnect at " + ms_text(t) +
-                                    " ms: its first step time has not been observed yet";
-                            }
-                        }
-                        else if (has_strict_before && period_ns > 0)
-                        {
-                            const std::uint64_t observed_before =
-                                (wp.last_counted_time == t && wp.grid_samples_in_window > 0)
-                                    ? (wp.grid_samples_in_window - 1)
-                                    : wp.grid_samples_in_window;
-                            if (!wp.segment_from)
-                            {
-                                if (!w.beside)
-                                {
-                                    const auto expected_at_from =
-                                        detail::step_at_or_before_ns(to_ns(w.from), *first_ns, period_ns);
-                                    if (expected_at_from && *expected_at_from <= hi_ns && !wp.has_sample_at_from)
-                                    {
-                                        wp.prior_incomplete_code = "scenario-missing-sample";
-                                        wp.prior_missing_message = format_missing_from_message(
-                                            peerName, *expected_at_from, w.from, ps.last_sample_time);
-                                        continue;
-                                    }
-                                    const std::uint64_t expected =
-                                        (hi_ns > to_ns(w.from))
-                                            ? detail::expected_steps_in_half_open_range(
-                                                  to_ns(w.from), hi_ns, *first_ns, period_ns)
-                                            : std::uint64_t{0};
-                                    if (observed_before < expected)
-                                    {
-                                        wp.prior_incomplete_code = "scenario-missing-sample";
-                                        wp.prior_missing_message = format_missing_count_message(
-                                            peerName, w.from, t, observed_before, expected);
-                                    }
-                                }
-                                else
-                                {
-                                    const std::uint64_t expected = detail::expected_steps_in_closed_range(
-                                        to_ns(w.from), hi_ns, *first_ns, period_ns);
-                                    if (observed_before < expected)
-                                    {
-                                        wp.prior_incomplete_code = "scenario-missing-sample";
-                                        wp.prior_missing_message = format_missing_count_message(
-                                            peerName, w.from, t, observed_before, expected);
-                                    }
-                                }
-                            }
-                            else
-                            {
-                                const std::uint64_t expected = detail::expected_steps_in_closed_range(
-                                    to_ns(*wp.segment_from), hi_ns, *first_ns, period_ns);
-                                if (observed_before < expected)
-                                {
-                                    wp.prior_incomplete_code = "scenario-missing-sample";
-                                    wp.prior_missing_message = format_missing_count_message(
-                                        peerName, *wp.segment_from, t, observed_before, expected);
-                                }
-                            }
-                        }
-                    }
-                }
+                latch_watch_coverage_before_unavailable(participant, t, "disconnect");
             }
             ps.last_sample_time.reset();
             ps.last_grid_sample_time.reset();
