@@ -224,6 +224,8 @@ class Variables:
         self._read_failures = 0  # reads in a row that gave nothing
         self.was_ready = False
         self._schema_timer: asyncio.TimerHandle | None = None
+        self._schema_pending = False
+        self._pending_pre_end_schema: dict | None = None
         self._availability_timer: asyncio.TimerHandle | None = None
         self._availability_changed: set[str] = set()  # peers whose availability is not told yet
         # The latest availability the source told of each peer, with its incarnation, also of an incarnation that
@@ -263,6 +265,60 @@ class Variables:
         """Immediately sends any debounced schema update if a schema timer is pending."""
         if self._schema_timer is not None and not self._closed:
             self._tell_schema()
+
+    def _capture_pre_end_schema(self) -> None:
+        """Captures an unsent pre-end `variables` summary before transitioning into ENDED.
+
+        Emitted lazily by `flush_pending_availability()` only if a watch actually flushes final `values`.
+        """
+        if (
+            self._pending_pre_end_schema is None
+            and self.was_ready
+            and self.state in (READY, CONNECTING)
+            and (self._schema_pending or self._batch_schema_now)
+        ):
+            self._pending_pre_end_schema = self.message()
+
+    def flush_pending_availability(self) -> bool:
+        """Immediately sends any debounced schema or availability update before a `values` frame is sent.
+
+        Returns True when a `variables` or `availability` message was emitted.
+        """
+        if not self.has_values:
+            return False
+        if self._pending_pre_end_schema is not None:
+            msg, self._pending_pre_end_schema = self._pending_pre_end_schema, None
+            if self._schema_timer is not None:
+                self._schema_timer.cancel()
+                self._schema_timer = None
+            if self._availability_timer is not None:
+                self._availability_timer.cancel()
+                self._availability_timer = None
+            self._schema_pending = False
+            self._availability_changed.clear()
+            self._last_published_initial = msg["variables"]["initial"]
+            self._emit([msg])
+            return True
+        if self.state == READY:
+            if self._schema_timer is not None or self._schema_pending:
+                self._tell_schema()
+                return True
+            if self._availability_timer is not None or self._availability_changed:
+                return self._tell_availability()
+            return False
+        # When ENDED without a pending pre-end schema (e.g. final watch flush after availability-only
+        # updates), emit any unsent availability diff without prematurely emitting `variables(state='ended')`.
+        if self._availability_timer is not None:
+            self._availability_timer.cancel()
+            self._availability_timer = None
+        if not self._availability_changed:
+            return False
+        changed, self._availability_changed = self._availability_changed, set()
+        peers = build_availability_diff(self.peers, changed)
+        if peers:
+            self._emit([{"type": "availability", "run_id": self.run_id, "peers": peers}])
+            return True
+        return False
 
     def _source_inactive(self, *, allow_ending_lost: bool = False) -> bool:
         """True once variables reached a terminal/fatal state or a previously attached source failed to start."""
@@ -512,14 +568,20 @@ class Variables:
             self._schema_timer.cancel()
             self._schema_timer = None
         if soon and not self._closed:
+            self._schema_pending = True
             self._schema_timer = asyncio.get_running_loop().call_later(TOLD_TOGETHER_S, self._tell_schema)
             return
+        if self._availability_timer is not None:
+            self._availability_timer.cancel()
+            self._availability_timer = None
+        self._schema_pending = False
+        self._pending_pre_end_schema = None
         self._availability_changed.clear()  # the summary has every variable's availability
         msg = self.message()
         self._last_published_initial = msg["variables"]["initial"]
         self._emit([msg])
 
-    def _tell_availability(self, soon: bool = False) -> None:
+    def _tell_availability(self, soon: bool = False) -> bool:
         """Sends the availability of the peers whose availability changed: of each, the states of all its variables
         that report (by name; it replaces what was sent of the peer before). soon: once for the changes of a short
         time. A summary that is due goes instead (it has the states too, and names the variables they are of)."""
@@ -527,17 +589,19 @@ class Variables:
             if self._availability_timer is None and not self._closed:
                 self._availability_timer = asyncio.get_running_loop().call_later(TOLD_TOGETHER_S,
                                                                                  self._tell_availability)
-            return
+            return False
         if self._availability_timer is not None:
             self._availability_timer.cancel()
             self._availability_timer = None
         if self._schema_timer is not None:
             self._tell_schema()
-            return
+            return True
         changed, self._availability_changed = self._availability_changed, set()
         peers = build_availability_diff(self.peers, changed)
         if peers:
             self._emit([{"type": "availability", "run_id": self.run_id, "peers": peers}])
+            return True
+        return False
 
     # ------------------------------------------------------------ from the source (on the event loop)
 
@@ -733,7 +797,10 @@ class Variables:
             )
             self.schema_version += 1
             if self.state in (READY, ENDED):
+                self._schema_pending = True
                 self._batch_schema_soon = True
+            elif self.state == CONNECTING and self.was_ready and (peers or removed):
+                self._schema_pending = True
 
     def _take_schema(self, peer: _Peer, variables: list[dict]) -> None:
         room = self.limits.variables - sum(len(p.variables) for p in self.peers.values() if p is not peer)
@@ -899,6 +966,8 @@ class Variables:
             if self.state in (READY, ENDED):
                 self._availability_changed.add(name)
                 self._batch_avail_soon = True
+            elif self.state == CONNECTING and self.was_ready:
+                self._availability_changed.add(name)
 
     def on_samples(self, samples: dict[str, Sample]) -> None:
         """Samples the source tells by itself (the control server is not asked to). They are the peers' latest
@@ -1954,6 +2023,7 @@ class Variables:
         self._fail_initial("ended", None, self._lost or self._fatal_reason or "the run has ended")
         if self.was_ready:
             if self._batch_depth > 0:
+                self._capture_pre_end_schema()
                 for peer in self.peers.values():
                     peer.connected = False
                 self._set_state(ENDED, None, tell=False)
@@ -1964,6 +2034,7 @@ class Variables:
                     self._tell_schema()
                 elif self._availability_timer is not None:
                     self._tell_availability()
+                self._capture_pre_end_schema()
                 for peer in self.peers.values():
                     peer.connected = False
                 self._set_state(ENDED, None, tell=False)
@@ -1985,6 +2056,8 @@ class Variables:
             self._cancel_reconcile_rpc()
             self._since_lost = set()
             ending = (self.time is not None and self.time.ended) or self._ending() or self._closing
+            if ending:
+                self._capture_pre_end_schema()
             for peer in self.peers.values():
                 peer.connected = False
             if ending:
@@ -2139,6 +2212,7 @@ class Variables:
             self._epoch += 1
             self.state_version += 1
         before = self.summary()
+        self._capture_pre_end_schema()
         for peer in self.peers.values():
             peer.connected = False
         self._fail_initial("ended", None, end_reason or self.reason or self._fatal_reason or "the run has ended")
@@ -2158,8 +2232,10 @@ class Variables:
             self._set_state(FAILED, self._unread_reason(), tell=False)
         self._flush_before_end()
         after = self.summary()
-        if open_ones or self._availability_changed or after != before:
+        if open_ones or self._availability_changed or self._schema_pending or after != before:
             self._tell_schema()  # with the availability not told yet
+        else:
+            self._pending_pre_end_schema = None
 
     async def close(self, *, end_reason: str | None = None) -> None:
         """The run is over: the source is closed, the operations still open get their end, the last state is

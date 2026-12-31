@@ -105,6 +105,7 @@ class WsGateway:
         if not variables.has_values or not self._watching:
             return
         run_id = variables.run_id
+        flushed_availability = False
         for watch, client in list(self._watching.items()):
             try:
                 if watch.cancelled or client not in self.hub.clients:
@@ -119,6 +120,11 @@ class WsGateway:
                     continue
                 client.drop_deferred(watch)
                 if variables.stamp(watch) != watch.sent:
+                    if not flushed_availability:
+                        flushed_availability = True
+                        variables.flush_pending_availability()
+                        if client.items and (client.items[0] is RESYNC or client.items[-1] is CLOSE):
+                            continue
                     msg = Outgoing(variables.values_message(watch))
                     client.put(msg)
             except Exception:
@@ -483,9 +489,17 @@ class WsGateway:
         run = self._runs.current
         if run is None or not run.variables.has_values:
             return None
-        if client.variables_of != run.session.id:
+        run_id = run.session.id
+        if client.variables_of != run_id:
             watch.due = time.monotonic()  # again, now behind the run's `variables` in the queue
             self._tick_now.set()
+            return None
+        run.variables.flush_pending_availability()
+        if client.items and (client.items[0] is RESYNC or client.items[-1] is CLOSE):
+            return None
+        if client.has_pending_variable_meta(run_id):
+            if not watch.cancelled:
+                client.put_deferred(watch)
             return None
         return encode(run.variables.values_message(watch))
 
@@ -514,8 +528,12 @@ class WsGateway:
                             watch.due = min(watch.due, read_again)
                 run = self._runs.current
                 variables = run.variables if run is not None and run.variables.has_values else None
+                flushed_availability = False
                 for watch, client in due:
                     if variables is not None and not watch.cancelled and variables.stamp(watch) != watch.sent:
+                        if not flushed_availability and run is not None and client.variables_of == run.session.id:
+                            flushed_availability = True
+                            variables.flush_pending_availability()
                         client.put_deferred(watch)
             except Exception:  # a bug must not end the values of every screen
                 log.exception("sending the values of the watches")
