@@ -312,6 +312,19 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
     }
   };
 
+  const readLiveBoolValue = (
+    values: WatchValues | null,
+    peer: string,
+    name: string | null,
+  ): boolean | null => {
+    if (!values || name === null) return null;
+    if (activeWatch !== null && typeof activeWatch.value === 'function') {
+      const raw = activeWatch.value({ peer, name })?.value;
+      return typeof raw === 'boolean' ? raw : null;
+    }
+    return readBoolValue(values, peer, name);
+  };
+
   const syncWatch = (rows: readonly BusGateNetwork[], shouldWatch: boolean): void => {
     if (!varsApi || !shouldWatch || rows.length === 0) {
       closeWatch();
@@ -459,12 +472,13 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
         varsState.status === 'ready'
           ? (peerConnectedByName.get(gate.peer) ?? false)
           : (peerConnectedByName.get(gate.peer) ?? gate.peerConnected);
+      const peerValues = livePeerConnected ? values : null;
       const ecuConnected = gate.hasEcuConnected
-        ? readBoolValue(values, gate.peer, ECU_CONNECTED_VARIABLE)
+        ? readLiveBoolValue(peerValues, gate.peer, ECU_CONNECTED_VARIABLE)
         : true;
-      const busConnected = readBoolValue(values, gate.peer, gate.connected);
-      const busTx = readBoolValue(values, gate.peer, gate.tx);
-      const busRx = readBoolValue(values, gate.peer, gate.rx);
+      const busConnected = readLiveBoolValue(peerValues, gate.peer, gate.connected);
+      const busTx = readLiveBoolValue(peerValues, gate.peer, gate.tx);
+      const busRx = readLiveBoolValue(peerValues, gate.peer, gate.rx);
       const state = computeBusGateState(ecuConnected, busConnected, busTx, busRx);
 
       const evaluated = evaluateBlock(
@@ -711,10 +725,11 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
       if (pendingMode !== null) {
         if (pendingMode === targetMode) return false;
       } else {
-        const values = isDisplayLive(status, varsState, sessionView) ? latestValues : null;
-        const curConnected = readBoolValue(values, net.peer, net.connected);
-        const curTx = readBoolValue(values, net.peer, net.tx);
-        const curRx = readBoolValue(values, net.peer, net.rx);
+        const peerValues =
+          isDisplayLive(status, varsState, sessionView) && livePeerConnected ? latestValues : null;
+        const curConnected = readLiveBoolValue(peerValues, net.peer, net.connected);
+        const curTx = readLiveBoolValue(peerValues, net.peer, net.tx);
+        const curRx = readLiveBoolValue(peerValues, net.peer, net.rx);
         if (
           net.connected !== null &&
           net.tx !== null &&

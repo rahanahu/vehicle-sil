@@ -1618,4 +1618,82 @@ describe('variable widgets', () => {
     await deliver(fixture, operation(43, 'applied', true, { applied_at_ms: 150 }));
     expect(text(fixture, 'bus-gate-write')).toContain('✓');
   });
+
+  it('BusGates separates peer-disconnected from ecu.connected override and connected gate state', async () => {
+    const fixture = TestBed.createComponent(BusGates);
+    fixture.componentRef.setInput('gates', [busGate()]);
+    fixture.detectChanges();
+    rig.fake.sockets[0].open();
+    await deliver(fixture, hello('ready', '1'), synced('1'));
+    await deliver(
+      fixture,
+      values(100, false, {
+        'ecu.connected': true,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': true,
+      }),
+    );
+
+    const row = element<HTMLLIElement>(fixture, '[data-testid="bus-gate-row"]');
+    const badge = element<HTMLElement>(fixture, '[data-testid="bus-gate-status"]');
+    const txChip = element<HTMLElement>(fixture, '[data-testid="bus-gate-effective-tx"]');
+    const rxChip = element<HTMLElement>(fixture, '[data-testid="bus-gate-effective-rx"]');
+    expect(row.dataset['status']).toBe('connected');
+    expect(badge.dataset['status']).toBe('connected');
+    expect(text(fixture, 'bus-gate-status')).toContain('接続中');
+
+    // Peer disconnects while the run continues: must not show connected or ecu-disconnected.
+    const stoppedVars = variables();
+    stoppedVars.peers[0].connected = false;
+    await deliver(fixture, { type: 'variables', run_id: '1', variables: stoppedVars });
+
+    expect(row.dataset['status']).toBe('peer-disconnected');
+    expect(row.dataset['mode']).toBe('unknown');
+    expect(row.dataset['ecuDisconnected']).toBe('false');
+    expect(badge.dataset['status']).toBe('peer-disconnected');
+    expect(text(fixture, 'bus-gate-status')).toContain('○');
+    expect(text(fixture, 'bus-gate-status')).toContain('ECU未接続');
+    expect(text(fixture, 'bus-gate-status')).not.toContain('接続中');
+    expect(text(fixture, 'bus-gate-status')).not.toContain('ECU全体断中');
+    expect(txChip.dataset['effective']).toBe('unknown');
+    expect(rxChip.dataset['effective']).toBe('unknown');
+    expect(text(fixture, 'bus-gate-effective-tx')).toContain('TX: —');
+    expect(text(fixture, 'bus-gate-effective-rx')).toContain('RX: —');
+    expect(text(fixture, 'bus-gate-ecu-override')).toBe('');
+    expect(text(fixture, 'bus-gate-block')).toContain('ECU がつながっていない');
+
+    const buttons = [
+      ...fixture.nativeElement.querySelectorAll('[data-testid^="bus-gate-mode-"]'),
+    ] as HTMLButtonElement[];
+    expect(buttons).toHaveLength(4);
+    expect(buttons.every((b) => b.getAttribute('aria-pressed') === 'false')).toBe(true);
+    expect(buttons.every((b) => b.getAttribute('aria-disabled') === 'true')).toBe(true);
+
+    // Connected ECU with ecu.connected = false still shows ecu-disconnected and blocked TX/RX.
+    const restartedVars = variables();
+    restartedVars.peers[0].connected = true;
+    restartedVars.peers[0].incarnation = 'inc-Engine-2';
+    restartedVars.peers[0].connection_id = 2;
+    await deliver(fixture, { type: 'variables', run_id: '1', variables: restartedVars });
+    await deliver(
+      fixture,
+      values(200, false, {
+        'ecu.connected': false,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': true,
+      }),
+    );
+
+    expect(row.dataset['status']).toBe('ecu-disconnected');
+    expect(row.dataset['ecuDisconnected']).toBe('true');
+    expect(badge.dataset['status']).toBe('ecu-disconnected');
+    expect(text(fixture, 'bus-gate-status')).toContain('ECU全体断中');
+    expect(txChip.dataset['effective']).toBe('false');
+    expect(rxChip.dataset['effective']).toBe('false');
+    expect(text(fixture, 'bus-gate-effective-tx')).toContain('TX: 遮断');
+    expect(text(fixture, 'bus-gate-effective-rx')).toContain('RX: 遮断');
+    expect(text(fixture, 'bus-gate-ecu-override')).toContain('ecu.connected = false');
+  });
 });

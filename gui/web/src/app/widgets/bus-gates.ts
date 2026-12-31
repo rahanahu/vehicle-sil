@@ -45,7 +45,7 @@ export function busKindBadgeOf(kind: string | null | undefined): BusKindBadge | 
   }
 }
 
-type BusGateStatusKind = 'ecu-disconnected' | BusGateMode;
+type BusGateStatusKind = 'peer-disconnected' | 'ecu-disconnected' | BusGateMode;
 
 interface BusGateRowView {
   readonly target: BusGateTargetPin | null;
@@ -104,11 +104,21 @@ function effectiveTextOf(axis: 'TX' | 'RX', value: boolean | null): string {
     : $localize`:@@busGateEffectiveRxUnknown:RX: —`;
 }
 
-function statusDisplayOf(state: BusGateState): {
+function statusDisplayOf(
+  state: BusGateState,
+  block: WriteBlock | null,
+): {
   kind: BusGateStatusKind;
   mark: string;
   label: string;
 } {
+  if (block === 'peer-disconnected') {
+    return {
+      kind: 'peer-disconnected',
+      mark: '○',
+      label: $localize`:@@busGateStatusPeerDisconnected:ECU未接続`,
+    };
+  }
   if (state.overriddenByEcu) {
     return {
       kind: 'ecu-disconnected',
@@ -453,6 +463,9 @@ function blockLineFor(block: WriteBlock | null, reason: Reason | null): ReasonLi
       background: var(--pw-surface-muted);
       color: var(--pw-text-muted);
     }
+    .badge[data-status='peer-disconnected'] {
+      border-style: dashed;
+    }
     .badge[data-status='connected'] {
       border-color: var(--pw-ok-border);
       background: var(--pw-ok-soft);
@@ -646,7 +659,7 @@ export class BusGates {
       const blockLine = blockLineFor(row.block, row.blockReason);
       const writeLine = writeText(row.writeStatus);
       const writeErr = isWriteError(row.writeStatus);
-      const statusDisplay = statusDisplayOf(row.state);
+      const statusDisplay = statusDisplayOf(row.state, row.block);
 
       const describedIds: string[] = [];
       if (row.state.overriddenByEcu) describedIds.push(`${id}-override`);
