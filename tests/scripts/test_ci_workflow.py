@@ -1046,7 +1046,7 @@ class WorkflowInvariants(unittest.TestCase):
             self.assertEqual(fetch["needs"], "changes", fetch_job)
             self.assertTrue(fetch["continue-on-error"], fetch_job)
             self.assertEqual(fetch["runs-on"], "ubuntu-24.04", fetch_job)
-            self.assertEqual(fetch["permissions"], {"contents": "read", "packages": "read"}, fetch_job)
+            self.assertEqual(fetch["permissions"], {"contents": "read", "packages": "read", "actions": "read"}, fetch_job)
             checkout = fetch["steps"][0]["with"]
             self.assertEqual(checkout["ref"], "refs/heads/main", fetch_job)
             self.assertIs(checkout["persist-credentials"], False, fetch_job)
@@ -1062,6 +1062,27 @@ class WorkflowInvariants(unittest.TestCase):
             fetch_idx = fetch_step["run"].find("ci_ccache_oci.py fetch")
             self.assertGreaterEqual(unset_idx, 0, fetch_job)
             self.assertGreater(fetch_idx, unset_idx, fetch_job)
+            fetch_newer = next(s for s in fetch["steps"] if s.get("id") == "fetch-newer")
+            self.assertEqual(set(json.loads(fetch_newer["env"]["FETCH_PRESETS"])), expected_presets, fetch_job)
+            self.assertEqual(
+                fetch_newer["env"]["CHANNEL_RUN_NUMBER"],
+                "${{ steps.fetch.outputs.channel_run_number }}",
+                fetch_job,
+            )
+            self.assertEqual(
+                fetch_newer["env"]["MSYS2_SOURCE"],
+                "${{ needs.changes.outputs.msys2_source }}",
+                fetch_job,
+            )
+            self.assertEqual(
+                fetch_newer["env"]["ADOPTED_ID"],
+                "${{ needs.changes.outputs.msys2_env_id }}",
+                fetch_job,
+            )
+            self.assertIn("ci_ccache_publish.py fetch-newer", fetch_newer["run"], fetch_job)
+            cleanup_idx = next(i for i, s in enumerate(fetch["steps"]) if s.get("name") == "Remove private registry credentials")
+            newer_idx = next(i for i, s in enumerate(fetch["steps"]) if s.get("id") == "fetch-newer")
+            self.assertGreater(newer_idx, cleanup_idx, fetch_job)
             self.assertEqual(" ".join(fetch["if"].split()), base_if + expected_group_if[fetch_job], fetch_job)
             group_names = set()
             for step in fetch["steps"]:
@@ -1073,7 +1094,7 @@ class WorkflowInvariants(unittest.TestCase):
                     self.assertEqual(step["with"]["path"], "${{ runner.temp }}/ccache-relay/" + preset + "/ccache.tar.zst")
                     self.assertEqual(step["with"]["retention-days"], 1)
                     self.assertEqual(step["with"]["compression-level"], 0)
-                    self.assertIn("steps.fetch.outputs.ready", step["if"])
+                    self.assertIn("outputs.ready", step["if"])
                     self.assertIn("'" + preset + "'", step["if"])
             self.assertEqual(group_names, expected_presets, fetch_job)
             self.assertTrue(all_names.isdisjoint(group_names), f"overlapping relay preset in {fetch_job}")
@@ -1099,7 +1120,7 @@ class WorkflowInvariants(unittest.TestCase):
             if job_name == "changes":
                 self.assertEqual(perms, {"contents": "read", "actions": "read"})
             elif job_name in FETCH_JOBS:
-                self.assertEqual(perms, {"contents": "read", "packages": "read"})
+                self.assertEqual(perms, {"contents": "read", "packages": "read", "actions": "read"})
             else:
                 self.assertIsNone(perms, f"job {job_name} must inherit contents:read only (no actions/packages perms)")
         self.assertNotRegex(CI_TEXT, r"\bactions:\s*write\b")
@@ -1582,6 +1603,10 @@ class ChangesTruthTable(unittest.TestCase):
             ("tools/knowledge/ (including .md templates) runs python only", "pull_request",
              ["tools/knowledge/shared_edit.py", "tools/knowledge/templates/STATE.md"],
              exp()),
+            ("docs + pure doc-comparison CTest -P .cmake script avoids full=true while keeping standard PR matrix", "pull_request",
+             ["docs/howto/scenario-tests.md", "docs/scenario.md", "tests/launch/scenario_guide.cmake"],
+             exp(full="false", tsan="true", windows="true", windows_control="true",
+                 presets='["linux-gcc-debug", "linux-gcc-control"]')),
             ("CMake / build files (including in tools/knowledge or can_codec) run full C++ matrix", "pull_request",
              ["CMakeLists.txt", "cmake/VehicleSilHelpers.cmake", ".gitmodules"],
              exp(full="true", tsan="true", windows="true", windows_control="true", presets=full_pr)),
@@ -1692,10 +1717,11 @@ class ChangesTruthTable(unittest.TestCase):
                 self.assertEqual(readme_actuals[rel]["gui_pack_docs"], "true", f"{rel} must trigger gui_pack_docs")
 
     def test_changes_pairwise_monotonicity_and_filter_consistency(self):
-        # One representative per distinct routing equivalence class (16 classes -> 120 pairs).
+        # One representative per distinct routing equivalence class (18 classes -> 153 pairs).
         reps = [
             "AGENTS.md",                                # pure docs_only
             "docs/simulation-config.md",                # debug_reads_docs
+            "tests/launch/scenario_guide.cmake",        # doc_cmake (docs-comparison CTest script)
             "docs/howto/first-ecu.md",                  # control_reads
             "docs/gui.md",                              # gui_doc_reads
             "examples/gui_starter/README.md",           # pack_reads

@@ -154,8 +154,10 @@ jobs:
             echo "$files"
             if [ -n "$files" ]; then
               if ! grep -qv '\.md$' <<<"$files" && ! grep -qE '^tools/knowledge/' <<<"$files"; then docs_only=true; fi
+              # Pure CTest -P doc-comparison scripts are never included by CMakeLists.txt and do not alter builds.
+              doc_cmake='^tests/(launch/(scenario_guide|integrate_ecus)|multi_host/docs|spy/guide_example)\.cmake$'
               build='(^|/)CMakeLists\.txt$|\.cmake$|^cmake/|(^|/)CMakePresets\.json$|^patches/|^external/|^\.gitmodules$|^\.github/'
-              if ! grep -qE "$build" <<<"$files"; then full=false; fi
+              if ! grep -vE "$doc_cmake" <<<"$files" | grep -qE "$build"; then full=false; fi
               windows_control_paths="${build}"'|^proto/|^libs/(control|control_grpc|control_silkit|launch|runner|config|scenario|process)/|^tools/(launch|common)/|^tests/(launch|control|control_server)/|^scripts/verify\.py$'
               if [ "$docs_only" = true ] || ! grep -qE "$windows_control_paths" <<<"$files"; then windows_control=false; fi
               not_gui="^(libs|tests|bridges|tools|cmake|patches|external|template|docs|schema|skills|\.agents)/|^examples/([^g]|g[^u]|gu[^i]|gui[^_])|(^|/)CMakeLists\\.txt$|^CMakePresets\\.json$|^\\.gitmodules$|$non_gui_scripts"
@@ -345,11 +347,12 @@ jobs:
     permissions: &ccache-fetch-permissions
       contents: read
       packages: read
+      actions: read
     outputs: &ccache-fetch-outputs
-      channel_json: ${{ steps.fetch.outputs.channel_json }}
-      channel_status: ${{ steps.fetch.outputs.channel_status || 'unavailable' }}
-      ready: ${{ steps.fetch.outputs.ready }}
-      rejected: ${{ steps.fetch.outputs.rejected }}
+      channel_json: ${{ steps.fetch-newer.outputs.channel_json || steps.fetch.outputs.channel_json }}
+      channel_status: ${{ steps.fetch-newer.outputs.channel_status || steps.fetch.outputs.channel_status || 'unavailable' }}
+      ready: ${{ steps.fetch-newer.outputs.ready || steps.fetch.outputs.ready }}
+      rejected: ${{ steps.fetch-newer.outputs.rejected || steps.fetch.outputs.rejected }}
     steps:
       - &ccache-fetch-checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -394,8 +397,30 @@ jobs:
         env:
           ORAS_CONFIG: ${{ runner.temp }}/ccache-oras.json
         run: rm -f -- "$ORAS_CONFIG"
+      - name: Use newer verified main candidate while publication catches up
+        id: fetch-newer
+        if: steps.fetch.outputs.channel_status == 'ok' || steps.fetch.outputs.channel_status == 'missing'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FETCH_PRESETS: '["linux-gcc-debug","linux-gcc-release","linux-gcc-static","linux-gcc-control","linux-clang-asan"]'
+          CHANNEL_JSON: ${{ steps.fetch.outputs.channel_json }}
+          CHANNEL_STATUS: ${{ steps.fetch.outputs.channel_status }}
+          CHANNEL_RUN_NUMBER: ${{ steps.fetch.outputs.channel_run_number }}
+          READY: ${{ steps.fetch.outputs.ready }}
+          REJECTED: ${{ steps.fetch.outputs.rejected }}
+          MSYS2_SOURCE: ${{ needs.changes.outputs.msys2_source }}
+          ADOPTED_ID: ${{ needs.changes.outputs.msys2_env_id }}
+          PRESETS: ${{ needs.changes.outputs.presets }}
+          TSAN: ${{ needs.changes.outputs.tsan }}
+          FULL: ${{ needs.changes.outputs.full }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          WINDOWS: ${{ needs.changes.outputs.windows }}
+          WINDOWS_CONTROL: ${{ needs.changes.outputs.windows_control }}
+          CTEST_FILTER: ${{ needs.changes.outputs.ctest_filter }}
+        run: &ccache-fetch-newer-run python3 -S scripts/ci_ccache_publish.py fetch-newer
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: contains(fromJSON(steps.fetch.outputs.ready || '[]'), 'linux-gcc-debug')
+        if: contains(fromJSON(steps.fetch-newer.outputs.ready || steps.fetch.outputs.ready || '[]'), 'linux-gcc-debug')
         continue-on-error: true
         with:
           name: ccache-fetch-linux-gcc-debug
@@ -403,7 +428,7 @@ jobs:
           retention-days: 1
           compression-level: 0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: contains(fromJSON(steps.fetch.outputs.ready || '[]'), 'linux-gcc-release')
+        if: contains(fromJSON(steps.fetch-newer.outputs.ready || steps.fetch.outputs.ready || '[]'), 'linux-gcc-release')
         continue-on-error: true
         with:
           name: ccache-fetch-linux-gcc-release
@@ -411,7 +436,7 @@ jobs:
           retention-days: 1
           compression-level: 0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: contains(fromJSON(steps.fetch.outputs.ready || '[]'), 'linux-gcc-static')
+        if: contains(fromJSON(steps.fetch-newer.outputs.ready || steps.fetch.outputs.ready || '[]'), 'linux-gcc-static')
         continue-on-error: true
         with:
           name: ccache-fetch-linux-gcc-static
@@ -419,7 +444,7 @@ jobs:
           retention-days: 1
           compression-level: 0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: contains(fromJSON(steps.fetch.outputs.ready || '[]'), 'linux-gcc-control')
+        if: contains(fromJSON(steps.fetch-newer.outputs.ready || steps.fetch.outputs.ready || '[]'), 'linux-gcc-control')
         continue-on-error: true
         with:
           name: ccache-fetch-linux-gcc-control
@@ -427,7 +452,7 @@ jobs:
           retention-days: 1
           compression-level: 0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: contains(fromJSON(steps.fetch.outputs.ready || '[]'), 'linux-clang-asan')
+        if: contains(fromJSON(steps.fetch-newer.outputs.ready || steps.fetch.outputs.ready || '[]'), 'linux-clang-asan')
         continue-on-error: true
         with:
           name: ccache-fetch-linux-clang-asan
@@ -468,8 +493,30 @@ jobs:
           CTEST_FILTER: ${{ needs.changes.outputs.ctest_filter }}
         run: *ccache-fetch-run
       - *ccache-fetch-cleanup
+      - name: Use newer verified main candidate while publication catches up
+        id: fetch-newer
+        if: steps.fetch.outputs.channel_status == 'ok' || steps.fetch.outputs.channel_status == 'missing'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FETCH_PRESETS: '["linux-clang-tsan","linux-oldest-cmake"]'
+          CHANNEL_JSON: ${{ steps.fetch.outputs.channel_json }}
+          CHANNEL_STATUS: ${{ steps.fetch.outputs.channel_status }}
+          CHANNEL_RUN_NUMBER: ${{ steps.fetch.outputs.channel_run_number }}
+          READY: ${{ steps.fetch.outputs.ready }}
+          REJECTED: ${{ steps.fetch.outputs.rejected }}
+          MSYS2_SOURCE: ${{ needs.changes.outputs.msys2_source }}
+          ADOPTED_ID: ${{ needs.changes.outputs.msys2_env_id }}
+          PRESETS: ${{ needs.changes.outputs.presets }}
+          TSAN: ${{ needs.changes.outputs.tsan }}
+          FULL: ${{ needs.changes.outputs.full }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          WINDOWS: ${{ needs.changes.outputs.windows }}
+          WINDOWS_CONTROL: ${{ needs.changes.outputs.windows_control }}
+          CTEST_FILTER: ${{ needs.changes.outputs.ctest_filter }}
+        run: *ccache-fetch-newer-run
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: contains(fromJSON(steps.fetch.outputs.ready || '[]'), 'linux-clang-tsan')
+        if: contains(fromJSON(steps.fetch-newer.outputs.ready || steps.fetch.outputs.ready || '[]'), 'linux-clang-tsan')
         continue-on-error: true
         with:
           name: ccache-fetch-linux-clang-tsan
@@ -477,7 +524,7 @@ jobs:
           retention-days: 1
           compression-level: 0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: contains(fromJSON(steps.fetch.outputs.ready || '[]'), 'linux-oldest-cmake')
+        if: contains(fromJSON(steps.fetch-newer.outputs.ready || steps.fetch.outputs.ready || '[]'), 'linux-oldest-cmake')
         continue-on-error: true
         with:
           name: ccache-fetch-linux-oldest-cmake
@@ -520,8 +567,30 @@ jobs:
           CTEST_FILTER: ${{ needs.changes.outputs.ctest_filter }}
         run: *ccache-fetch-run
       - *ccache-fetch-cleanup
+      - name: Use newer verified main candidate while publication catches up
+        id: fetch-newer
+        if: steps.fetch.outputs.channel_status == 'ok' || steps.fetch.outputs.channel_status == 'missing'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FETCH_PRESETS: '["windows-mingw-release","windows-mingw-control"]'
+          CHANNEL_JSON: ${{ steps.fetch.outputs.channel_json }}
+          CHANNEL_STATUS: ${{ steps.fetch.outputs.channel_status }}
+          CHANNEL_RUN_NUMBER: ${{ steps.fetch.outputs.channel_run_number }}
+          READY: ${{ steps.fetch.outputs.ready }}
+          REJECTED: ${{ steps.fetch.outputs.rejected }}
+          MSYS2_SOURCE: ${{ needs.changes.outputs.msys2_source }}
+          ADOPTED_ID: ${{ needs.changes.outputs.msys2_env_id }}
+          PRESETS: ${{ needs.changes.outputs.presets }}
+          TSAN: ${{ needs.changes.outputs.tsan }}
+          FULL: ${{ needs.changes.outputs.full }}
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          WINDOWS: ${{ needs.changes.outputs.windows }}
+          WINDOWS_CONTROL: ${{ needs.changes.outputs.windows_control }}
+          CTEST_FILTER: ${{ needs.changes.outputs.ctest_filter }}
+        run: *ccache-fetch-newer-run
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: contains(fromJSON(steps.fetch.outputs.ready || '[]'), 'windows-mingw-release')
+        if: contains(fromJSON(steps.fetch-newer.outputs.ready || steps.fetch.outputs.ready || '[]'), 'windows-mingw-release')
         continue-on-error: true
         with:
           name: ccache-fetch-windows-mingw-release
@@ -529,7 +598,7 @@ jobs:
           retention-days: 1
           compression-level: 0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: contains(fromJSON(steps.fetch.outputs.ready || '[]'), 'windows-mingw-control')
+        if: contains(fromJSON(steps.fetch-newer.outputs.ready || steps.fetch.outputs.ready || '[]'), 'windows-mingw-control')
         continue-on-error: true
         with:
           name: ccache-fetch-windows-mingw-control
