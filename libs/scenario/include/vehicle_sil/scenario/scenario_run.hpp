@@ -622,6 +622,7 @@ private:
         return !scenario_.has_peer_actions || sent_.empty();
     }
     void snapshot_before_p(SimTime p);
+    void snapshot_before_p_participant(std::size_t participant);
     struct ConditionEvalOutcome
     {
         enum class Kind
@@ -723,6 +724,11 @@ private:
     void judge_write(const Write& write, const std::optional<control::OperationResult>& result, SimTime p);
     void observe(SimTime p, bool final_boundary = false, bool inclusive_p = false);
     void observe_extra(SimTime p, bool inclusive_p = false);
+    void observe_started_peer_before_p(std::string_view name, SimTime p);
+    void apply_observed_disconnect(std::size_t participant, SimTime t, bool update_watches);
+    void apply_observed_availability(std::size_t participant, SimTime t, const control::AvailabilitySnapshot& snap);
+    void apply_observed_sample(std::size_t participant, SimTime t, const control::Snapshot& sample,
+                               bool update_watches);
     void observe_tail(std::optional<SimTime> before_exclusive, SimTime max_inclusive);
     void record_tail_sample(std::size_t participant, bool extra_only, const control::Snapshot& sample, SimTime max_inclusive);
     void evaluate(Watch& watch, SimTime t);
@@ -851,7 +857,7 @@ private:
     std::vector<std::tuple<std::uint64_t, std::uint64_t, std::int64_t, std::uint8_t>> derived_last_var_keys_{};
     [[nodiscard]] bool is_derived_participant(std::size_t p) const noexcept;
     void resolve_internal_inputs_for_peer(std::size_t p);
-    void evaluate_derived(SimTime t, SimTime p);
+    void evaluate_derived(SimTime t, SimTime p, std::vector<std::size_t>* affected_dps = nullptr);
     std::vector<std::optional<SimTime>> peer_first_step_; ///< per participant: observed first step (nullopt if unobserved)
     std::vector<ParticipantSampling> sampling_;           ///< per participant: accepted sample/sequence tracking
     bool before_p_valid_ = false;

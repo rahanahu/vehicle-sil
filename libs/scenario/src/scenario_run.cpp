@@ -1806,42 +1806,59 @@ void ScenarioEngine::snapshot_before_p(SimTime p)
     before_p_boundary_ = p;
     before_p_valid_ = true;
     before_p_vars_.resize(variables_.size());
-    for (std::size_t i = 0; i < variables_.size(); ++i)
-    {
-        const Variable& src = variables_[i];
-        BeforePVariable& dst = before_p_vars_[i];
-        dst.value = src.value;
-        dst.value_time = src.value_time;
-        dst.availability = src.observed_availability;
-        dst.availability_time = src.availability_time;
-        dst.availability_since_time = src.availability_since_time;
-        dst.availability_supported = src.availability_supported;
-        dst.peer_disconnected_at_bind = src.peer_disconnected_at_bind;
-        dst.disconnected_at = src.disconnected_at;
-        dst.problem = src.problem;
-    }
     before_p_peers_.resize(scenario_.participants.size());
     for (std::size_t i = 0; i < scenario_.participants.size(); ++i)
     {
-        BeforePParticipant& dst = before_p_peers_[i];
-        dst.generation = i < peer_generation_.size() ? peer_generation_[i] : 0;
-        if (i < sampling_.size())
+        snapshot_before_p_participant(i);
+    }
+}
+
+void ScenarioEngine::snapshot_before_p_participant(std::size_t participant)
+{
+    if (!before_p_valid_ || participant >= scenario_.participants.size())
+    {
+        return;
+    }
+    if (before_p_peers_.size() != scenario_.participants.size())
+    {
+        before_p_peers_.resize(scenario_.participants.size());
+    }
+    if (before_p_vars_.size() != variables_.size())
+    {
+        before_p_vars_.resize(variables_.size());
+    }
+    BeforePParticipant& dst = before_p_peers_[participant];
+    dst = BeforePParticipant{};
+    dst.generation = participant < peer_generation_.size() ? peer_generation_[participant] : 0;
+    if (participant < sampling_.size())
+    {
+        const ParticipantSampling& ps = sampling_[participant];
+        dst.observed_first_step = ps.observed_first_step;
+        dst.last_sample_time = ps.last_sample_time;
+        dst.last_grid_sample_time = ps.last_grid_sample_time;
+        dst.disconnected_at = ps.disconnected_at;
+        dst.seq_gap = ps.seq_gap;
+        dst.seq_gap_from = ps.seq_gap_from;
+        dst.seq_gap_to = ps.seq_gap_to;
+        dst.seq_gap_at = ps.seq_gap_at;
+    }
+    for (std::size_t i = 0; i < variables_.size(); ++i)
+    {
+        if (scenario_.variables[i].participant != participant)
         {
-            const ParticipantSampling& ps = sampling_[i];
-            dst.observed_first_step = ps.observed_first_step;
-            dst.last_sample_time = ps.last_sample_time;
-            dst.last_grid_sample_time = ps.last_grid_sample_time;
-            dst.disconnected_at = ps.disconnected_at;
-            dst.seq_gap = ps.seq_gap;
-            dst.seq_gap_from = ps.seq_gap_from;
-            dst.seq_gap_to = ps.seq_gap_to;
-            dst.seq_gap_at = ps.seq_gap_at;
+            continue;
         }
-        else
-        {
-            dst = BeforePParticipant{};
-            dst.generation = i < peer_generation_.size() ? peer_generation_[i] : 0;
-        }
+        const Variable& src = variables_[i];
+        BeforePVariable& vdst = before_p_vars_[i];
+        vdst.value = src.value;
+        vdst.value_time = src.value_time;
+        vdst.availability = src.observed_availability;
+        vdst.availability_time = src.availability_time;
+        vdst.availability_since_time = src.availability_since_time;
+        vdst.availability_supported = src.availability_supported;
+        vdst.peer_disconnected_at_bind = src.peer_disconnected_at_bind;
+        vdst.disconnected_at = src.disconnected_at;
+        vdst.problem = src.problem;
     }
 }
 
@@ -2179,7 +2196,7 @@ void ScenarioEngine::fail_derived(SimTime at, std::string code, std::string mess
     close_record();
 }
 
-void ScenarioEngine::evaluate_derived(SimTime t, SimTime p)
+void ScenarioEngine::evaluate_derived(SimTime t, SimTime p, std::vector<std::size_t>* affected_dps)
 {
     if (derived_evaluator_ == nullptr || phase_ != Phase::Running)
     {
@@ -2353,6 +2370,23 @@ void ScenarioEngine::evaluate_derived(SimTime t, SimTime p)
             sampling_[dp].observed_first_step.reset();
             sampling_[dp].last_sample_time.reset();
             sampling_[dp].last_grid_sample_time.reset();
+        }
+    }
+    if (affected_dps != nullptr)
+    {
+        const auto add_dp = [affected_dps](std::size_t dp) {
+            if (std::find(affected_dps->begin(), affected_dps->end(), dp) == affected_dps->end())
+            {
+                affected_dps->push_back(dp);
+            }
+        };
+        for (const std::size_t dp : stepped_dps)
+        {
+            add_dp(dp);
+        }
+        for (const std::size_t dp : invalid_dps)
+        {
+            add_dp(dp);
         }
     }
 

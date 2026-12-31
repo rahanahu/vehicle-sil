@@ -827,3 +827,576 @@ TEST_CASE(scenario_if_same_window_chronological_ordering)
         }
     }
 }
+
+namespace {
+
+ScenarioCatalog restart_conditional_catalog()
+{
+    using control::Causality;
+    using control::ValueType;
+
+    control::VariableInfo engineSpeed;
+    engineSpeed.name = "engine.speed";
+    engineSpeed.type = ValueType::Real;
+    engineSpeed.causality = Causality::Output;
+
+    control::VariableInfo engineThrottle;
+    engineThrottle.name = "engine.throttle";
+    engineThrottle.type = ValueType::Integer;
+    engineThrottle.causality = Causality::Input;
+    engineThrottle.min = 0.0;
+    engineThrottle.max = 100.0;
+
+    control::VariableInfo dashMode;
+    dashMode.name = "dash.mode";
+    dashMode.type = ValueType::Integer;
+    dashMode.causality = Causality::Output;
+
+    control::VariableInfo dashCmd;
+    dashCmd.name = "dash.cmd";
+    dashCmd.type = ValueType::Integer;
+    dashCmd.causality = Causality::Input;
+    dashCmd.min = 0.0;
+    dashCmd.max = 100.0;
+
+    ScenarioCatalog cat;
+    cat.push_back(CatalogParticipant{"Engine", "", 10ms, {engineSpeed, engineThrottle}});
+    cat.push_back(CatalogParticipant{"Dashboard", "", 5ms, {dashMode, dashCmd}});
+    return cat;
+}
+
+std::shared_ptr<const control::Snapshot> make_engine_snap(SimTime at, double speed, std::int64_t throttle,
+                                                          std::uint64_t seq)
+{
+    auto snap = std::make_shared<control::Snapshot>();
+    snap->time = at;
+    snap->sequence = seq;
+    snap->values = {speed, throttle};
+    return snap;
+}
+
+std::shared_ptr<const control::Snapshot> make_dash_snap(SimTime at, std::int64_t mode, std::int64_t cmd,
+                                                        std::uint64_t seq)
+{
+    auto snap = std::make_shared<control::Snapshot>();
+    snap->time = at;
+    snap->sequence = seq;
+    snap->values = {mode, cmd};
+    return snap;
+}
+
+struct RestartConditionalPort : ScenarioPort
+{
+    struct RecordedWrite
+    {
+        std::uint64_t ticket = 0;
+        SimTime at{};
+        std::vector<control::PeerWrite> writes;
+    };
+
+    std::function<PeerActionResult(const ScenarioStep&, bool)> on_peer_action;
+    std::function<SimTime(const std::string&, SimTime)> applied_at_for;
+    std::uint64_t next_ticket = 1;
+    std::vector<RecordedWrite> writes;
+    std::map<std::uint64_t, control::OperationResult> results;
+
+    PeerActionResult peer_action(const ScenarioStep& step, bool submit) override
+    {
+        return on_peer_action ? on_peer_action(step, submit) : PeerActionResult::success();
+    }
+
+    std::uint64_t write(std::vector<control::PeerWrite> w, SimTime at) override
+    {
+        const std::uint64_t ticket = next_ticket++;
+        control::OperationResult op;
+        op.seq = ticket;
+        op.request.writes = w;
+        op.request.at = at;
+        for (const auto& item : w)
+        {
+            auto it = std::find_if(op.targets.begin(), op.targets.end(),
+                                   [&](const control::TargetResult& tr) { return tr.peer == item.peer; });
+            if (it == op.targets.end())
+            {
+                control::TargetResult tr;
+                tr.peer = item.peer;
+                tr.status = control::TargetStatus::Applied;
+                tr.applied_at = applied_at_for ? applied_at_for(item.peer, at) : at;
+                tr.applied_writes = 1U;
+                op.targets.push_back(std::move(tr));
+            }
+            else
+            {
+                it->applied_writes = it->applied_writes.value_or(0U) + 1U;
+            }
+        }
+        writes.push_back(RecordedWrite{ticket, at, std::move(w)});
+        results.emplace(ticket, std::move(op));
+        return ticket;
+    }
+
+    void settle() override {}
+
+    std::optional<control::OperationResult> result(std::uint64_t ticket) override
+    {
+        if (const auto it = results.find(ticket); it != results.end())
+        {
+            return it->second;
+        }
+        return std::nullopt;
+    }
+
+    std::optional<control::OperationResult> wait_done(std::uint64_t ticket) override { return result(ticket); }
+};
+
+std::size_t participant_index(const Scenario& s, std::string_view name)
+{
+    for (std::size_t i = 0; i < s.participants.size(); ++i)
+    {
+        if (s.participants[i].name == name)
+        {
+            return i;
+        }
+    }
+    throw unit::Failure("participant not found: " + std::string(name));
+}
+
+} // namespace
+
+TEST_CASE(scenario_if_after_start_observes_gen2_samples_and_fails_closed_when_absent)
+{
+    const ScenarioCatalog cat = restart_conditional_catalog();
+    const auto engineSchema = cat[0].variables;
+
+    // Cases 1 & 2: stop: Engine -> start: Engine -> after_ms: 0 conditional set when gen 2 has a < P sample.
+    // Both true and false branches must evaluate against generation 2 strictly before P (not stale gen 1).
+    for (const bool expectMatch : {true, false})
+    {
+        const std::string threshold = expectMatch ? "100" : "500";
+        const Scenario s = read(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 10\n"
+            "    stop: Engine\n"
+            "  - after_ms: 10\n"
+            "    start: Engine\n"
+            "  - after_ms: 0\n"
+            "    if: { Engine.engine.speed: { ge: " +
+                threshold +
+                " } }\n"
+                "    set: { Engine.engine.throttle: 25 }\n",
+            cat);
+
+        const std::size_t engIdx = participant_index(s, "Engine");
+        RestartConditionalPort port;
+        port.applied_at_for = [](const std::string& peer, SimTime at) -> SimTime {
+            if (peer == "Engine")
+            {
+                const std::int64_t ns = to_ns(at);
+                const std::int64_t step_ns = 10'000'000;
+                const std::int64_t rem = ns % step_ns;
+                return rem == 0 ? at : SimTime{SimDuration{ns + (step_ns - rem)}};
+            }
+            return at;
+        };
+        ScenarioEngine engine(s, 5ms, port);
+
+        SimTime curTick{};
+        int startPolls = 0;
+        port.on_peer_action = [&](const ScenarioStep& step, bool submit) -> PeerActionResult {
+            if (step.kind == StepKind::Stop)
+            {
+                return PeerActionResult::success();
+            }
+            if (submit)
+            {
+                startPolls = 0;
+                return PeerActionResult::pending();
+            }
+            ++startPolls;
+            if (curTick < SimTime{40ms})
+            {
+                return PeerActionResult::pending();
+            }
+            // Complete start at P = 40 ms after gen 2 already stepped at 30 ms (< P).
+            engine.peer_started("Engine", EnginePeer{true, engineSchema, SimTime{30ms}});
+            engine.sample(engIdx, make_engine_snap(SimTime{30ms}, 120.0, 0, 1));
+            return PeerActionResult::success();
+        };
+
+        engine.begin({EnginePeer{true, engineSchema, SimTime{0ms}}});
+        engine.sample(engIdx, make_engine_snap(SimTime{0ms}, 50.0, 0, 1));
+        for (int ms = 0; ms <= 80 && !engine.over(); ms += 5)
+        {
+            curTick = SimTime{std::chrono::milliseconds(ms)};
+            if (ms == 45)
+            {
+                engine.sample(engIdx, make_engine_snap(SimTime{40ms}, 130.0, 0, 2));
+            }
+            if (ms == 55)
+            {
+                engine.sample(engIdx, make_engine_snap(SimTime{50ms}, 140.0, expectMatch ? 25 : 0, 3));
+            }
+            (void)engine.tick(curTick);
+        }
+
+        const ScenarioRun& run = engine.run();
+        CHECK(run.status == ScenarioStatus::Passed);
+        CHECK(run.steps[0].status == StepStatus::Passed);
+        CHECK(run.steps[1].status == StepStatus::Passed);
+        CHECK(run.steps[2].status == StepStatus::Passed);
+        CHECK(run.steps[2].condition != nullptr);
+        CHECK_EQ(run.steps[2].condition->matched, expectMatch);
+        CHECK(run.steps[2].condition->evaluated_at == SimTime{40ms});
+        CHECK_EQ(run.steps[2].condition->samples.size(), std::size_t{1});
+        CHECK_EQ(run.steps[2].condition->samples[0].generation, std::uint64_t{2});
+        CHECK(run.steps[2].condition->samples[0].sample == SimTime{30ms});
+        CHECK_EQ(run.steps[2].issued, expectMatch);
+        CHECK_EQ(port.writes.size(), expectMatch ? std::size_t{1} : std::size_t{0});
+        if (expectMatch)
+        {
+            CHECK(port.writes[0].at == SimTime{45ms});
+        }
+    }
+
+    // Case 3: Restart followed immediately by after_ms: 0 conditional set where gen 2 first step == P
+    // (no sample strictly < P exists): MUST fail closed with gen 2 no-step-<P error, NOT gen 1 scenario-peer.
+    {
+        const Scenario s = read(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 10\n"
+            "    stop: Engine\n"
+            "  - after_ms: 10\n"
+            "    start: Engine\n"
+            "  - after_ms: 0\n"
+            "    if: { Engine.engine.speed: { ge: 0 } }\n"
+            "    set: { Engine.engine.throttle: 25 }\n",
+            cat);
+
+        const std::size_t engIdx = participant_index(s, "Engine");
+        RestartConditionalPort port;
+        ScenarioEngine engine(s, 5ms, port);
+
+        SimTime curTick{};
+        port.on_peer_action = [&](const ScenarioStep& step, bool submit) -> PeerActionResult {
+            if (step.kind == StepKind::Stop)
+            {
+                return PeerActionResult::success();
+            }
+            if (submit || curTick < SimTime{40ms})
+            {
+                return PeerActionResult::pending();
+            }
+            // Gen 2 starts at P = 40 ms and even delivers its t == P sample; strictly < P has no step.
+            engine.peer_started("Engine", EnginePeer{true, engineSchema, SimTime{40ms}});
+            engine.sample(engIdx, make_engine_snap(SimTime{40ms}, 120.0, 0, 1));
+            return PeerActionResult::success();
+        };
+
+        engine.begin({EnginePeer{true, engineSchema, SimTime{0ms}}});
+        engine.sample(engIdx, make_engine_snap(SimTime{0ms}, 50.0, 0, 1));
+        for (int ms = 0; ms <= 60 && !engine.over(); ms += 5)
+        {
+            curTick = SimTime{std::chrono::milliseconds(ms)};
+            (void)engine.tick(curTick);
+        }
+
+        const ScenarioRun& run = engine.run();
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[2].status == StepStatus::Failed);
+        CHECK(!run.steps[2].issued);
+        CHECK_EQ(port.writes.size(), std::size_t{0});
+        CHECK(run.steps[2].code == "scenario-failed");
+        CHECK(run.steps[2].message.find("no ECU step scheduled strictly before 40 ms (generation 2") != std::string::npos);
+        CHECK(run.steps[2].condition != nullptr);
+        CHECK(!run.steps[2].condition->matched);
+        CHECK(run.steps[2].condition->evaluated_at == SimTime{40ms});
+        CHECK_EQ(run.steps[2].condition->samples.size(), std::size_t{1});
+        CHECK_EQ(run.steps[2].condition->samples[0].generation, std::uint64_t{2});
+        CHECK(!run.steps[2].condition->samples[0].sample.has_value());
+    }
+
+    // Case 4: Strict < P boundary when gen 2 delivers both t = P - 10 ms (100) and t = P (200) during start.
+    // Conditional set at after_ms: 0 MUST read 100 and NEVER 200, while leaving t = P (200) intact for later ticks.
+    for (const bool checkHundred : {true, false})
+    {
+        const std::string expectedSpeed = checkHundred ? "100" : "200";
+        const Scenario s = read(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 10\n"
+            "    stop: Engine\n"
+            "  - after_ms: 10\n"
+            "    start: Engine\n"
+            "  - after_ms: 0\n"
+            "    if: { Engine.engine.speed: " +
+                expectedSpeed +
+                " }\n"
+                "    set: { Engine.engine.throttle: 33 }\n"
+                "  - after_ms: 5\n"
+                "    if: { Engine.engine.speed: 200 }\n"
+                "    set: { Engine.engine.throttle: 44 }\n",
+            cat);
+
+        const std::size_t engIdx = participant_index(s, "Engine");
+        RestartConditionalPort port;
+        port.applied_at_for = [](const std::string& peer, SimTime at) -> SimTime {
+            if (peer == "Engine")
+            {
+                const std::int64_t ns = to_ns(at);
+                const std::int64_t step_ns = 10'000'000;
+                const std::int64_t rem = ns % step_ns;
+                return rem == 0 ? at : SimTime{SimDuration{ns + (step_ns - rem)}};
+            }
+            return at;
+        };
+        ScenarioEngine engine(s, 5ms, port);
+
+        SimTime curTick{};
+        port.on_peer_action = [&](const ScenarioStep& step, bool submit) -> PeerActionResult {
+            if (step.kind == StepKind::Stop)
+            {
+                return PeerActionResult::success();
+            }
+            if (submit || curTick < SimTime{40ms})
+            {
+                return PeerActionResult::pending();
+            }
+            engine.peer_started("Engine", EnginePeer{true, engineSchema, SimTime{30ms}});
+            engine.sample(engIdx, make_engine_snap(SimTime{30ms}, 100.0, 0, 1));
+            engine.sample(engIdx, make_engine_snap(SimTime{40ms}, 200.0, 0, 2));
+            return PeerActionResult::success();
+        };
+
+        engine.begin({EnginePeer{true, engineSchema, SimTime{0ms}}});
+        engine.sample(engIdx, make_engine_snap(SimTime{0ms}, 50.0, 0, 1));
+        for (int ms = 0; ms <= 80 && !engine.over(); ms += 5)
+        {
+            curTick = SimTime{std::chrono::milliseconds(ms)};
+            if (ms == 55)
+            {
+                engine.sample(engIdx, make_engine_snap(SimTime{50ms}, 200.0, 44, 3));
+            }
+            (void)engine.tick(curTick);
+        }
+
+        const ScenarioRun& run = engine.run();
+        CHECK(run.status == ScenarioStatus::Passed);
+        // Step 2 (at T = 45 ms, boundary P = 40 ms): MUST see 100 @ 30 ms, never 200 @ 40 ms.
+        CHECK(run.steps[2].condition != nullptr);
+        CHECK_EQ(run.steps[2].condition->matched, checkHundred);
+        CHECK(run.steps[2].condition->evaluated_at == SimTime{40ms});
+        CHECK_EQ(run.steps[2].condition->samples[0].generation, std::uint64_t{2});
+        CHECK(run.steps[2].condition->samples[0].sample == SimTime{30ms});
+        CHECK(run.steps[2].condition->samples[0].value == std::optional<control::Value>(100.0));
+        CHECK_EQ(run.steps[2].issued, checkHundred);
+        // Step 3 (at T = 50 ms, boundary P = 45 ms): MUST see the untouched 200 @ 40 ms sample!
+        CHECK(run.steps[3].condition != nullptr);
+        CHECK(run.steps[3].condition->matched);
+        CHECK(run.steps[3].condition->evaluated_at == SimTime{45ms});
+        CHECK_EQ(run.steps[3].condition->samples[0].generation, std::uint64_t{2});
+        CHECK(run.steps[3].condition->samples[0].sample == SimTime{40ms});
+        CHECK(run.steps[3].condition->samples[0].value == std::optional<control::Value>(200.0));
+        CHECK(run.steps[3].issued);
+    }
+}
+
+TEST_CASE(scenario_if_after_start_multi_ecu_preserves_other_peer_before_p_single_and_two_phase)
+{
+    const ScenarioCatalog cat = restart_conditional_catalog();
+    const auto engineSchema = cat[0].variables;
+    const auto dashSchema = cat[1].variables;
+
+    // Case 5A: Both single-phase tick() and two-phase tick_begin()/tick_after_settle() with
+    // Dashboard (5 ms) running continuously alongside restarted Engine (10 ms).
+    // Dashboard delivers mode=10 at 35 ms (< P) and mode=99 at 40 ms (== P); Engine gen 2 delivers
+    // speed=100 at 30 ms (< P) and speed=200 at 40 ms (== P). Condition must read Engine=100@30ms
+    // (gen 2) and Dashboard=10@35ms (gen 1).
+    for (const bool twoPhase : {false, true})
+    {
+        const Scenario s = read(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 10\n"
+            "    stop: Engine\n"
+            "  - after_ms: 10\n"
+            "    start: Engine\n"
+            "  - after_ms: 0\n"
+            "    if:\n"
+            "      Engine.engine.speed: 100\n"
+            "      Dashboard.dash.mode: 10\n"
+            "    set: { Dashboard.dash.cmd: 77 }\n",
+            cat);
+
+        const std::size_t engIdx = participant_index(s, "Engine");
+        const std::size_t dashIdx = participant_index(s, "Dashboard");
+        std::vector<EnginePeer> initPeers(s.participants.size());
+        initPeers[engIdx] = EnginePeer{true, engineSchema, SimTime{0ms}};
+        initPeers[dashIdx] = EnginePeer{true, dashSchema, SimTime{0ms}};
+
+        RestartConditionalPort port;
+        port.applied_at_for = [](const std::string& peer, SimTime at) -> SimTime {
+            if (peer == "Engine")
+            {
+                const std::int64_t ns = to_ns(at);
+                const std::int64_t step_ns = 10'000'000;
+                const std::int64_t rem = ns % step_ns;
+                return rem == 0 ? at : SimTime{SimDuration{ns + (step_ns - rem)}};
+            }
+            return at;
+        };
+        ScenarioEngine engine(s, 5ms, port);
+
+        SimTime curTick{};
+        port.on_peer_action = [&](const ScenarioStep& step, bool submit) -> PeerActionResult {
+            if (step.kind == StepKind::Stop)
+            {
+                return PeerActionResult::success();
+            }
+            if (submit || curTick < SimTime{40ms})
+            {
+                return PeerActionResult::pending();
+            }
+            engine.peer_started("Engine", EnginePeer{true, engineSchema, SimTime{30ms}});
+            engine.sample(engIdx, make_engine_snap(SimTime{30ms}, 100.0, 0, 1));
+            engine.sample(engIdx, make_engine_snap(SimTime{40ms}, 200.0, 0, 2));
+            return PeerActionResult::success();
+        };
+
+        engine.begin(initPeers);
+        engine.sample(engIdx, make_engine_snap(SimTime{0ms}, 50.0, 0, 1));
+        std::uint64_t dashSeq = 0;
+        for (int ms = 0; ms <= 60 && !engine.over(); ms += 5)
+        {
+            curTick = SimTime{std::chrono::milliseconds(ms)};
+            const std::int64_t dashMode = (ms >= 40) ? 99 : 10;
+            engine.sample(dashIdx, make_dash_snap(curTick, dashMode, 0, ++dashSeq));
+            if (twoPhase)
+            {
+                if (const auto req = engine.tick_begin(curTick))
+                {
+                    (void)engine.tick_after_settle(curTick);
+                }
+            }
+            else
+            {
+                (void)engine.tick(curTick);
+            }
+        }
+
+        const ScenarioRun& run = engine.run();
+        CHECK(run.status == ScenarioStatus::Passed);
+        CHECK(run.steps[2].status == StepStatus::Passed);
+        CHECK(run.steps[2].issued);
+        CHECK(run.steps[2].condition != nullptr);
+        CHECK(run.steps[2].condition->matched);
+        CHECK(run.steps[2].condition->evaluated_at == SimTime{40ms});
+        CHECK_EQ(run.steps[2].condition->samples.size(), std::size_t{2});
+        CHECK(run.steps[2].condition->samples[0].variable == "Engine.engine.speed");
+        CHECK_EQ(run.steps[2].condition->samples[0].generation, std::uint64_t{2});
+        CHECK(run.steps[2].condition->samples[0].sample == SimTime{30ms});
+        CHECK(run.steps[2].condition->samples[0].value == std::optional<control::Value>(100.0));
+        CHECK(run.steps[2].condition->samples[1].variable == "Dashboard.dash.mode");
+        CHECK_EQ(run.steps[2].condition->samples[1].generation, std::uint64_t{1});
+        CHECK(run.steps[2].condition->samples[1].sample == SimTime{35ms});
+        CHECK(run.steps[2].condition->samples[1].value == std::optional<control::Value>(std::int64_t{10}));
+        CHECK_EQ(port.writes.size(), std::size_t{1});
+        CHECK(port.writes[0].at == SimTime{45ms});
+    }
+
+    // Case 5B: Two-phase tick_begin()/tick_after_settle() where Dashboard's t == P (40 ms, mode=99)
+    // sample is settled and observed BEFORE start: Engine completes inside tick_after_settle(40 ms).
+    // Partial refresh for Engine MUST NOT leak Dashboard's settled t == P sample into before_p_vars_.
+    {
+        const Scenario s = read(
+            "vehicle_sil_scenario: 2\n"
+            "inputs:\n"
+            "  Dashboard.dash.cmd: { dither: { triangle: { amplitude: 1, period_ms: 20 } } }\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Dashboard.dash.cmd: 5 }\n"
+            "  - at_ms: 10\n"
+            "    stop: Engine\n"
+            "  - after_ms: 25\n"
+            "    expect: { Dashboard.dash.mode: 99 }\n"
+            "  - after_ms: 0\n"
+            "    start: Engine\n"
+            "  - after_ms: 0\n"
+            "    if:\n"
+            "      Engine.engine.speed: 100\n"
+            "      Dashboard.dash.mode: 10\n"
+            "    set: { Dashboard.dash.cmd: 77 }\n",
+            cat);
+
+        const std::size_t engIdx = participant_index(s, "Engine");
+        const std::size_t dashIdx = participant_index(s, "Dashboard");
+        std::vector<EnginePeer> initPeers(s.participants.size());
+        initPeers[engIdx] = EnginePeer{true, engineSchema, SimTime{0ms}};
+        initPeers[dashIdx] = EnginePeer{true, dashSchema, SimTime{0ms}};
+
+        RestartConditionalPort port;
+        ScenarioEngine engine(s, 5ms, port);
+
+        port.on_peer_action = [&](const ScenarioStep& step, bool) -> PeerActionResult {
+            if (step.kind == StepKind::Stop)
+            {
+                return PeerActionResult::success();
+            }
+            // Start completes inside tick_after_settle(40 ms), right after Dashboard settled at 40 ms.
+            engine.peer_started("Engine", EnginePeer{true, engineSchema, SimTime{30ms}});
+            engine.sample(engIdx, make_engine_snap(SimTime{30ms}, 100.0, 0, 1));
+            engine.sample(engIdx, make_engine_snap(SimTime{40ms}, 200.0, 0, 2));
+            return PeerActionResult::success();
+        };
+
+        engine.begin(initPeers);
+        engine.sample(engIdx, make_engine_snap(SimTime{0ms}, 50.0, 0, 1));
+        std::uint64_t dashSeq = 0;
+        bool settledAt40 = false;
+        for (int ms = 0; ms <= 60 && !engine.over(); ms += 5)
+        {
+            const SimTime p{std::chrono::milliseconds(ms)};
+            if (ms < 40)
+            {
+                engine.sample(dashIdx, make_dash_snap(p, 10, 5, ++dashSeq));
+            }
+            else if (ms > 40)
+            {
+                engine.sample(dashIdx, make_dash_snap(p, 99, 77, ++dashSeq));
+            }
+            const auto req = engine.tick_begin(p);
+            if (req)
+            {
+                if (ms == 40)
+                {
+                    settledAt40 = true;
+                    // Deliver Dashboard's t == 40 ms (mode=99) sample during targeted settle at P = 40 ms.
+                    engine.sample(dashIdx, make_dash_snap(SimTime{40ms}, 99, 5, ++dashSeq));
+                }
+                (void)engine.tick_after_settle(p);
+            }
+        }
+
+        CHECK(settledAt40);
+        const ScenarioRun& run = engine.run();
+        CHECK(run.status == ScenarioStatus::Passed);
+        CHECK(run.steps[2].status == StepStatus::Passed); // expect Dashboard.dash.mode == 99 at 40 ms
+        CHECK(run.steps[3].status == StepStatus::Passed); // start: Engine inside tick_after_settle(40 ms)
+        CHECK(run.steps[4].status == StepStatus::Passed);
+        CHECK(run.steps[4].issued);
+        CHECK(run.steps[4].condition != nullptr);
+        CHECK(run.steps[4].condition->matched);
+        CHECK(run.steps[4].condition->evaluated_at == SimTime{40ms});
+        CHECK_EQ(run.steps[4].condition->samples.size(), std::size_t{2});
+        CHECK(run.steps[4].condition->samples[0].variable == "Engine.engine.speed");
+        CHECK_EQ(run.steps[4].condition->samples[0].generation, std::uint64_t{2});
+        CHECK(run.steps[4].condition->samples[0].sample == SimTime{30ms});
+        CHECK(run.steps[4].condition->samples[0].value == std::optional<control::Value>(100.0));
+        CHECK(run.steps[4].condition->samples[1].variable == "Dashboard.dash.mode");
+        CHECK_EQ(run.steps[4].condition->samples[1].generation, std::uint64_t{1});
+        CHECK(run.steps[4].condition->samples[1].sample == SimTime{35ms});
+        CHECK(run.steps[4].condition->samples[1].value == std::optional<control::Value>(std::int64_t{10}));
+    }
+}
+
