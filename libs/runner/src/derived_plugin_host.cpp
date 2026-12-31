@@ -421,6 +421,16 @@ bool DerivedPluginHost::load(const scenario::DerivedManifest& manifest,
                 return false;
             }
             inst.input_indices.push_back(static_cast<std::size_t>(pos - watched_variables_.begin()));
+            const auto dot = decl.inputs[ii].find('.');
+            if (dot != std::string::npos)
+            {
+                std::string sp = decl.inputs[ii].substr(0, dot);
+                if (std::find(inst.source_participants.begin(), inst.source_participants.end(), sp) ==
+                    inst.source_participants.end())
+                {
+                    inst.source_participants.push_back(std::move(sp));
+                }
+            }
             if (decl.inputs[ii] == decl.trigger)
             {
                 inst.trigger_input_slot = ii;
@@ -431,11 +441,49 @@ bool DerivedPluginHost::load(const scenario::DerivedManifest& manifest,
     return true;
 }
 
+std::vector<std::string> DerivedPluginHost::derived_participants_for_source(std::string_view source_participant) const
+{
+    std::vector<std::string> out;
+    for (const LoadedInstance& inst : instances_)
+    {
+        if (std::find(inst.source_participants.begin(), inst.source_participants.end(), source_participant) ==
+            inst.source_participants.end())
+        {
+            continue;
+        }
+        if (std::find(out.begin(), out.end(), inst.decl.participant) == out.end())
+        {
+            out.push_back(inst.decl.participant);
+        }
+    }
+    return out;
+}
+
 scenario::DerivedEvalResult DerivedPluginHost::evaluate(
+    std::int64_t at_ns,
+    std::int64_t tick_ns,
+    const std::vector<scenario::DerivedInputSample>& inputs,
+    std::vector<scenario::DerivedOutputValue>& outputs)
+{
+    return evaluate_impl(at_ns, tick_ns, inputs, outputs, std::nullopt);
+}
+
+scenario::DerivedEvalResult DerivedPluginHost::evaluate_for_source(
+    std::string_view source_participant,
+    std::int64_t at_ns,
+    std::int64_t tick_ns,
+    const std::vector<scenario::DerivedInputSample>& inputs,
+    std::vector<scenario::DerivedOutputValue>& outputs)
+{
+    return evaluate_impl(at_ns, tick_ns, inputs, outputs, source_participant);
+}
+
+scenario::DerivedEvalResult DerivedPluginHost::evaluate_impl(
     std::int64_t /*at_ns*/,
     std::int64_t /*tick_ns*/,
     const std::vector<scenario::DerivedInputSample>& inputs,
-    std::vector<scenario::DerivedOutputValue>& outputs)
+    std::vector<scenario::DerivedOutputValue>& outputs,
+    std::optional<std::string_view> source_filter)
 {
     outputs.clear();
     scenario::DerivedEvalResult ok;
@@ -444,6 +492,12 @@ scenario::DerivedEvalResult DerivedPluginHost::evaluate(
 
     for (LoadedInstance& inst : instances_)
     {
+        if (source_filter.has_value() &&
+            std::find(inst.source_participants.begin(), inst.source_participants.end(), *source_filter) ==
+                inst.source_participants.end())
+        {
+            continue;
+        }
         bool all_healthy = true;
         for (const std::size_t wi : inst.input_indices)
         {
@@ -494,9 +548,13 @@ scenario::DerivedEvalResult DerivedPluginHost::evaluate(
                                         trig_unhealthy.value.has_value() && trig_unhealthy.sample_ns.has_value();
                 if (trig_valid)
                 {
-                    inst.has_consumed_trigger = true;
-                    inst.last_trigger_key = std::tuple<std::uint64_t, std::uint64_t, std::int64_t>{
-                        trig_unhealthy.gen, trig_unhealthy.seq, *trig_unhealthy.sample_ns};
+                    const auto un_key = std::tuple<std::uint64_t, std::int64_t, std::uint64_t>{
+                        trig_unhealthy.gen, *trig_unhealthy.sample_ns, trig_unhealthy.seq};
+                    if (!inst.has_consumed_trigger || un_key >= inst.last_trigger_key)
+                    {
+                        inst.has_consumed_trigger = true;
+                        inst.last_trigger_key = un_key;
+                    }
                 }
             }
             for (const std::string& oname : inst.decl.outputs)
@@ -508,9 +566,9 @@ scenario::DerivedEvalResult DerivedPluginHost::evaluate(
         }
 
         const scenario::DerivedInputSample& trig = inputs[inst.input_indices[inst.trigger_input_slot]];
-        const auto trig_key = std::tuple<std::uint64_t, std::uint64_t, std::int64_t>{
-            trig.gen, trig.seq, trig.sample_ns.value_or(-1)};
-        const bool is_new_trigger = !inst.has_consumed_trigger || (trig_key != inst.last_trigger_key);
+        const auto trig_key = std::tuple<std::uint64_t, std::int64_t, std::uint64_t>{
+            trig.gen, trig.sample_ns.value_or(-1), trig.seq};
+        const bool is_new_trigger = !inst.has_consumed_trigger || trig_key > inst.last_trigger_key;
         if (!is_new_trigger)
         {
             const scenario::DerivedOutputState hold_or_invalid =

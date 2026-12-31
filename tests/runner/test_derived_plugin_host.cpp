@@ -464,6 +464,179 @@ void test_utf8_japanese_path_and_colocated_dependency()
     CHECK(read_lines(tracker) == expected_rb);
 }
 
+void test_source_scoping_and_monotonic_trigger()
+{
+    const std::string eff_path = VEHICLE_SIL_TEST_DERIVED_EFF;
+    const DerivedManifest m = parse_manifest(R"({
+      "vehicle_sil_derived": 1,
+      "plugins": [
+        {
+          "id": "dep_engine",
+          "plugin": "eff_monitor",
+          "participant": "DerivedA",
+          "step_ms": 10,
+          "trigger": "Engine.v",
+          "inputs": ["Engine.v", "Dashboard.v"],
+          "outputs": ["ratio", "consec", "resets"],
+          "config": {"ratio_min": 0.4, "ratio_max": 0.6}
+        },
+        {
+          "id": "dep_dash_only",
+          "plugin": "eff_monitor",
+          "participant": "DerivedB",
+          "step_ms": 5,
+          "trigger": "Dashboard.v",
+          "inputs": ["Dashboard.v", "Dashboard.w"],
+          "outputs": ["ratio", "consec", "resets"],
+          "config": {"ratio_min": 0.4, "ratio_max": 0.6}
+        }
+      ]
+    })");
+
+    DerivedPluginHost host;
+    DerivedPluginLoadError err;
+    CHECK(host.load(m, {AllowedDerivedPlugin{"eff_monitor", eff_path}}, err));
+
+    const std::vector<std::string> eng_deps = host.derived_participants_for_source("Engine");
+    CHECK(eng_deps == std::vector<std::string>{"DerivedA"});
+    const std::vector<std::string> dash_deps = host.derived_participants_for_source("Dashboard");
+    CHECK(dash_deps == (std::vector<std::string>{"DerivedA", "DerivedB"}));
+
+    const auto make_in = [](std::string name, std::optional<double> val, std::optional<std::int64_t> ns,
+                            std::uint64_t seq, std::uint64_t gen, bool connected, bool stopped) {
+        DerivedInputSample s;
+        s.name = std::move(name);
+        s.value = val;
+        s.sample_ns = ns;
+        s.seq = seq;
+        s.gen = gen;
+        s.flags = static_cast<std::uint8_t>((connected ? 1u : 0u) | (stopped ? 2u : 0u) |
+                                            (val.has_value() ? 4u : 0u));
+        return s;
+    };
+
+    std::vector<DerivedOutputValue> outs;
+    // Both healthy at 35 ms -> DerivedA and DerivedB step once.
+    auto res = host.evaluate(35'000'000, 40'000'000,
+                             {make_in("Engine.v", 9.0, 30'000'000, 1, 1, true, false),
+                              make_in("Dashboard.v", 10.0, 35'000'000, 8, 1, true, false),
+                              make_in("Dashboard.w", 10.0, 35'000'000, 8, 1, true, false)},
+                             outs);
+    CHECK(res.status == DerivedEvalStatus::Ok);
+    CHECK_EQ(outs.size(), std::size_t{6});
+
+    // At 40 ms: Engine stops and Dashboard advances to 40 ms (seq 9) -> DerivedA resets, DerivedB steps to consec=2.
+    res = host.evaluate(40'000'000, 40'000'000,
+                        {make_in("Engine.v", std::nullopt, std::nullopt, 0, 1, false, true),
+                         make_in("Dashboard.v", 10.0, 40'000'000, 9, 1, true, false),
+                         make_in("Dashboard.w", 10.0, 40'000'000, 9, 1, true, false)},
+                        outs);
+    CHECK(res.status == DerivedEvalStatus::Ok);
+    CHECK(outs[0].participant == "DerivedA");
+    CHECK(outs[0].state == DerivedOutputState::Invalid);
+    CHECK(outs[3].participant == "DerivedB");
+    CHECK(outs[4].state == DerivedOutputState::NewSample);
+    CHECK(outs[4].value == 2.0);
+
+    // Scoped evaluate_for_source("Engine", ...) passes Engine gen 2 @ 30 ms and Dashboard < P @ 35 ms:
+    // MUST evaluate ONLY DerivedA (skipping DerivedB completely so DerivedB does not re-fire backwards!).
+    res = host.evaluate_for_source("Engine", 30'000'000, 40'000'000,
+                                   {make_in("Engine.v", 9.0, 30'000'000, 1, 2, true, false),
+                                    make_in("Dashboard.v", 10.0, 35'000'000, 8, 1, true, false),
+                                    make_in("Dashboard.w", 10.0, 35'000'000, 8, 1, true, false)},
+                                   outs);
+    CHECK(res.status == DerivedEvalStatus::Ok);
+    CHECK_EQ(outs.size(), std::size_t{3});
+    CHECK(outs[0].participant == "DerivedA");
+    CHECK(outs[0].state == DerivedOutputState::NewSample);
+    CHECK(outs[1].value == 1.0); // DerivedA reset cleanly and stepped on Engine gen 2
+
+    // Even a direct evaluate() passing an older same-gen Dashboard trigger (35 ms < 40 ms) MUST NOT
+    // re-fire DerivedB backwards in time or regress its trigger watermark.
+    res = host.evaluate(35'000'000, 40'000'000,
+                        {make_in("Engine.v", 9.0, 30'000'000, 1, 2, true, false),
+                         make_in("Dashboard.v", 10.0, 35'000'000, 8, 1, true, false),
+                         make_in("Dashboard.w", 10.0, 35'000'000, 8, 1, true, false)},
+                        outs);
+    CHECK(res.status == DerivedEvalStatus::Ok);
+    CHECK_EQ(outs.size(), std::size_t{6});
+    CHECK(outs[3].participant == "DerivedB");
+    CHECK(outs[3].state == DerivedOutputState::Held);
+    CHECK(outs[4].state == DerivedOutputState::Held);
+
+    // Generation regression: advance Dashboard to gen=2 @ 40 ms (seq=1), then feed stale gen=1 @ 35 ms (seq=8).
+    // MUST stay Held (never re-trigger or regress last_trigger_key back to gen=1).
+    res = host.evaluate(40'000'000, 45'000'000,
+                        {make_in("Engine.v", 9.0, 40'000'000, 2, 2, true, false),
+                         make_in("Dashboard.v", 10.0, 40'000'000, 1, 2, true, false),
+                         make_in("Dashboard.w", 10.0, 40'000'000, 1, 2, true, false)},
+                        outs);
+    CHECK(res.status == DerivedEvalStatus::Ok);
+    CHECK(outs[3].state == DerivedOutputState::NewSample);
+
+    res = host.evaluate(35'000'000, 45'000'000,
+                        {make_in("Engine.v", 9.0, 40'000'000, 2, 2, true, false),
+                         make_in("Dashboard.v", 10.0, 35'000'000, 8, 1, true, false),
+                         make_in("Dashboard.w", 10.0, 35'000'000, 8, 1, true, false)},
+                        outs);
+    CHECK(res.status == DerivedEvalStatus::Ok);
+    CHECK(outs[3].participant == "DerivedB");
+    CHECK(outs[3].state == DerivedOutputState::Held);
+
+    // Same-timestamp sequence regression: advance to (gen=2, 40 ms, seq=2), then feed (gen=2, 40 ms, seq=1).
+    // MUST stay Held and MUST NOT regress last_trigger_key (repeating seq=2 afterwards also stays Held).
+    res = host.evaluate(40'000'000, 45'000'000,
+                        {make_in("Engine.v", 9.0, 40'000'000, 2, 2, true, false),
+                         make_in("Dashboard.v", 10.0, 40'000'000, 2, 2, true, false),
+                         make_in("Dashboard.w", 10.0, 40'000'000, 2, 2, true, false)},
+                        outs);
+    CHECK(res.status == DerivedEvalStatus::Ok);
+    CHECK(outs[3].state == DerivedOutputState::NewSample);
+
+    res = host.evaluate(40'000'000, 45'000'000,
+                        {make_in("Engine.v", 9.0, 40'000'000, 2, 2, true, false),
+                         make_in("Dashboard.v", 10.0, 40'000'000, 1, 2, true, false),
+                         make_in("Dashboard.w", 10.0, 40'000'000, 1, 2, true, false)},
+                        outs);
+    CHECK(res.status == DerivedEvalStatus::Ok);
+    CHECK(outs[3].state == DerivedOutputState::Held);
+
+    res = host.evaluate(40'000'000, 45'000'000,
+                        {make_in("Engine.v", 9.0, 40'000'000, 2, 2, true, false),
+                         make_in("Dashboard.v", 10.0, 40'000'000, 2, 2, true, false),
+                         make_in("Dashboard.w", 10.0, 40'000'000, 2, 2, true, false)},
+                        outs);
+    CHECK(res.status == DerivedEvalStatus::Ok);
+    CHECK(outs[3].state == DerivedOutputState::Held);
+
+    // Unhealthy watermark regression: while DerivedA is unhealthy (Dashboard stopped) with Engine trigger at
+    // (gen=2, 40 ms, seq=2), an older (gen=1, 35 ms, seq=8) unhealthy call MUST NOT regress the watermark.
+    res = host.evaluate(40'000'000, 45'000'000,
+                        {make_in("Engine.v", 9.0, 40'000'000, 2, 2, true, false),
+                         make_in("Dashboard.v", std::nullopt, std::nullopt, 0, 2, false, true),
+                         make_in("Dashboard.w", std::nullopt, std::nullopt, 0, 2, false, true)},
+                        outs);
+    CHECK(res.status == DerivedEvalStatus::Ok);
+    CHECK(outs[0].state == DerivedOutputState::Invalid);
+
+    res = host.evaluate(35'000'000, 45'000'000,
+                        {make_in("Engine.v", 9.0, 35'000'000, 8, 1, true, false),
+                         make_in("Dashboard.v", std::nullopt, std::nullopt, 0, 2, false, true),
+                         make_in("Dashboard.w", std::nullopt, std::nullopt, 0, 2, false, true)},
+                        outs);
+    CHECK(res.status == DerivedEvalStatus::Ok);
+    CHECK(outs[0].state == DerivedOutputState::Invalid);
+
+    // Recovering Dashboard with Engine still at (gen=2, 40 ms, seq=2) MUST stay Invalid (no retroactive fire!).
+    res = host.evaluate(45'000'000, 45'000'000,
+                        {make_in("Engine.v", 9.0, 40'000'000, 2, 2, true, false),
+                         make_in("Dashboard.v", 10.0, 45'000'000, 1, 3, true, false),
+                         make_in("Dashboard.w", 10.0, 45'000'000, 1, 3, true, false)},
+                        outs);
+    CHECK(res.status == DerivedEvalStatus::Ok);
+    CHECK(outs[0].state == DerivedOutputState::Invalid);
+}
+
 } // namespace
 
 TEST_CASE(derived_plugin_host_authorization_and_abi_rejections)
@@ -478,4 +651,8 @@ TEST_CASE(derived_plugin_host_slow_trigger_no_reconsumption_and_errors)
 TEST_CASE(derived_plugin_host_utf8_japanese_path_and_colocated_dep)
 {
     test_utf8_japanese_path_and_colocated_dependency();
+}
+TEST_CASE(derived_plugin_host_source_scoping_and_monotonic_trigger)
+{
+    test_source_scoping_and_monotonic_trigger();
 }
