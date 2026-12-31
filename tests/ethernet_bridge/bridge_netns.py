@@ -932,7 +932,11 @@ def launch(world: World, backend: str = "packet", *, host: bool = False, dual: b
                 f"    within_ms: {int(WAIT * 1000)}\n")
     # The launcher finds the bridge on PATH (it is not next to vehicle_sil_launch in the build).
     env = dict(os.environ, PATH=os.path.dirname(world.bridge_path) + os.pathsep + os.environ.get("PATH", ""))
-    selection = {"virtual": "tap:vsil0", "physical": target} if host else target
+    selection: str | dict[str, str] = target
+    if host:
+        selection = {"virtual": "tap:vsil0"}
+        if dual:
+            selection["physical"] = target
     run_cmd = json.dumps({
         "command": "run",
         "intent": {

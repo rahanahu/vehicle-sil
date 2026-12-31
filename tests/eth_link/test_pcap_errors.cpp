@@ -414,11 +414,11 @@ TEST_CASE(pcap_api_names_every_function_it_does_not_find)
 
     // Npcap needs pcap_open and probes for the optional pcap_setmode.
     asked.clear();
-    auto without_open = [&](const char* name) -> void* {
+    auto without_open_or_mode = [&](const char* name) -> void* {
         asked.emplace_back(name);
         return std::strcmp(name, "pcap_open") == 0 || std::strcmp(name, "pcap_setmode") == 0 ? nullptr : &something;
     };
-    const auto [npcapApi, npcapMissing] = bind_pcap_api(without_open, PcapWaitKind::Event, PcapFlavor::Npcap);
+    const auto [npcapApi, npcapMissing] = bind_pcap_api(without_open_or_mode, PcapWaitKind::Event, PcapFlavor::Npcap);
     CHECK_EQ(npcapMissing.size(), std::size_t{1});
     CHECK_TEXT(npcapMissing.at(0), "pcap_open");
     CHECK(npcapApi.open == nullptr && npcapApi.setmode == nullptr && npcapApi.create != nullptr);

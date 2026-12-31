@@ -221,7 +221,7 @@ private:
     /// Npcap's pcap_open() with promiscuous mode or without: nullptr and the library's text in
     /// `why` if it fails.
     PcapHandle* try_open(const PcapDevice& device, bool promiscuous, std::string& why);
-    int initial_send_mode(PcapHandle* handle, const PcapDevice& device, std::vector<std::string>& warnings);
+    bool configure_host_delivery(PcapHandle* handle, const PcapDevice& device, std::vector<std::string>& warnings);
     [[nodiscard]] int send_mode_for(std::span<const std::uint8_t> frame) const noexcept;
     [[nodiscard]] std::string send_error(PcapHandle* handle, int result, int mode) const;
     void run();
@@ -251,7 +251,6 @@ private:
     /// runs, and only around calls that do not block.
     std::mutex handle_mutex_;
     PcapHandle* handle_ = nullptr;
-    int send_mode_ = 0; // under handle_mutex_; zero means default/unknown
     bool host_delivery_ready_ = false; // set before starting the receive thread
     std::optional<PcapConnectionName> own_connection_; // set before starting the receive thread
     unsigned dropped_seen_ = 0; // under handle_mutex_
@@ -425,7 +424,7 @@ void PcapLink::start(EventHandler handler)
     }
     PcapHandle* const handle = open(device, warnings);
     OpenGuard guard(api_, handle);
-    const int send_mode = initial_send_mode(handle, device, warnings);
+    const bool host_delivery_ready = configure_host_delivery(handle, device, warnings);
     auto waiter = library_->make_waiter(handle);
     watch_ = library_->make_watch(device.name);
     reported_state_ = LinkState::Unknown;
@@ -473,8 +472,7 @@ void PcapLink::start(EventHandler handler)
             own_connection_.reset();
         }
         handle_ = handle;
-        send_mode_ = send_mode;
-        host_delivery_ready_ = send_mode != 0;
+        host_delivery_ready_ = host_delivery_ready;
         dropped_seen_ = 0;
     }
     try
@@ -521,11 +519,11 @@ void PcapLink::stop() noexcept
     handler_ = nullptr;
 }
 
-int PcapLink::initial_send_mode(PcapHandle* handle, const PcapDevice& device, std::vector<std::string>& warnings)
+bool PcapLink::configure_host_delivery(PcapHandle* handle, const PcapDevice& device, std::vector<std::string>& warnings)
 {
     if (flavor_ != PcapFlavor::Npcap || options_.host_mode == PcapHostMode::Disabled)
     {
-        return 0;
+        return false;
     }
     const auto unavailable = [&](std::string reason) {
         const std::string message = "Npcap host delivery on '" + display_name(device) + "' is unavailable (" + reason +
@@ -535,11 +533,15 @@ int PcapLink::initial_send_mode(PcapHandle* handle, const PcapDevice& device, st
             throw LinkError(LinkErrorKind::Other, message);
         }
         warnings.push_back(message);
-        return 0;
+        return false;
     };
     if (api_.setmode == nullptr)
     {
         return unavailable("missing pcap_setmode");
+    }
+    if (auto blocker = library_->host_delivery_blocker(device.name); !blocker.empty())
+    {
+        return unavailable(std::move(blocker));
     }
     const bool combined = options_.host_mode == PcapHostMode::Combined;
     if (combined && api_.setmode(handle, kPcapSendToWire) != 0)
@@ -558,7 +560,7 @@ int PcapLink::initial_send_mode(PcapHandle* handle, const PcapDevice& device, st
                                    library_->executable_path());
         }
     }
-    return rx_result != 0 ? unavailable("MODE_SENDTORX: " + rx_error) : combined ? kPcapSendToWire : kPcapSendToRx;
+    return rx_result != 0 ? unavailable("MODE_SENDTORX: " + rx_error) : true;
 }
 
 int PcapLink::send_mode_for(std::span<const std::uint8_t> frame) const noexcept
@@ -604,16 +606,15 @@ TransmitResult PcapLink::transmit(std::span<const std::uint8_t> frame)
         else
         {
             // One handle both captures and injects, so NOCAPTURE_LOCAL excludes both send paths.
-            // The mode change and injection must be serialized with any other sender.
+            // Set the path again for each send because Npcap can reset it after adapter reattachment.
+            // The mode change and injection are serialized with any other sender.
             const int mode = send_mode_for(frame);
-            if (mode != send_mode_ && api_.setmode(handle_, mode) != 0)
+            if (const int mode_result = mode == 0 ? 0 : api_.setmode(handle_, mode); mode_result != 0)
             {
-                send_mode_ = 0;
-                error = send_error(handle_, -1, mode) + " (pcap_setmode)";
+                error = send_error(handle_, mode_result, mode) + " (pcap_setmode)";
             }
             else
             {
-                send_mode_ = mode;
                 errno = 0;
                 const int result = api_.sendpacket(handle_, frame.data(), static_cast<int>(frame.size()));
                 if (result == 0)

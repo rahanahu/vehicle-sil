@@ -231,6 +231,8 @@ public:
     [[nodiscard]] virtual std::unique_ptr<PcapInterfaceWatch> make_watch(const std::string& name) const = 0;
     /// Empty where pcap's device names are the OS's own names (Linux).
     [[nodiscard]] virtual std::vector<PcapConnectionName> connection_names() const = 0;
+    /// A system setting that makes per-handle receive injection unreliable on this adapter.
+    [[nodiscard]] virtual std::string host_delivery_blocker(const std::string&) const { return {}; }
     /// Any function of the library by name, or null (the tests reach the fake library's controls with it).
     [[nodiscard]] virtual void* symbol(const char* name) const noexcept = 0;
     /// The path of this program for the message about capabilities, or empty.
