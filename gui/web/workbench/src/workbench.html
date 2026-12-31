@@ -419,6 +419,8 @@
             preserveAspectRatio="none"
             role="img"
             [attr.aria-label]="track.trace.name + ' waveform'"
+            [attr.data-segments]="track.segments"
+            [attr.data-gaps]="track.gaps"
           >
             @for (position of [0, 200, 400, 600, 800, 1000]; track position) {
               <line class="grid-line" [attr.x1]="position" [attr.x2]="position" y1="10" y2="103" />
@@ -429,6 +431,15 @@
                 [class.trace-alt]="index % 2 === 1"
                 [attr.d]="track.path"
                 vector-effect="non-scaling-stroke"
+              />
+            }
+            @for (dot of track.dots; track $index) {
+              <circle
+                class="trace-dot"
+                [class.trace-dot-alt]="index % 2 === 1"
+                [attr.cx]="dot.x"
+                [attr.cy]="dot.y"
+                r="3"
               />
             }
             @for (position of [cursorA(), cursorB()]; track $index) {

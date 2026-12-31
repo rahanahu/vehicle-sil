@@ -4290,6 +4290,10 @@
       "source": "グラフ: 最後の値 {$value}、{$count} 点、{$from} から {$to} 秒",
       "target": "Chart: last value {$value}, points: {$count}, from {$from} to {$to} s"
     },
+    "graphSummaryWithGaps": {
+      "source": "グラフ: 最後の値 {$value}、{$count} 点、欠測 {$gaps} 区間、{$from} から {$to} 秒",
+      "target": "Chart: last value {$value}, points: {$count}, {$gaps} gaps, from {$from} to {$to} s"
+    },
     "8041454323649733690": {
       "source": "オン",
       "target": "On"

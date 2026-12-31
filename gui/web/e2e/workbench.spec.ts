@@ -1,8 +1,16 @@
 import { expect, test, type WebSocketRoute } from '@playwright/test';
-import { copyFileSync, cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  cpSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createServer } from 'node:net';
-import { join } from 'node:path';
+import { extname, join } from 'node:path';
 import {
   CONFIGS,
   type GuiServer,
@@ -10,6 +18,7 @@ import {
   REPLAY_LAUNCHER,
   REPOSITORY,
 } from './support/gui-server';
+import { MockGuiServer } from './support/mock-gui-server';
 import { stopRun } from './support/variables-page';
 import { expectHandoverPausedSession, protocolExample, RUN_TIMEOUT } from './support/run-page';
 
@@ -2039,6 +2048,107 @@ test('workbench selects variant (calling prepare with variant), case, and typed 
   } finally {
     await server.stop();
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('two-tab workbench preserves gap boundaries on detached wave handoff and never leaks them across a Run switch', async ({
+  page,
+}) => {
+  test.skip(
+    process.env['VEHICLE_SIL_VERIFY_WORKBENCH'] !== '1' || test.info().project.name !== 'static',
+    'run with verify-web.py --workbench',
+  );
+  const dist = join(REPOSITORY, 'build', 'gui-workbench', 'browser');
+  const mimeTypes: Record<string, string> = {
+    '.css': 'text/css',
+    '.html': 'text/html',
+    '.ico': 'image/x-icon',
+    '.js': 'text/javascript',
+    '.svg': 'image/svg+xml',
+  };
+  const routes: Record<string, { contentType: string; body: Buffer }> = {};
+  for (const file of readdirSync(dist)) {
+    const contentType = mimeTypes[extname(file)];
+    if (contentType) routes[`/${file}`] = { contentType, body: readFileSync(join(dist, file)) };
+  }
+  routes['/'] = { contentType: 'text/html', body: readFileSync(join(dist, 'index.html')) };
+
+  const server = new MockGuiServer({
+    initialRun: { runId: '1', simMs: 100 },
+    routes,
+    initialValues: {
+      Engine: {
+        'engine.throttle': 20,
+        'engine.speed': 1200,
+        'engine.rpm_cmd': 1200,
+        'engine.mode': 0,
+        'engine.enable': false,
+        'engine.horn': false,
+        'ecu.connected': true,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': true,
+      },
+      Dashboard: { 'dashboard.engine_speed': 1200 },
+    },
+  });
+  server.peers[0]!.connectionId = 1;
+  server.peers[0]!.incarnation = 'inc-Engine-1';
+  await server.start();
+  let waveTab: typeof page | null = null;
+  try {
+    await page.goto(server.urlFor('/'));
+    await expect(page.locator('app-io-row').filter({ hasText: 'engine.speed' })).toBeVisible();
+    await page.locator('app-io-row').filter({ hasText: 'engine.speed' }).hover();
+    await page.getByRole('button', { name: 'Add engine.speed to waveforms' }).click();
+    await page.getByRole('button', { name: 'Waveforms', exact: true }).click();
+
+    const tab1Svg = page.getByRole('img', { name: 'engine.speed waveform' });
+    await expect(tab1Svg).toBeVisible();
+    server.simMs = 200;
+    server.broadcastValues();
+    await expect(tab1Svg).toHaveAttribute('data-segments', '1');
+    await expect(tab1Svg).toHaveAttribute('data-gaps', '0');
+
+    // Run 1: stop Engine -> restart Engine (same value 1200 rpm) -> 2 segments, 1 gap at 200 ms.
+    server.setPeerConnected('Engine', false);
+    server.peers[0]!.connectionId = 2;
+    server.peers[0]!.incarnation = 'inc-Engine-2';
+    server.simMs = 500;
+    server.setPeerConnected('Engine', true);
+    server.simMs = 600;
+    server.broadcastValues();
+    await expect(tab1Svg).toHaveAttribute('data-segments', '2');
+    await expect(tab1Svg).toHaveAttribute('data-gaps', '1');
+
+    // Open detached Waveforms Tab 2 during Run 1: inherits Run 1 history + gap boundary over BroadcastChannel.
+    [waveTab] = await Promise.all([
+      page.context().waitForEvent('page'),
+      page.getByRole('button', { name: 'Open waveforms in new tab' }).click(),
+    ]);
+    await waveTab.bringToFront();
+    const tab2Svg = waveTab.getByRole('img', { name: 'engine.speed waveform' });
+    await expect(tab2Svg).toHaveAttribute('data-segments', '2');
+    await expect(tab2Svg).toHaveAttribute('data-gaps', '1');
+
+    // Switch to Run 2 and deliver continuous samples crossing Run 1's 200 ms boundary.
+    server.peers[0]!.connectionId = 1;
+    server.peers[0]!.incarnation = 'inc-Engine-run2';
+    server.switchTarget({ runId: '2', simMs: 100 });
+    for (const ms of [200, 300, 400]) {
+      server.simMs = ms;
+      server.broadcastValues();
+    }
+
+    // Neither Tab 1 nor Tab 2 may inherit Run 1's 200 ms gap into Run 2.
+    await expect(tab2Svg).toHaveAttribute('data-segments', '1');
+    await expect(tab2Svg).toHaveAttribute('data-gaps', '0');
+    await page.bringToFront();
+    await expect(tab1Svg).toHaveAttribute('data-segments', '1');
+    await expect(tab1Svg).toHaveAttribute('data-gaps', '0');
+  } finally {
+    await waveTab?.close().catch(() => undefined);
+    await server.stop();
   }
 });
 

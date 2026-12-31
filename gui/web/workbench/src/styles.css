@@ -406,6 +406,13 @@ app-io-row .signal:focus-within {
 .trace-alt {
   stroke: #12806d;
 }
+.trace-dot {
+  fill: var(--blue);
+  stroke: none;
+}
+.trace-dot-alt {
+  fill: #12806d;
+}
 .cursor {
   stroke: #8a5b2f;
   stroke-dasharray: 3 3;
