@@ -4,6 +4,22 @@ Changes of vehicle-sil by version, in the format of [Keep a Changelog 1.1.0](htt
 
 The version comes from `project(vehicle_sil VERSION ...)` and `VEHICLE_SIL_VERSION_PRERELEASE` (`""` for a release) in the root `CMakeLists.txt` (`vehicle_sil_launch version` and `vehicle_sil` in the `--describe` output of an ECU print it). When the version is raised, write the same number in `gui/server/pyproject.toml`, `python/pyproject.toml`, `__version__` in `python/vehicle_sil_control/__init__.py` and in `gui/server/src/vehicle_sil_gui/__init__.py`, `VERSION` in `template/get_tools.py`, `GIT_TAG` in `template/CMakeLists.txt`, `VEHICLE_SIL_GIT_TAG` in `examples/fetchcontent_consumer/CMakeLists.txt`, the version written in `template/README.md` and `template/README.ja.md`, and the heading in this file, `## [<version>] - Unreleased` until the release (`scripts/package.py version --sync` updates the derived files and `uv.lock` from `CMakeLists.txt`). The commit that is tagged `v<version>` replaces `Unreleased` with the release date (`YYYY-MM-DD`). `scripts/package.py version` finds mismatches; with `--expect v<version>`, which the release workflow runs for the tag, it also refuses a heading without the date. The release notes are this version's section.
 
+## [0.16.0-rc.2] - 2026-12-31
+
+This candidate adds new ways to write [YAML scenarios](docs/scenario.md). Update the tools, template, GUI server and Python SDK together and rebuild your ECUs. For custom screens, run `npm install --save-exact @vehicle-sil/gui-client@0.16.0-rc.2`. The new scenario syntax requires an updated launcher.
+
+### Added
+
+- Repeat a sequence of relative steps with `repeat` and guard a single `set` with `if` (#1045, #1051).
+- Detect changes between samples with `changed`, `rising` and `falling`. Use a single layer of `any` in `expect` or `wait_until` to accept alternative conditions (#1053, #1054).
+- Compute derived variables with a [native plugin](docs/derived-plugins.md) configured via `--derived` and explicitly authorized with `--allow-derived-plugin`. Only load libraries you trust (#1049).
+- Follow the [scenario walkthrough](docs/howto/scenario-tests.md) for examples and checks against an installed launcher (#1052, #1056).
+
+### Fixed
+
+- Prevent GUI watches from reconnecting after shutdown or delivering stale end-of-run callbacks (#1048).
+- Fix a missed wake-up when the runner observes gate changes (#1055).
+
 ## [0.16.0-rc.1] - 2026-12-31
 
 This first release candidate lets a YAML scenario stop and restart one ECU while the others keep running. For example, stop the engine ECU, check that the dashboard detects the lost signal, then restart the engine and check recovery.
