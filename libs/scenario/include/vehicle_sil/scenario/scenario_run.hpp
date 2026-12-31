@@ -531,6 +531,7 @@ private:
         std::optional<control::Value> value; ///< of the latest sample looked at
         std::optional<SimTime> value_time;
         std::optional<SimTime> disconnected_at; ///< set on peer disconnect at t_disc; cleared by sample/availability with t > t_disc
+        std::optional<SimTime> derived_invalid_at; ///< set when a derived variable emits Invalid at t; cleared on NewSample
         bool availability_supported = false; ///< PeerInfo::schema[idx].availability.has_value()
         std::optional<control::Availability> observed_availability; ///< nullopt until first live AvailabilitySnapshot
         std::optional<SimTime> availability_time; ///< last accepted AvailabilitySnapshot time (never advanced by ValueSample)
@@ -563,6 +564,7 @@ private:
         bool availability_supported = false;
         bool peer_disconnected_at_bind = false;
         std::optional<SimTime> disconnected_at{};
+        std::optional<SimTime> derived_invalid_at{};
         std::string problem{};
     };
     struct BeforePParticipant
@@ -742,7 +744,8 @@ private:
     [[nodiscard]] TransitionEval evaluate_transition_at(const ScenarioCondition& condition, SimTime t) const noexcept;
     [[nodiscard]] TransitionEval resolve_watch_close_transition(const ScenarioCondition& condition,
                                                                 std::size_t step_index, SimTime t) const noexcept;
-    /// True when every failed condition in `failure` was caused solely by participant disconnect (`disconnected_at`).
+    /// True when every failed condition in `failure` was caused solely by participant disconnect
+    /// (`disconnected_at`) or derived variable invalidation (`derived_invalid_at`).
     [[nodiscard]] bool is_disconnect_only_failure(const ScenarioStep& step, const TimelineFailure& failure,
                                                   std::optional<SimTime> since,
                                                   std::optional<SimTime> authoritative_at = std::nullopt) const noexcept;

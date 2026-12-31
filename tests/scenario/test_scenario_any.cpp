@@ -876,6 +876,8 @@ TEST_CASE(scenario_any_derived_invalid_unobserved_stop_and_restart_never_hidden)
             CHECK(eng.run().steps[0].failure.has_value());
             CHECK_EQ(eng.run().steps[0].failure->conditions.size(), std::size_t{1});
             CHECK(eng.run().steps[0].failure->conditions[0].variable == "Derived.eff");
+            CHECK(eng.run().steps[0].message.find("derived variable invalid at 10 ms") != std::string::npos);
+            CHECK(eng.run().steps[0].message.find("disconnected") == std::string::npos);
         }
 
         // 1b. Derived is unobserved (never emitted NewSample) while Body.level = 20 (True) -> Incomplete (never passes!)
@@ -931,6 +933,8 @@ TEST_CASE(scenario_any_derived_invalid_unobserved_stop_and_restart_never_hidden)
         CHECK(eng.tick(at(30ms)));
         CHECK(eng.run().status == ScenarioStatus::Failed);
         CHECK(eng.run().steps[0].at == at(20ms));
+        CHECK(eng.run().steps[0].message.find("derived variable invalid at 20 ms") != std::string::npos);
+        CHECK(eng.run().steps[0].message.find("disconnected") == std::string::npos);
     }
 
     // 3. wait_until across dependency stop + restart (Gen 1 -> Gen 2):

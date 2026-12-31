@@ -519,11 +519,12 @@ void ScenarioEngine::close(Watch& watch, SimTime t, bool final_boundary)
         }
         // A variable whose ECU sent no sample in the time was not looked at: that is no pass.
         const auto seen_in_window = [&](std::size_t v) {
-            return !variables_[v].disconnected_at && variables_[v].value.has_value() && variables_[v].value_time &&
+            return !variables_[v].disconnected_at && !variables_[v].derived_invalid_at &&
+                   variables_[v].value.has_value() && variables_[v].value_time &&
                    *variables_[v].value_time >= watch.from;
         };
         const auto step_seen_in_window = [&](std::size_t v) {
-            return !variables_[v].disconnected_at &&
+            return !variables_[v].disconnected_at && !variables_[v].derived_invalid_at &&
                    ((variables_[v].value_time && *variables_[v].value_time >= watch.from) ||
                     (variables_[v].availability_time && *variables_[v].availability_time >= watch.from));
         };

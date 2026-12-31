@@ -1883,6 +1883,7 @@ void ScenarioEngine::snapshot_before_p_variable(std::size_t variable)
     vdst.availability_supported = src.availability_supported;
     vdst.peer_disconnected_at_bind = src.peer_disconnected_at_bind;
     vdst.disconnected_at = src.disconnected_at;
+    vdst.derived_invalid_at = src.derived_invalid_at;
     vdst.problem = src.problem;
 }
 
@@ -1908,7 +1909,7 @@ void ScenarioEngine::snapshot_before_p_derived(SimTime p)
     for (std::size_t v = 0; v < variables_.size(); ++v)
     {
         if (is_derived_participant(scenario_.variables[v].participant) && variables_[v].value.has_value() &&
-            !variables_[v].disconnected_at.has_value())
+            !variables_[v].disconnected_at.has_value() && !variables_[v].derived_invalid_at.has_value())
         {
             before_p_derived_var_healthy_[v] = true;
         }
@@ -2381,6 +2382,7 @@ void ScenarioEngine::apply_derived_outputs(SimTime t, const std::vector<DerivedO
                 if (scenario_.variables[v].participant == dp && scenario_.variables[v].name == dv.name)
                 {
                     variables_[v].disconnected_at.reset();
+                    variables_[v].derived_invalid_at.reset();
                     variables_[v].problem.clear();
                     variables_[v].value = control::Value{*dv.value};
                     variables_[v].value_time = t;
@@ -2411,7 +2413,7 @@ void ScenarioEngine::apply_derived_outputs(SimTime t, const std::vector<DerivedO
                 {
                     variables_[v].value.reset();
                     variables_[v].value_time.reset();
-                    variables_[v].disconnected_at = t;
+                    variables_[v].derived_invalid_at = t;
                     if (record_ != nullptr)
                     {
                         record_->derived_invalidated(v);

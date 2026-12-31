@@ -111,7 +111,8 @@ namespace {
 template <class Var>
 bool has_sample_since(const Var& var, const std::optional<SimTime>& since) noexcept
 {
-    return !var.disconnected_at && var.value.has_value() && (!since || (var.value_time && *var.value_time >= *since));
+    return !var.disconnected_at && !var.derived_invalid_at && var.value.has_value() &&
+           (!since || (var.value_time && *var.value_time >= *since));
 }
 
 bool is_non_finite(const control::Value& val) noexcept
@@ -132,7 +133,7 @@ std::optional<control::Value> finite_or_empty(const std::optional<control::Value
 template <class Var>
 bool step_seen_since(const Var& var, const std::optional<SimTime>& since) noexcept
 {
-    if (var.disconnected_at)
+    if (var.disconnected_at || var.derived_invalid_at)
     {
         return false;
     }
@@ -244,13 +245,13 @@ std::vector<std::size_t> failed_rhs_variables(const ScenarioCondition& condition
         const auto& rhs = variables[*c.rhs_variable];
         const bool hasRhs = has_sample_since(rhs, since);
         bool failed = false;
-        if (rhs.disconnected_at)
+        if (rhs.disconnected_at || rhs.derived_invalid_at)
         {
             failed = true;
         }
         else if (!hasLhs)
         {
-            failed = !since || lhs.disconnected_at || (hasRhs && is_non_finite(*rhs.value));
+            failed = !since || lhs.disconnected_at || lhs.derived_invalid_at || (hasRhs && is_non_finite(*rhs.value));
         }
         else if (lhsNonFinite)
         {
@@ -545,7 +546,7 @@ bool ScenarioEngine::is_condition_authoritatively_unmet_at(const ScenarioConditi
             return av.reason != AvailabilityReason::NoValueSinceAvailability || lhs_fresh;
         }
     }
-    if (lhs.disconnected_at.has_value())
+    if (lhs.disconnected_at.has_value() || lhs.derived_invalid_at.has_value())
     {
         return true;
     }
@@ -554,7 +555,7 @@ bool ScenarioEngine::is_condition_authoritatively_unmet_at(const ScenarioConditi
         if (comp.rhs_variable)
         {
             const Variable& rhs = variables_[*comp.rhs_variable];
-            if (rhs.disconnected_at.has_value())
+            if (rhs.disconnected_at.has_value() || rhs.derived_invalid_at.has_value())
             {
                 return true;
             }
@@ -639,7 +640,7 @@ bool ScenarioEngine::is_disconnect_only_failure(const ScenarioStep& step, const 
         }
         const ScenarioCondition& cond = conds[fc.condition];
         const Variable& lhs = variables_[cond.variable];
-        if (lhs.disconnected_at.has_value())
+        if (lhs.disconnected_at.has_value() || lhs.derived_invalid_at.has_value())
         {
             continue;
         }
@@ -680,7 +681,7 @@ bool ScenarioEngine::is_disconnect_only_failure(const ScenarioStep& step, const 
                 continue;
             }
             const Variable& rhs = variables_[*comp.rhs_variable];
-            if (rhs.disconnected_at.has_value())
+            if (rhs.disconnected_at.has_value() || rhs.derived_invalid_at.has_value())
             {
                 any_rhs_disc = true;
                 continue;
@@ -737,7 +738,7 @@ bool ScenarioEngine::is_unmet(const ScenarioCondition& condition, std::optional<
         judged = av.judged;
         return false;
     }
-    if (lhs.disconnected_at)
+    if (lhs.disconnected_at || lhs.derived_invalid_at)
     {
         judged = true;
         return true;
@@ -755,7 +756,8 @@ bool ScenarioEngine::is_unmet(const ScenarioCondition& condition, std::optional<
             if (c.rhs_variable)
             {
                 const Variable& rhs = variables_[*c.rhs_variable];
-                if (rhs.disconnected_at || (has_sample_since(rhs, since) && is_non_finite(*rhs.value)))
+                if (rhs.disconnected_at || rhs.derived_invalid_at ||
+                    (has_sample_since(rhs, since) && is_non_finite(*rhs.value)))
                 {
                     judged = true;
                     return true;
@@ -776,7 +778,7 @@ bool ScenarioEngine::is_unmet(const ScenarioCondition& condition, std::optional<
         if (c.rhs_variable)
         {
             const Variable& rhs = variables_[*c.rhs_variable];
-            if (rhs.disconnected_at)
+            if (rhs.disconnected_at || rhs.derived_invalid_at)
             {
                 judged = true;
                 return true;
@@ -862,7 +864,7 @@ TimelineFailure ScenarioEngine::unmet_values(const ScenarioStep& step, std::opti
                 {
                     const Variable& rhs = variables_[rhsIdx];
                     if (authoritative_at && scenario_.samples == ScenarioSamples::EveryStep &&
-                        !rhs.disconnected_at.has_value() &&
+                        !rhs.disconnected_at.has_value() && !rhs.derived_invalid_at.has_value() &&
                         !is_participant_fresh_for_anomaly_at(scenario_.variables[rhsIdx].participant, *authoritative_at))
                     {
                         continue;
@@ -1068,8 +1070,11 @@ std::string ScenarioEngine::unmet(const ScenarioStep& step, std::optional<SimTim
                         : lhs.disconnected_at
                               ? "it was unavailable (participant '" + lhsPeer + "' disconnected at " +
                                     ms_text(*lhs.disconnected_at) + " ms)"
-                              : since ? "it had no sample from " + ms_text(*since) + " ms yet"
-                                      : std::string("it had no value yet (no sample of its ECU had arrived)"));
+                              : lhs.derived_invalid_at
+                                    ? "it was unavailable (derived variable invalid at " +
+                                          ms_text(*lhs.derived_invalid_at) + " ms)"
+                                    : since ? "it had no sample from " + ms_text(*since) + " ms yet"
+                                            : std::string("it had no value yet (no sample of its ECU had arrived)"));
         }
         if (!condition.all.empty() && (!av.has_requirement || !av.reason.has_value()))
         {
@@ -1079,6 +1084,7 @@ std::string ScenarioEngine::unmet(const ScenarioStep& step, std::optional<SimTim
                 rhsVars.erase(std::remove_if(rhsVars.begin(), rhsVars.end(),
                                              [&](std::size_t rhsIdx) {
                                                  return !variables_[rhsIdx].disconnected_at.has_value() &&
+                                                        !variables_[rhsIdx].derived_invalid_at.has_value() &&
                                                         !is_participant_fresh_for_anomaly_at(
                                                             scenario_.variables[rhsIdx].participant, *authoritative_at);
                                              }),
@@ -1102,8 +1108,11 @@ std::string ScenarioEngine::unmet(const ScenarioStep& step, std::optional<SimTim
                                      : rhs.disconnected_at
                                            ? "was unavailable (participant '" + rhsPeer + "' disconnected at " +
                                                  ms_text(*rhs.disconnected_at) + " ms)"
-                                           : since ? "had no sample from " + ms_text(*since) + " ms yet"
-                                                   : std::string("had no value yet (no sample of its ECU had arrived)"));
+                                           : rhs.derived_invalid_at
+                                                 ? "was unavailable (derived variable invalid at " +
+                                                       ms_text(*rhs.derived_invalid_at) + " ms)"
+                                                 : since ? "had no sample from " + ms_text(*since) + " ms yet"
+                                                         : std::string("had no value yet (no sample of its ECU had arrived)"));
                 }
             }
         }
@@ -1124,7 +1133,7 @@ ScenarioEngine::AnyBranchState ScenarioEngine::eval_any_branch(const ScenarioCon
                                                                std::optional<SimTime> authoritative_at) const noexcept
 {
     const Variable& lhs = variables_[condition.variable];
-    if (lhs.disconnected_at.has_value())
+    if (lhs.disconnected_at.has_value() || lhs.derived_invalid_at.has_value())
     {
         return AnyBranchState::Unhealthy;
     }
@@ -1161,7 +1170,7 @@ ScenarioEngine::AnyBranchState ScenarioEngine::eval_any_branch(const ScenarioCon
 bool ScenarioEngine::is_any_branch_authoritatively_unhealthy(const ScenarioCondition& condition, SimTime t) const noexcept
 {
     const Variable& lhs = variables_[condition.variable];
-    if (lhs.disconnected_at.has_value())
+    if (lhs.disconnected_at.has_value() || lhs.derived_invalid_at.has_value())
     {
         return true;
     }
@@ -1226,7 +1235,10 @@ std::string ScenarioEngine::any_failure_text(const ScenarioStep& step, const std
                     : lhs.disconnected_at
                           ? "it was unavailable (participant '" + lhsPeer + "' disconnected at " +
                                 ms_text(*lhs.disconnected_at) + " ms)"
-                          : std::string("it had no value yet (no sample of its ECU had arrived)"));
+                          : lhs.derived_invalid_at
+                                ? "it was unavailable (derived variable invalid at " +
+                                      ms_text(*lhs.derived_invalid_at) + " ms)"
+                                : std::string("it had no value yet (no sample of its ECU had arrived)"));
         out += (out.empty() ? "" : "; ") + entry;
     }
     if (!unhealthy_only && !out.empty())

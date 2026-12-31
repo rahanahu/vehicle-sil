@@ -239,6 +239,10 @@ void run_reverse_period_no_reconsumption(const std::filesystem::path& base_dir,
         dump_report_if_failed("rev_early", report, 1);
         CHECK(report.exit_code() == 1);
         CHECK(report.run.has_value() && report.run->scenario.result.has_value());
+        CHECK(report.run->scenario.result->steps.size() >= 3);
+        const std::string& early_msg = report.run->scenario.result->steps[2].message;
+        CHECK(early_msg.find("derived variable invalid at ") != std::string::npos);
+        CHECK(early_msg.find("disconnected") == std::string::npos);
     }
 
     // Part B (rev_full): prove that once SlowTriggerEcu emits genuinely new samples strictly after

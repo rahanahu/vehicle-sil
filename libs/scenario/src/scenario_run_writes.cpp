@@ -1344,6 +1344,13 @@ ScenarioEngine::ConditionEvalOutcome ScenarioEngine::evaluate_step_condition(std
                                  bv.problem,
                              std::move(samples));
         }
+        if (bv.derived_invalid_at.has_value())
+        {
+            return make_fail("scenario-failed",
+                             "if condition cannot read " + var.text + " before " + ms_text(boundary) +
+                                 " ms: derived variable invalid at " + ms_text(*bv.derived_invalid_at) + " ms",
+                             std::move(samples));
+        }
         if (bp.disconnected_at.has_value() || bv.disconnected_at.has_value())
         {
             return make_fail("scenario-failed",
