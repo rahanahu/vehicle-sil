@@ -33,12 +33,16 @@
 |---|---|---|
 | 実行できる例で基礎から順に学ぶ | ステップバイステップガイド | [シナリオでテストを書く](howto/scenario-tests.md) |
 | 信号の設定、ランプ・波形入力、条件待ち、出力の確認 | `set`、`ramp`、`wave`、`dither`、`wait_until`、`expect`（`within_ms`、`hold_for_ms`） | [ファイルの形式](#ファイルの形式)、[値の見え方](#値の見え方) |
+| 実行時の条件を満たすときだけ `set` で書き込む（`< P` 境界、`set` 専用） | `set` の `if:` | [条件付き `set`（`if`）](#条件付き-setif) |
+| 直前 1 標本からの変化を検出する（`changed`、`rising`、`falling`） | `expect` / `wait_until` の `{ transition: ... }` | [条件](#条件) |
+| 複数の単一比較のうち少なくとも 1 つに一致させる | `expect` / `wait_until` の単層 `any:` | [条件](#条件) |
+| 再利用可能な状態付き・複数 ECU 横断の読取専用 `real` 信号を計算する | 派生変数プラグイン（`--derived`、`--allow-derived-plugin`） | [派生変数プラグイン](derived-plugins.md) |
 | 相対時間の入力・確認サイクルを固定回数繰り返す | `repeat` | [手順の反復（`repeat`）](#手順の反復repeat) |
 | ECU の電源断・プロセス再起動（初期状態・新世代）をテストする | `stop`、`start` | [ECU の個別起動と停止（`start`、`stop`）](#ecu-の個別起動と停止startstop) |
 | ECU プロセスと状態を保ったままバス通信だけを遮断する | `ecu.connected`、`ecu.bus.<net>.*`、または `faults` | [ECU をバスから切断する](#ecu-をバスから切断する) |
 | Raw CAN・J1939 フレームやデコード済み信号を直接確認する | `codecs`、`expect_can` | [CAN・J1939 のアサーション（`codecs`、`expect_can`）](#canj1939-のアサーションcodecsexpect_can) |
 | 機種・パラメーター・ケース・テンプレートでシナリオを使い回す | `params`、`cases`、`template`、`only`、`absent: true` | [機種とパラメーター](#機種とパラメーター) |
-| 実行時の値に応じた分岐、適応ループ、独自計算を行う | Python Control SDK（`vehicle_sil_control`） | [信号を外から操作する](howto/operate-signals.md) |
+| 適応ループ、任意の分岐（`else` や `set` 以外の分岐）、複数 Run 横断スイープを行う | Python Control SDK（`vehicle_sil_control`） | [信号を外から操作する](howto/operate-signals.md) |
 | インストール済み `vehicle_sil_launch` が対応する構文とフラグを確認する | `version --json`、`check --help`、`check --scenario-only` | [対象バイナリの対応機能を確認する](#対象バイナリの対応機能を確認する) |
 
 シナリオは、決まった手順で ECU の変数に値を設定し、結果を確認するファイルです。`vehicle_sil_launch run <設定ファイル> --scenario <シナリオ>` は、シミュレーションを起動し、シナリオを最後まで進めて止め、終了コードで合否を返します。そのまま自動テストになります。
@@ -1923,18 +1927,24 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
 
 ### 対象バイナリの対応機能を確認する
 
-すべての構文追加が `version --json` の `features` 配列に新しい名前を足すわけではありません。たとえば `repeat` は `v0.16.0-rc.1` より後に追加されましたが、`features` の一覧自体は変わっていません。インストール済みの `vehicle_sil_launch` に対して `v0.16.0-rc.1` 以降の構文や任意オプションを使う前に、次の事前確認を行ってください。
+すべての構文追加が `version --json` の `features` 配列に新しい名前を足すわけではありません。たとえば `repeat`・`set` の `if:`・`transition:`・単層 `any:` は `v0.16.0-rc.1` より後に追加されましたが、`features` の一覧自体は変わっていません。インストール済みの `vehicle_sil_launch` に対して `v0.16.0-rc.1` 以降の構文や任意オプション（`--derived` など）を使う前に、次の事前確認を行ってください。
 
 1. `vehicle_sil_launch version --json` で `vehicle_sil` と `features[]` を確認する（`check-scenario-only`、`faults`、`scenario-availability`、`scenario-templates`、`scenario-cases` などの有無）。
-2. `vehicle_sil_launch check --help` で、そのバイナリが受け付ける CLI オプションを確認する。
+2. `vehicle_sil_launch check --help` で、そのバイナリが受け付ける CLI オプション（`--derived` や `--scenario-only` など）を確認する。
 3. `simulation.yaml` なしで新しい YAML キーワードを直接プローブする。
 
 ```sh
 printf 'vehicle_sil_scenario: 2\nsteps:\n  - repeat: 2\n    steps:\n      - set: { A.x: 1 }\n' \
   | vehicle_sil_launch check --scenario-only --text-from-stdin probe.yaml
+printf 'vehicle_sil_scenario: 2\nsteps:\n  - at_ms: 10\n    if: { A.x: 1 }\n    set: { A.y: 2 }\n' \
+  | vehicle_sil_launch check --scenario-only --text-from-stdin probe_if.yaml
+printf 'vehicle_sil_scenario: 2\nsteps:\n  - expect: { A.x: { transition: rising } }\n    within_ms: 100\n' \
+  | vehicle_sil_launch check --scenario-only --text-from-stdin probe_tr.yaml
+printf 'vehicle_sil_scenario: 2\nsteps:\n  - expect:\n      any:\n        - A.x: { lt: 10 }\n        - A.x: { gt: 20 }\n' \
+  | vehicle_sil_launch check --scenario-only --text-from-stdin probe_any.yaml
 ```
 
-終了コード `0` なら対象バイナリは `repeat` に対応しています。`unknown-key` で終了コード `1` になる場合は `v0.16.0-rc.1` など `repeat` 導入前のバイナリなので、手順を明示的に展開するか `template:` を使ってください。
+終了コード `0` なら対象バイナリはその構文に対応しています。`unknown-key` や `scenario-variable` で終了コード `1` になる場合は `v0.16.0-rc.1` など導入前のバイナリなので、`repeat:` を明示展開する（または `template:` を使う）か、未対応機能には Python Control SDK を使ってください。
 
 `features` の名前の全部は、[simulation-events.md](simulation-events.md) にあります。
 

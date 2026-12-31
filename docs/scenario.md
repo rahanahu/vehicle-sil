@@ -33,12 +33,16 @@ If you are new to scenarios, start with the hands-on walkthrough in [Write tests
 |---|---|---|
 | Learn scenarios end to end with runnable examples | Step-by-step guide | [Write tests with scenarios](howto/scenario-tests.md) |
 | Set signals, sweep inputs, wait for conditions, or assert outputs | `set`, `ramp`, `wave`, `dither`, `wait_until`, `expect` (`within_ms`, `hold_for_ms`) | [File format](#file-format), [Values that conditions see](#values-that-conditions-see) |
+| Guard a `set` write with a runtime condition (`< P` boundary, `set` only) | `if:` on `set` | [Conditional `set` (`if`)](#conditional-set-if) |
+| Detect single-step consecutive-sample changes (`changed`, `rising`, `falling`) | `{ transition: ... }` in `expect` / `wait_until` | [Conditions](#conditions) |
+| Match at least one of several single-comparison branches | Single-layer `any:` in `expect` / `wait_until` | [Conditions](#conditions) |
+| Compute reusable stateful or cross-ECU read-only `real` signals | Derived variable plugins (`--derived`, `--allow-derived-plugin`) | [Derived variable plugins](derived-plugins.md) |
 | Repeat a relative-time stimulus-and-check cycle N times | `repeat` | [Repeating steps (`repeat`)](#repeating-steps-repeat) |
 | Test ECU power-cycle / process restart (fresh state, new generation) | `stop`, `start` | [Starting and stopping an ECU (`start`, `stop`)](#starting-and-stopping-an-ecu-start-stop) |
 | Cut bus communication while keeping the ECU process and state alive | `ecu.connected`, `ecu.bus.<net>.*`, or `faults` | [Disconnecting an ECU from the bus](#disconnecting-an-ecu-from-the-bus) |
 | Assert directly on Raw CAN / J1939 frames and decoded signals | `codecs`, `expect_can` | [CAN and J1939 assertions (`codecs`, `expect_can`)](#can-and-j1939-assertions-codecs-expect_can) |
 | Reuse one scenario across variants, parameters, cases, or templates | `params`, `cases`, `template`, `only`, `absent: true` | [Variants and parameters](#variants-and-parameters) |
-| Run adaptive loops, runtime branching, or custom post-processing | Python Control SDK (`vehicle_sil_control`) | [Read and write signals from outside](howto/operate-signals.md) |
+| Run adaptive loops, arbitrary branching (`else`, non-`set` guards), or cross-run sweeps | Python Control SDK (`vehicle_sil_control`) | [Read and write signals from outside](howto/operate-signals.md) |
 | Confirm which scenario syntax and CLI flags your installed binary supports | `version --json`, `check --help`, `check --scenario-only` | [Target binary capability check](#target-binary-capability-check) |
 
 A scenario is a file that sets ECU variables in a fixed sequence of steps and checks the results. `vehicle_sil_launch run <config> --scenario <scenario>` starts the simulation, runs the scenario to its end, stops, and reports the result in its exit code. A scenario is an automated test in itself.
@@ -1923,18 +1927,24 @@ When you use another version of `vehicle_sil_launch`, check `features` in the ou
 
 ### Target binary capability check
 
-Not every syntax addition introduces a new string in `version --json`'s `features` array — for example, `repeat` was added after `v0.16.0-rc.1` while `features` stayed unchanged. Before authoring scenarios that rely on post-`v0.16.0-rc.1` syntax or optional CLI flags against an installed `vehicle_sil_launch`, run a quick pre-flight check:
+Not every syntax addition introduces a new string in `version --json`'s `features` array — for example, `repeat`, `if:` on `set`, `transition:`, and single-layer `any:` were added after `v0.16.0-rc.1` while `features` stayed unchanged. Before authoring scenarios that rely on post-`v0.16.0-rc.1` syntax or optional CLI flags (such as `--derived`) against an installed `vehicle_sil_launch`, run a quick pre-flight check:
 
 1. Run `vehicle_sil_launch version --json` to inspect `vehicle_sil` and `features[]` (confirming `check-scenario-only`, `faults`, `scenario-availability`, `scenario-templates`, `scenario-cases`, etc.).
-2. Run `vehicle_sil_launch check --help` to confirm the exact CLI options accepted by that binary.
+2. Run `vehicle_sil_launch check --help` to confirm the exact CLI options accepted by that binary (for example `--derived` and `--scenario-only`).
 3. Probe newer YAML keywords directly without needing `simulation.yaml`:
 
 ```sh
 printf 'vehicle_sil_scenario: 2\nsteps:\n  - repeat: 2\n    steps:\n      - set: { A.x: 1 }\n' \
   | vehicle_sil_launch check --scenario-only --text-from-stdin probe.yaml
+printf 'vehicle_sil_scenario: 2\nsteps:\n  - at_ms: 10\n    if: { A.x: 1 }\n    set: { A.y: 2 }\n' \
+  | vehicle_sil_launch check --scenario-only --text-from-stdin probe_if.yaml
+printf 'vehicle_sil_scenario: 2\nsteps:\n  - expect: { A.x: { transition: rising } }\n    within_ms: 100\n' \
+  | vehicle_sil_launch check --scenario-only --text-from-stdin probe_tr.yaml
+printf 'vehicle_sil_scenario: 2\nsteps:\n  - expect:\n      any:\n        - A.x: { lt: 10 }\n        - A.x: { gt: 20 }\n' \
+  | vehicle_sil_launch check --scenario-only --text-from-stdin probe_any.yaml
 ```
 
-Exit code `0` confirms `repeat` is supported by the target binary. Exit code `1` with `unknown-key` means the binary predates `repeat` (such as `v0.16.0-rc.1`); expand the steps explicitly or use a `template:` instead.
+Exit code `0` confirms the syntax is supported by the target binary. Exit code `1` with `unknown-key` or `scenario-variable` means the binary predates that feature (such as `v0.16.0-rc.1`); expand `repeat:` explicitly (or use a `template:`), or switch to the Python Control SDK for features unavailable in that binary.
 
 [simulation-events.md](simulation-events.md) lists every `features` name.
 

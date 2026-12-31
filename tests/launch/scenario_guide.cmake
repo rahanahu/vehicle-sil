@@ -258,6 +258,64 @@ file(WRITE "${WORK}/repeat_fail.yaml" "${repeat_fail}")
 launch(1 run simulation.yaml --scenario repeat_fail.yaml)
 output_from_run_is("scenario guide: run simulation.yaml --scenario repeat_fail.yaml, from the line run:")
 
+# Conditional writes (if: on set), plus at_ms: 0 check failure contrast.
+block_after(conditional_set "scenario guide: conditional_set.yaml")
+file(WRITE "${WORK}/conditional_set.yaml" "${conditional_set}")
+launch(0 check simulation.yaml --scenario conditional_set.yaml)
+launch(0 run simulation.yaml --scenario conditional_set.yaml)
+output_has("scenario guide: run simulation.yaml --scenario conditional_set.yaml, the result")
+
+block_after(conditional_set_at0 "scenario guide: conditional_set_at0.yaml")
+file(WRITE "${WORK}/conditional_set_at0.yaml" "${conditional_set_at0}")
+launch(1 check simulation.yaml --scenario conditional_set_at0.yaml)
+output_has("scenario guide: check simulation.yaml --scenario conditional_set_at0.yaml, the end")
+
+# Single-step edge transitions (transition:), plus type mismatch and no-prior-sample contrasts.
+without_comments(text "${ECU_MAIN_SOURCE}/scenarios/edge_transitions.yaml")
+expect_same("examples/ecu_main/scenarios/edge_transitions.yaml (without comments)" "${text}"
+            "examples/ecu_main/scenarios/edge_transitions.yaml")
+launch(0 check simulation.yaml --scenario scenarios/edge_transitions.yaml)
+launch(0 run simulation.yaml --scenario scenarios/edge_transitions.yaml)
+output_has("scenario guide: run simulation.yaml --scenario scenarios/edge_transitions.yaml, the result")
+
+block_after(transition_fail "scenario guide: transition_fail.yaml")
+file(WRITE "${WORK}/transition_fail.yaml" "${transition_fail}")
+launch(1 check simulation.yaml --scenario transition_fail.yaml)
+output_has("scenario guide: check simulation.yaml --scenario transition_fail.yaml, the end")
+
+block_after(transition_point_fail "scenario guide: transition_point_fail.yaml")
+file(WRITE "${WORK}/transition_point_fail.yaml" "${transition_point_fail}")
+launch(1 run simulation.yaml --scenario transition_point_fail.yaml)
+output_has("scenario guide: run simulation.yaml --scenario transition_point_fail.yaml, the error")
+
+# Single-layer OR (any:), plus all-branches-false failure contrast.
+without_comments(text "${ECU_MAIN_SOURCE}/scenarios/speed_bounds_any.yaml")
+expect_same("examples/ecu_main/scenarios/speed_bounds_any.yaml (without comments)" "${text}"
+            "examples/ecu_main/scenarios/speed_bounds_any.yaml")
+launch(0 check simulation.yaml --scenario scenarios/speed_bounds_any.yaml)
+launch(0 run simulation.yaml --scenario scenarios/speed_bounds_any.yaml)
+output_has("scenario guide: run simulation.yaml --scenario scenarios/speed_bounds_any.yaml, the result")
+
+block_after(any_fail "scenario guide: any_fail.yaml")
+file(WRITE "${WORK}/any_fail.yaml" "${any_fail}")
+launch(1 run simulation.yaml --scenario any_fail.yaml)
+output_has("scenario guide: run simulation.yaml --scenario any_fail.yaml, the error")
+
+# Declarative derived variable plugin check, unpermitted run contrast, and derived + transition contrast.
+block_after(derived_demo "scenario guide: derived_demo.json")
+file(WRITE "${WORK}/derived_demo.json" "${derived_demo}")
+block_after(derived_check "scenario guide: derived_check.yaml")
+file(WRITE "${WORK}/derived_check.yaml" "${derived_check}")
+launch(0 check simulation.yaml --scenario derived_check.yaml --derived derived_demo.json)
+output_has("scenario guide: check simulation.yaml --scenario derived_check.yaml --derived derived_demo.json, the end")
+launch(3 run simulation.yaml --scenario derived_check.yaml --derived derived_demo.json)
+output_has("scenario guide: run simulation.yaml --scenario derived_check.yaml --derived derived_demo.json, the error")
+
+block_after(derived_transition "scenario guide: derived_transition.yaml")
+file(WRITE "${WORK}/derived_transition.yaml" "${derived_transition}")
+launch(1 check simulation.yaml --scenario derived_transition.yaml --derived derived_demo.json)
+output_has("scenario guide: check simulation.yaml --scenario derived_transition.yaml --derived derived_demo.json, the end")
+
 # Wait timeout vs hold_for_ms failure contrast, and skipped steps in a variant.
 block_after(wait_timeout "scenario guide: wait_timeout.yaml")
 file(WRITE "${WORK}/wait_timeout.yaml" "${wait_timeout}")
