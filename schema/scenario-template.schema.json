@@ -2126,7 +2126,7 @@
       "description": "One branch of any: mapping a single <participant>.<variable> to a constant value or one comparison operator."
     },
     "any_condition": {
-      "description": "Single comparison for a branch of any: a constant value (equal to it) or one comparison operator ({ lt: 10 }, { ne: 0 }, { near: 10, tolerance: 0.5 }). Multiple operators, availability, and { variable: ... } are not allowed.",
+      "description": "Single comparison for a branch of any: a constant value (equal to it) or one comparison operator ({ lt: 10 }, { ne: 0 }, { near: 10, tolerance: 0.5 }). Multiple operators, availability, transition, and { variable: ... } are not allowed.",
       "anyOf": [
         {
           "$ref": "#/definitions/value"

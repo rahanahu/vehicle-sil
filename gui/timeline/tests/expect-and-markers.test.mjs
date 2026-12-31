@@ -1578,4 +1578,145 @@ test('single-layer any: renders pass/fail step details, band labels, legend, and
       assert.equal(badgeText, expectedBadge, `${label}: NG diff badge shows combined any(...)`);
     }
   });
+
+  // 8. Separate-step coexistence of transition: (empty compare: []) and any: on the same timeline;
+  //    neither the transition step nor a synthetic empty-compare any: band ever falsely passes as OK.
+  const coexistDoc = makeDynamicTimeline({
+    variables: [
+      {
+        name: 'Dashboard.engine_lost',
+        participant: 'Dashboard',
+        type: 'bool',
+        causality: 'output',
+        watched: true,
+      },
+      {
+        name: 'Engine.speed',
+        participant: 'Engine',
+        type: 'real',
+        causality: 'output',
+        watched: true,
+      },
+    ],
+    steps: [
+      makeStep({
+        index: 0,
+        kind: 'wait_until',
+        text: 'wait_until Dashboard.engine_lost transition rising (timeout 20 ms)',
+        status: 'passed',
+        start_ms: 0,
+        at_ms: 10,
+        end_ms: 20,
+        watch: {
+          mode: 'once',
+          from_ms: 0,
+          to_ms: 20,
+          conditions: [{ variable: 'Dashboard.engine_lost', compare: [], transition: 'rising' }],
+        },
+      }),
+      makeStep({
+        index: 1,
+        kind: 'expect',
+        text: 'expect any(Engine.speed lt 10 or Engine.speed gt 20)',
+        status: 'failed',
+        start_ms: 30,
+        at_ms: 30,
+        end_ms: 30,
+        code: 'scenario-failed',
+        watch: {
+          mode: 'at',
+          combinator: 'any',
+          from_ms: 30,
+          to_ms: 30,
+          conditions: [
+            { variable: 'Engine.speed', compare: [{ op: 'lt', value: 10, tolerance: null }] },
+            { variable: 'Engine.speed', compare: [{ op: 'gt', value: 20, tolerance: null }] },
+          ],
+        },
+        failure: {
+          at_ms: 30,
+          code: 'scenario-failed',
+          conditions: [
+            {
+              condition: 0,
+              variable: 'Engine.speed',
+              expected: [{ op: 'lt', value: 10, tolerance: null }],
+              actual: 15,
+              sample_ms: 30,
+            },
+            {
+              condition: 1,
+              variable: 'Engine.speed',
+              expected: [{ op: 'gt', value: 20, tolerance: null }],
+              actual: 15,
+              sample_ms: 30,
+            },
+          ],
+          writes: [],
+          write: null,
+        },
+      }),
+    ],
+    series: [
+      makeSeries(
+        'Dashboard.engine_lost',
+        'sampled',
+        [
+          [0, false],
+          [10, true],
+        ],
+        { last_ms: 30 },
+      ),
+      makeSeries(
+        'Engine.speed',
+        'sampled',
+        [
+          [0, 15],
+          [30, 15],
+        ],
+        { last_ms: 30 },
+      ),
+    ],
+  });
+  const com = model(coexistDoc);
+  // Transition step at mid-window (t=5 < to=10) stays neutral (never false OK on empty compare: []).
+  assert.deepEqual(expectedAt(com.byName.get('Dashboard.engine_lost'), 5, { value: false }), {
+    text: 'expected transition rising',
+    status: 'neutral',
+  });
+  // Transition step at passed endpoint (t=10) is ok.
+  assert.deepEqual(expectedAt(com.byName.get('Dashboard.engine_lost'), 10, { value: true }), {
+    text: 'expected transition rising (OK)',
+    status: 'ok',
+  });
+  // Any step at failure time (t=30) is bad (NG).
+  assert.deepEqual(expectedAt(com.byName.get('Engine.speed'), 30, { value: 15 }), {
+    text: 'expected any(lt 10 or gt 20) (NG)',
+    status: 'bad',
+  });
+  // Synthetic any: band with empty compare: [] must never evaluate as OK.
+  const syntheticEmptyAny = {
+    info: { name: 'Engine.speed', type: 'real' },
+    bands: [
+      {
+        step: 0,
+        condition: 0,
+        mode: 'at',
+        combinator: 'any',
+        from: 10,
+        to: 10,
+        until: 10,
+        status: 'passed',
+        failed: false,
+        compare: [{ op: 'lt', value: 10, tolerance: null }],
+        availability: null,
+        transition: null,
+        dynamic: false,
+        slices: [{ from: 10, to: 10, atEnd: true, resolved: [] }],
+      },
+    ],
+  };
+  syntheticEmptyAny.bands[0].compare = [];
+  syntheticEmptyAny.bands[0].transition = 'rising';
+  assert.equal(expectedAt(syntheticEmptyAny, 10, { value: 15 }), null);
 });

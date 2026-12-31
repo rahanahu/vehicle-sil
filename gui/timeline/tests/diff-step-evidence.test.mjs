@@ -654,4 +654,59 @@ test('diffTimelines detects watch.combinator changes and diffs same-variable mul
   );
   assert.equal(failDiff.stepDiffs[0].conditionDiffs[0].afterActual, 16);
   assert.equal(failDiff.stepDiffs[0].conditionDiffs[1].afterActual, 16);
+
+  // Separate-step coexistence of transition: (compare: []) and any: in the same timeline.
+  const makeCoexist = ({ status, actual }) => {
+    const tl = makeTl({ status, combinator: 'any', actual });
+    tl.variables.push({
+      name: 'Dashboard.engine_lost',
+      participant: 'Dashboard',
+      type: 'bool',
+      causality: 'output',
+      watched: true,
+    });
+    tl.series.push({
+      variable: 'Dashboard.engine_lost',
+      source: 'sampled',
+      encoding: 'raw',
+      last_ms: 20,
+      t_ms: [0, 10],
+      values: [false, true],
+    });
+    const transStep = {
+      index: 0,
+      line: 3,
+      kind: 'wait_until',
+      text: 'wait_until Dashboard.engine_lost transition rising (timeout 20 ms)',
+      status: 'passed',
+      start_ms: 0,
+      at_ms: 10,
+      end_ms: 20,
+      code: '',
+      message: '',
+      watch: {
+        mode: 'once',
+        from_ms: 0,
+        to_ms: 20,
+        conditions: [{ variable: 'Dashboard.engine_lost', compare: [], transition: 'rising' }],
+      },
+      failure: null,
+    };
+    const anyStep = { ...tl.steps[0], index: 1 };
+    tl.steps = [transStep, anyStep];
+    return tl;
+  };
+  const coPass = makeCoexist({ status: 'passed', actual: 5 });
+  const coFail = makeCoexist({ status: 'failed', actual: 15 });
+  assert.equal(diffTimelines(coPass, JSON.parse(JSON.stringify(coPass))).identical, true);
+  const coDiff = diffTimelines(coPass, coFail);
+  assert.equal(coDiff.identical, false);
+  assert.deepEqual(
+    coDiff.stepDiffs.map((s) => s.index),
+    [1],
+  );
+  assert.deepEqual(
+    coDiff.stepDiffs[0].conditionDiffs.map((c) => c.condition),
+    [0, 1],
+  );
 });

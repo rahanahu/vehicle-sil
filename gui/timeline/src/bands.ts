@@ -572,7 +572,9 @@ export function expectedAt(
             : compareText(gb.compare, v.info, tr);
         if (gExp) branchTexts.push(gExp);
         if (gb.failed && Math.abs(at - gb.to) <= TIME_EPS) anyFailedEnd = true;
-        if (gsl && hasActual && sliceMatchesValue(gsl, actual?.value)) {
+        const hasValCmp =
+          gb.compare.length > 0 && (gb.transition === null || gb.transition === undefined);
+        if (hasValCmp && gsl && hasActual && sliceMatchesValue(gsl, actual?.value)) {
           anyOk = true;
         }
       }

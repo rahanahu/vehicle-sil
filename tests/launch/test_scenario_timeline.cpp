@@ -4450,4 +4450,59 @@ TEST_CASE(timeline_any_combinator_primary_and_fallback_paths_and_and_invariance)
             CHECK(json.find("\"condition\": 0,", pos0 + 1) == std::string::npos);
         }
     }
+
+    // 4. Separate-step coexistence of `transition:` and `any:` in the same scenario:
+    //    transition step emits `"transition": "rising"` with empty `"compare": []` (no `"combinator"`),
+    //    while `any:` step emits `"combinator": "any"` with distinct condition indices 0 and 1 on both paths.
+    {
+        const ScenarioCatalog cat = catalog();
+        const Scenario s = read(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Body.level: 15, Door.lamp: false }\n"
+            "  - at_ms: 20\n"
+            "    set: { Door.lamp: true }\n"
+            "  - at_ms: 20\n"
+            "    expect: { Door.lamp: { transition: rising } }\n"
+            "  - at_ms: 30\n"
+            "    expect:\n"
+            "      any:\n"
+            "        - Body.level: { lt: 10 }\n"
+            "        - Body.level: { gt: 20 }\n",
+            cat);
+        World world;
+        world.tick = 10ms;
+        TimelineRecord rec(s);
+        world.record = &rec;
+        ScenarioRun run = world.run(s, 5s);
+        run.file = "transition_and_any_fail.yaml";
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[2].status == StepStatus::Passed);
+        CHECK(run.steps[3].status == StepStatus::Failed);
+
+        TimelineInput primary_in;
+        primary_in.file = "simulation.yaml";
+        primary_in.time_step_ms = 10;
+        primary_in.scenario = &s;
+        primary_in.run = &run;
+        primary_in.catalog = &cat;
+        primary_in.record = &rec;
+        const std::string primary_json = format_timeline_json(primary_in);
+        TimelineInput fallback_in = primary_in;
+        fallback_in.record = nullptr;
+        const std::string fallback_json = format_timeline_json(fallback_in);
+
+        for (const std::string& json : {primary_json, fallback_json})
+        {
+            CHECK(json.find("\"transition\": \"rising\"") != std::string::npos);
+            CHECK(json.find("\"combinator\": \"any\"") != std::string::npos);
+            const auto pos0 = json.find("\"condition\": 0,");
+            const auto pos1 = json.find("\"condition\": 1,");
+            CHECK(pos0 != std::string::npos);
+            CHECK(pos1 != std::string::npos);
+            CHECK(pos0 < pos1);
+            CHECK(json.find("\"condition\": 0,", pos0 + 1) == std::string::npos);
+        }
+    }
 }

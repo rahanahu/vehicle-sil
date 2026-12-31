@@ -1674,6 +1674,74 @@ class TimelineAnyCombinatorTest(unittest.TestCase):
             self.assertEqual(proc_diff.returncode, 0, proc_diff.stderr)
             self.assertIn("watch.combinator: all -> any", proc_diff.stdout)
 
+    def test_any_and_transition_coexist_in_separate_steps(self) -> None:
+        def make_coexist(*, any_status: str, speed: float) -> dict[str, Any]:
+            tl = self._make_any_timeline(status=any_status, combinator="any", actual=speed)
+            tl["variables"].append({
+                "name": "Dashboard.engine_lost",
+                "participant": "Dashboard",
+                "type": "bool",
+                "causality": "output",
+                "watched": True,
+            })
+            tl["series"].append({
+                "variable": "Dashboard.engine_lost",
+                "source": "sampled",
+                "encoding": "changes",
+                "columns": ["at_ms", "value"],
+                "samples": 2,
+                "first_ms": 0.0,
+                "last_ms": 20.0,
+                "not_applied_from": None,
+                "points": [[0.0, False], [10.0, True]],
+            })
+            trans_step: dict[str, Any] = {
+                "index": 0,
+                "line": 3,
+                "kind": "wait_until",
+                "text": "wait_until Dashboard.engine_lost transition rising (timeout 20 ms)",
+                "status": "passed",
+                "start_ms": 0.0,
+                "at_ms": 10.0,
+                "end_ms": 20.0,
+                "code": None,
+                "message": None,
+                "lines": [],
+                "watch": {
+                    "mode": "once",
+                    "from_ms": 0.0,
+                    "to_ms": 20.0,
+                    "conditions": [{
+                        "variable": "Dashboard.engine_lost",
+                        "compare": [],
+                        "transition": "rising",
+                    }],
+                },
+                "failure": None,
+            }
+            any_step = dict(tl["steps"][0])
+            any_step["index"] = 1
+            tl["steps"] = [trans_step, any_step]
+            return tl
+
+        co_pass = make_coexist(any_status="passed", speed=5.0)
+        co_fail = make_coexist(any_status="failed", speed=15.0)
+        tl_pass_d = Timeline.from_dict(co_pass).to_dict()
+        tl_fail_d = Timeline.from_dict(co_fail).to_dict()
+        self.assertEqual(tl_pass_d["steps"][0]["watch"]["conditions"][0]["transition"], "rising")
+        self.assertEqual(tl_pass_d["steps"][0]["watch"]["conditions"][0]["compare"], [])
+        self.assertNotIn("combinator", tl_pass_d["steps"][0]["watch"])
+        self.assertEqual(tl_pass_d["steps"][1]["watch"]["combinator"], "any")
+        self.assertEqual(tl_fail_d["steps"][1]["failure"]["conditions"][0]["condition"], 0)
+        self.assertEqual(tl_fail_d["steps"][1]["failure"]["conditions"][1]["condition"], 1)
+
+        d_same = diff_timelines(co_pass, copy.deepcopy(co_pass))
+        self.assertTrue(d_same["identical"])
+        d_pf = diff_timelines(co_pass, co_fail)
+        self.assertFalse(d_pf["identical"])
+        self.assertEqual([sd["index"] for sd in d_pf["step_diffs"]], [1])
+        self.assertEqual([cd["condition"] for cd in d_pf["step_diffs"][0]["condition_diffs"]], [0, 1])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1140,7 +1140,7 @@ ScenarioEngine::AnyBranchState ScenarioEngine::eval_any_branch(const ScenarioCon
     {
         return AnyBranchState::Unhealthy;
     }
-    if (condition.all.empty())
+    if (condition.all.empty() || condition.transition.has_value())
     {
         return AnyBranchState::Unhealthy;
     }

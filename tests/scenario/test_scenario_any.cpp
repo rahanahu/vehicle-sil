@@ -189,6 +189,40 @@ TEST_CASE(scenario_any_syntax_static_rejections_and_skip_rules)
                    "availability is not supported inside any:");
     check_rejected(kHead + "  - expect:\n      any:\n        - Body.level: { eq: 1, availability: active }\n",
                    "availability is not supported inside any:");
+    // 8b. transition: inside any: (literal, ${param}, wait_until, repeat, template) and same-step mix
+    check_rejected(kHead + "  - expect:\n      any:\n        - Body.level: { transition: changed }\n",
+                   "transition is not supported inside any:");
+    check_rejected(kHead + "  - expect:\n      any:\n        - Door.lamp: { transition: rising }\n",
+                   "transition is not supported inside any:");
+    check_rejected(kHead + "  - wait_until:\n      any:\n        - Door.lamp: { transition: falling }\n    timeout_ms: 50\n",
+                   "transition is not supported inside any:");
+    check_rejected(
+        "vehicle_sil_scenario: 2\nparams: { tr: changed }\nsteps:\n  - expect:\n      any:\n        - Body.level: { transition: \"${tr}\" }\n",
+        "transition is not supported inside any:");
+    check_rejected(
+        kHead + "  - repeat: 2\n    steps:\n      - expect:\n          any:\n            - Door.lamp: { transition: rising }\n",
+        "transition is not supported inside any:");
+    check_rejected(
+        kHead + "  - expect:\n      any:\n        - Body.level: { lt: 10 }\n      Door.lamp: { transition: rising }\n",
+        "cannot be combined with sibling key 'Door.lamp'");
+    {
+        ScenarioContext tctx;
+        tctx.read_file = [](const std::string&, std::string&) -> std::optional<std::string> {
+            return std::string(
+                "vehicle_sil_scenario_template: 2\n"
+                "parameters: { tr: { type: string, default: rising } }\n"
+                "steps:\n"
+                "  - expect:\n"
+                "      any:\n"
+                "        - Door.lamp: { transition: \"${tr}\" }\n");
+        };
+        const ScenarioRead r = read_scenario(
+            kHead + "  - template: tpl_any_transition.yaml\n", catalog(), tctx);
+        CHECK(!r.scenario.has_value());
+        CHECK(std::any_of(r.findings.begin(), r.findings.end(), [](const Finding& f) {
+            return f.code == "scenario-any" && f.message.find("transition is not supported inside any:") != std::string::npos;
+        }));
+    }
     // 9. RHS variable comparison { variable: ... } inside any:
     check_rejected(kHead + "  - expect:\n      any:\n        - Body.level: { variable: Door.level }\n",
                    "variable comparison ({ variable: ... }) is not supported inside any:");
@@ -1008,5 +1042,105 @@ TEST_CASE(scenario_any_derived_invalid_unobserved_stop_and_restart_never_hidden)
         }
         CHECK(eng.over());
         CHECK(eng.run().status != ScenarioStatus::Passed);
+    }
+}
+
+TEST_CASE(scenario_any_and_transition_coexist_in_separate_steps)
+{
+    const std::string yaml =
+        "vehicle_sil_scenario: 2\n"
+        "steps:\n"
+        "  - at_ms: 10\n"
+        "    wait_until: { Door.lamp: { transition: rising } }\n"
+        "    timeout_ms: 40\n"
+        "  - after_ms: 10\n"
+        "    expect:\n"
+        "      any:\n"
+        "        - Body.level: { lt: 10 }\n"
+        "        - Body.level: { gt: 20 }\n";
+    const Scenario s = read(yaml);
+    CHECK(s.steps[0].condition_combinator == ConditionCombinator::All);
+    CHECK(s.steps[0].conditions[0].transition == Transition::Rising);
+    CHECK(s.steps[1].condition_combinator == ConditionCombinator::Any);
+
+    const auto part_idx = [&](std::string_view name) -> std::size_t {
+        for (std::size_t i = 0; i < s.participants.size(); ++i)
+        {
+            if (s.participants[i].name == name)
+            {
+                return i;
+            }
+        }
+        CHECK(false);
+        return s.participants.size();
+    };
+    const std::size_t body_idx = part_idx("Body");
+    const std::size_t door_idx = part_idx("Door");
+
+    // 1. Both steps PASS (Door.lamp rises at 20 ms -> wait_until ends at 40 ms -> any: passes at 50 ms on Body=5).
+    {
+        DummyPort port;
+        ScenarioEngine eng(s, 10ms, port);
+        eng.begin(make_peers(s));
+        for (int k = 0; k <= 7; ++k)
+        {
+            const SimTime tk = at(std::chrono::milliseconds(k * 10));
+            const bool lamp = k >= 2;
+            eng.sample(body_idx, make_snapshot(tk, static_cast<std::uint64_t>(k + 1), 5));
+            eng.sample(door_idx, make_snapshot(tk, static_cast<std::uint64_t>(k + 1), 0, 0.0, 0, lamp));
+            if (k > 0 && eng.tick(tk))
+            {
+                break;
+            }
+        }
+        CHECK(eng.run().status == ScenarioStatus::Passed);
+        CHECK(eng.run().steps[0].status == StepStatus::Passed);
+        CHECK(eng.run().steps[1].status == StepStatus::Passed);
+    }
+
+    // 2. Transition passes, any: FAILS (Body=15 -> both branches 0 and 1 recorded).
+    {
+        DummyPort port;
+        ScenarioEngine eng(s, 10ms, port);
+        eng.begin(make_peers(s));
+        for (int k = 0; k <= 7; ++k)
+        {
+            const SimTime tk = at(std::chrono::milliseconds(k * 10));
+            const bool lamp = k >= 2;
+            eng.sample(body_idx, make_snapshot(tk, static_cast<std::uint64_t>(k + 1), 15));
+            eng.sample(door_idx, make_snapshot(tk, static_cast<std::uint64_t>(k + 1), 0, 0.0, 0, lamp));
+            if (k > 0 && eng.tick(tk))
+            {
+                break;
+            }
+        }
+        CHECK(eng.run().status == ScenarioStatus::Failed);
+        CHECK(eng.run().steps[0].status == StepStatus::Passed);
+        CHECK(eng.run().steps[1].status == StepStatus::Failed);
+        CHECK(eng.run().steps[1].failure.has_value());
+        CHECK_EQ(eng.run().steps[1].failure->conditions.size(), std::size_t{2});
+        CHECK(eng.run().steps[1].failure->conditions[0].condition == std::optional<std::size_t>{0});
+        CHECK(eng.run().steps[1].failure->conditions[1].condition == std::optional<std::size_t>{1});
+    }
+
+    // 3. Transition FAILS (Door.lamp never rises -> step 0 times out, step 1 stays NotRun).
+    {
+        DummyPort port;
+        ScenarioEngine eng(s, 10ms, port);
+        eng.begin(make_peers(s));
+        for (int k = 0; k <= 7; ++k)
+        {
+            const SimTime tk = at(std::chrono::milliseconds(k * 10));
+            eng.sample(body_idx, make_snapshot(tk, static_cast<std::uint64_t>(k + 1), 5));
+            eng.sample(door_idx, make_snapshot(tk, static_cast<std::uint64_t>(k + 1), 0, 0.0, 0, false));
+            if (k > 0 && eng.tick(tk))
+            {
+                break;
+            }
+        }
+        CHECK(eng.run().status == ScenarioStatus::Failed);
+        CHECK(eng.run().steps[0].status == StepStatus::Failed);
+        CHECK(eng.run().steps[0].code == "scenario-timeout");
+        CHECK(eng.run().steps[1].status == StepStatus::NotRun);
     }
 }
