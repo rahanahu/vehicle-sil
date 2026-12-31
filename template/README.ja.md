@@ -187,7 +187,7 @@ run の起動、最初のステップより前の書き込み、一時停止と�
 | `scenarios/throttle_step.yaml` | スロットルを踏んで、回転数と表示を確認するシナリオです。 |
 | `simulation.dashboard.yaml` | `simulation.yaml` 用の GUI「変数」画面の配置です。 |
 | `vehicle-sil.yaml` | プロジェクト単位の GUI 既定設定（プロジェクトルート相対の `simulation` と `paths.*`、任意）です。 |
-| `schema/` | シミュレーション・シナリオ・シナリオテンプレート・ダッシュボード・実行要求・プロジェクト・CAN/J1939 コーデック YAML（`vehicle_sil_codec: 1`。正準 JSON コーデックは `schema_version: 1`）ファイル用の JSON Schema です（リリース版テンプレート ZIP に同梱され `get_tools.py` で更新されます。git クローンではリポジトリ直下の `schema/*.json` と `gui/protocol/dashboard.schema.json` にあります）。 |
+| `schema/` | シミュレーション・シナリオ・シナリオテンプレート・ダッシュボード・実行要求・プロジェクト・派生変数プラグイン（`derived.schema.json`、`vehicle_sil_derived: 1`）・CAN/J1939 コーデック YAML（`vehicle_sil_codec: 1`。正準 JSON コーデックは `schema_version: 1`）ファイル用の JSON Schema です（リリース版テンプレート ZIP に同梱され `get_tools.py` で更新されます。git クローンではリポジトリ直下の `schema/*.json` と `gui/protocol/dashboard.schema.json` にあります）。 |
 | `.agents/skills/` | AI コーディングエージェント向けの利用者公式スキル（`vehicle-sil-scenarios`、`vehicle-sil-debug`、`vehicle-sil-probe`、`vehicle-sil-ecu`、`vehicle-sil-gui`）です（リリース版テンプレート ZIP に同梱されます。git クローンではリポジトリ直下の `skills/vehicle-sil-*` にあり、リポジトリ直下の `.agents/skills/` は `vehicle-sil` 開発者向けです）。 |
 | `get_tools.py` | ツール（`vehicle_sil_launch` と GUI）をバージョン・SHA-256 検証付きで `tools/` にダウンロードし、`tools/current` を更新します（任意の `--setup-venv` 対応）。 |
 
@@ -279,6 +279,7 @@ ECU とツールは、同じバージョンの vehicle-sil にそろえます。
 
 - ECU を 1 つ追加して、Python から変数を読み書きする → [最初の ECU を作る](https://github.com/rahanahu/vehicle-sil/blob/v0.16.0-rc.2/docs/ja/howto/first-ecu.md)（J1939 での通信と、デバッガーからの起動も）
 - J1939 のノードを書く → [J1939 のノードの作り方](https://github.com/rahanahu/vehicle-sil/blob/v0.16.0-rc.2/docs/ja/j1939-guide.md)、[型付きメッセージ](https://github.com/rahanahu/vehicle-sil/blob/v0.16.0-rc.2/docs/ja/j1939-codec.md)
+- 読取専用の派生変数プラグインを追加する（C99 ヘッダーは `tools/current/include`） → [派生変数プラグイン](https://github.com/rahanahu/vehicle-sil/blob/v0.16.0-rc.2/docs/ja/derived-plugins.md)
 - 設定ファイルとコマンドを調べる → [設定ファイル](https://github.com/rahanahu/vehicle-sil/blob/v0.16.0-rc.2/docs/ja/simulation-config.md)、[照合](https://github.com/rahanahu/vehicle-sil/blob/v0.16.0-rc.2/docs/ja/simulation-check.md)、[実行](https://github.com/rahanahu/vehicle-sil/blob/v0.16.0-rc.2/docs/ja/simulation-run.md)、[シナリオ](https://github.com/rahanahu/vehicle-sil/blob/v0.16.0-rc.2/docs/ja/scenario.md)、[ブラウザの GUI](https://github.com/rahanahu/vehicle-sil/blob/v0.16.0-rc.2/docs/ja/gui.md)
 
 ## ライセンス

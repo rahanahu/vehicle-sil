@@ -75,7 +75,10 @@ vehicle_sil_launch run simulation.yaml \
 
 ## C99 ABI（`derived_plugin_v1.h`）
 
-プラグインは [`libs/scenario/include/vehicle_sil/scenario/derived_plugin_v1.h`](../../libs/scenario/include/vehicle_sil/scenario/derived_plugin_v1.h) の純 C99 ABI を実装し、単一シンボルを公開します。
+プラグインは `vehicle_sil/scenario/derived_plugin_v1.h` の純 C99 ABI を実装し、単一シンボルを公開します。
+
+- **配布ツールアーカイブ**: `include/vehicle_sil/scenario/derived_plugin_v1.h` — `-Itools/current/include`（または `-I<tools>/include`）を付けてコンパイルします。宣言マニフェストのスキーマ `schema/derived.schema.json` はツール・テンプレート両方のアーカイブに同梱されます（`get_tools.py` で更新）。
+- **リポジトリ内ビルド**: [`libs/scenario/include/vehicle_sil/scenario/derived_plugin_v1.h`](../../libs/scenario/include/vehicle_sil/scenario/derived_plugin_v1.h) — `-Ilibs/scenario/include` を付けてコンパイルします。
 
 ```c
 VSIL_DERIVED_EXPORT const VsilDerivedPluginV1* vsil_derived_plugin_v1(void);
@@ -87,12 +90,14 @@ ECU やレジストリの起動前に検証される必須契約:
 - `name` が非 NULL・非空で、マニフェスト宣言および許可指定のプラグイン名と完全一致すること。
 - 4 つのコールバック（`create`、`destroy`、`reset`、`step`）がすべて非 NULL であること。
 - C ABI 境界を越えて C++ 例外を送出しないこと。
+- **`config_json_len` 安全性**: `create(config_json, config_json_len, out_handle)` に渡される `config_json` は **NUL 終端されている保証がありません**。`strstr`/`strtod` 等の文字列関数を使う前に、上限検査のうえ `config_json_len` バイトを NUL 終端バッファへコピーしてください。
+- **入力検証**: `step()` では `VSIL_OUTPUT_NEW_SAMPLE` を返す前に `(inputs[i].flags & VSIL_SAMPLE_VALID) != 0`、`isfinite(inputs[i].value)`、および計算結果が有限であることを確認してください。
 - ロード途中で失敗した場合、先に生成済みのインスタンスを逆順で `destroy`・アンロードしてから終了コード `3`（`SetupFailed`）で終了します。
 
 ### 実行時セマンティクス
 
 - **トリガーと 3 状態出力**: `step()` は全入力が健全（接続済み・停止中でない・実標本あり）かつ `trigger` 変数に新しい実標本（`(gen, seq, sample_ns)`）が到着したときだけ呼ばれます。出力は `VSIL_OUTPUT_NEW_SAMPLE`（有限の IEEE-754 `double`）・`VSIL_OUTPUT_HELD`・`VSIL_OUTPUT_INVALID` の 3 状態で返します。
-- **依存先の停止・再起動**: いずれかの入力が不健全になると、ホストは `reset()` を 1 回呼んで履歴を破棄し、出力を `Invalid` にします（欠測や停止中を合格にしません）。非トリガー依存先が再起動しても、トリガー側から次の新しい実標本が来るまで `Invalid` を維持し、停止前の古いトリガーを再消費しません。
+- **依存先の停止・再起動と Timeline ギャップ**: いずれかの入力が不健全になると、ホストは `reset()` を 1 回呼んで履歴を破棄し、出力を `Invalid` にします（欠測や停止中を合格にしません）。`--timeline` 記録時、既に 1 点以上観測済みの派生系列（`--record` 専用の派生変数を含む）には `series[].gaps` に `kind: "derived_invalid"` が記録されて保持補間が切断され、次の `VSIL_OUTPUT_NEW_SAMPLE`（復帰前後が同一値の場合を含む）でクローズされます。非トリガー依存先が再起動しても、トリガー側から次の新しい実標本が来るまで `Invalid` を維持し、停止前の古いトリガーを再消費しません。
 - **フェイルクローズ**: `step()` または `reset()` の非 0 返却、あるいは非有限値（`NaN`/`Inf`）の出力は `derived-error` でシナリオを失敗終了します（先行ステップの失敗がある場合は先行失敗を保持）。
 - **Windows DLL 解決**: Windows では UTF-8 から UTF-16 へ変換して `LoadLibraryExW(..., LOAD_WITH_ALTERED_SEARCH_PATH)` でロードし、OS エラー文も `FormatMessageW` から UTF-8 へ変換します。プラグイン DLL と同じディレクトリに配置した依存 DLL は `PATH` 変更なしで解決されます。
 

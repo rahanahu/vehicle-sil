@@ -958,3 +958,35 @@ if(TARGET vehicle_sil_launch_test_ecu)
                        TIMEOUT ${_launch_derived_plugins_timeout})
   _vehicle_sil_tell_ctest_timeout_factor(launch_derived_plugins.e2e)
 endif()
+
+# Standalone C99 ABI safety and behavior test for examples/derived_plugin/efficiency_plugin.c.
+add_executable(vehicle_sil_efficiency_plugin_test
+               ${PROJECT_SOURCE_DIR}/examples/derived_plugin/efficiency_plugin.c
+               test_efficiency_plugin.c)
+target_include_directories(vehicle_sil_efficiency_plugin_test PRIVATE ${PROJECT_SOURCE_DIR}/libs/scenario/include)
+set_target_properties(vehicle_sil_efficiency_plugin_test PROPERTIES
+  C_STANDARD 99
+  C_STANDARD_REQUIRED ON)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(vehicle_sil_efficiency_plugin_test PRIVATE -Wall -Wextra -Werror)
+endif()
+_vehicle_sil_scaled_ctest_timeout(_efficiency_plugin_timeout 60)
+add_test(NAME launch_derived_plugins.efficiency_example
+         COMMAND vehicle_sil_efficiency_plugin_test)
+set_tests_properties(launch_derived_plugins.efficiency_example PROPERTIES
+                     LABELS "unit;launch;examples"
+                     TIMEOUT ${_efficiency_plugin_timeout})
+
+# Positive and mutation tests for documented example scenarios (stdlib-only python -S).
+if(VEHICLE_SIL_J1939_CODEGEN_PYTHON AND TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu AND TARGET vehicle_sil_dashboard_ecu)
+  _vehicle_sil_scaled_ctest_timeout(_scenario_examples_timeout 240)
+  add_test(NAME launch_run.scenario_examples_and_mutations
+           COMMAND ${VEHICLE_SIL_J1939_CODEGEN_PYTHON} -S ${CMAKE_CURRENT_SOURCE_DIR}/test_scenario_examples.py
+                   --launch $<TARGET_FILE:vehicle_sil_launch>
+                   --example-dir $<TARGET_FILE_DIR:vehicle_sil_engine_ecu>/..)
+  set_tests_properties(launch_run.scenario_examples_and_mutations PROPERTIES
+                       LABELS "integration;launch;scenario;examples"
+                       TIMEOUT ${_scenario_examples_timeout}
+                       COST 8)
+  _vehicle_sil_tell_ctest_timeout_factor(launch_run.scenario_examples_and_mutations)
+endif()

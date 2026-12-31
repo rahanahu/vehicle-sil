@@ -494,7 +494,7 @@ steps:
 - **待つ手順としての扱い:** `start` と `stop` は待つ手順です。後続の手順に絶対時刻 `at_ms` は使えません（`[scenario-time]` で拒否します）。`after_ms`（または `after_ms: 0` と同じ省略）を使ってください。`start` と `stop` には `after_steps` は使えません。
 - **停止に関する時刻の区別:** 正常停止の確認には、プロセスの正常終了、SIL Kit Shutdown、子孫プロセスの回収、出力ストリームの終端、旧 Control Hub / watch 切断のすべてが必要です。別 ECU が検知した通信断（例: `Dashboard.dashboard.engine_lost: true`）、停止確認、シナリオが完了を観測した時刻は互いに別です。通信断期待が先に成立しても未完了の `stop` 手順を追い越すことはありません。上の例では `after_ms: 3000` は `Dashboard` の通信断期待手順が完了した後（待つ手順を挟まない場合は `stop` 手順の完了後）から数えます。
 - **正常停止と異常終了:** 確認済みの意図的な正常停止だけが対象 ECU の操作状態を終了し、`--timeline` に `ecu_stopped` ギャップを出力します。強制終了や異常終了は手順失敗となり、`ecu_stopped` は出力しません。
-- **新世代の観測:** `start` 後の判定は新世代の標本のみを使います。起動確認だけでは点 `expect` を通過しません。再起動後の ECU に停止前の値キャッシュ・overlay・availability は引き継がれません。
+- **新世代の観測:** `start` 後の判定は新世代の標本のみを使います。起動確認だけでは点 `expect` を通過しません。再起動後の ECU に停止前の値キャッシュ・overlay・availability は引き継がれません。初期値確認の後に新しい刺激を与えて TX/RX 回復を確認し、`stop` 直後は `--speed max` で途絶フラグが既に `true` になり得るため `{ transition: rising }` ではなく `expect: { <loss_flag>: true } within_ms:` を使います。再起動後に特定状態へ到達してから条件付き `set` を評価したい場合は、固定の周期依存 `after_ms` ではなく `wait_until` / `expect ... within_ms:` を使います。
 
 #### 稼働中アクセス・停止中アクセス・待機 ECU
 
@@ -507,7 +507,7 @@ steps:
 
 #### 対象範囲と制限
 
-- 対象はローカルの単純仮想 CAN、管理下の登録済み必須 SIL ECU（`ecu_main` 作成）、静的 YAML の直列シナリオに限ります。
+- 対象は自動ポート割り当てを使うローカルの単純仮想 CAN（`start` 中は既存稼働 ECU が `--autonomous-late-join` 下で仮想時間を進めます）、管理下の登録済み必須 SIL ECU（`ecu_main` 作成）、静的 YAML の直列シナリオに限ります。
 - 外部 Registry、外部接続、実時間固定、詳細 CAN、`faults`、手動・任意 peer、非互換の管理下 peer、`--after-scenario pause` 引き継ぎは拒否され、先頭の該当 `start` / `stop` 手順に由来（テンプレート展開時の `file`、`line`、`call_stack` を保持）が帰属されます。
 - **単体 JSON Schema と `check`:** `schema/scenario.schema.json`（Draft-07）が検証するのは表現可能な構文（単一アクション、時間キー排他、リテラル名形式、`parallel` 直下除外）だけです。手順順、テンプレート展開、ECU の存在、待機適格性、実行モード規則は `vehicle_sil_launch check` が検証します。
 - **サンプリング（`samples: every_step`）と `--record` のみ:** `samples: every_step` では、`--record` のみ・未購読・待機 ECU を含むすべての再起動対象を検査済みスキーマおよび正の仮想周期と照合し、周期ドリフトや不正な wire period はフェイルクローズします。`--record` のみ対象 ECU の再起動初回ステップが未観測でも、`peer_generations[].first_step_ms` は `null` を維持し、それだけで通常成功の合否を変えません。
@@ -603,6 +603,8 @@ steps:
 - **1 回判定と `P` 未満の読取境界**: 予定時刻 `T` を含む送信窓 `(P, P + tick]` の手順開始時に、通常観測で確定した **`P` 未満（`t < P`）の最新必要標本**で **1 回だけ** 判定します。送信先 ECU の適用周期で再判定せず、標本到着順や無関係な他手順による `P` での整定有無にも左右されません（例: `tick = 5 ms`、`T = 20 ms`、`P = 15 ms`、0 起点 5 ms 周期 ECU なら `10 ms` の実標本）。
 - **根拠不足は fail-closed**: 静的時刻 `0 ms`（`check` でも拒否）、`P = 0 ms`、未観測、ECU 停止／切断、再起動後の新世代で `< P` 初回実標本未到達、非有限値、`every_step` の欠測やシーケンス飛躍はいずれも偽へ変換せず、即座に手順失敗とします。
 - **真・偽の動作と証跡記録**: 真なら既存の書き込み・入力ライン更新経路をそのまま実行します。偽なら書き込みを発行せず、入力ラインの基準値も変えないため、直後の `from` なし `ramp` 等は直前の基準値を引き継ぎ、予定長（0 ms）を維持します。`run --json` と `--timeline` に `condition`（`matched`・`evaluated_at_ms`・`reason`・各変数の `sample_ms` / `value` / `generation`）を記録します。
+
+- **誤合格の回避（`any:` と通信断）:** 過渡通過を拾う `any:` や直前の `wait_until` に包含される恒真 `any:` を避け、負例ミューテーション（例: `at_ms: 0` に `Engine.ecu.connected: false` を注入して受信タイムアウト窓経過後に FAIL すること、デッドバンド内目標で `speed_bounds_any.yaml` が FAIL すること）で確認します。定常確認では `hold_for_ms` と後続 `set` の間に 1 ECU ステップ以上の `after_ms` を置きます。派生変数プラグイン（配布ヘッダー `include/vehicle_sil/scenario/derived_plugin_v1.h`・スキーマ `schema/derived.schema.json`）は [derived-plugins.md](derived-plugins.md) を参照してください。
 
 ## 値の見え方
 

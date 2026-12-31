@@ -755,6 +755,22 @@ line  step                                                             result  a
 
 [j1939-guide.md](../j1939-guide.md) の「ECU をテストする」と [examples/fault_injection/main.cpp](../../../examples/fault_injection/main.cpp) を参照してください。
 
+### 負例セルフチェック: CAN 途絶で正しく FAIL する確認
+
+送信側の変数しか確認していなかったり、受信側のタイムアウト窓より前に終わっていたりすると、通信が断たれていても合格してしまいます。クロス ECU シナリオ（例: `throttle_step.yaml`）の先頭 `at_ms: 0` に `Engine.ecu.connected: false` を注入し、`Dashboard.dashboard.engine_speed` が到達せず **exit `1` で失敗する**ことを確かめます。
+
+```yaml
+# 負例チェック: t = 0 で Engine.ecu.connected: false を注入（必ず exit 1 で FAIL すべき）
+vehicle_sil_scenario: 2
+steps:
+  - at_ms: 0
+    set: { Engine.engine.throttle: 50, Engine.ecu.connected: false }
+  - wait_until: { Engine.engine.speed: { ge: 1700 } }
+    timeout_ms: 500
+  - expect: { Dashboard.dashboard.engine_speed: { ge: 1700 } }
+    within_ms: 200
+```
+
 ## ECU を停止・再起動する
 
 ケーブル抜線ではなく、ECU の電源断・再起動（プロセス停止と新世代としての再起動）をテストするときは、`stop` と `start` を使います。実機で再現したい事象に合わせて、プロセス停止・再起動（`stop` / `start`）とバス遮断（`ecu.connected`、`ecu.bus.<net>.*`、`faults:`）を使い分けます。
@@ -832,7 +848,10 @@ line  step                                                                      
 `stop` と `start` の主な規則は次のとおりです。
 
 - どちらもリテラルの ECU 名だけを受け取り（`${param}` 置換は不可）、待つ手順として振る舞います。後続の手順には `at_ms` ではなく `after_ms`（または時刻省略）を使います。
-- `start` 後の条件は新しい世代のサンプルだけで判定されます。停止前のキャッシュ値や `dither` の重ね合わせは引き継がれません。
+- `start` 後の条件は新しい世代のサンプルだけで判定されます。停止前のキャッシュ値や `dither` の重ね合わせは引き継がれません。初期状態の確認の後に**新しい刺激**（例: `throttle: 80`）を与え、送信側・受信側双方の変化で TX/RX の回復を確認します。
+- `--speed max` では `stop: Engine` 完了時点で `Dashboard.dashboard.engine_lost` が既に `true` になっている場合があります。`{ transition: rising }` ではなく `expect: { Dashboard.dashboard.engine_lost: true } within_ms:` を使います。
+- `start` 直後に特定状態への到達を待ってから条件付き `set`（`if:`）を行いたい場合は、ECU 周期依存の固定 `after_ms` ではなく `wait_until` または `expect ... within_ms:` で意図を記述します。
+- `stop`/`start` は自動ポート割り当てを前提とし、既存稼働 ECU が `--autonomous-late-join` 下で仮想時間を進めます。
 - 待機 ECU（`enabled: false`）や対象範囲の制限は、[scenario.md](../scenario.md#ecu-の個別起動と停止startstop) の「ECU の個別起動と停止（`start`、`stop`）」を参照してください。
 
 ### 失敗の例: 停止中の ECU にアクセスする
@@ -1256,6 +1275,10 @@ vehicle_sil_launch run simulation.yaml --scenario any_fail.yaml
 error: any_fail.yaml:6: expect any(Engine.engine.speed lt 1000 or Engine.engine.speed gt 2000): not true at 500 ms: none of the any: conditions held: Engine.engine.speed lt 1000 (line 9), but it was 1800 (its sample of 500 ms); Engine.engine.speed gt 2000 (line 10), but it was 1800 (its sample of 500 ms) [scenario-failed]
 ```
 
+**`any:` の誤合格を避ける:**
+- ランプダウン中の短時間通過を拾う広い条件や、直前の `wait_until` で既に満たされている恒真な `any:`（例: `wait_until: { speed: { ge: 1700 } }` の直後に `any: [speed: { lt: 1000 }, speed: { gt: 1600 }]`）は避けてください。
+- 負例ミューテーションで失敗を確認します。`speed_bounds_any.yaml` の `Engine.engine.throttle: 50` を `30`（定常 `1400` rpm、`[1000, 1700]` のデッドバンド内）へ変えると exit `1` で失敗します。
+
 ## 派生変数プラグインを使う（`--derived`）
 
 `vehicle-sil` 本体を改造・再ビルドせずに、静的シナリオの中で状態付き計算・複数ステップ計算・ヒステリシス・複数 ECU 横断計算を行いたい場合は、`--derived <manifest.json>` で読取専用の `real` 仮想 participant を宣言し、`run` 実行時に `--allow-derived-plugin <name>=<abs-path>` で C99 共有ライブラリを明示許可します。
@@ -1352,7 +1375,7 @@ error: derived_transition.yaml:4:50: Derived.gap.rpm is a derived variable and c
 failed: 1 error, 0 warnings, 0 notes
 ```
 
-C99 プラグイン本体のビルドと `--allow-derived-plugin <name>=<abs-path>` を付けた実行手順は、[derived-plugins.md](../derived-plugins.md) と [examples/derived_plugin](../../../examples/derived_plugin) を参照してください。
+C99 プラグイン本体のビルドと `--allow-derived-plugin <name>=<abs-path>` を付けた実行手順（配布ツールアーカイブの `include/vehicle_sil/scenario/derived_plugin_v1.h` を `-Itools/current/include` で参照、マニフェストは `schema/derived.schema.json`）は、[derived-plugins.md](../derived-plugins.md) と [examples/derived_plugin](../../../examples/derived_plugin) を参照してください。`--timeline` 記録時、依存先が停止・無効化された期間の観測済み派生系列には `series[].gaps` に `derived_invalid` が記録されます。
 
 ## 待ち・保持・欠測とスキップ手順
 
