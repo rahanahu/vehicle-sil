@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -176,10 +177,19 @@ def preflight():
     since = quote(">=" + run["created_at"], safe="")
     runs = pages(f"workflows/{workflow_id}/runs?branch=main&event=push&status=success&created={since}", "workflow_runs")
     require(any(r["id"] == run["id"] for r in runs), "source missing from successful runs")
-    if any(integer(r["run_number"]) > number and eligible_run(r, workflow_id) for r in runs):
+    newer_runs = [r for r in runs if integer(r["run_number"]) > number and eligible_run(r, workflow_id)]
+    if newer_runs:
         require(not initial, "newer successful main CI supersedes this run")
-        print("Newer successful main CI supersedes this run")
-        return {}
+        covered = set()
+        for newer in newer_runs:
+            try:
+                require_checks(newer)
+                covered.update(artifacts(newer).keys())
+            except oci.ERRORS:
+                continue
+            if ids.keys() <= covered:
+                print("Newer successful main CI supersedes this run")
+                return {}
     return dict(plan, run_id=run["id"], number=number, sha=run["head_sha"], artifacts=ids)
 
 
@@ -317,6 +327,186 @@ def publish(registry, config, plan, root, guard, *, check_tip=None):
     registry.run("tag", f"{registry.repo}@{staged}", registry.tag)
 
 
+def _replace_relay_archive(source_archive, relay_root, preset):
+    dest_dir = relay_root / preset
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / oci.ARCHIVE
+    tmp = dest_dir / f".{oci.ARCHIVE}.tmp.{os.getpid()}"
+    try:
+        shutil.copyfile(source_archive, tmp)
+        tmp.replace(dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _normalize_published_at(raw):
+    if isinstance(raw, str):
+        try:
+            oci.timestamp(raw)
+            return raw
+        except ValueError:
+            pass
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _require_adopted_windows_entry(preset, entry, adopted_windows):
+    if not oci.PRESET_SPECS[preset][1]:
+        return
+    if adopted_windows is None:
+        require_adopted_windows({preset: entry})
+        return
+    source = adopted_windows.get("msys2_source")
+    identity = entry["compat"]
+    if source == "lockfile":
+        expected = adopted_windows.get("adopted_id", "")
+        require(bool(expected), "MSYS2 environment no longer adopted")
+    elif source == "cache":
+        profile = preset.removeprefix("windows-mingw-")
+        expected = ci_msys2.config_outputs(ci_msys2.read_config())[profile + "_pkg_hash"]
+    else:
+        raise ValueError("MSYS2 environment no longer adopted")
+    require(
+        identity["msys2_source"] == source and identity["msys2_env_id_or_pkg_hash"] == expected,
+        "MSYS2 environment no longer adopted",
+    )
+
+
+def fetch_newer_candidates(
+    config,
+    presets,
+    channel_json,
+    channel_status,
+    ready,
+    rejected,
+    relay_root,
+    *,
+    channel_run_number=0,
+    adopted_windows=None,
+    max_runs=3,
+):
+    """Overlay verified candidate artifacts from a newer successful main CI run while GHCR publication catches up.
+
+    Strictly read-only (`actions: read`). On any API, provenance, or archive error, preserves the
+    last disk-consistent state so builds never lose their baseline cache or desync metadata.
+    """
+    base_result = dict(
+        channel_json=dict(channel_json),
+        channel_status=channel_status,
+        ready=list(ready),
+        rejected=list(rejected),
+    )
+    if (
+        channel_status not in ("ok", "missing")
+        or not presets
+        or config["ccache_source"] != "ghcr"
+        or not config.get("publish_enabled")
+    ):
+        return base_result
+
+    updated_channel = dict(channel_json)
+    ready_set = set(ready)
+    rejected_set = set(rejected)
+    committed = False
+
+    def current_result():
+        if not committed:
+            return base_result
+        return dict(
+            channel_json=updated_channel,
+            channel_status="ok" if updated_channel else channel_status,
+            ready=sorted(ready_set),
+            rejected=sorted(rejected_set),
+        )
+
+    try:
+        high_water = max(
+            [integer(channel_run_number, 0)]
+            + [integer(entry["source_run_number"]) for entry in channel_json.values()]
+        )
+        workflow = api("workflows/ci.yml")
+        workflow_id = integer(workflow["id"])
+        require(workflow["path"] == WORKFLOW, "unexpected workflow path")
+        resp = api(f"workflows/{workflow_id}/runs?branch=main&event=push&status=success&per_page=10")
+        raw_runs = resp.get("workflow_runs")
+        require(isinstance(raw_runs, list), "invalid workflow_runs payload")
+        eligible = [
+            r for r in raw_runs
+            if eligible_run(r, workflow_id)
+            and matches(r"[a-f0-9]{40}", r.get("head_sha", ""))
+            and integer(r["run_number"]) > high_water
+        ]
+        eligible.sort(key=lambda r: integer(r["run_number"]), reverse=True)
+        if not eligible:
+            return base_result
+
+        main_head = git("rev-parse", "HEAD")
+        require(matches(r"[0-9a-f]{40}", main_head), "invalid main checkout head")
+        stale = set(presets)
+
+        for run in eligible[:max_runs]:
+            if not stale:
+                break
+            run_number = integer(run["run_number"])
+            try:
+                verify_ancestor(run["head_sha"], main_head, reason="candidate commit is not on main")
+                require_checks(run)
+                cand_ids = artifacts(run)
+            except (*oci.ERRORS, zipfile.BadZipFile):
+                continue
+            targets = sorted(stale & cand_ids.keys())
+            if not targets:
+                continue
+            plan = dict(
+                run_id=integer(run["id"]),
+                number=run_number,
+                sha=run["head_sha"],
+                epoch=config["publish_epoch"],
+                action="fetch-newer",
+            )
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_root = Path(tmp)
+
+                def fetch_one(preset):
+                    try:
+                        entry = download(tmp_root / preset, preset, cand_ids[preset], plan)
+                        return preset, entry, None
+                    except (*oci.ERRORS, zipfile.BadZipFile) as exc:
+                        return preset, None, exc
+
+                if len(targets) <= 1:
+                    outcomes = [fetch_one(preset) for preset in targets]
+                else:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+                        outcomes = list(pool.map(fetch_one, targets))
+
+                published_at = _normalize_published_at(run.get("updated_at"))
+                for preset, entry, exc in outcomes:
+                    if exc is not None or entry is None:
+                        print(f"::warning::Cannot use newer main candidate for {preset}, keeping registry snapshot")
+                        continue
+                    try:
+                        enriched = dict(entry)
+                        enriched["digest"] = f"sha256:{entry['archive_sha256']}"
+                        enriched["published_at"] = published_at
+                        _require_adopted_windows_entry(preset, enriched, adopted_windows)
+                        oci.validate_entry(preset, enriched, staged=True)
+                        _replace_relay_archive(tmp_root / preset / oci.ARCHIVE, relay_root, preset)
+                    except (*oci.ERRORS, zipfile.BadZipFile):
+                        print(f"::warning::Cannot relay newer main candidate for {preset}, keeping registry snapshot")
+                        continue
+                    updated_channel[preset] = enriched
+                    ready_set.add(preset)
+                    rejected_set.discard(preset)
+                    stale.discard(preset)
+                    committed = True
+
+        return current_result()
+    except (*oci.ERRORS, zipfile.BadZipFile):
+        print("::warning::Cannot check newer main candidates, keeping registry channel")
+        return current_result()
+
+
 def summary(message):
     print(message)
     if path := os.environ.get("GITHUB_STEP_SUMMARY"):
@@ -326,8 +516,45 @@ def summary(message):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("preflight", "publish"))
+    parser.add_argument("command", choices=("preflight", "publish", "fetch-newer"))
     args = parser.parse_args()
+    if args.command == "fetch-newer":
+        config = oci.read_config()
+        env = os.environ
+        presets = oci.scheduled_presets(env) if config["ccache_source"] == "ghcr" else set()
+        subset = oci.parse_preset_filter(env.get("FETCH_PRESETS"))
+        if subset is not None:
+            presets &= subset
+        channel_json = json.loads(env.get("CHANNEL_JSON") or "{}", object_pairs_hook=oci.unique)
+        require(isinstance(channel_json, dict), "invalid channel json")
+        channel_status = env.get("CHANNEL_STATUS") or "unavailable"
+        raw_run_num = env.get("CHANNEL_RUN_NUMBER", "").strip()
+        channel_run_number = integer(int(raw_run_num), 0) if raw_run_num else 0
+        ready = json.loads(env.get("READY") or "[]")
+        require(isinstance(ready, list) and all(isinstance(p, str) for p in ready), "invalid ready list")
+        rejected = json.loads(env.get("REJECTED") or "[]")
+        require(isinstance(rejected, list) and all(isinstance(p, str) for p in rejected), "invalid rejected list")
+        adopted_windows = None
+        if env.get("MSYS2_SOURCE"):
+            adopted_windows = dict(
+                msys2_source=env["MSYS2_SOURCE"],
+                adopted_id=env.get("ADOPTED_ID", ""),
+            )
+        relay_root = Path(env["RUNNER_TEMP"]) / "ccache-relay"
+        oci.write_outputs(
+            fetch_newer_candidates(
+                config,
+                presets,
+                channel_json,
+                channel_status,
+                ready,
+                rejected,
+                relay_root,
+                channel_run_number=channel_run_number,
+                adopted_windows=adopted_windows,
+            )
+        )
+        return
     if args.command == "preflight":
         plan = preflight()
         if plan.get("action") == "inspect-from-run":

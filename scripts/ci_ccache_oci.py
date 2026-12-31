@@ -871,13 +871,17 @@ def resolve_channel(registry):
         digest = retry(registry.resolve)
         if not digest:
             print("::warning::No ccache channel yet")
-            return dict(channel_json={}, channel_status="missing")
+            return dict(channel_json={}, channel_status="missing", channel_run_number=0)
         channel = retry(lambda: registry.channel(digest))
-        return dict(channel_json=channel["presets"], channel_status="ok")
+        return dict(
+            channel_json=channel["presets"],
+            channel_status="ok",
+            channel_run_number=integer(channel["source_run_number"]),
+        )
     except ERRORS as error:
         status = "unavailable" if transport_error(error) else "corrupt"
         print(f"::warning::Cannot read ccache channel ({status}), building cold")
-        return dict(channel_json={}, channel_status=status)
+        return dict(channel_json={}, channel_status=status, channel_run_number=0)
 
 
 def scheduled_presets(env):

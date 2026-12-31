@@ -315,10 +315,16 @@ class Decisions(unittest.TestCase):
         for error in (failure("HTTP 503"), subprocess.TimeoutExpired("oras", 2),
                       oci.RegistryTransportError("registry HTTP 503", retryable=True)):
             with mock.patch.object(registry, "run", side_effect=error), mock.patch.object(oci.time, "sleep"):
-                self.assertEqual(oci.resolve_channel(registry), dict(channel_json={}, channel_status="unavailable"))
+                self.assertEqual(
+                    oci.resolve_channel(registry),
+                    dict(channel_json={}, channel_status="unavailable", channel_run_number=0),
+                )
         with mock.patch.object(registry, "run", side_effect=[absent]), \
                 mock.patch.object(registry, "list_tags", side_effect=ValueError("registry returned errors in HTTP 200 tag list")):
-            self.assertEqual(oci.resolve_channel(registry), dict(channel_json={}, channel_status="corrupt"))
+            self.assertEqual(
+                oci.resolve_channel(registry),
+                dict(channel_json={}, channel_status="corrupt", channel_run_number=0),
+            )
 
     def test_fetch_only_scheduled_archives(self):
         env = dict(DOCS_ONLY="false", PRESETS="[]", TSAN="false", FULL="false", WINDOWS="true",
@@ -333,7 +339,7 @@ class Decisions(unittest.TestCase):
         with self.assertRaises(ValueError):
             oci.scheduled_presets(dict(env, PRESETS='["../other"]'))
         registry = mock.Mock()
-        registry.channel.return_value = {"presets": {p: entry(p) for p in policy.PRESET_SPECS}}
+        registry.channel.return_value = {"source_run_number": 1, "presets": {p: entry(p) for p in policy.PRESET_SPECS}}
         bad_preset = sorted(expected)[1]
 
         def snapshot_side_effect(preset, *args, **kwargs):
@@ -357,7 +363,7 @@ class Decisions(unittest.TestCase):
         all_entries = {p: entry(p) for p in policy.PRESET_SPECS}
         registry = mock.Mock()
         registry.resolve.return_value = D1
-        registry.channel.return_value = {"presets": all_entries}
+        registry.channel.return_value = {"source_run_number": 1, "presets": all_entries}
 
         # 1. Prove concurrent execution across >=2 workers + deterministic sorted ready/rejected/warning order
         # even when later-sorted presets complete or fail before earlier-sorted presets.
@@ -1208,6 +1214,16 @@ class PublisherBoundaries(unittest.TestCase):
                     return dict(total_count=len(jobs), jobs=jobs)
                 if endpoint.startswith("runs/100/artifacts?"):
                     return dict(total_count=1, artifacts=[artifact])
+                if endpoint.startswith("runs/101/attempts/1/jobs?"):
+                    newer_jobs = [dict(j, run_id=101, head_sha=remote_tip) for j in jobs]
+                    return dict(total_count=len(newer_jobs), jobs=newer_jobs)
+                if endpoint.startswith("runs/101/artifacts?"):
+                    newer_art = dict(
+                        artifact,
+                        id=36,
+                        workflow_run=dict(id=101, head_sha=remote_tip, head_branch="main", head_repository_id=123),
+                    )
+                    return dict(total_count=1, artifacts=[newer_art])
                 if endpoint.startswith("workflows/15/runs?branch=main&event=push&status=success"):
                     return dict(total_count=len(runs), workflow_runs=runs)
                 self.fail(endpoint)
@@ -1429,6 +1445,12 @@ class Provenance(unittest.TestCase):
             return dict(total_count=len(self.jobs), jobs=self.jobs)
         if endpoint.startswith("runs/100/artifacts?"):
             return dict(total_count=1, artifacts=[self.artifact])
+        if endpoint.startswith("runs/101/attempts/1/jobs?"):
+            newer_jobs = [dict(j, run_id=101) for j in self.jobs]
+            return dict(total_count=len(newer_jobs), jobs=newer_jobs)
+        if endpoint.startswith("runs/101/artifacts?"):
+            newer_art = dict(self.artifact, id=36, workflow_run=dict(self.artifact["workflow_run"], id=101))
+            return dict(total_count=1, artifacts=[newer_art])
         if endpoint.startswith("workflows/15/runs?branch=main&event=push&status=success"):
             return dict(total_count=len(self.runs), workflow_runs=self.runs)
         self.fail(endpoint)
@@ -2562,7 +2584,10 @@ class RegistryTagListHTTPS(unittest.TestCase):
 
                 reg.run = fake_run_cl
                 with redirect_stdout(io.StringIO()):
-                    self.assertEqual(oci.resolve_channel(reg), dict(channel_json={}, channel_status="unavailable"))
+                    self.assertEqual(
+                        oci.resolve_channel(reg),
+                        dict(channel_json={}, channel_status="unavailable", channel_run_number=0),
+                    )
                 with tempfile.TemporaryDirectory() as tmp, \
                         mock.patch.dict(os.environ, GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_STEP_SUMMARY=""), \
                         mock.patch.object(writer, "download") as download:
@@ -2692,6 +2717,449 @@ class RegistryTagListHTTPS(unittest.TestCase):
             with self.assertRaises(oci.RegistryTransportError):
                 reg.list_tags(timeout=5)
         self.assertEqual(seen_connect, ["ghcr.io:443"])
+
+
+class FetchNewerCandidateFallback(unittest.TestCase):
+    def _make_candidate_zip(
+        self, tmp: Path, preset: str, run_id: int, run_number: int, sha: str, cpp_hash: str, *, compat=None
+    ) -> bytes:
+        cache = tmp / f"cache-{preset}-{run_number}"
+        (cache / "0" / "a").mkdir(parents=True)
+        (cache / "0" / "a" / ("b" * 30 + "R")).write_bytes(b"\xcc\xac" + f"obj-{run_number}".encode())
+        zst = tmp / f"cand-{preset}-{run_number}.tar.zst"
+        info = archive.pack_archive(cache, zst, policy.PRESET_SPECS[preset][0], objects_only=True)
+        meta = oci.validate_entry(
+            preset,
+            dict(
+                **info,
+                compat=compat if compat is not None else identity(preset),
+                cpp_hash=cpp_hash,
+                source_sha=sha,
+                source_run_id=run_id,
+                source_run_number=run_number,
+                run_attempt=1,
+                publish_epoch=1,
+            ),
+            staged=False,
+        )
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("metadata.json", oci.encode(meta))
+            zf.write(zst, oci.ARCHIVE)
+        return buf.getvalue()
+
+    def _run_row(
+        self, run_id: int, number: int, sha: str, *, conclusion="success", attempt=1, branch="main",
+        updated_at="2026-12-31T00:10:00Z",
+    ):
+        return dict(
+            id=run_id,
+            run_number=number,
+            workflow_id=42,
+            path=writer.WORKFLOW,
+            event="push",
+            head_branch=branch,
+            head_sha=sha,
+            head_repository={"id": 99, "full_name": oci.REPO},
+            status="completed",
+            conclusion=conclusion,
+            run_attempt=attempt,
+            updated_at=updated_at,
+        )
+
+    def test_noop_when_channel_is_already_current(self):
+        old_channel = {LINUX: entry(LINUX, number=10)}
+        calls = []
+
+        def fake_api(endpoint, *, output=subprocess.PIPE):
+            calls.append(endpoint)
+            if endpoint == "workflows/ci.yml":
+                return {"id": 42, "path": writer.WORKFLOW}
+            if endpoint.startswith("workflows/42/runs?branch=main&event=push&status=success&per_page=10"):
+                return {"workflow_runs": [self._run_row(110, 10, SHA)]}
+            raise AssertionError(f"unexpected extra API call: {endpoint}")
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(writer, "api", side_effect=fake_api):
+            res = writer.fetch_newer_candidates(
+                CONFIG, {LINUX}, old_channel, "ok", [LINUX], [], Path(tmp), channel_run_number=10
+            )
+        self.assertEqual(res["channel_json"], old_channel)
+        self.assertEqual(res["ready"], [LINUX])
+        self.assertEqual(len(calls), 2)
+
+    def test_rollback_high_water_and_kill_switch_prevent_resurrection(self):
+        # Emergency rollback leaves preset at run 10 while channel source_run_number stays at 11.
+        rolled_back_channel = {LINUX: entry(LINUX, number=10)}
+        calls = []
+
+        def fake_api(endpoint, *, output=subprocess.PIPE):
+            calls.append(endpoint)
+            if endpoint == "workflows/ci.yml":
+                return {"id": 42, "path": writer.WORKFLOW}
+            if endpoint.startswith("workflows/42/runs?branch=main&event=push&status=success&per_page=10"):
+                return {"workflow_runs": [self._run_row(111, 11, "b" * 40), self._run_row(110, 10, SHA)]}
+            raise AssertionError(f"rolled-back run 11 must not be fetched: {endpoint}")
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(writer, "api", side_effect=fake_api):
+            res = writer.fetch_newer_candidates(
+                CONFIG, {LINUX}, rolled_back_channel, "ok", [LINUX], [], Path(tmp), channel_run_number=11
+            )
+        self.assertEqual(res["channel_json"], rolled_back_channel)
+        self.assertEqual(len(calls), 2)
+
+        # publish_enabled=False kill-switch disables candidate overlay with zero API calls.
+        disabled_cfg = dict(CONFIG, publish_enabled=False)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(writer, "api") as api_mock:
+            res2 = writer.fetch_newer_candidates(
+                disabled_cfg, {LINUX}, rolled_back_channel, "ok", [LINUX], [], Path(tmp), channel_run_number=10
+            )
+        self.assertEqual(res2["channel_json"], rolled_back_channel)
+        api_mock.assert_not_called()
+
+    def test_overlays_verified_newer_main_candidate_and_avoids_duplicate_upload(self):
+        old_channel = {LINUX: entry(LINUX, number=10)}
+        new_sha = "b" * 40
+        new_cpp = "4" * 16
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            relay = root / "relay"
+            (relay / LINUX).mkdir(parents=True)
+            (relay / LINUX / oci.ARCHIVE).write_bytes(b"stale-old-archive")
+            cand_zip = self._make_candidate_zip(root, LINUX, 111, 11, new_sha, new_cpp)
+
+            def fake_api(endpoint, *, output=subprocess.PIPE):
+                if endpoint == "workflows/ci.yml":
+                    return {"id": 42, "path": writer.WORKFLOW}
+                if endpoint.startswith("workflows/42/runs?branch=main&event=push&status=success&per_page=10"):
+                    return {
+                        "workflow_runs": [
+                            self._run_row(112, 12, "c" * 40, conclusion="failure"),
+                            self._run_row(111, 11, new_sha, updated_at="not-a-timestamp"),
+                            self._run_row(110, 10, SHA),
+                        ]
+                    }
+                if endpoint.startswith("runs/111/attempts/1/jobs"):
+                    return {
+                        "total_count": 2,
+                        "jobs": [
+                            {"id": 1, "name": "all checks", "conclusion": "success", "run_id": 111, "head_sha": new_sha, "run_attempt": 1},
+                            {"id": 2, "name": "linux (linux-clang-tsan)", "conclusion": "success", "run_id": 111, "head_sha": new_sha, "run_attempt": 1},
+                        ],
+                    }
+                if endpoint.startswith("runs/111/artifacts"):
+                    return {
+                        "total_count": 1,
+                        "artifacts": [
+                            {
+                                "id": 777,
+                                "name": f"ccache-candidate-{LINUX}",
+                                "expired": False,
+                                "size_in_bytes": len(cand_zip),
+                                "workflow_run": {"id": 111, "head_sha": new_sha, "head_branch": "main", "head_repository_id": 99},
+                            }
+                        ],
+                    }
+                if endpoint == "artifacts/777/zip":
+                    output.write(cand_zip)
+                    output.seek(0)
+                    return None
+                raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+            with mock.patch.object(writer, "api", side_effect=fake_api), \
+                    mock.patch.object(writer, "git", return_value=new_sha):
+                res = writer.fetch_newer_candidates(
+                    CONFIG, {LINUX}, old_channel, "ok", [LINUX], [], relay, channel_run_number=10
+                )
+            self.assertEqual(res["channel_status"], "ok")
+            self.assertEqual(res["ready"], [LINUX])
+            self.assertEqual(res["rejected"], [])
+            upgraded = res["channel_json"][LINUX]
+            self.assertEqual(upgraded["source_run_number"], 11)
+            self.assertEqual(upgraded["source_run_id"], 111)
+            self.assertEqual(upgraded["cpp_hash"], new_cpp)
+            # Malformed updated_at was normalized and validated as a real staged entry.
+            oci.validate_entry(LINUX, upgraded, staged=True)
+            # Verify overlaid archive is valid and matches upgraded entry SHA-256.
+            archive.verify_archive(
+                relay / LINUX / oci.ARCHIVE, upgraded["archive_sha256"], policy.PRESET_SPECS[LINUX][0], objects_only=True
+            )
+            # Downstream decide_upload sees matching cpp_hash & 0 misses -> skips redundant upload.
+            self.assertFalse(
+                oci.decide_upload(
+                    identity=identity(LINUX),
+                    ref=oci.MAIN,
+                    ctest_filter="",
+                    current_cpp_hash=new_cpp,
+                    status="ok",
+                    entry=upgraded,
+                    cacheable=700,
+                    misses=0,
+                    measured_zstd_bytes=upgraded["size_bytes"],
+                )
+            )
+
+    def test_partial_relay_write_failure_keeps_disk_and_metadata_synchronized(self):
+        preset_a = "linux-clang-asan"
+        preset_b = "linux-gcc-debug"
+        old_channel = {preset_a: entry(preset_a, number=10), preset_b: entry(preset_b, number=10)}
+        new_sha = "b" * 40
+        new_cpp = "5" * 16
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            relay = root / "relay"
+            for p in (preset_a, preset_b):
+                (relay / p).mkdir(parents=True)
+                (relay / p / oci.ARCHIVE).write_bytes(f"old-{p}".encode())
+            zip_a = self._make_candidate_zip(root, preset_a, 111, 11, new_sha, new_cpp)
+            zip_b = self._make_candidate_zip(root, preset_b, 111, 11, new_sha, new_cpp)
+
+            def fake_api(endpoint, *, output=subprocess.PIPE):
+                if endpoint == "workflows/ci.yml":
+                    return {"id": 42, "path": writer.WORKFLOW}
+                if endpoint.startswith("workflows/42/runs?"):
+                    return {"workflow_runs": [self._run_row(111, 11, new_sha)]}
+                if endpoint.startswith("runs/111/attempts/1/jobs"):
+                    return {
+                        "total_count": 2,
+                        "jobs": [
+                            {"id": 1, "name": "all checks", "conclusion": "success", "run_id": 111, "head_sha": new_sha, "run_attempt": 1},
+                            {"id": 2, "name": "linux (linux-clang-tsan)", "conclusion": "success", "run_id": 111, "head_sha": new_sha, "run_attempt": 1},
+                        ],
+                    }
+                if endpoint.startswith("runs/111/artifacts"):
+                    return {
+                        "total_count": 2,
+                        "artifacts": [
+                            {
+                                "id": 701, "name": f"ccache-candidate-{preset_a}", "expired": False,
+                                "size_in_bytes": len(zip_a),
+                                "workflow_run": {"id": 111, "head_sha": new_sha, "head_branch": "main", "head_repository_id": 99},
+                            },
+                            {
+                                "id": 702, "name": f"ccache-candidate-{preset_b}", "expired": False,
+                                "size_in_bytes": len(zip_b),
+                                "workflow_run": {"id": 111, "head_sha": new_sha, "head_branch": "main", "head_repository_id": 99},
+                            },
+                        ],
+                    }
+                if endpoint == "artifacts/701/zip":
+                    output.write(zip_a)
+                    output.seek(0)
+                    return None
+                if endpoint == "artifacts/702/zip":
+                    output.write(zip_b)
+                    output.seek(0)
+                    return None
+                raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+            real_replace = writer._replace_relay_archive
+
+            def flaky_replace(src, rel_root, preset):
+                if preset == preset_b:
+                    raise OSError("ENOSPC")
+                real_replace(src, rel_root, preset)
+
+            with mock.patch.object(writer, "api", side_effect=fake_api), \
+                    mock.patch.object(writer, "git", return_value=new_sha), \
+                    mock.patch.object(writer, "_replace_relay_archive", side_effect=flaky_replace):
+                res = writer.fetch_newer_candidates(
+                    CONFIG, {preset_a, preset_b}, old_channel, "ok", [preset_a, preset_b], [], relay, channel_run_number=10
+                )
+            # preset_a succeeded on disk -> metadata MUST reflect run 11 and match disk SHA.
+            self.assertEqual(res["channel_json"][preset_a]["source_run_number"], 11)
+            archive.verify_archive(
+                relay / preset_a / oci.ARCHIVE,
+                res["channel_json"][preset_a]["archive_sha256"],
+                policy.PRESET_SPECS[preset_a][0],
+                objects_only=True,
+            )
+            # preset_b failed before disk replacement -> metadata AND disk MUST remain at run 10.
+            self.assertEqual(res["channel_json"][preset_b], old_channel[preset_b])
+            self.assertEqual((relay / preset_b / oci.ARCHIVE).read_bytes(), f"old-{preset_b}".encode())
+
+    def test_rejects_unadopted_windows_candidate_and_non_ancestor_commit(self):
+        old_win = {WINDOWS: entry(WINDOWS, number=10)}
+        new_sha = "b" * 40
+        main_tip = "d" * 40
+        new_cpp = "6" * 16
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            relay = root / "relay"
+            (relay / WINDOWS).mkdir(parents=True)
+            (relay / WINDOWS / oci.ARCHIVE).write_bytes(b"compatible-ghcr-win")
+            unadopted_compat = dict(identity(WINDOWS), msys2_env_id_or_pkg_hash="9" * 16)
+            cand_zip = self._make_candidate_zip(
+                root, WINDOWS, 111, 11, new_sha, new_cpp, compat=unadopted_compat
+            )
+
+            def fake_api(endpoint, *, output=subprocess.PIPE):
+                if endpoint == "workflows/ci.yml":
+                    return {"id": 42, "path": writer.WORKFLOW}
+                if endpoint.startswith("workflows/42/runs?"):
+                    return {"workflow_runs": [self._run_row(111, 11, new_sha)]}
+                if endpoint.startswith("runs/111/attempts/1/jobs"):
+                    return {
+                        "total_count": 2,
+                        "jobs": [
+                            {"id": 1, "name": "all checks", "conclusion": "success", "run_id": 111, "head_sha": new_sha, "run_attempt": 1},
+                            {"id": 2, "name": "linux (linux-clang-tsan)", "conclusion": "success", "run_id": 111, "head_sha": new_sha, "run_attempt": 1},
+                        ],
+                    }
+                if endpoint.startswith("runs/111/artifacts"):
+                    return {
+                        "total_count": 1,
+                        "artifacts": [
+                            {
+                                "id": 888, "name": f"ccache-candidate-{WINDOWS}", "expired": False,
+                                "size_in_bytes": len(cand_zip),
+                                "workflow_run": {"id": 111, "head_sha": new_sha, "head_branch": "main", "head_repository_id": 99},
+                            }
+                        ],
+                    }
+                if endpoint == "artifacts/888/zip":
+                    output.write(cand_zip)
+                    output.seek(0)
+                    return None
+                raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+            # 1. Unadopted Windows MSYS2 candidate must be rejected without clobbering relay.
+            adopted = dict(msys2_source="lockfile", adopted_id="f" * 16)
+            with mock.patch.object(writer, "api", side_effect=fake_api), \
+                    mock.patch.object(writer, "git", return_value=main_tip), \
+                    mock.patch.object(writer, "repo_api", return_value={"status": "ahead", "behind_by": 0}):
+                res = writer.fetch_newer_candidates(
+                    CONFIG, {WINDOWS}, old_win, "ok", [WINDOWS], [], relay,
+                    channel_run_number=10, adopted_windows=adopted,
+                )
+            self.assertEqual(res["channel_json"], old_win)
+            self.assertEqual((relay / WINDOWS / oci.ARCHIVE).read_bytes(), b"compatible-ghcr-win")
+
+            # 2. Non-ancestor / diverged head_sha must be rejected before checking jobs or downloading.
+            with mock.patch.object(writer, "api", side_effect=fake_api), \
+                    mock.patch.object(writer, "git", return_value=main_tip), \
+                    mock.patch.object(writer, "repo_api", return_value={"status": "diverged", "behind_by": 1}):
+                res2 = writer.fetch_newer_candidates(
+                    CONFIG, {WINDOWS}, old_win, "ok", [WINDOWS], [], relay,
+                    channel_run_number=10, adopted_windows=dict(msys2_source="lockfile", adopted_id="9" * 16),
+                )
+            self.assertEqual(res2["channel_json"], old_win)
+            self.assertEqual((relay / WINDOWS / oci.ARCHIVE).read_bytes(), b"compatible-ghcr-win")
+
+    def test_preflight_does_not_starve_when_newer_run_uploads_zero_candidates(self):
+        # Run 11 uploaded LINUX candidate; Run 12 overlaid it, had 0 misses, and uploaded 0 candidates.
+        # Run 11's preflight must still publish instead of being starved by artifact-less Run 12.
+        sha11 = "a" * 40
+        sha12 = "b" * 40
+        run11 = dict(
+            status="completed", id=111, workflow_id=42, path=writer.WORKFLOW, event="push", head_branch="main",
+            head_repository=dict(full_name=oci.REPO, id=99), head_sha=sha11, conclusion="success",
+            run_number=11, run_attempt=1, created_at="2026-12-31T00:00:00Z",
+        )
+        run12 = dict(run11, id=112, run_number=12, head_sha=sha12, created_at="2026-12-31T00:05:00Z")
+        jobs11 = [dict(id=n, name=name, run_id=111, head_sha=sha11, conclusion="success", run_attempt=1)
+                  for n, name in enumerate(sorted(writer.CHECKS), 1)]
+        jobs12 = [dict(id=n + 10, name=name, run_id=112, head_sha=sha12, conclusion="success", run_attempt=1)
+                  for n, name in enumerate(sorted(writer.CHECKS), 1)]
+        art11 = dict(
+            id=501, name=writer.PREFIX + LINUX, expired=False, size_in_bytes=123,
+            workflow_run=dict(id=111, head_sha=sha11, head_branch="main", head_repository_id=99),
+        )
+        newer_artifacts = []
+
+        def fake_api(endpoint):
+            if endpoint == "workflows/ci.yml":
+                return dict(id=42, path=writer.WORKFLOW)
+            if endpoint == "runs/111":
+                return run11
+            if endpoint.startswith("runs/111/attempts/1/jobs?"):
+                return dict(total_count=len(jobs11), jobs=jobs11)
+            if endpoint.startswith("runs/111/artifacts?"):
+                return dict(total_count=1, artifacts=[art11])
+            if endpoint.startswith("runs/112/attempts/1/jobs?"):
+                return dict(total_count=len(jobs12), jobs=jobs12)
+            if endpoint.startswith("runs/112/artifacts?"):
+                return dict(total_count=len(newer_artifacts), artifacts=newer_artifacts)
+            if endpoint.startswith("workflows/42/runs?branch=main&event=push&status=success"):
+                return dict(total_count=2, workflow_runs=[run12, run11])
+            raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+        env = dict(
+            GITHUB_EVENT_NAME="workflow_run", GITHUB_EVENT_PATH="event",
+            GITHUB_SHA=sha12, GITHUB_REPOSITORY=oci.REPO, GITHUB_REF=oci.MAIN,
+        )
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(writer, "live_config", return_value=(sha12, CONFIG)), \
+                mock.patch.object(writer, "load", return_value={"workflow_run": run11}), \
+                mock.patch.object(writer, "api", side_effect=fake_api), \
+                mock.patch.object(writer, "git", return_value=""):
+            plan = writer.preflight()
+        self.assertEqual(plan["run_id"], 111)
+        self.assertEqual(plan["artifacts"], {LINUX: 501})
+
+        # Once Run 12 ALSO has a verified candidate for LINUX, Run 11 IS superseded.
+        newer_artifacts.append(dict(
+            art11, id=502,
+            workflow_run=dict(id=112, head_sha=sha12, head_branch="main", head_repository_id=99),
+        ))
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(writer, "live_config", return_value=(sha12, CONFIG)), \
+                mock.patch.object(writer, "load", return_value={"workflow_run": run11}), \
+                mock.patch.object(writer, "api", side_effect=fake_api), \
+                mock.patch.object(writer, "git", return_value=""):
+            superseded = writer.preflight()
+        self.assertEqual(superseded, {})
+
+    def test_fails_safe_on_missing_tsan_proof_or_api_error_and_rejects_bad_cli_json(self):
+        old_channel = {LINUX: entry(LINUX, number=10)}
+        new_sha = "b" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            relay = Path(tmp) / "relay"
+            (relay / LINUX).mkdir(parents=True)
+            (relay / LINUX / oci.ARCHIVE).write_bytes(b"original-relay")
+
+            # 1. Newer run lacks successful linux-clang-tsan proof -> must keep old channel untouched.
+            def missing_tsan_api(endpoint, *, output=subprocess.PIPE):
+                if endpoint == "workflows/ci.yml":
+                    return {"id": 42, "path": writer.WORKFLOW}
+                if endpoint.startswith("workflows/42/runs?"):
+                    return {"workflow_runs": [self._run_row(111, 11, new_sha)]}
+                if endpoint.startswith("runs/111/attempts/1/jobs"):
+                    return {
+                        "total_count": 1,
+                        "jobs": [
+                            {"id": 1, "name": "all checks", "conclusion": "success", "run_id": 111, "head_sha": new_sha, "run_attempt": 1},
+                        ],
+                    }
+                raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+            with mock.patch.object(writer, "api", side_effect=missing_tsan_api), \
+                    mock.patch.object(writer, "git", return_value=new_sha):
+                res = writer.fetch_newer_candidates(
+                    CONFIG, {LINUX}, old_channel, "ok", [LINUX], [], relay, channel_run_number=10
+                )
+            self.assertEqual(res["channel_json"], old_channel)
+            self.assertEqual((relay / LINUX / oci.ARCHIVE).read_bytes(), b"original-relay")
+
+            # 2. API transport error -> must keep old channel untouched without raising.
+            with mock.patch.object(writer, "api", side_effect=subprocess.CalledProcessError(1, ["gh"])):
+                res2 = writer.fetch_newer_candidates(
+                    CONFIG, {LINUX}, old_channel, "ok", [LINUX], [], relay, channel_run_number=10
+                )
+            self.assertEqual(res2["channel_json"], old_channel)
+            self.assertEqual((relay / LINUX / oci.ARCHIVE).read_bytes(), b"original-relay")
+
+            # 3. Non-dict CHANNEL_JSON in CLI fetch-newer is rejected cleanly.
+            cli_env = dict(
+                DOCS_ONLY="false", CTEST_FILTER="", PRESETS=json.dumps([LINUX]),
+                TSAN="false", FULL="false", WINDOWS="false", WINDOWS_CONTROL="false",
+                FETCH_PRESETS=json.dumps([LINUX]), CHANNEL_JSON="[]",
+                CHANNEL_STATUS="ok", READY="[]", REJECTED="[]", RUNNER_TEMP=tmp,
+            )
+            with mock.patch.object(sys, "argv", ["publisher", "fetch-newer"]), \
+                    mock.patch.dict(os.environ, cli_env), \
+                    mock.patch.object(oci, "read_config", return_value=CONFIG):
+                with self.assertRaisesRegex(ValueError, "invalid channel json"):
+                    writer.main()
 
 
 if __name__ == "__main__":
