@@ -5,6 +5,7 @@
 // ([True, Unhealthy] and [Unhealthy, True]), hold_for_ms handoff/failure/disconnect,
 // wait_until/within_ms pass/timeout/restart generation bump, and stopped ECU rejection.
 #include "scenario_test_support.hpp"
+#include "vehicle_sil/scenario/derived_manifest.hpp"
 #include "vehicle_sil/scenario/timeline.hpp"
 
 #include <chrono>
@@ -198,6 +199,13 @@ TEST_CASE(scenario_any_syntax_static_rejections_and_skip_rules)
                    "is not supported in expect beside ramp");
     check_rejected(kHead + "  - wave: { Body.level: { pulse: { value: 5, width_ms: 20 } } }\n    expect:\n      any:\n        - Body.level: { ge: 0 }\n",
                    "is not supported in expect beside wave");
+
+    // 10b. any: inside conditional set `if:` (top-level and parallel branch)
+    check_rejected(kHead + "  - at_ms: 20\n    if:\n      any:\n        - Body.level: { ge: 10 }\n    set: { Body.level: 5 }\n",
+                   "only supported in standalone expect and wait_until");
+    check_rejected(
+        kHead + "  - at_ms: 20\n    parallel:\n      branches:\n        - steps:\n            - if:\n                any:\n                  - Body.level: { ge: 10 }\n              set: { Body.level: 5 }\n",
+        "only supported in standalone expect and wait_until");
 
     // 11. Absent variable skips the ENTIRE step (both orders: [present, absent] and [absent, present]).
     {
@@ -654,5 +662,351 @@ TEST_CASE(scenario_any_wait_until_within_ms_and_restart_generation_bump)
         CHECK(eng.tick(at(std::chrono::milliseconds(t_ms + 10))));
         CHECK(eng.run().status == ScenarioStatus::Passed);
         CHECK(eng.run().steps[3].at == pass_at);
+    }
+}
+
+TEST_CASE(scenario_any_derived_invalid_unobserved_stop_and_restart_never_hidden)
+{
+    const DerivedManifestRead mr = read_derived_manifest(
+        R"({
+  "vehicle_sil_derived": 1,
+  "plugins": [
+    {
+      "id": "eff_1",
+      "plugin": "eff_plugin",
+      "participant": "Derived",
+      "step_ms": 10,
+      "trigger": "Door.level",
+      "inputs": ["Door.level"],
+      "outputs": ["eff"]
+    }
+  ]
+})",
+        "derived.json");
+    CHECK(mr.manifest.has_value());
+
+    auto make_derived_var = []() {
+        control::VariableInfo info{};
+        info.name = "eff";
+        info.type = control::ValueType::Real;
+        info.causality = control::Causality::Output;
+        return info;
+    };
+
+    auto make_derived_catalog = [&]() {
+        ScenarioCatalog cat = catalog();
+        ScenarioCatalog::value_type derived{};
+        derived.name = "Derived";
+        derived.step = 10ms;
+        derived.variables = {make_derived_var()};
+        cat.push_back(std::move(derived));
+        return cat;
+    };
+
+    class TestDerivedEvaluator : public DerivedEvaluator
+    {
+    public:
+        std::vector<std::string> dparts{"Derived"};
+        std::vector<std::string> wparts{"Door"};
+        std::vector<std::string> wvars{"Door.level"};
+        bool force_invalid = false;
+        bool hold_unobserved = false;
+        bool need_post_restart_sample = false;
+        std::uint64_t last_seen_gen = 1;
+
+        const std::vector<std::string>& derived_participant_names() const override { return dparts; }
+        const std::vector<std::string>& watched_participants() const override { return wparts; }
+        const std::vector<std::string>& watched_variables() const override { return wvars; }
+
+        DerivedEvalResult evaluate(std::int64_t, std::int64_t, const std::vector<DerivedInputSample>& inputs,
+                                   std::vector<DerivedOutputValue>& outputs) override
+        {
+            outputs.clear();
+            if (hold_unobserved)
+            {
+                outputs.push_back(DerivedOutputValue{"Derived", "eff", DerivedOutputState::Held, std::nullopt});
+                return DerivedEvalResult{DerivedEvalStatus::Ok, {}, {}, {}, {}};
+            }
+            bool healthy = !force_invalid && !inputs.empty();
+            double val = 0.0;
+            if (healthy)
+            {
+                const DerivedInputSample& s = inputs[0];
+                const bool conn = (s.flags & 1u) != 0;
+                const bool stopped = (s.flags & 2u) != 0;
+                const bool valid = (s.flags & 4u) != 0 && s.value.has_value() && s.sample_ns.has_value();
+                if (!conn || stopped || !valid)
+                {
+                    healthy = false;
+                    need_post_restart_sample = true;
+                }
+                else
+                {
+                    if (s.gen != last_seen_gen)
+                    {
+                        last_seen_gen = s.gen;
+                        need_post_restart_sample = false;
+                    }
+                    else if (need_post_restart_sample)
+                    {
+                        need_post_restart_sample = false;
+                    }
+                    val = *s.value * 2.0;
+                }
+            }
+            if (!healthy)
+            {
+                outputs.push_back(DerivedOutputValue{"Derived", "eff", DerivedOutputState::Invalid, std::nullopt});
+            }
+            else
+            {
+                outputs.push_back(DerivedOutputValue{"Derived", "eff", DerivedOutputState::NewSample, val});
+            }
+            return DerivedEvalResult{DerivedEvalStatus::Ok, {}, {}, {}, {}};
+        }
+    };
+
+    auto make_derived_peers = [&](const Scenario& s) {
+        std::vector<EnginePeer> peers;
+        for (const ScenarioParticipant& p : s.participants)
+        {
+            EnginePeer ep;
+            if (p.name == "Derived")
+            {
+                ep.connected = true;
+                ep.schema = {make_derived_var()};
+                ep.first_step = std::nullopt;
+            }
+            else
+            {
+                ep.connected = true;
+                ep.schema = model_variables();
+                ep.first_step = SimTime{};
+            }
+            peers.push_back(std::move(ep));
+        }
+        return peers;
+    };
+
+    const ScenarioCatalog cat = make_derived_catalog();
+    ScenarioContext derived_ctx;
+    derived_ctx.derived_manifest = &*mr.manifest;
+    const auto read_derived = [&](const std::string& yaml) -> Scenario {
+        const ScenarioRead r = read_scenario(yaml, cat, derived_ctx);
+        CHECK(r.scenario.has_value());
+        return *r.scenario;
+    };
+    const auto find_part = [](const Scenario& sc, std::string_view name) -> std::size_t {
+        for (std::size_t i = 0; i < sc.participants.size(); ++i)
+        {
+            if (sc.participants[i].name == name)
+            {
+                return i;
+            }
+        }
+        CHECK(false);
+        return sc.participants.size();
+    };
+
+    // 1. Point expect: BOTH orders [True_real, Invalid_derived] and [Invalid_derived, True_real] MUST NOT pass!
+    for (const bool real_first : {true, false})
+    {
+        const std::string b_real = "        - Body.level: { ge: 10 }\n";
+        const std::string b_der = "        - Derived.eff: { gt: 100 }\n";
+        const std::string yaml =
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 10\n"
+            "    expect:\n"
+            "      any:\n" +
+            (real_first ? (b_real + b_der) : (b_der + b_real));
+        const Scenario s = read_derived(yaml);
+        const std::size_t body_idx = find_part(s, "Body");
+        const std::size_t door_idx = find_part(s, "Door");
+
+        // 1a. Derived emits Invalid while Body.level = 20 (True) -> Failed (never passes!)
+        {
+            DummyPort port;
+            TestDerivedEvaluator eval;
+            eval.force_invalid = true;
+            ScenarioEngine eng(s, 10ms, port);
+            eng.set_derived_evaluator(&eval);
+            eng.begin(make_derived_peers(s));
+            eng.sample(body_idx, make_snapshot(at(0ms), 1, 20));
+            eng.sample(door_idx, make_snapshot(at(0ms), 1, 5));
+            CHECK(!eng.tick(at(10ms)));
+            eng.sample(body_idx, make_snapshot(at(10ms), 2, 20));
+            eng.sample(door_idx, make_snapshot(at(10ms), 2, 5));
+            CHECK(eng.tick(at(20ms)));
+            CHECK(eng.run().status == ScenarioStatus::Failed);
+            CHECK(eng.run().steps[0].failure.has_value());
+            CHECK_EQ(eng.run().steps[0].failure->conditions.size(), std::size_t{1});
+            CHECK(eng.run().steps[0].failure->conditions[0].variable == "Derived.eff");
+        }
+
+        // 1b. Derived is unobserved (never emitted NewSample) while Body.level = 20 (True) -> Incomplete (never passes!)
+        {
+            DummyPort port;
+            TestDerivedEvaluator eval;
+            eval.hold_unobserved = true;
+            ScenarioEngine eng(s, 10ms, port);
+            eng.set_derived_evaluator(&eval);
+            eng.begin(make_derived_peers(s));
+            eng.sample(body_idx, make_snapshot(at(0ms), 1, 20));
+            eng.sample(door_idx, make_snapshot(at(0ms), 1, 5));
+            CHECK(!eng.tick(at(10ms)));
+            eng.sample(body_idx, make_snapshot(at(10ms), 2, 20));
+            eng.sample(door_idx, make_snapshot(at(10ms), 2, 5));
+            CHECK(eng.tick(at(20ms)));
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+        }
+    }
+
+    // 2. hold_for_ms: starts healthy (Body=20 True, Derived=10 False), then dependency Door disconnects mid-hold
+    //    -> Derived becomes Invalid -> FAILS immediately in BOTH orders!
+    for (const bool real_first : {true, false})
+    {
+        const std::string b_real = "        - Body.level: { ge: 10 }\n";
+        const std::string b_der = "        - Derived.eff: { gt: 100 }\n";
+        const std::string yaml =
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 10\n"
+            "    expect:\n"
+            "      any:\n" +
+            (real_first ? (b_real + b_der) : (b_der + b_real)) +
+            "    hold_for_ms: 30\n";
+        const Scenario s = read_derived(yaml);
+        const std::size_t body_idx = find_part(s, "Body");
+        const std::size_t door_idx = find_part(s, "Door");
+
+        DummyPort port;
+        TestDerivedEvaluator eval;
+        ScenarioEngine eng(s, 10ms, port);
+        eng.set_derived_evaluator(&eval);
+        eng.begin(make_derived_peers(s));
+        eng.sample(body_idx, make_snapshot(at(0ms), 1, 20));
+        eng.sample(door_idx, make_snapshot(at(0ms), 1, 5));
+        CHECK(!eng.tick(at(10ms)));
+        eng.sample(body_idx, make_snapshot(at(10ms), 2, 20));
+        eng.sample(door_idx, make_snapshot(at(10ms), 2, 5));
+        CHECK(!eng.tick(at(20ms)));
+        // At t=20ms Door disconnects -> Derived emits Invalid while Body stays 20 (True)
+        eng.sample(body_idx, make_snapshot(at(20ms), 3, 20));
+        eng.peer_disconnected(door_idx, at(20ms));
+        CHECK(eng.tick(at(30ms)));
+        CHECK(eng.run().status == ScenarioStatus::Failed);
+        CHECK(eng.run().steps[0].at == at(20ms));
+    }
+
+    // 3. wait_until across dependency stop + restart (Gen 1 -> Gen 2):
+    //    Body=20 (True) MUST NOT pass while Door is stopped/restarting and Derived is Invalid;
+    //    passes only after Door restarts in Gen 2 and Derived emits fresh NewSample!
+    for (const bool real_first : {true, false})
+    {
+        const std::string b_real = "        - Body.level: { ge: 10 }\n";
+        const std::string b_der = "        - Derived.eff: { gt: 100 }\n";
+        const std::string yaml =
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 10\n"
+            "    stop: Door\n"
+            "  - after_ms: 10\n"
+            "    start: Door\n"
+            "  - wait_until:\n"
+            "      any:\n" +
+            (real_first ? (b_real + b_der) : (b_der + b_real)) +
+            "    timeout_ms: 60\n";
+        const Scenario s = read_derived(yaml);
+        const std::size_t body_idx = find_part(s, "Body");
+        const std::size_t door_idx = find_part(s, "Door");
+
+        class DerivedRestartPort : public DummyPort
+        {
+        public:
+            ScenarioEngine* eng = nullptr;
+            bool restarted = false;
+            PeerActionResult peer_action(const ScenarioStep& step, bool) override
+            {
+                if (step.kind == StepKind::Start && !restarted && eng != nullptr)
+                {
+                    restarted = true;
+                    EnginePeer ep;
+                    ep.connected = true;
+                    ep.schema = model_variables();
+                    ep.first_step = std::nullopt;
+                    eng->peer_started("Door", ep);
+                }
+                return PeerActionResult::success();
+            }
+        };
+
+        DerivedRestartPort port;
+        TestDerivedEvaluator eval;
+        ScenarioEngine eng(s, 10ms, port);
+        port.eng = &eng;
+        eng.set_derived_evaluator(&eval);
+        eng.begin(make_derived_peers(s));
+        eng.sample(body_idx, make_snapshot(at(0ms), 1, 20));
+        eng.sample(door_idx, make_snapshot(at(0ms), 1, 5));
+
+        std::int64_t t_ms = 10;
+        std::uint64_t body_seq = 1;
+        while (!port.restarted && t_ms <= 60)
+        {
+            eng.sample(body_idx, make_snapshot(at(std::chrono::milliseconds(t_ms)), ++body_seq, 20));
+            CHECK(!eng.tick(at(std::chrono::milliseconds(t_ms))));
+            t_ms += 10;
+        }
+        CHECK(port.restarted);
+        // Advance two ticks with Body=20 (True) while Door has NOT emitted a Gen-2 sample yet -> Derived stays Invalid!
+        for (int k = 0; k < 2; ++k)
+        {
+            eng.sample(body_idx, make_snapshot(at(std::chrono::milliseconds(t_ms)), ++body_seq, 20));
+            CHECK(!eng.tick(at(std::chrono::milliseconds(t_ms))));
+            CHECK(!eng.over());
+            t_ms += 10;
+        }
+        // Now Door delivers its first Gen-2 sample -> Derived emits NewSample(10.0) -> wait_until passes on Body=20!
+        const SimTime pass_at = at(std::chrono::milliseconds(t_ms));
+        eng.sample(body_idx, make_snapshot(pass_at, ++body_seq, 20));
+        eng.sample(door_idx, make_snapshot(pass_at, 1, 5));
+        CHECK(!eng.tick(pass_at));
+        CHECK(eng.tick(at(std::chrono::milliseconds(t_ms + 10))));
+        CHECK(eng.run().status == ScenarioStatus::Passed);
+        CHECK(eng.run().steps[2].at == pass_at);
+    }
+
+    // 4. wait_until timeout while Body=20 (True) and Derived stays Invalid -> NEVER passes!
+    {
+        const Scenario s = read_derived(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 10\n"
+            "    wait_until:\n"
+            "      any:\n"
+            "        - Body.level: { ge: 10 }\n"
+            "        - Derived.eff: { gt: 100 }\n"
+            "    timeout_ms: 20\n");
+        const std::size_t body_idx = find_part(s, "Body");
+        const std::size_t door_idx = find_part(s, "Door");
+        DummyPort port;
+        TestDerivedEvaluator eval;
+        eval.force_invalid = true;
+        ScenarioEngine eng(s, 10ms, port);
+        eng.set_derived_evaluator(&eval);
+        eng.begin(make_derived_peers(s));
+        for (int k = 0; k <= 4; ++k)
+        {
+            const SimTime tk = at(std::chrono::milliseconds(k * 10));
+            eng.sample(body_idx, make_snapshot(tk, static_cast<std::uint64_t>(k + 1), 20));
+            eng.sample(door_idx, make_snapshot(tk, static_cast<std::uint64_t>(k + 1), 5));
+            if (k > 0 && eng.tick(tk))
+            {
+                break;
+            }
+        }
+        CHECK(eng.over());
+        CHECK(eng.run().status != ScenarioStatus::Passed);
     }
 }

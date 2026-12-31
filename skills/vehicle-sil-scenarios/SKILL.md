@@ -33,7 +33,7 @@ Write and verify deterministic `vehicle-sil` simulations and YAML scenarios usin
 
 ### Pre-flight target binary capability check
 
-Before generating `repeat` or any post-`v0.16.0-rc.1` feature/flag against an installed binary, verify what that binary actually supports. **`v0.16.0-rc.1` does NOT support `repeat` (or newer post-`rc.1` syntax/flags)**, and `version --json`'s `features[]` array alone does not distinguish `repeat` from `v0.16.0-rc.1`:
+Before generating `repeat`, single-layer `any:`, or any post-`v0.16.0-rc.1` feature/flag against an installed binary, verify what that binary actually supports. **`v0.16.0-rc.1` does NOT support `repeat` or `any:` (or newer post-`rc.1` syntax/flags)**, and `version --json`'s `features[]` array alone does not distinguish them from `v0.16.0-rc.1`:
 
 ```sh
 # 1. Inspect version and named features[] (e.g., check-scenario-only, faults, scenario-availability)
@@ -42,12 +42,14 @@ vehicle_sil_launch version --json
 # 2. Confirm accepted CLI options before passing optional flags
 vehicle_sil_launch check --help
 
-# 3. Probe newer YAML keywords directly without simulation.yaml (exit 0 = supported; exit 1 unknown-key = unsupported)
+# 3. Probe newer YAML keywords directly without simulation.yaml (exit 0 = supported; exit 1 unknown-key/value = unsupported)
 printf 'vehicle_sil_scenario: 2\nsteps:\n  - repeat: 2\n    steps:\n      - set: { A.x: 1 }\n' \
   | vehicle_sil_launch check --scenario-only --text-from-stdin probe.yaml
+printf 'vehicle_sil_scenario: 2\nsteps:\n  - expect:\n      any:\n        - A.x: { lt: 10 }\n        - A.x: { gt: 20 }\n' \
+  | vehicle_sil_launch check --scenario-only --text-from-stdin probe_any.yaml
 ```
 
-If the `repeat` probe fails with `unknown-key` (or `check-scenario-only` is absent), do **not** emit `repeat:` — expand the cycles explicitly or use a `template:` instead.
+If a probe fails with `unknown-key` / `scenario-variable` (or `check-scenario-only` is absent), do **not** emit that keyword — expand `repeat:` explicitly (or use a `template:`), and fall back to Python Code Mode when OR logic is needed on `v0.16.0-rc.1`.
 
 ### Discover ECU and built-in variables
 
@@ -139,15 +141,38 @@ steps:
 | `ramp` | `ramp: { P.v: { to: val, over_ms: ms, from?: val } }` | Linear sweep (integer/real); may include an `expect` checked over the ramp. |
 | `wave` | `wave: { P.v: { <shape>: {...}, around: val, for_ms: ms } }` | Periodic input waveform; may include an `expect`. |
 | `dither` | `dither: { P.v: { <shape>: {...} } \| none }` | Overlays or removes dither (or declare globally under top-level `inputs:`). |
-| `wait_until` | `wait_until: { P.v: cond }`, `timeout_ms: ms` | Advances as soon as all conditions hold; fails on timeout. |
-| `expect` | `expect: { P.v: cond }`, optional `within_ms` or `hold_for_ms` | Bare `expect` checks one instant; `within_ms` passes on first match; `hold_for_ms` requires every sample in `[T, T + hold_for_ms]` to hold. |
+| `wait_until` | `wait_until: { P.v: cond }` or `{ any: [...] }`, `timeout_ms: ms` | Advances as soon as all conditions hold (or any healthy branch under `any:`); fails on timeout. |
+| `expect` | `expect: { P.v: cond }` or `{ any: [...] }`, optional `within_ms` or `hold_for_ms` | Bare `expect` checks one instant; `within_ms` passes on first match; `hold_for_ms` requires every sample in `[T, T + hold_for_ms]` to hold (branch handoff allowed under `any:`). |
 | `expect_can` | `expect_can: { network, j1939\|raw, match: first\|any, expect? }`, required `within_ms` | Watches a CAN bus over `[T, T + within_ms]` for a matching J1939 or raw CAN message and optional decoded signal expectations. |
 | `stop` / `start` | `stop: <ECU>` / `start: <ECU>` (literal ECU name only) | Stops or restarts a managed virtual-time ECU process as a new generation (fresh initial state). Wait-step timing (no `at_ms` after, no `after_steps`, no `parallel`, no dynamic `run_scenario`). |
 | `repeat` | `repeat: <n>` (`>= 1` or `"${param}"`), `steps: [...]` | Pre-expands relative-time `steps` `n` times at load time (no `at_ms` inside body; shares depth 16 / 10,000-step budget with `template`). Added after `v0.16.0-rc.1`. |
 | `parallel` | `parallel: { branches: [ { steps: [...] } ] }` | Runs fixed-length branches (`set`/`ramp`/`wave`/`repeat`/matching `template`) from the same start time; parent joins at longest branch end (no `after_steps` on parent, no nested `parallel`/`start`/`stop`/wait/`expect`/`dither`). |
 | `template` | `template: path.yaml`, `params: { ... }` | Expands a `vehicle_sil_scenario_template: 2` file. |
 
-Condition operators: bare value (equality), `eq`, `ne`, `ge`, `le`, `gt`, `lt`, and `near` with `tolerance`. Any operator can compare against another runtime signal via `{ variable: P.other }`.
+Condition operators: bare value (equality), `eq`, `ne`, `ge`, `le`, `gt`, `lt`, and `near` with `tolerance`. Any operator can compare against another runtime signal via `{ variable: P.other }` (implicit AND only; not inside `any:`).
+
+### Single-layer OR (`any:`)
+
+Probe `any:` support first if the target binary might be `v0.16.0-rc.1` (Section 2). Use single-layer `any:` in standalone `expect:` or `wait_until:` when a step must pass if **any one** of several single-comparison branches holds (for example, out-of-range bounds on the same variable, multiple discrete enum states, or either of two fault flags):
+
+```yaml
+  - at_ms: 100
+    expect:
+      any:
+        - Engine.engine.speed: { lt: 10 }
+        - Engine.engine.speed: { gt: 20 }
+  - wait_until:
+      any:
+        - Engine.engine.speed: { ge: 1700 }
+        - Dashboard.dashboard.engine_speed: { ge: 1700 }
+    timeout_ms: 500
+```
+
+Key `any:` rules (rejected statically by `check` with `scenario-any` when violated):
+- **Requires default `samples: every_step`** (`samples: as_sent` is rejected).
+- **`any:` must be the sole key** in standalone `expect:` or `wait_until:` (no sibling variable keys, no `expect:` beside `ramp`/`wave`, and no `any:` inside conditional `set` `if:` guards).
+- **Non-empty list of single-variable, single-comparison items**: each item maps one `<participant>.<variable>` to a scalar shorthand or one comparison operator (including `{ near, tolerance }` and `"${param}"`). Rejects empty `any: []`, non-sequence values, nested `any:`/`all:`/`not:`, multi-key items, multiple comparison operators in one item (`{ ge: 10, le: 20 }`), `availability:`, and `{ variable: ... }`. General `not:` is not supported (use `ne`).
+- **Healthy-observation semantics**: a `true` branch **never** hides an unhealthy branch (disconnected/stopped ECU, missing/stale `every_step` sample, unobserved/pre-restart variable, `NaN`/`Inf`, or `Invalid`/unobserved `--derived` variable). During `hold_for_ms`, switching which branch is `true` across samples is allowed while all branches remain healthy. If any branch references an `absent: true` or variant-disabled variable, the entire step is skipped.
 
 Top-level reuse keys: `only: [variantA, ...]` restricts variants; `cases: { low: { params: {...} }, high: { params: {...} } }` defines named cases; `end_ms` holds until a fixed virtual time after all steps pass.
 
