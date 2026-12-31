@@ -2231,6 +2231,36 @@ TEST_CASE(connect_target_shared_warns_when_two_networks_use_one_device)
     check_text(shared_lines(c, {{"C1", "virtual:1"}, {"C2", "physical:1"}}), "");
 }
 
+TEST_CASE(explicit_ethernet_interfaces_refuse_duplicate_selectors_on_both_sides)
+{
+    const Setup setup = two_ethernets();
+    ConnectTools tools;
+    tools.os = Os::Linux;
+    const auto same_network = check_connections(setup.config, {}, {{"A", "packet:vsil0", {}, "tap:vsil0", true}}, &tools);
+    CHECK(same_network.findings.size() == 1);
+    CHECK(same_network.findings[0].severity == Severity::Error && same_network.findings[0].code == "connect-target-shared");
+    CHECK(same_network.outside.size() == 1 && !same_network.outside[0].arguments);
+
+    CHECK(shared_lines(setup, {{"A", "eth0", {}, "vsil0", true}, {"B", "none", {}, "tap:vsil0", true}}, Os::Linux)
+              .rfind("E connect-target-shared: ", 0) == 0);
+    CHECK(shared_lines(setup, {{"A", "none", {}, "vsil0", true}, {"B", "packet:vsil0"}}, Os::Linux)
+              .rfind("E connect-target-shared: ", 0) == 0);
+    CHECK(shared_lines(setup, {{"A", "none", {}, "vsil0", true}, {"B", "packet:eth0"}}, Os::Linux).empty());
+
+    tools.os = Os::Windows;
+    tools.find = [](std::string_view) { return std::optional<std::filesystem::path>("bridge.exe"); };
+    int alias_queries = 0;
+    tools.resolve_ethernet_aliases = [&](const std::filesystem::path&) {
+        ++alias_queries;
+        return std::map<std::string, std::string>{{"host adapter", "{00112233-4455-6677-8899-aabbccddeeff}"}};
+    };
+    const auto alias = check_connections(setup.config, {},
+        {{"A", "Host Adapter", {}, R"(\Device\NPF_{00112233-4455-6677-8899-AABBCCDDEEFF})", true}}, &tools);
+    CHECK(alias_queries == 1);
+    CHECK(alias.findings.size() == 1 && alias.findings[0].code == "connect-target-shared");
+    CHECK(alias.outside.size() == 1 && !alias.outside[0].arguments);
+}
+
 TEST_CASE(connect_target_shared_compares_the_name_without_the_backend)
 {
     // One interface through packet and tap is one device; SocketCAN interfaces are told apart by name.

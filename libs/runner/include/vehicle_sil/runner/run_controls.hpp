@@ -118,6 +118,7 @@ struct RunState
         /// Why it is not "ok", in the fixed order: link-down, bus-off, bus-errors, frames-dropped,
         /// loop-suspected, device-shared. Empty when ok.
         std::vector<std::string> reasons{};
+        std::optional<std::string> virtual_target{};
         [[nodiscard]] bool operator==(const Outside&) const = default;
     };
     std::vector<Outside> outside{};

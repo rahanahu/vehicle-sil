@@ -604,6 +604,16 @@ vehicle_sil_launch run --speed 1 --connect "ETH_EXT=vEthernet (A)" --connect J19
 vehicle_sil_launch run --speed 1 --connect ETH_EXT=tap:vsil0 --connect J1939_CAN1=can0 simulation.yaml   # Linux
 ```
 
+各 Ethernet ネットワークでは、物理と仮想のインターフェースを個別に指定できます。物理側は `--connect`、仮想側は `--connect-virtual` で指定します。どちらか一方でも指定すると、そのネットワークのブリッジが 1 つ起動し、[実行時間の方針](simulation-connect.md#外につながる実行の時間--time-policy)が適用されます。両方を省略すると SIL Kit 内だけで通信します。
+
+```sh
+vehicle_sil_launch run --connect "ETH_EXT=Ethernet 2" --connect-virtual "ETH_EXT=vEthernet (Bench)" simulation.yaml
+vehicle_sil_launch run --connect ETH_EXT=enp3s0 --connect-virtual ETH_EXT=vsil0 simulation.yaml
+vehicle_sil_launch run --connect-virtual ETH_EXT=vsil0 simulation.yaml
+```
+
+仮想側には Linux では TAP デバイス名（`tap:` は省略可）、Windows では Npcap アダプター名（`npcap:` は省略可）を指定します。従来の Linux の指定 `--connect ETH_EXT=tap:vsil0` でも TAP デバイス 1 つにつながります。物理・仮想を明示する場合は、同じネットワーク内でも別のネットワーク間でも、アダプターを重複して指定できません。
+
 先は `none` か `[<backend>:]<selector>` です。backend は、ネットワークをどの方式でつなぐかを言います。付けなければ、OS の既定の方式が selector を受けます。
 
 | 種類 | `<backend>:` | OS | ブリッジ | `<selector>` |
@@ -636,7 +646,7 @@ vehicle_sil_launch run --speed 1 --connect ETH_EXT=tap:vsil0 --connect J1939_CAN
 
 | 種類 | 引数 |
 |---|---|
-| `ethernet` | `--network <network> --backend <backend> --interface <selector>` と、通すフレーム。`--all-frames`（`all_frames: true`）、`--ethertype`（`ethertypes`）、どちらもなければ `--src-mac` で、そのネットワークの ECU が `--describe` に出力した MAC アドレス。`role: test` と `role: bridge` の participant のものは入れません（出力しない ECU や `describe: false` の participant がいる、または出力した ECU が 1 つもないと、誤り `connect-filter`） |
+| `ethernet` | `--network <network> --backend <backend>`、従来の接続先または物理 NIC には `--interface <selector>`、仮想 NIC を明示した場合は `--host-interface <selector>`。通すフレームは `--all-frames`（`all_frames: true`）、`--ethertype`（`ethertypes`）、またはネットワーク上の ECU が報告した MAC アドレスを使う `--src-mac` で指定します。既定のフィルターには ECU の MAC アドレスが必要です（`connect-filter`）。 |
 | `xl` の `can` | `--network <network> --xl-target <virtual か physical> --xl-channel <n>` と、`bitrate` があれば `--bitrate <bitrate>` |
 | `socketcan` の `can` | `--network <network> --interface <selector>` と、`bitrate` があれば `--bitrate <bitrate>`（ブリッジはインターフェースがこの速さで動いているかを確かめるだけで、設定はしません） |
 

@@ -240,7 +240,8 @@ std::string detail::check_text_body(const config::CheckReport& report, const sce
             {
                 const auto outside = std::find_if(report.outside.begin(), report.outside.end(),
                                                   [&](const config::NetworkOutside& o) { return o.network == network.name; });
-                rows.back().push_back(outside != report.outside.end() ? outside->target : "-");
+                rows.back().push_back(outside != report.outside.end()
+                                          ? config::connect_target_text(outside->target, outside->virtual_target) : "-");
             }
         }
         if (!config.networks.empty())
@@ -1030,6 +1031,10 @@ void detail::write_check_json(vehicle_sil::json::JsonWriter& w, std::string_view
                     w.string("tool", outside->tool);
                     optional_text("tool_path", outside->tool_path.empty() ? std::string{} : process::shown_path(outside->tool_path));
                     w.string("target", outside->target);
+                    if (outside->virtual_target)
+                    {
+                        w.string("virtual_target", *outside->virtual_target);
+                    }
                     w.string("participant", outside->participant);
                     // null: an error is about connecting the network (a command it would refuse).
                     if (outside->arguments)

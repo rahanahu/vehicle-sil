@@ -672,7 +672,8 @@ RunOutcome planned_outcome(const RunPlan& plan)
     for (const config::NetworkOutside& o : check.outside)
     {
         outcome.outside.push_back(
-            RunOutside{o.network, o.target, o.participant, std::nullopt, std::nullopt, o.tool, o.resolved_device});
+            RunOutside{o.network, o.target, o.participant, std::nullopt, std::nullopt, o.tool,
+                       o.resolved_device, {}, o.virtual_target});
     }
     return outcome;
 }

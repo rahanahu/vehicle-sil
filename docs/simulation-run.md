@@ -399,7 +399,7 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 | `disable` | A list of participant names | `--disable` |
 | `enable` | A list of participant names | `--enable` |
 | `manual` | A list of participant names | `--manual` |
-| `connect` | A mapping of network names to targets. A target is written as `--connect` takes it; `"none"` is the same as not writing the network. | `--connect` |
+| `connect` | Maps a network name to its target string or, for Ethernet, an object with optional `physical` and `virtual` target strings. Use `"none"` for SIL Kit only. | `--connect`, `--connect-virtual` |
 | `expect_xl` | Optional mapping of every Vector XL network in `connect` to the selected channel's `[hw_type, hw_index, serial, hw_channel]` (four unsigned 32-bit integers, including serial 0). Each network must exist and use a distinct channel. The bridge checks this identity before opening the port. With this mapping, `--connect` cannot replace a pinned target or add another XL target. | — |
 | `time_policy` | `"realtime"` or `"free"` | `--time-policy` |
 | `speed` | A number from 0.000001 to 1000000, or `"max"` | `--speed` |
@@ -423,7 +423,7 @@ An argument wins over the file, field by field (including bidirectional override
 |---|---|
 | `variant`, `scenario`, `case`, `speed`, `time_policy`, `stop_at_ms`, `after_scenario`, `record_after_fail_ms`, `can_max_bytes` | The argument replaces the file's value (for example, `--after-scenario stop` overrides `"after_scenario": "pause"` and `--time-policy realtime` overrides `"time_policy": "free"`). |
 | `start_paused`, `strict`, `record_events`, `record_can`, `allow_scenarios` | Bidirectional override: `--<flag>` or `--<flag>=true` turns it on, and `--<flag>=false` turns it off even if the request file sets `true` (for example, `--strict=false`, `--start-paused=false`, `--record-events=false`, `--record-can=false`, `--allow-scenarios=false`). |
-| `connect` | By network: `--connect <network>=<target>` replaces the file's target of that network, and `--connect <network>=none` takes it away for this run. The other networks of the file stay. |
+| `connect` | The CLI options `--connect` and `--connect-virtual` replace the complete saved selection for the named network. `--connect <network>=none` alone clears both interfaces for this run. |
 | `params` | By name: `--param <name>=<value>` replaces the file's value of that parameter. The others stay; their `from` in the check JSON is `request_file`. |
 | `disable`, `enable`, `manual` | The names of the file and of the arguments add up. Where they disagree about a name (the file's `disable` and `--enable`, the file's `enable` or `manual` and `--disable`, the file's `disable` and `--manual`), the argument wins. |
 | `record` | The variable names of the file come first, followed by `--record` arguments, deduplicated while preserving first-seen order. |
@@ -952,7 +952,7 @@ One JSON object. The rules (key order, `null`, indentation, line breaks, how ver
 | `registry_uri` | Where the run's registry listened, as the participants got it: with port 0 in the file, the port it took (`registry_uri` of `check` is as written). `null` if no registry was started |
 | `timing` | How time progressed (see the table below). `null` if nothing was started |
 | `participants[]` | Result per participant (see the table below), in configuration file order, including disabled participants; then the bridges of `--connect` |
-| `outside[]` | The networks that `--connect` connected to a real bus (see the table below), in the order of the networks in the file. Empty without `--connect` |
+| `outside[]` | Networks with an external connection (see the table below), in configuration order. |
 | `traffic` | The traffic on each network (see [Network traffic](#network-traffic-traffic) and the table below). `null` if the simulation did not start |
 | `findings[]` | Run findings (same form as `findings[]` of the check) |
 | `check` | The check result: the object of `check --json` without `participants` and `networks` (see below) |
@@ -1000,7 +1000,8 @@ Keys of `outside[]` (see [Connecting a bus outside](simulation-connect.md)):
 | Key | Value |
 |---|---|
 | `network` | The network |
-| `target` | Where it is connected, as `--connect` gave it |
+| `target` | The legacy or physical target as given. `none` for an explicit virtual-only connection. |
+| `virtual_target` | The explicit virtual target as given. Omitted when unset. |
 | `participant` | The bridge's name in `participants[]` (`bridge.<network>`) |
 | `to_outside` | The frames that the bridge sent to the bus (`silkit_to_ext` in both), or `null` if no statistics line of the bridge could be read |
 | `from_outside` | The frames that came from a device on the bus (`ext_from_devices` in both), or `null` as `to_outside` (see [Counting the frames to and from the bus](simulation-connect.md#counting-the-frames-to-and-from-the-bus)) |

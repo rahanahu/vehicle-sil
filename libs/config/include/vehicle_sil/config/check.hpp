@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -282,6 +283,7 @@ struct NetworkOutside
     /// "xl-virtual-unknown" when checked offline without XL). Empty when compared by
     /// connect_device_key() alone.
     std::string resolved_device{};
+    std::optional<std::string> virtual_target{};
 
     friend bool operator==(const NetworkOutside&, const NetworkOutside&) = default;
 };
@@ -314,6 +316,8 @@ struct ConnectTools
     std::function<XlVirtualResolution(const std::filesystem::path&)> resolve_xl_virtual{};
     /// The OS whose backends a target can name and whose default it takes (read_connect_target()).
     Os os = kThisOs;
+    /// Windows connection aliases from a single Npcap target listing, keyed by selector.
+    std::function<std::map<std::string, std::string>(const std::filesystem::path&)> resolve_ethernet_aliases{};
 };
 
 /// The findings of the --connect requests and the networks they connect (in the order of the

@@ -68,11 +68,23 @@
       "type": "object",
       "propertyNames": { "minLength": 1 },
       "additionalProperties": {
-        "type": "string",
-        "description": "The target, as --connect <network>=<target> takes it (`vehicle_sil_launch connections <configuration>` lists those of this computer). \"none\": SIL Kit only, as if the network was not written."
+        "oneOf": [
+          {
+            "type": "string",
+            "description": "A target as passed to --connect, or \"none\" for SIL Kit only."
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "physical": { "type": "string", "minLength": 1, "not": { "const": "none" }, "description": "Physical Ethernet NIC. Omit when disconnected." },
+              "virtual": { "type": "string", "minLength": 1, "not": { "const": "none" }, "description": "Virtual Ethernet NIC. Use Npcap on Windows or TAP on Linux. Omit when disconnected." }
+            }
+          }
+        ]
       },
-      "description": "Where each network is connected outside the simulation, by the network's name (--connect). --connect <network>=<target> replaces the target of that network, and --connect <network>=none takes it away for one run. A network that the configuration does not have is left out with the note connect-network-unused (one file serves several configurations).",
-      "examples": [{ "ETH_EXT": "enp3s0", "CAN1": "physical:1" }]
+      "description": "Where each network is connected outside the simulation, by network name. CLI --connect and --connect-virtual for a network replace that network's complete selection. --connect <network>=none clears it for one run. A network missing from the configuration is left out with the note connect-network-unused.",
+      "examples": [{ "ETH_EXT": { "physical": "enp3s0", "virtual": "tap:vsil0" }, "CAN1": "physical:1" }]
     },
     "expect_xl": {
       "type": "object",

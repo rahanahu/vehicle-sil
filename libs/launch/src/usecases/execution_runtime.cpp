@@ -277,7 +277,7 @@ PreparedRun prepare_execution_run(const RunRequest& base, const RunSubmission& s
         }
         const bool has_connect = std::any_of(
             out.request.intent.connect.begin(), out.request.intent.connect.end(),
-            [](const config::ConnectRequest& cr) { return cr.target != config::kNoTarget; });
+            [](const config::ConnectRequest& cr) { return cr.connects(); });
         if (has_connect)
         {
             add_usage("run: \"peer\" cannot be combined with \"connect\"");

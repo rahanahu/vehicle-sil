@@ -756,6 +756,26 @@ TEST_CASE(connections_request_says_why_a_target_cannot_be_used_and_ends_with_exi
     CHECK(report.exit_code() == 0);
 }
 
+TEST_CASE(connections_reports_each_requested_ethernet_interface)
+{
+    FakeTools fake;
+    fake.os = Os::Linux;
+    fake.lists = {{"vehicle_sil_ethernet_bridge", kEthernetList}};
+    fake.found = {"vehicle_sil_ethernet_bridge"};
+    SimulationConfig config;
+    config.networks = {network("ETH", NetworkKind::Ethernet)};
+    ConnectionsOptions options;
+    options.connect = {{"ETH", "vEthernet (A)", {}, "missing-tap", true}};
+    const auto report = list_connections_for(config, "sim.yaml", options, fake.tools());
+    CHECK(report.request && report.request->connect.size() == 2);
+    const auto& physical = report.request->connect[0];
+    const auto& host = report.request->connect[1];
+    CHECK(physical.usable && !physical.virtual_side && physical.target == "vEthernet (A)");
+    CHECK(!host.usable && host.virtual_side && host.target == "missing-tap" && host.code == "target-not-listed");
+    CHECK(has(format_connections_text(report), "--connect-virtual"));
+    CHECK(has(format_connections_json(report), "\"side\": \"virtual\""));
+}
+
 TEST_CASE(connections_request_a_name_of_another_backend_is_not_the_target)
 {
     // A list of packet that has a target written for tap (a value as the bridge wrote it, not prefixed): the name alone is not the target.

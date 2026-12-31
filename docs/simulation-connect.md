@@ -49,6 +49,32 @@ The messages say how the bridge ended and quote the line in which it said why: i
 
 A real bus does not wait for the virtual time: see [Time of a run that is connected outside](#time-of-a-run-that-is-connected-outside---time-policy) below.
 
+## Ethernet links per network
+
+Choose existing adapters in the two Ethernet fields. The list reports available backends. A Windows adapter name alone does not tell you whether it is isolated. Verify its connections in the OS. Replace the example names with entries from `connections`.
+
+| Physical | Virtual | Windows example for network ETH |
+|---|---|---|
+| None | None | `--connect ETH=none` leaves only SIL Kit and starts no bridge. |
+| Vehicle | None | `--connect ETH=Vehicle` also carries local traffic. Windows can send requests on the wire. |
+| None | Lab | `--connect-virtual ETH=Lab` connects local applications without a physical link. |
+| Vehicle | Lab | `--connect ETH=Vehicle --connect-virtual ETH=Lab` uses one bridge. Check that Windows routes the SIL IP via Lab and the physical ECU via Vehicle. |
+
+On Linux, use an existing TAP for the virtual field (for example `--connect-virtual ETH=tap:vsil0`). The legacy single target `--connect ETH=tap:vsil0` remains valid. Each connected network has its own address table and the usual real-time policy, including a virtual link alone. Do not reuse adapters across networks. Use a gateway ECU for inter-network traffic.
+
+Both links are marked in use. The launcher reports sharing counts and applies `--strict` to the primary link. Check the bridge warnings for sharing of a secondary adapter. A lone virtual adapter is the primary link.
+
+The run request below connects a second independent network. A CLI selection for a network replaces the entire pair. See [Ethernet bridge](ethernet-bridge.md) for routing, frame filters and Wireshark capture.
+
+```json
+{
+  "connect": {
+    "Control": "Vehicle",
+    "Diagnostics": {"physical": "Diagnostics NIC", "virtual": "Lab"}
+  }
+}
+```
+
 ## Time of a run that is connected outside (`--time-policy`)
 
 A run is connected outside the simulation if at least one of these holds:
@@ -315,7 +341,7 @@ The text after the `--connect` arguments starts in one column. The arguments are
 | `vehicle_sil` | The vehicle-sil version. |
 | `file` | The file as given. |
 | `result` | `listed`: every bridge that is on this computer made its list (a bridge that is not, `tool-missing`, is part of the answer). `failed`: a bridge that is there could not make its list, the file has errors (also a network's kind), an explicit `--connect` names an unknown network (`connect-network`), or a requested target cannot be used. `unreadable`: the file cannot be read. `usage`: the command line is wrong. |
-| `request` | Only with `--request` or `--connect`. `file`: the request file as given, or `null` when `--request` is not used. `connect[]`: one entry for each effective connected network (not `none`) that is listed: `network`, `target` as written, `usable` (boolean), and for a target that cannot be used its `code` and `reason` (`null` if usable). |
+| `request` | With `--request`, `--connect` or `--connect-virtual`. `file`: the request file as given, or `null` when `--request` is not used. `connect[]`: one entry per selected endpoint on a listed network (two for a pair, with `side: "virtual"` on the virtual entry): `network`, `target` as written, `usable` (boolean), and for a target that cannot be used its `code` and `reason` (`null` if usable). |
 | `networks[]` | The networks in the order of the file; with `--network`, that one. A network has one entry for each backend that is listed on this computer, one after the other (on Linux an Ethernet network has `packet` and `tap`). |
 | `networks[].name` | The network's name. |
 | `networks[].kind` | `can`, `ethernet` or `lin`; `null` if its kind in the file has an error. |

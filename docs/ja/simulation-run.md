@@ -399,7 +399,7 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 | `disable` | participant の名前の一覧 | `--disable` |
 | `enable` | participant の名前の一覧 | `--enable` |
 | `manual` | participant の名前の一覧 | `--manual` |
-| `connect` | ネットワークの名前から、つなぐ先への対応。先は `--connect` と同じ書き方で、`"none"` はそのネットワークを書かないのと同じです。 | `--connect` |
+| `connect` | ネットワーク名ごとに接続先を指定します。接続先は文字列です。Ethernet では、文字列の `physical` と `virtual` を個別に省略できるオブジェクトも使えます。SIL Kit 内だけで通信する場合は `"none"` を指定できます。 | `--connect`、`--connect-virtual` |
 | `expect_xl` | 省略できます。指定するときは `connect` の全 Vector XL ネットワーク名に、一覧で選んだチャンネルの `[hw_type, hw_index, serial, hw_channel]`（符号なし32ビット整数4個、serial は0も可）を対応させます。設定にあるネットワークごとに異なるチャンネルを指定します。ブリッジはポートを開く前に4値を照合します。指定時は `--connect` で固定した接続先を上書きしたり、XL の接続先を追加したりできません。 | — |
 | `time_policy` | `"realtime"` か `"free"` | `--time-policy` |
 | `speed` | 0.000001 から 1000000 の数か `"max"` | `--speed` |
@@ -423,7 +423,7 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 |---|---|
 | `variant`、`scenario`、`case`、`speed`、`time_policy`、`stop_at_ms`、`after_scenario`、`record_after_fail_ms`、`can_max_bytes` | 引数が、ファイルの値を置き換えます（例: `--after-scenario stop` は `"after_scenario": "pause"` を上書きし、`--time-policy realtime` は `"time_policy": "free"` を上書きします）。 |
 | `start_paused`、`strict`、`record_events`、`record_can`、`allow_scenarios` | 双方向に上書きします。`--<flag>` または `--<flag>=true` で有効に、`--<flag>=false` で要求ファイルが `true` でも無効にできます（例: `--strict=false`、`--start-paused=false`、`--record-events=false`、`--record-can=false`、`--allow-scenarios=false`）。 |
-| `connect` | ネットワークごとです。`--connect <network>=<target>` はそのネットワークのファイルの先を置き換え、`--connect <network>=none` はこの実行だけ外します。ファイルのほかのネットワークは残ります。 |
+| `connect` | `--connect` と `--connect-virtual` は、指定したネットワークのファイル内の接続先をまとめて置き換えます。`--connect <network>=none` だけを指定すると、この実行では両方の接続先を外します。 |
 | `params` | 名前ごとです。`--param <name>=<value>` は、そのパラメーターのファイルの値を置き換えます。ほかは残り、照合の JSON の `from` は `request_file` です。 |
 | `disable`、`enable`、`manual` | ファイルの名前と引数の名前を合わせます。同じ名前で食い違うとき（ファイルの `disable` と `--enable`、ファイルの `enable` や `manual` と `--disable`、ファイルの `disable` と `--manual`）は、引数が勝ちます。 |
 | `record` | ファイルの変数名の後ろに `--record` 引数を結合し、最初に現れた順を保って重複を除きます。 |
@@ -952,7 +952,7 @@ passed: 0 errors, 1 warning, 1 note
 | `registry_uri` | 実行の registry が待ち受けた URI で、participant に渡したもの。ファイルのポートが 0 なら、取ったポートです（`check` の `registry_uri` は書いたとおり）。registry を起動しなかったときは `null` |
 | `timing` | 時間の進み方（下の表）。何も起動しなかったときは `null` |
 | `participants[]` | participant ごとの結果（下の表）。設定ファイルの順で、無効にした participant も含む。その後に `--connect` のブリッジ |
-| `outside[]` | `--connect` で実機のバスにつないだネットワーク（下の表）。ファイルのネットワークの順。`--connect` がなければ空 |
+| `outside[]` | 外部につないだネットワーク（下の表）。設定ファイルのネットワーク順。 |
 | `traffic` | ネットワークごとの送受信（[ネットワークの送受信](#ネットワークの送受信traffic)。下の表）。シミュレーションが始まらなかったときは `null` |
 | `findings[]` | 実行の指摘（照合の `findings[]` と同じ形） |
 | `check` | 照合の結果。`check --json` のオブジェクトから `participants` と `networks` を除いたもの（下を参照） |
@@ -1000,7 +1000,8 @@ passed: 0 errors, 1 warning, 1 note
 | キー | 値 |
 |---|---|
 | `network` | ネットワーク |
-| `target` | つないだ先（`--connect` に渡したとおり） |
+| `target` | 従来の接続先、または指定した物理側の接続先。仮想側だけを明示した場合は `none`。 |
+| `virtual_target` | 指定した仮想側の接続先。指定しない場合は省略。 |
 | `participant` | `participants[]` でのブリッジの名前（`bridge.<network>`） |
 | `to_outside` | ブリッジがバスへ送ったフレームの数（どちらも `silkit_to_ext`）。ブリッジの統計の行を 1 つも読めなければ `null` |
 | `from_outside` | バスの機器から来たフレームの数（どちらも `ext_from_devices`）。`null` は `to_outside` と同じ（[外のバスとやりとりしたフレームの数](simulation-connect.md#外のバスとやりとりしたフレームの数)） |

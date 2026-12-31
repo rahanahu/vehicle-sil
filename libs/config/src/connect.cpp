@@ -165,6 +165,26 @@ ConnectTarget read_connect_target(NetworkKind kind, std::string_view target, Os 
     return out;
 }
 
+ConnectTarget read_virtual_target(std::string_view target, Os os)
+{
+    auto read = read_connect_target(NetworkKind::Ethernet, target, os);
+    if (!read.none && !read.prefixed && os == Os::Linux)
+    {
+        read.backend = "tap";
+    }
+    return read;
+}
+
+std::string connect_target_text(std::string_view target, const std::optional<std::string>& virtual_target)
+{
+    if (!virtual_target)
+    {
+        return std::string(target);
+    }
+    return target == kNoTarget ? "virtual " + *virtual_target
+                               : "physical " + std::string(target) + ", virtual " + *virtual_target;
+}
+
 std::string_view bridge_tool(NetworkKind kind, std::string_view backend)
 {
     const ConnectBackend* row = find_backend(kind, backend);
@@ -293,12 +313,59 @@ std::optional<std::string> target_problem(NetworkKind kind, std::string_view tar
 std::vector<std::string> bridge_arguments(const NetworkConfig& network, std::string_view target,
                                           const std::vector<eth::MacAddress>& macs, Os os)
 {
+    return bridge_arguments(network, ConnectRequest{network.name, std::string(target)}, macs, os);
+}
+
+std::optional<std::string> ethernet_fields_problem(NetworkKind kind, const ConnectRequest& request, Os os)
+{
+    if (!request.ethernet_fields && !request.virtual_target)
+    {
+        return std::nullopt;
+    }
+    if (kind != NetworkKind::Ethernet)
+    {
+        return "physical and virtual interfaces can only be selected for Ethernet networks";
+    }
+    if (read_connect_target(kind, request.target, os).backend == "tap")
+    {
+        return "select a TAP interface as the virtual target";
+    }
+    if (!request.virtual_target)
+    {
+        return std::nullopt;
+    }
+    if (auto problem = target_problem(kind, *request.virtual_target, os))
+    {
+        return "virtual target: " + *problem;
+    }
+    const auto read = read_virtual_target(*request.virtual_target, os);
+    if (read.backend != (os == Os::Linux ? "tap" : "npcap"))
+    {
+        return os == Os::Linux ? "the virtual target must be a TAP interface"
+                               : "the virtual target must be an Npcap interface";
+    }
+    return std::nullopt;
+}
+
+std::vector<std::string> bridge_arguments(const NetworkConfig& network, const ConnectRequest& request,
+                                          const std::vector<eth::MacAddress>& macs, Os os)
+{
     std::vector<std::string> out{"--network", network.name};
     const NetworkExternal external = network.external.value_or(NetworkExternal{});
-    const ConnectTarget read = read_connect_target(network.kind, target, os);
+    const ConnectTarget read = read_connect_target(network.kind, request.target, os);
     if (network.kind == NetworkKind::Ethernet)
     {
-        out.insert(out.end(), {"--backend", std::string(read.backend), "--interface", std::string(read.selector)});
+        const auto backend = read.none ? default_backend(network.kind, "", os) : read.backend;
+        out.insert(out.end(), {"--backend", std::string(backend)});
+        if (!read.none)
+        {
+            out.insert(out.end(), {"--interface", std::string(read.selector)});
+        }
+        if (request.virtual_target)
+        {
+            const auto virtual_link = read_virtual_target(*request.virtual_target, os);
+            out.insert(out.end(), {"--host-interface", std::string(virtual_link.selector)});
+        }
         if (external.all_frames)
         {
             out.emplace_back("--all-frames");
@@ -412,6 +479,13 @@ std::string connect_device_key(NetworkKind kind, std::string_view target, Os os)
         for (char& c : key)
         {
             c = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+        }
+        // Npcap accepts both the device path and the brace-delimited adapter GUID.
+        constexpr std::string_view npf = R"(\device\npf_)";
+        if (key.starts_with(npf) && key.size() == npf.size() + 38 &&
+            key[npf.size()] == '{' && key.back() == '}')
+        {
+            key.erase(0, npf.size());
         }
     }
     return key;

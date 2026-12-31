@@ -31,7 +31,10 @@ bool is_shared_warning(std::string_view line)
 {
     constexpr std::string_view kWord = "warning: ";
     const std::string_view rest = config::detail::without_tag(line);
-    return rest.substr(0, kWord.size()) == kWord && rest.find(" is also used by ") != std::string_view::npos &&
+    // The launcher can replace a primary-device warning with a finding from its link line.
+    // A second Ethernet device only reports sharing in the warning, so keep that line visible.
+    return rest.starts_with(kWord) && !rest.starts_with("warning: host interface ") &&
+           rest.find(" is also used by ") != std::string_view::npos &&
            rest.find(" vehicle-sil bridge") != std::string_view::npos;
 }
 

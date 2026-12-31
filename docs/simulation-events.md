@@ -231,13 +231,14 @@ Unlike every other event, `state` is not history. Only the latest one matters: w
 | `handed_over` | Whether a scenario run passed and handed over to manual control (`after_scenario: "pause"`) |
 | `scenario_over_at_ms` | Virtual time (ms) at which the scenario handed over (`null` before handover or without handover) |
 | `allowed` | For each operation, whether the run accepts it now (see below) |
-| `outside` | One element for each network connected to a real bus (`--connect`), in the order of the bridges; an empty array without `--connect` (see below) |
+| `outside` | One element per network with an external connection, in bridge order (see below). |
 
 `outside[]` (see "The state of the link and the bus" in [simulation-connect.md](simulation-connect.md#the-state-of-the-link-and-the-bus)):
 
 | Key | Value |
 |---|---|
-| `network`, `target`, `participant` | The network, what `--connect` gave for it, and the name of its bridge (`bridge.<network>`) |
+| `network`, `target`, `participant` | The network, its legacy or physical target, and the bridge name (`bridge.<network>`). `target` is `none` for an explicit virtual-only connection. |
+| `virtual_target` | The explicit virtual target as given. Omitted when unset. |
 | `link` | `"up"`, `"down"` or `"unknown"` as the bridge's link line says; `null` before it has said |
 | `bus` | `"active"`, `"passive"`, `"bus-off"` or `"unknown"`; `null` for a bridge that has no bus state (Ethernet), or before it has said |
 | `nothing_received` | `true` when the bridge sent frames to the bus and none came from a device there for 10 s since the first frame (the condition of the note `connect-nothing-received`) |

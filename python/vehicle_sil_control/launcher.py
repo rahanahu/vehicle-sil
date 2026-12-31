@@ -28,6 +28,7 @@ from .protocol import (
     validate_peer_name,
 )
 from .serve import (
+    ConnectSelection,
     LaunchError,
     RunHandle,
     Serve,
@@ -56,6 +57,7 @@ _PER_RUN_FLAG_TO_KWARG: Dict[str, str] = {
     "--enable": "enable=[...]",
     "--manual": "manual=[...]",
     "--connect": "connect={...}",
+    "--connect-virtual": "connect={...}",
     "--time-policy": "time_policy=...",
     "--speed": "speed=...",
     "--start-paused": "start_paused=True",
@@ -139,7 +141,7 @@ class Launch:
         disable: Sequence[str] = (),
         enable: Sequence[str] = (),
         manual: Sequence[str] = (),
-        connect: Optional[Mapping[str, str]] = None,
+        connect: Optional[Mapping[str, ConnectSelection]] = None,
         time_policy: Optional[str] = None,
         speed: Optional[Union[float, int, str]] = None,
         start_paused: Optional[bool] = None,

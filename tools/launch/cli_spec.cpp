@@ -73,6 +73,7 @@ constexpr const char* kTopLevelHelp =
 #define VEHICLE_SIL_RUN_HELP_TAIL                                                                                     \
     "  --start-paused[=true|false]         Pause before virtual time 0 (needs --control or --stdin-commands)\n"       \
     "  --connect <network>=<target>        Connect network to a real bus ('none' undoes --request; repeatable)\n"     \
+    "  --connect-virtual <network>=<target> Connect Ethernet to a virtual interface (optional with --connect)\n"  \
     "  --strict[=true|false]               Fail on warnings as well as errors\n"                                      \
     "  --json[=true|false]                 Write the run report as JSON to stdout\n"                                  \
     "  --help, -h                          Show this help\n"                                                          \
@@ -140,6 +141,7 @@ constexpr const char* kCheckHelp =
     "  --can-max-bytes <bytes>             Validate CAN ring buffer byte budget (65536..4294967296)\n"
     "  --allow-scenarios[=true|false]      Include opt-in dynamic scenario execution in request validation\n"
     "  --connect <network>=<target>        Check real-bus connection via its bridge (or <network>=none; repeatable)\n"
+    "  --connect-virtual <network>=<target> Check an optional Ethernet virtual interface (repeatable)\n"
     "  --time-policy realtime|free         Time lock when connected outside: realtime (default, speed 1) or free\n"
     "  --speed <speed>                     Validate run speed (number or max)\n"
     "  --stop-at-ms <ms>                   Validate automatic virtual stop time\n"
@@ -238,12 +240,12 @@ constexpr const char* kTestHelp =
     "Docs: docs/simulation-run.md, docs/scenario.md\n";
 
 constexpr const char* kConnectionsHelp =
-    "Usage: vehicle_sil_launch connections [--json] [--network <name>] [--request <file>] [--connect <network>=<target>]... [--] <file>\n"
-    "       vehicle_sil_launch connections <file> [--json] [--network <name>] [--request <file>] [--connect <network>=<target>]...\n"
+    "Usage: vehicle_sil_launch connections [options] [--] <file>\n"
+    "       vehicle_sil_launch connections <file> [options]\n"
     "\n"
     "List real-bus targets available on this computer for each CAN and Ethernet network of <file>\n"
-    "as copy-pasteable --connect arguments (connects to nothing). With --request and/or --connect,\n"
-    "checks whether each requested target is listed and usable here (CLI --connect overrides --request\n"
+    "as copy-pasteable --connect arguments (connects to nothing). With --request, --connect or --connect-virtual,\n"
+    "checks whether each requested target is listed and usable here (CLI selections override --request\n"
     "per network; <network>=none clears a network without starting its bridge).\n"
     "\n"
     "Options:\n"
@@ -251,6 +253,7 @@ constexpr const char* kConnectionsHelp =
     "  --network <name>                    List only the network <name>\n"
     "  --request <file>                    Check usability of targets in <file>'s \"connect\" mapping\n"
     "  --connect <network>=<target>        Check usability of <target> for <network> ('none' clears --request; repeatable)\n"
+    "  --connect-virtual <network>=<target> Check usability of an Ethernet virtual interface (repeatable)\n"
     "  --help, -h                          Show this help\n"
     "  --                                  End of options (<file> follows, even if it starts with '-')\n"
     "\n"
@@ -477,7 +480,7 @@ CommandSpec command_spec(Subcommand subcommand)
         "json", "strict", "text-from-stdin", "file-only", "scenario-only", "record-events", "record-can",
         "allow-scenarios"};
     static constexpr std::string_view kCheckRepeatable[] = {
-        "disable", "enable", "manual", "record", "param", "connect"};
+        "disable", "enable", "manual", "record", "param", "connect", "connect-virtual"};
 
     static constexpr std::string_view kRunValues[] = {
         "describe-timeout-ms", "log-dir", "timeout-ms", "stop-at-ms",
@@ -488,7 +491,7 @@ CommandSpec command_spec(Subcommand subcommand)
     static constexpr std::string_view kRunFlags[] = {
         "json", "strict", "stdin-commands", "start-paused", "record-events", "record-can", "allow-scenarios"};
     static constexpr std::string_view kRunRepeatable[] = {
-        "disable", "enable", "manual", "record", "param", "connect", "allow-derived-plugin"};
+        "disable", "enable", "manual", "record", "param", "connect", "connect-virtual", "allow-derived-plugin"};
 
     static constexpr std::string_view kServeValues[] = {
         "describe-timeout-ms", "log-dir", "timeout-ms",
@@ -507,7 +510,7 @@ CommandSpec command_spec(Subcommand subcommand)
 
     static constexpr std::string_view kConnectionsValues[] = {"network", "request"};
     static constexpr std::string_view kConnectionsFlags[] = {"json"};
-    static constexpr std::string_view kConnectionsRepeatable[] = {"connect"};
+    static constexpr std::string_view kConnectionsRepeatable[] = {"connect", "connect-virtual"};
 
     static constexpr std::string_view kMonitorValues[] = {"registry", "name", "timeout-ms", "events-stall-ms"};
     static constexpr std::string_view kMonitorFlags[] = {"json", "stdin-commands"};
@@ -833,10 +836,11 @@ std::optional<std::string> test_run_only_option_error(std::string_view option_na
         return "test does not accept --speed: test runs as fast as possible (or speed 1 when time-locked); "
                "set speed in --request <file>, or run one simulation with vehicle_sil_launch run --speed <speed>";
     }
-    if (option_name == "connect")
+    if (option_name == "connect" || option_name == "connect-virtual")
     {
-        return "test does not accept --connect: use --request <file> for shared real-bus connections, "
-               "or run one simulation with vehicle_sil_launch run --connect <network>=<target>";
+        const std::string option = "--" + std::string(option_name);
+        return "test does not accept " + option + ": use --request <file> for shared real-bus connections, "
+               "or run one simulation with vehicle_sil_launch run " + option + " <network>=<target>";
     }
     if (option_name == "derived" || option_name == "allow-derived-plugin")
     {

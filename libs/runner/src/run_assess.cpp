@@ -57,7 +57,8 @@ config::Finding shared_finding(const RunOutside& o, const ParticipantRun& bridge
     detail::OutsideForeign foreign{std::max<std::uint32_t>(link.shared_most, static_cast<std::uint32_t>(link.shared_peers.size())),
                                    link.shared_peers};
     const std::string who = detail::shared_text(foreign) + " that is not part of this run";
-    const std::string where = "network '" + o.network + "' -> " + o.target + ": ";
+    const std::string where = "network '" + o.network + "' -> " +
+        config::connect_target_text(o.target, o.virtual_target) + ": ";
     char at[32];
     std::snprintf(at, sizeof at, "%.2f", link.shared_first ? static_cast<double>(link.shared_first->count()) / 1000.0 : 0.0);
     const std::string mixed =
@@ -94,7 +95,8 @@ std::optional<config::Finding> bridge_failure(const RunOutcome& outcome, const P
     const bool blamed = !outcome.end.failed_participant.empty() && p.name == outcome.end.failed_participant;
     const auto outside = std::find_if(outcome.outside.begin(), outcome.outside.end(),
                                       [&p](const RunOutside& o) { return o.network == p.for_network; });
-    const std::string target = outside != outcome.outside.end() ? outside->target : std::string{};
+    const std::string target = outside != outcome.outside.end()
+                                   ? config::connect_target_text(outside->target, outside->virtual_target) : std::string{};
     // Only a line that says why: a bridge that was killed, or ended without saying why, wrote last about
     // something else (its start, its statistics, "stopped").
     const std::string said =
@@ -264,7 +266,8 @@ std::vector<config::Finding> nothing_received_findings(const RunOutcome& outcome
     }
     for (const RunOutside& o : outcome.outside)
     {
-        if (!detail::sent_without_answer(o.to_outside, o.from_outside))
+        // Aggregate counters include the host interface when explicitly attached.
+        if (o.virtual_target || !detail::sent_without_answer(o.to_outside, o.from_outside))
         {
             continue;
         }
@@ -277,7 +280,8 @@ std::vector<config::Finding> nothing_received_findings(const RunOutcome& outcome
         const bool can = config::is_can_bridge_tool(o.tool);
         out.push_back(config::Finding{
             config::Severity::Note, "connect-nothing-received",
-            "network '" + o.network + "': nothing came from a device on the real bus (" + o.target + ") before the run ended: " + o.participant +
+            "network '" + o.network + "': nothing came from a device on the real bus (" +
+                config::connect_target_text(o.target, o.virtual_target) + ") before the run ended: " + o.participant +
                 " sent " + std::to_string(*o.to_outside) + (*o.to_outside == 1 ? " frame" : " frames") +
                 " there and got none from a device" +
                 (can ? std::string{} : std::string(" (frames that this computer sent do not count)")) +
@@ -349,7 +353,8 @@ std::vector<config::Finding> outside_findings(const RunOutcome& outcome)
         {
             out.push_back(shared_finding(o, *bridge));
         }
-        const std::string where = "network '" + o.network + "' -> " + o.target + ": ";
+        const std::string where = "network '" + o.network + "' -> " +
+            config::connect_target_text(o.target, o.virtual_target) + ": ";
         const auto add = [&](const char* code, std::string message) {
             out.push_back(config::Finding{config::Severity::Warning, code, where + message, bridge->line, bridge->name, o.network});
         };

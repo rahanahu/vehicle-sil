@@ -124,7 +124,7 @@ endif()
 # launch: vehicle_sil_launch run --connect starts the bridge itself, beside the ECU of the
 # integration tests (launch: ETH_EXT=<interface> with the default backend, launch_tap: tap:<device>).
 _vehicle_sil_scaled_ctest_timeout(_bridge_netns_timeout 300)
-foreach(_scenario tap packet pcap launch launch_tap)
+foreach(_scenario tap packet pcap launch launch_tap launch_host launch_dual)
   set(_bridge_netns_more)
   if(_scenario MATCHES "^launch")
     set(_bridge_netns_more --launch $<TARGET_FILE:vehicle_sil_launch> --ecu $<TARGET_FILE:vehicle_sil_ethernet_bridge_it_ecu>)

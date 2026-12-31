@@ -447,7 +447,47 @@ private:
         return out;
     }
 
-    /// "connect": { "<network>": "<target>" }.
+    void ethernet_connect(ryml::id_type node, config::ConnectRequest& request)
+    {
+        request.ethernet_fields = true;
+        request.target = config::kNoTarget;
+        std::map<std::string, std::size_t> seen;
+        for (auto child = tree().first_child(node); child != ryml::NONE; child = tree().next_sibling(child))
+        {
+            const std::string key = config::detail::to_string(tree().key(child));
+            const std::string at = "connect." + request.network + ".";
+            if (!first_occurrence(seen, key, child, at))
+            {
+                continue;
+            }
+            if (key != "physical" && key != "virtual")
+            {
+                error("unknown-key", doc().line(child), at + key + ": expected physical or virtual");
+            }
+            else if (!quoted(child))
+            {
+                error("value", doc().line(child), at + key + " must be a target as text, not " + shown_value(child));
+            }
+            else
+            {
+                std::string target = config::detail::to_string(tree().val(child));
+                if (target.empty() || target == config::kNoTarget)
+                {
+                    error("value", doc().line(child), at + key + ": omit the field for an unconnected NIC");
+                }
+                else if (key == "physical")
+                {
+                    request.target = std::move(target);
+                }
+                else
+                {
+                    request.virtual_target = std::move(target);
+                }
+            }
+        }
+    }
+
+    /// "connect": { "<network>": "<target>" or { "physical": "<target>", "virtual": "<target>" } }.
     void connect(ryml::id_type node, std::vector<config::ConnectRequest>& out)
     {
         if (!tree().is_map(node))
@@ -466,7 +506,7 @@ private:
             {
                 continue;
             }
-            if (network.empty() || !quoted(child))
+            if (network.empty() || (!tree().is_map(child) && !quoted(child)))
             {
                 error("value", doc().line(child),
                       "connect: " + (network.empty() ? std::string("a network needs its name") : network + " must be a target") +
@@ -475,7 +515,14 @@ private:
             }
             config::ConnectRequest& request = out.emplace_back();
             request.network = network;
-            request.target = config::detail::to_string(tree().val(child));
+            if (tree().is_map(child))
+            {
+                ethernet_connect(child, request);
+            }
+            else
+            {
+                request.target = config::detail::to_string(tree().val(child));
+            }
         }
     }
 

@@ -256,6 +256,11 @@ Executables executables_for(const RunHost& host, const std::filesystem::path& di
                 interpret_list(NetworkKind::Can, "vehicle_sil_vector_xl_bridge",
                                describe(tool, list_arguments(NetworkKind::Can, "xl"))));
         };
+        bridges.resolve_ethernet_aliases = [describe = bridges.describe](const std::filesystem::path& tool) {
+            return resolve_ethernet_aliases_from_list(
+                interpret_list(NetworkKind::Ethernet, "vehicle_sil_ethernet_bridge",
+                               describe(tool, list_arguments(NetworkKind::Ethernet, "npcap"))));
+        };
         return Executables{describe_by_running(host.describe_timeout, directory), std::move(bridges), {}};
     }
     SavedDescriptions saved = read_saved_descriptions(process::path_from_utf8(host.descriptions));

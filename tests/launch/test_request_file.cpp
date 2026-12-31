@@ -149,6 +149,32 @@ TEST_CASE(a_request_file_has_every_field_of_the_intent)
     CHECK(file_of("\xEF\xBB\xBF{\"vehicle_sil_run_request\": 1, \"strict\": true}").intent.strict);
 }
 
+TEST_CASE(a_request_file_accepts_independent_ethernet_interfaces)
+{
+    const auto bench = file_of(R"({
+        "vehicle_sil_run_request": 1,
+        "connect": {
+            "A": {"physical": "eth3", "virtual": "tap:vsil0"},
+            "B": {"virtual": "vsil1"},
+            "C": {},
+            "CAN": "physical:1"
+        }
+    })");
+    const auto merged = with_request_file(RunRequest{}, bench);
+    CHECK(merged.intent.connect.size() == 3);
+    CHECK(merged.intent.connect[0].target == "eth3" && merged.intent.connect[0].virtual_target == "tap:vsil0");
+    CHECK(merged.intent.connect[1].target == "none" && merged.intent.connect[1].virtual_target == "vsil1");
+    CHECK(merged.intent.connect[2].target == "physical:1" && !merged.intent.connect[2].virtual_target);
+    CHECK(time_lock(SimulationConfig{}, merged.intent.connect, TimePolicy::Realtime).connected == list("A", "B", "CAN"));
+    CHECK(!time_lock(SimulationConfig{}, merged.intent.connect, TimePolicy::Free).locked);
+
+    const auto invalid = read_request_file(
+        with(R"("connect": {"A": {"virtual": "a", "virtual": "b"}, "B": {"physical": false}, "C": {"mode": "dual"}})"),
+        "bench.json");
+    CHECK(!invalid.file);
+    CHECK(invalid.findings.size() == 3);
+}
+
 TEST_CASE(a_request_file_with_a_mistake_is_refused_with_the_file_and_the_line)
 {
     check_text(errors_of("{\n  \"vehicle_sil_run_request\": 1,\n  \"conect\": {}\n}"),

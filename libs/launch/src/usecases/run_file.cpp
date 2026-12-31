@@ -1121,7 +1121,7 @@ IndividualInitialRunResult run_initial_individual_peer(const IndividualStartRequ
     std::vector<std::string> outside_buses(start_request.outside.begin(), start_request.outside.end());
     for (const config::ConnectRequest& cr : effective_run.intent.connect)
     {
-        if (cr.target != config::kNoTarget &&
+        if (cr.connects() &&
             std::find(outside_buses.begin(), outside_buses.end(), cr.network) == outside_buses.end())
         {
             outside_buses.push_back(cr.network);

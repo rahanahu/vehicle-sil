@@ -49,6 +49,32 @@ vehicle_sil_launch run --speed 1 --connect "ETH_EXT=vEthernet (A)" simulation.ya
 
 実機のバスは仮想時間を待ちません。下の[外につながる実行の時間](#外につながる実行の時間--time-policy)を見てください。
 
+## Ethernet ネットワークごとの接続先
+
+物理 NIC と仮想 NIC の欄で既存のアダプターを選びます。一覧には利用可能なバックエンドが表示されます。Windows では名前だけで隔離の有無を判定できません。OS 側で接続先を確認し、例の名前を `connections` の出力に合わせてください。
+
+| 物理 NIC | 仮想 NIC | Windows で ETH に接続する例 |
+|---|---|---|
+| なし | なし | `--connect ETH=none` で SIL Kit だけを使います。ブリッジは起動しません。 |
+| Vehicle | なし | `--connect ETH=Vehicle` で同じ PC の通信も扱います。Windows の要求が物理回線に出ることがあります。 |
+| なし | Lab | `--connect-virtual ETH=Lab` で物理 NIC を使わずに同じ PC のアプリをつなぎます。 |
+| Vehicle | Lab | `--connect ETH=Vehicle --connect-virtual ETH=Lab` でブリッジを 1 つ起動します。Windows が SIL 宛てに Lab、物理 ECU 宛てに Vehicle を使うことを確認します。 |
+
+Linux の仮想 NIC には既存の TAP を使います（例 `--connect-virtual ETH=tap:vsil0`）。従来の `--connect ETH=tap:vsil0` も使えます。学習表はネットワークごとに独立し、仮想 NIC だけの場合も通常の実時間ポリシーが適用されます。ネットワーク間では NIC を共用せず、必要ならゲートウェイ ECU で中継します。
+
+併用時は両方の NIC に使用中の印を付けます。ランチャーの共有台数と `--strict` の判定は主回線が対象です。仮想 NIC だけを共用した場合はブリッジの警告を確認してください。仮想 NIC 単独ではその NIC が主回線になります。
+
+次の実行リクエストの抜粋では、独立した 2 つのネットワークを接続しています。CLI で指定したネットワークは接続先の組全体が置き換わります。経路、フィルター、Wireshark での観測は[イーサネットのブリッジ](ethernet-bridge.md)を参照してください。
+
+```json
+{
+  "connect": {
+    "Control": "Vehicle",
+    "Diagnostics": {"physical": "Diagnostics NIC", "virtual": "Lab"}
+  }
+}
+```
+
 ## 外につながる実行の時間（`--time-policy`）
 
 次のどちらかに当てはまる実行は、シミュレーションの外につながっています。
@@ -315,7 +341,7 @@ BODY_LIN (lin): SIL Kit only (there is no bridge for LIN)
 | `vehicle_sil` | vehicle-sil の版です。 |
 | `file` | 渡されたとおりのファイルです。 |
 | `result` | `listed`: この PC にあるブリッジは、すべて一覧を作れました（ないブリッジ `tool-missing` は答えの一部です）。`failed`: あるブリッジが一覧を作れなかったか、ファイルに誤りがある（ネットワークの種類の誤りも）か、`--connect` が不明なネットワークを指している（`connect-network`）か、要求した先が使えません。`unreadable`: ファイルを読めません。`usage`: コマンドラインの誤りです。 |
-| `request` | `--request` または `--connect` があるときだけ。`file`: 渡されたとおりの要求ファイル（`--request` を使わないときは `null`）。`connect[]`: 最終的に接続する（`none` 以外）一覧にしたネットワークごとに 1 つ。`network`、書かれたとおりの `target`、`usable`（真偽値）、使えない先には `code` と `reason`（使える先は `null`）。 |
+| `request` | `--request`、`--connect`、`--connect-virtual` のいずれかがあるときだけ。`file`: 渡されたとおりの要求ファイル（`--request` を使わないときは `null`）。`connect[]`: 一覧にしたネットワークの接続先ごとに 1 つ。併用時は 2 件で、仮想側に `side: "virtual"` が付きます。`network`、書かれたとおりの `target`、`usable`（真偽値）、使えない先には `code` と `reason`（使える先は `null`）。 |
 | `networks[]` | ファイルの順のネットワークです。`--network` があれば、その 1 つです。この PC で一覧にする backend ごとに 1 つずつ、続けて並びます（Linux の Ethernet は `packet` と `tap`）。 |
 | `networks[].name` | ネットワークの名前です。 |
 | `networks[].kind` | `can`、`ethernet`、`lin`。ファイルの種類に誤りがあれば `null` です。 |

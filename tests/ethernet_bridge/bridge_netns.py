@@ -5,9 +5,9 @@ made in a network namespace of a user namespace (as tests/multi_host/two_hosts.p
 computers), with a SIL Kit registry and a SIL Kit peer (eth_bridge_it_peer --mode answer) inside.
 The "device outside" is this script, with packet sockets of its own.
 
-  bridge_netns.py --scenario <tap|packet|pcap|launch|launch_tap> --bridge <vehicle_sil_ethernet_bridge>
+  bridge_netns.py --scenario <tap|packet|pcap|launch|launch_tap|launch_host|launch_dual> --bridge <vehicle_sil_ethernet_bridge>
                   --peer <eth_bridge_it_peer> --registry <sil-kit-registry>
-                  [--launch <vehicle_sil_launch> --ecu <eth_bridge_it_ecu>]   (launch, launch_tap)
+                  [--launch <vehicle_sil_launch> --ecu <eth_bridge_it_ecu>]   (launch*)
 
 tap     the bridge on a TAP device made before it starts: frames from a packet socket on the
         device reach the SIL Kit peer unchanged and its answers come back; a frame of another
@@ -48,7 +48,7 @@ launch  vehicle_sil_launch run --connect ETH_EXT=va starts the bridge itself (fo
         run passes without a finding, the bridge was given the ECU's MAC address as --src-mac, and
         the launcher stopped it with exit code 0 at the end. The result and the events "outside"
         count at least 3 frames each way, as the bridge's last statistics line in its log does.
-Every scenario but launch and launch_tap: real Linux interfaces and refusal paths.
+Every scenario but launch*: real Linux interfaces and refusal paths.
 
 Exit code 77 (skipped), with the reason, where this cannot be made:
  - no user namespaces (not Linux; no unshare or ip; unprivileged user namespaces turned off): as
@@ -875,20 +875,28 @@ def pcap(world: World) -> None:
     say("pcap: the interface removed while the bridge ran: FAIL and exit code 1")
 
 
-def launch(world: World, backend: str = "packet") -> None:
+def launch(world: World, backend: str = "packet", *, host: bool = False, dual: bool = False) -> None:
+    # In dual mode only the TAP answers. The cable sees the first unknown unicast, then
+    # learning the reply on the TAP must prevent subsequent copies on the cable.
+    cable = None
     # packet: a veth pair is the cable, the bridge opens va and the device is at vb (--connect ETH_EXT=va).
     # tap: the bridge opens the TAP device vsil0 itself (--connect ETH_EXT=tap:vsil0) and the device is a socket on it.
-    if backend == "tap":
+    if backend == "tap" or host:
         interface, target = "vsil0", "tap:vsil0"
         make("ip", "tuntap", "add", "dev", "vsil0", "mode", "tap")
         make("ip", "link", "set", "vsil0", "up")
         far = Wire("vsil0")
-    else:
+        if host:
+            interface, target = "", "none"
+    if (not host and backend == "packet") or dual:
         interface, target = "va", "va"
         make("ip", "link", "add", "va", "type", "veth", "peer", "name", "vb")
         make("ip", "link", "set", "va", "up")
         make("ip", "link", "set", "vb", "up")
-        far = Wire("vb")  # the device at the other end of the cable
+        if dual:
+            cable = Wire("vb")
+        else:
+            far = Wire("vb")  # the device at the other end of the cable
 
     # The device answers each frame of the ECU (eth_bridge_it_ecu.cpp: from PEER_MAC to DEVICE_MAC), to the ECU.
     answered: list[bytes] = []
@@ -924,6 +932,7 @@ def launch(world: World, backend: str = "packet") -> None:
                 f"    within_ms: {int(WAIT * 1000)}\n")
     # The launcher finds the bridge on PATH (it is not next to vehicle_sil_launch in the build).
     env = dict(os.environ, PATH=os.path.dirname(world.bridge_path) + os.pathsep + os.environ.get("PATH", ""))
+    selection = {"virtual": "tap:vsil0", "physical": target} if host else target
     run_cmd = json.dumps({
         "command": "run",
         "intent": {
@@ -932,7 +941,7 @@ def launch(world: World, backend: str = "packet") -> None:
             "strict": True,
             "stop_at_ms": 600000,
             "late_tolerance_ms": 60000,
-            "connect": {"ETH_EXT": target},
+            "connect": {"ETH_EXT": selection},
         },
     })
     run = world.run([world.args.launch, "serve", "--once", "--log-dir", "logs", "sim.yaml"], env, stdin_line=run_cmd)
@@ -947,7 +956,17 @@ def launch(world: World, backend: str = "packet") -> None:
     check(result["result"] == "passed" and result["errors"] == 0 and result["warnings"] == 0 and result["notes"] == 0,
           f"the run passes without a finding (--strict):\n{text}")
     check(len(answered) >= 3, f"the ECU's frames reached the device at the other end ({len(answered)} answered):\n{text}")
+    if cable:
+        copies = []
+        while (got := cable._receive(0.05)) is not None:
+            data, kind = got
+            if kind != PACKET_OUTGOING and data[:12] == DEVICE_MAC + PEER_MAC:
+                copies.append(data[14])
+        check(copies and copies[0] == answered[0][14] and len(copies) < len(answered),
+              f"unknown frames flood but learned host unicast stays off the cable: {copies}, {len(answered)} answered")
     outside = result["outside"]
+    if host:
+        check(outside[0].get("virtual_target") == "tap:vsil0", f"missing host target: {outside}")
     check(len(outside) == 1 and {k: outside[0][k] for k in ("network", "target", "participant")}
           == {"network": "ETH_EXT", "target": target, "participant": "bridge.ETH_EXT"},
           f"the result says where ETH_EXT was connected:\n{outside}")
@@ -962,13 +981,18 @@ def launch(world: World, backend: str = "packet") -> None:
     check(len(bridge) == 1 and bridge[0]["for_network"] == "ETH_EXT" and bridge[0]["ended"] == "stopped"
           and bridge[0]["exit_code"] == 0, f"the launcher stopped the bridge at the end, with exit code 0:\n{bridge}")
     started = [e for e in events if e["event"] == "participant" and e.get("name") == "bridge.ETH_EXT" and e["state"] == "started"]
-    check(len(started) == 1 and started[0]["command"][0] == world.bridge_path
-          and started[0]["command"][1:9] == ["--network", "ETH_EXT", "--backend", backend, "--interface", interface,
-                                             "--src-mac", "02:00:00:00:00:01"],
-          f"the launcher started the bridge of PATH on {interface} with --backend {backend}, with the ECU's MAC address as the "
-          f"filter:\n{started}")
+    expected = [world.bridge_path, "--network", "ETH_EXT", "--backend", backend]
+    if interface:
+        expected.extend(["--interface", interface])
+    if host:
+        expected.extend(["--host-interface", "vsil0"])
+    expected.extend(["--src-mac", "02:00:00:00:00:01"])
+    check(len(started) == 1 and started[0]["command"][:len(expected)] == expected,
+          f"one bridge with the requested links and the ECU's MAC filter: {started}")
     bridge_lines = "\n".join(e["line"] for e in events if e["event"] == "log" and e.get("source") == "bridge.ETH_EXT")
     wanted = "<-> packet 'va' (network interface)" if backend == "packet" else "<-> tap 'vsil0' (TAP device in this computer)"
+    if host:
+        wanted = "vsil0"
     check(wanted in bridge_lines, f"the bridge opened the backend that the launcher passed, {backend}:\n{bridge_lines}")
     # The launcher reads the bridge's statistics lines (all in its log) and shows the last one, once.
     with open(os.path.join(world.work, "logs", "bridge.ETH_EXT.log"), encoding="utf-8") as f:
@@ -999,6 +1023,8 @@ def inner(args: argparse.Namespace) -> None:
             launch(world)
         elif args.scenario == "launch_tap":
             launch(world, "tap")
+        elif args.scenario in ("launch_host", "launch_dual"):
+            launch(world, host=True, dual=args.scenario == "launch_dual")
         else:
             pcap(world)
     finally:
@@ -1008,7 +1034,7 @@ def inner(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--scenario", required=True, choices=("tap", "packet", "pcap", "launch", "launch_tap"))
+    parser.add_argument("--scenario", required=True, choices=("tap", "packet", "pcap", "launch", "launch_tap", "launch_host", "launch_dual"))
     parser.add_argument("--bridge", required=True, help="vehicle_sil_ethernet_bridge")
     parser.add_argument("--peer", required=True, help="eth_bridge_it_peer")
     parser.add_argument("--registry", required=True, help="sil-kit-registry")

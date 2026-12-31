@@ -143,7 +143,7 @@ TimeLock time_lock(const SimulationConfig& config, std::span<const ConnectReques
     TimeLock lock;
     for (const ConnectRequest& request : connect)
     {
-        if (request.target != kNoTarget)
+        if (request.connects())
         {
             lock.connected.push_back(request.network);
         }
