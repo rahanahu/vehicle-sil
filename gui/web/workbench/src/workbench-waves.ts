@@ -215,7 +215,13 @@ function mergeSingleWaveHistory(
         !inheritedGap &&
         prefix.length > 0 &&
         point.gapBefore &&
-        !newest.some((n) => n.sampleMs <= point.sampleMs && n.gapBefore)
+        !newest.some(
+          (n, i) =>
+            n.gapBefore &&
+            (i === 0 ||
+              (typeof newest[i - 1]?.sampleMs === 'number' &&
+                newest[i - 1]!.sampleMs < point.sampleMs)),
+        )
       ) {
         inheritedGap = point;
       }

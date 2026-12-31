@@ -1318,4 +1318,66 @@ describe('VariablesFeed and WatchRegistry upstream waveform continuity', () => {
       front.close();
     }
   });
+
+  it('does not retroactively split the final sample when a delayed cached values frame arrives after variables(state=ended) on legacy servers', async () => {
+    const { front, deliver, activeWatchId } = makeRig();
+    try {
+      await deliver(
+        makeVarHello(
+          makeVarSession(1, {
+            variables: makePeersSummary([
+              { name: 'Engine', incarnation: 'inc-e1', connection_id: 1 },
+            ]),
+          }),
+        ),
+        makeSynced(1),
+      );
+      const waves = createWaveforms(front, { history: 100 });
+      waves.setSignals(['Engine.engine.speed']);
+      await vi.advanceTimersByTimeAsync(0);
+      const wid = activeWatchId();
+
+      await deliver(
+        makeValuesMsg(wid, 100, false, {
+          Engine: { sample_ms: 100, values: { 'engine.speed': 550 } },
+        }),
+        makeValuesMsg(wid, 120, false, {
+          Engine: { sample_ms: 120, values: { 'engine.speed': 650 } },
+        }),
+      );
+      await deliver({
+        type: 'variables',
+        run_id: '1',
+        variables: makePeersSummary([
+          { name: 'Engine', connected: false, incarnation: 'inc-e1', connection_id: 0 },
+        ]),
+      });
+      await deliver({
+        type: 'variables',
+        run_id: '1',
+        variables: {
+          ...makePeersSummary([
+            { name: 'Engine', connected: false, incarnation: 'inc-e1', connection_id: 0 },
+          ]),
+          state: 'ended',
+        },
+      });
+      // Delayed cached values frame for the last pre-stop sample arrives after variables(state=ended).
+      await deliver(
+        makeValuesMsg(wid, 120, false, {
+          Engine: { sample_ms: 120, values: { 'engine.speed': 650 } },
+        }),
+      );
+
+      const pts = waves.series.get()[0]!.points;
+      expect(pts).toEqual([
+        { sampleMs: 100, value: 550 },
+        { sampleMs: 120, value: 650 },
+      ]);
+      expect(toWaveformSegments(pts)).toHaveLength(1);
+      waves.close();
+    } finally {
+      front.close();
+    }
+  });
 });

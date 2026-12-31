@@ -403,7 +403,7 @@ test('examples/gui_custom real SIL: toWaveformSegments splits across Engine stop
     await page.locator('#btn-start').click();
     await expect(page.locator('#run-state')).toHaveText('running', { timeout: RUN_TIMEOUT });
     await expect(page.locator('#rpm-value')).toHaveText('1200 rpm', { timeout: RUN_TIMEOUT });
-    await expect(page.locator('#wave-meta')).toContainText(/^[2-9]\d* pts · 1 segs/, {
+    await expect(page.locator('#wave-meta')).toContainText(/^(?:[2-9]|[1-9]\d+) pts · 1 segs/, {
       timeout: RUN_TIMEOUT,
     });
 

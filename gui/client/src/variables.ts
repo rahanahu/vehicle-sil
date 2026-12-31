@@ -165,7 +165,7 @@ export class VariablesFeed implements Omit<ClientVariables, 'bind'> {
         const cut = key.indexOf('\u0000');
         if (cut < 0) return false;
         const state = this.stateValue.get();
-        if (state.status !== 'ready') return false;
+        if (state.status !== 'ready') return true;
         const peerName = key.slice(0, cut);
         const peer = state.peers.find((p) => p.name === peerName);
         return peer === undefined || !peer.connected;

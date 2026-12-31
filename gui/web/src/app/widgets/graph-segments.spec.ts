@@ -803,6 +803,72 @@ describe('workbench-waves upstream segmentation and history inheritance', () => 
     expect(alreadyMarkedSegs).toHaveLength(2);
     expect(alreadyMarkedSegs[0]?.points.map((p) => p.sampleMs)).toEqual([100, 200, 500]);
     expect(alreadyMarkedSegs[1]?.points.map((p) => p.sampleMs)).toEqual([520]);
+
+    // Phase-offset single restart where Tab 2 observes the post-gap point slightly later (530 > 520)
+    // must NOT duplicate the gap onto 500.
+    const [phaseOffsetSingleRestart] = mergeWaveHistories(
+      [speedTrace],
+      new Map([
+        [
+          key,
+          [
+            { sampleMs: 500, value: 1200 },
+            { sampleMs: 530, value: 1200, gapBefore: true, gapKind: 'peer-disconnected' },
+            { sampleMs: 550, value: 1200 },
+          ],
+        ],
+      ]),
+      new Map([
+        [
+          key,
+          [
+            { sampleMs: 100, value: 1200 },
+            { sampleMs: 200, value: 1200 },
+            { sampleMs: 480, value: 1200 },
+            { sampleMs: 520, value: 1200, gapBefore: true, gapKind: 'peer-disconnected' },
+          ],
+        ],
+      ]),
+    );
+    const singleRestartSegs = toWaveformSegments(phaseOffsetSingleRestart);
+    expect(singleRestartSegs).toHaveLength(2);
+    expect(singleRestartSegs[0]?.points.map((p) => p.sampleMs)).toEqual([100, 200, 480, 500]);
+    expect(singleRestartSegs[1]?.points.map((p) => p.sampleMs)).toEqual([530, 550]);
+    expect(singleRestartSegs[1]?.gapBefore).toBe('peer-disconnected');
+
+    // Two genuinely independent gaps (inherited gap before 520 AND a later live gap at 800 after 600)
+    // must both be preserved (3 segments, 2 gaps).
+    const [twoIndependentGaps] = mergeWaveHistories(
+      [speedTrace],
+      new Map([
+        [
+          key,
+          [
+            { sampleMs: 500, value: 1200 },
+            { sampleMs: 600, value: 1200 },
+            { sampleMs: 800, value: 1200, gapBefore: true, gapKind: 'peer-disconnected' },
+            { sampleMs: 900, value: 1200 },
+          ],
+        ],
+      ]),
+      new Map([
+        [
+          key,
+          [
+            { sampleMs: 100, value: 1200 },
+            { sampleMs: 200, value: 1200 },
+            { sampleMs: 520, value: 1200, gapBefore: true, gapKind: 'peer-disconnected' },
+          ],
+        ],
+      ]),
+    );
+    const twoGapSegs = toWaveformSegments(twoIndependentGaps);
+    expect(twoGapSegs).toHaveLength(3);
+    expect(twoGapSegs[0]?.points.map((p) => p.sampleMs)).toEqual([100, 200]);
+    expect(twoGapSegs[1]?.points.map((p) => p.sampleMs)).toEqual([500, 600]);
+    expect(twoGapSegs[1]?.gapBefore).toBe('peer-disconnected');
+    expect(twoGapSegs[2]?.points.map((p) => p.sampleMs)).toEqual([800, 900]);
+    expect(twoGapSegs[2]?.gapBefore).toBe('peer-disconnected');
   });
 
   it('sanitizes malformed BroadcastChannel histories and scopes inherited waves by run key', () => {
