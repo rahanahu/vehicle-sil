@@ -382,7 +382,7 @@ describe('vsil-* element contracts and property reflection', () => {
         expect(hasAccessor(el, prop), `${tag}.${prop} (from ${attr})`).toBe(true);
       }
     }
-    expect(totalObserved).toBe(81);
+    expect(totalObserved).toBe(82);
   });
 
   it('reflects vsil-session, vsil-config-select, and vsil-meter properties to attributes', async () => {

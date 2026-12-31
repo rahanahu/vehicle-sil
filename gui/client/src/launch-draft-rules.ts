@@ -653,13 +653,12 @@ export function reduceLaunchDraft(
       if (typeof action.network !== 'string' || action.network.length === 0) {
         throw new ActionError('invalid-argument', 'network must be a non-empty string', 'refused');
       }
-      const copy = { ...prevSelection.connect };
+      const copy = { ...prevSelection.connect, [action.network]: action.target };
       const expectCopy: Record<string, XlExpectation> = { ...prevSelection.expect_xl };
       if (action.target === 'none' || action.target === '') {
         delete copy[action.network];
         delete expectCopy[action.network];
       } else {
-        copy[action.network] = action.target;
         if (action.expect_xl !== undefined && action.expect_xl !== null) {
           if (parseXlTargetValue(action.target) === null) {
             throw new ActionError(

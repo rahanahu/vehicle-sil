@@ -62,7 +62,10 @@ vsil-scenario-result > .vsil {
 
 .vsil-nic-choice {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.25rem;
+  min-inline-size: 0;
+  max-inline-size: 100%;
 }
 
 .vsil-nic-warning {

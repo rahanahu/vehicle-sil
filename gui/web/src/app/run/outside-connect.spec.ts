@@ -214,13 +214,17 @@ describe('OutsideChoice', () => {
 
     virtual.value = 'tap:lab';
     virtual.dispatchEvent(new Event('change'));
-    expect(draft.get().selection.connect).toEqual({ ETH_EXT: { physical: 'fake0', virtual: 'tap:lab' } });
+    expect(draft.get().selection.connect).toEqual({
+      ETH_EXT: { physical: 'fake0', virtual: 'tap:lab' },
+    });
 
     // Detaching <vsil-connect> does NOT clear LaunchDraft.selection.connect
     fixture.componentInstance.check.set(null);
     await fixture.whenStable();
     expect(element().querySelector('vsil-connect')).toBeNull();
-    expect(draft.get().selection.connect).toEqual({ ETH_EXT: { physical: 'fake0', virtual: 'tap:lab' } });
+    expect(draft.get().selection.connect).toEqual({
+      ETH_EXT: { physical: 'fake0', virtual: 'tap:lab' },
+    });
   });
 
   it('pins Vector XL 4-tuple on explicit choice in Angular LaunchDraft and reverts on re-list serial change without backfill', async () => {

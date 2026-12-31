@@ -1706,6 +1706,17 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
           'refused',
         );
       }
+      if (
+        session.unreadable.some(
+          (field) => field === 'intent.connect' || field.startsWith('intent.connect.'),
+        )
+      ) {
+        throw new ActionError(
+          'invalid-argument',
+          'the registered network selections are unreadable',
+          'refused',
+        );
+      }
       const waitUntil = resetOptions?.waitUntil;
       const timeoutMs = resetOptions?.timeoutMs;
       if (waitUntil !== undefined && waitUntil !== 'accepted' && waitUntil !== 'ready') {
@@ -1752,11 +1763,8 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
 
       const makeIntent = (checked: CheckResult | null): Intent => {
         const intent: Intent = { ...session.intent };
-        const connect = Object.fromEntries(
-          Object.entries(intent.connect ?? {}).filter(([, value]) => value !== 'none'),
-        );
         const lock = resolveEffectiveTimeLock(
-          { connect, time_policy: intent.time_policy ?? null },
+          { connect: intent.connect ?? {}, time_policy: intent.time_policy ?? null },
           checked,
         );
         delete intent.speed;

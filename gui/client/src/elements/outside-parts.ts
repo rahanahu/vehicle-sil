@@ -2,8 +2,12 @@
 // show the networks that the run connected. They have no rules: the sentences are the launcher's, the bridges' and the
 // GUI server's, and whether a target can be chosen is the launcher's `usable`.
 import { onUiTextChange, uiText } from './ui-text';
-import { reconcileConnectChoice, selectConnectChoice, stepConnectLink } from '../front-low';
-import { hasConnectTarget } from '../protocol/connect';
+import {
+  hasConnectTarget,
+  reconcileConnectChoice,
+  selectConnectChoice,
+  stepConnectLink,
+} from '../front-low';
 import { watch } from '../index';
 import type {
   CheckResult,
@@ -152,7 +156,11 @@ export class VsilConnectElement extends DraftPart {
     }
     const ethernet = this.networkKind === 'ethernet';
     const empty = () => new Option(ethernet ? uiText('nic-none') : noneText(), 'none');
-    const warning = h('p', { id: `vsil-connect-warning-${++ids}`, class: 'vsil-nic-warning', role: 'status' });
+    const warning = h('p', {
+      id: `vsil-connect-warning-${++ids}`,
+      class: 'vsil-nic-warning',
+      role: 'status',
+    });
     warning.hidden = true;
     const notes = h('ul', { id: `vsil-connect-notes-${ids}`, class: 'vsil-why' });
     const findings = h('ul', { id: `vsil-connect-findings-${ids}`, class: 'vsil-findings' });
@@ -187,7 +195,8 @@ export class VsilConnectElement extends DraftPart {
     if (frontMismatch) {
       for (const { select, side, label } of pickers) {
         select.disabled = true;
-        if (label && side) label.textContent = uiText(side === 'physical' ? 'physical-nic' : 'virtual-nic');
+        if (label && side)
+          label.textContent = uiText(side === 'physical' ? 'physical-nic' : 'virtual-nic');
       }
       setData(this, 'chosen', 'none');
       setData(this, 'reason', 'client-mismatch');
@@ -227,9 +236,17 @@ export class VsilConnectElement extends DraftPart {
     let reverted: string[] = [];
     const sayNotes = () => say(notes, [...listNotes, ...reverted]);
 
-    const write = (side: keyof EthernetConnect | null, value: string, expectXl?: XlExpectation | null) => {
+    const write = (
+      side: keyof EthernetConnect | null,
+      value: string,
+      expectXl?: XlExpectation | null,
+    ) => {
       if (!side) {
-        draft.setConnect(network, value, expectXl !== undefined ? { expect_xl: expectXl } : undefined);
+        draft.setConnect(
+          network,
+          value,
+          expectXl !== undefined ? { expect_xl: expectXl } : undefined,
+        );
         return;
       }
       const next = { ...nics() };
@@ -265,10 +282,16 @@ export class VsilConnectElement extends DraftPart {
         }
         select.value = value;
       }
-      setData(this, 'chosen', chosen(ethernet ? 'physical' : null));
+      setData(
+        this,
+        'chosen',
+        ethernet ? (selected.physical ?? selected.virtual ?? 'none') : chosen(null),
+      );
       if (!ethernet) return;
 
-      const backend = selected.physical ? pickers[0]?.offered.get(selected.physical)?.backend : null;
+      const backend = selected.physical
+        ? pickers[0]?.offered.get(selected.physical)?.backend
+        : null;
       const warningKey =
         selected.physical && selected.virtual
           ? 'dual-nic-routes'
@@ -388,7 +411,12 @@ export class VsilConnectElement extends DraftPart {
         }
         const value = chosen(side);
         const fallback = side ? `cleared the ${side} NIC` : undefined;
-        const decision = reconcileConnectChoice(value, side ? null : pinnedExpectXl(), targets, fallback);
+        const decision = reconcileConnectChoice(
+          value,
+          side ? null : pinnedExpectXl(),
+          targets,
+          fallback,
+        );
         if (decision.action === 'revert') {
           firstReverted ??= value;
           newReverts.push(decision.reason);
@@ -688,7 +716,8 @@ export class VsilConnectElement extends DraftPart {
       for (const { select, side, label } of pickers) {
         const noneOption = [...select.options].find((option) => option.value === 'none');
         if (noneOption) noneOption.textContent = empty().text;
-        if (label && side) label.textContent = uiText(side === 'physical' ? 'physical-nic' : 'virtual-nic');
+        if (label && side)
+          label.textContent = uiText(side === 'physical' ? 'physical-nic' : 'virtual-nic');
       }
       show();
     };
@@ -756,8 +785,10 @@ function row(outside: Outside): HTMLElement {
       'span',
       { class: 'vsil-target' },
       outside.virtual_target
-        ? [outside.target, outside.virtual_target].filter((target) => target && target !== 'none').join(', ')
-        : outside.target ?? '-',
+        ? [outside.target, outside.virtual_target]
+            .filter((target) => target && target !== 'none')
+            .join(', ')
+        : (outside.target ?? '-'),
     ),
     ': ',
     h(

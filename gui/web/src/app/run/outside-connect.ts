@@ -114,7 +114,12 @@ export class PartHost implements OnInit {
       <h3 i18n>外につなぐ</h3>
       <p class="hint" i18n>つなぐ先の一覧は、GUI サーバーが動いている PC のものです。</p>
       @for (network of networks(); track network.key) {
-        <div class="network" role="group" [attr.aria-label]="network.name" [attr.data-testid]="'connect-' + network.name">
+        <div
+          class="network"
+          role="group"
+          [attr.aria-label]="network.name"
+          [attr.data-testid]="'connect-' + network.name"
+        >
           <span class="name">
             {{ network.name }} <span class="kind" lang="en">({{ network.kind }})</span>
           </span>
@@ -236,6 +241,7 @@ export class PartHost implements OnInit {
     }
     :host ::ng-deep .vsil-nic-choice {
       display: grid;
+      grid-template-columns: minmax(0, 1fr);
       gap: var(--app-space-1);
       margin-block-end: var(--app-space-2);
     }

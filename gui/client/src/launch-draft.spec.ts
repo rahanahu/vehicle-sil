@@ -132,15 +132,24 @@ describe('createLaunchDraft', () => {
     draft.dispose();
   });
 
-  it.each([false, true])(
-    'resets the same run after a fresh check and observed end (start paused: %s)',
-    async (paused) => {
+  it.each([
+    { paused: false },
+    { paused: true },
+    { paused: false, connect: { ETH1: { physical: 'eth0', virtual: 'tap:host0' }, ETH2: {} } },
+  ])(
+    'resets the same run after a fresh check and observed end (%j)',
+    async ({ paused, connect }) => {
       const rig = await harness.open();
       await rig.deliver(
         helloMsg({
           session: summary({
             file: 'registered.yaml',
-            intent: { variant: 'registered', speed: 4, start_paused: !paused },
+            intent: {
+              variant: 'registered',
+              speed: 4,
+              start_paused: !paused,
+              ...(connect ? { connect } : {}),
+            },
             launcher_state: stateEvent(1, { speed: 3 }),
           }),
           allowed: serverAllowed(1, alreadyRunning),
@@ -155,11 +164,12 @@ describe('createLaunchDraft', () => {
       const expected = {
         file: 'registered.yaml',
         variant: 'registered',
-        speed: 3,
+        ...(connect ? { connect } : { speed: 3 }),
         ...(paused ? { start_paused: true } : {}),
       };
       const check = rig.http.expectOne('api/check');
       expect(check.request.body).toMatchObject(expected);
+      if (connect) expect(check.request.body).not.toHaveProperty('speed');
       if (!paused) expect(check.request.body).not.toHaveProperty('start_paused');
       rig.http.expectNone('api/stop-session');
       check.flush(makeCheckResponse('registered.yaml'));
@@ -189,6 +199,26 @@ describe('createLaunchDraft', () => {
       pref.dispose();
     },
   );
+
+  it('refuses to reset a run whose Ethernet selection could only be read in part', async () => {
+    const rig = await harness.open();
+    await rig.deliver(
+      helloMsg({
+        session: summary({ intent: { connect: { ETH1: { physical: 'eth0', virtual: null } } } }),
+        allowed: serverAllowed(1, alreadyRunning),
+      }),
+      { type: 'synced', run_id: '1', last_seq: 11 },
+    );
+    const draft = createLaunchDraft(rig.front, fixedDraft);
+    await expect(draft.resetRun({ instance: 'x', run_id: '1' })).rejects.toMatchObject({
+      code: 'invalid-argument',
+      outcome: 'refused',
+    });
+    rig.http.expectNone('api/check');
+    rig.http.expectNone('api/stop-session');
+    rig.http.expectNone('api/run');
+    draft.dispose();
+  });
 
   it('reads the speed at reset entry and aborts if limits change before Stop transport', async () => {
     const rig = await harness.running(stateEvent(1, { speed: 2 }));

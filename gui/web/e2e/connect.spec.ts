@@ -82,7 +82,12 @@ test('outside network connection: lazy list on open, 1x real-time lock badge, ac
     // Start run: verifies connect payload, active outside row, real-time lock badge, and next-run draft stays visible (D7)
     await start(page);
     expect(posted.filter((p) => p.path === '/api/run')).toEqual([
-      { path: '/api/run', body: expect.objectContaining({ connect: { ETH_EXT: { physical: 'fake0', virtual: 'tap:fake-tap' } } }) },
+      {
+        path: '/api/run',
+        body: expect.objectContaining({
+          connect: { ETH_EXT: { physical: 'fake0', virtual: 'tap:fake-tap' } },
+        }),
+      },
     ]);
     await expect(lockBadge).toBeVisible();
     await selectRunTab(page, 'diagnostics');
@@ -162,7 +167,9 @@ test('outside network connection: single list per open without duplicate POST on
     await choose(page, 'connect.yaml');
     await openAdvancedOptions(page);
 
-    const ethSelect = page.getByTestId('connect-ETH_EXT').getByRole('combobox', { name: 'Physical NIC' });
+    const ethSelect = page
+      .getByTestId('connect-ETH_EXT')
+      .getByRole('combobox', { name: 'Physical NIC' });
     await expect(ethSelect).toHaveValue('none');
     expect(listed).toEqual([]);
 
@@ -200,7 +207,7 @@ test('outside network connection: single list per open without duplicate POST on
     await page.keyboard.press('Escape');
     await expect.poll(() => ethSelect.evaluate((s) => s.matches(':open'))).toBe(false);
 
-    // Closed-select type-ahead containing spaces ("sil kit") fetches once and stays closed.
+    // Closed-select type-ahead containing spaces fetches once and stays closed.
     const fourthEth = waitListResponse('ETH_EXT');
     await page.keyboard.press('s');
     await fourthEth;

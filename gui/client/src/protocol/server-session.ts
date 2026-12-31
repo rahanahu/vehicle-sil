@@ -372,7 +372,7 @@ const readSessionIntent = (value: unknown, path: string, u: Unreadable): Session
     if (read !== undefined) out.params = read;
   }
   if (f['connect'] !== undefined) {
-    const read = field(f, path, 'connect', soft(partlyRecord(readConnectSelection, u), undefined, u));
+    const read = field(f, path, 'connect', soft(record(readConnectSelection), undefined, u));
     if (read !== undefined) out.connect = read;
   }
   if (f['speed'] !== undefined) {

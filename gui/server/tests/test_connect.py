@@ -102,6 +102,21 @@ def test_ethernet_nic_selections_are_checked_and_restored_from_session_intent(tm
     run_stub_gui(main, tmp_path)
 
 
+def test_the_same_npcap_target_cannot_fill_both_nic_roles(tmp_path: Path) -> None:
+    async def main(c: Client) -> None:
+        await listed(c)
+        body = {"file": FILE, "connect": {"ETH_EXT": {"physical": "fake0", "virtual": "fake1"}}}
+        status, reply = await c.post("api/check", body)
+        assert status == 200 and reply["check"]["result"] == "passed", reply
+
+        body["connect"]["ETH_EXT"]["virtual"] = "fake0"
+        for endpoint in ("api/check", "api/run"):
+            error = refused(*await c.post(endpoint, body), "invalid-field")
+            assert error["detail"] == {"network": "ETH_EXT", "target": "fake0", "side": "virtual"}
+
+    run_stub_gui(main, tmp_path, env={"REPLAY_ETHERNET_BACKEND": "npcap"})
+
+
 @pytest.mark.skipif(not POSIX, reason="the stand-in launcher is a script")
 def test_connect_and_time_policy_go_to_the_launcher_in_the_request_file(tmp_path: Path) -> None:
     seen = tmp_path / "seen"
