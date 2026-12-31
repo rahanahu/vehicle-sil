@@ -27,7 +27,7 @@ namespace vehicle_sil::eth_link {
 ///  - a frame from the outside whose source is on the SIL Kit side conflicts if the external
 ///    port excludes its own transmissions. Otherwise it is reported as SilKitSide;
 ///  - a frame whose source was learned on a different external port conflicts as well.
-/// Group (broadcast, multicast) and all-zero source addresses are never learned.
+/// Group (broadcast, multicast) source addresses are never learned.
 ///
 /// Fixed capacity, allocated in the constructor. When it is full, an address on the SIL Kit side
 /// (or on both) takes the place of the oldest address on the outside; an address on the outside

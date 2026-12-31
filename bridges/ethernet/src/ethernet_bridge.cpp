@@ -619,7 +619,8 @@ void EthernetBridge::on_external_frame(ExternalPort& port, const eth_link::LinkE
 std::optional<MacSideTable::Side> EthernetBridge::destination_side(std::span<const std::uint8_t> frame) const
 {
     const auto destination = *eth_link::destination_of(frame);
-    if (!table_ || destination.is_group())
+    // Keep the source guard even for a zero placeholder, but it identifies no destination.
+    if (!table_ || destination.is_group() || destination.value() == 0)
     {
         return std::nullopt;
     }

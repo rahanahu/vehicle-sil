@@ -152,7 +152,7 @@ bool MacSideTable::insert(std::uint64_t key, Side side, Clock::time_point expiry
 
 MacSideTable::Result<MacSideTable::FromSilKit> MacSideTable::on_silkit_source(const MacAddress& source)
 {
-    if (source.is_group() || source.value() == 0)
+    if (source.is_group())
     {
         return {FromSilKit::Forward};
     }
@@ -191,7 +191,7 @@ MacSideTable::Result<MacSideTable::FromSilKit> MacSideTable::on_silkit_source(co
 MacSideTable::Result<MacSideTable::FromExternal> MacSideTable::on_external_source(const MacAddress& source, bool learn,
                                                                                   Side side, std::optional<bool> echoes)
 {
-    if (source.is_group() || source.value() == 0)
+    if (source.is_group())
     {
         return {FromExternal::Forward};
     }
@@ -233,7 +233,7 @@ MacSideTable::Result<MacSideTable::FromExternal> MacSideTable::on_external_sourc
 
 bool MacSideTable::add_silkit_address(const MacAddress& address)
 {
-    if (address.is_group() || address.value() == 0)
+    if (address.is_group())
     {
         return false;
     }

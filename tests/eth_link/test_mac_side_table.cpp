@@ -76,6 +76,15 @@ TEST_CASE(mac_side_table_an_address_on_both_sides_is_blocked_both_ways)
     CHECK(table.on_silkit_source(kEcu).outcome == FromSilKit::Forward);
 }
 
+TEST_CASE(mac_side_table_preserves_the_loop_guard_for_an_all_zero_source)
+{
+    MacSideTable table;
+    const MacAddress zero{};
+    CHECK(table.on_silkit_source(zero).outcome == FromSilKit::Forward);
+    CHECK(table.on_external_source(zero, true, Side::Host, false).outcome == FromExternal::NewConflict);
+    CHECK(table.on_silkit_source(zero).outcome == FromSilKit::Blocked);
+}
+
 TEST_CASE(mac_side_table_never_learns_group_addresses)
 {
     MacSideTable table;
