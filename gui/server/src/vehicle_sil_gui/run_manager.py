@@ -66,7 +66,8 @@ from .contracts import (
 )
 from .direct_xl import DirectXlOwner
 from .hub import Hub, encode
-from .launcher import NO_CONNECTION, Launcher, hide_request, hide_request_in_event
+from .contracts.connect import ConnectValue, connect_endpoints
+from .launcher import Launcher, hide_request, hide_request_in_event
 from .refusal import Refused
 from .run_sink import MAX_LINE, Run, _RunSink
 from .run_state import (
@@ -1239,7 +1240,8 @@ class RunManager:
         config = self._configs.resolve(body.get("file"))
         await self.ensure_usable()
         scenario = await self._configs.resolve_scenario(config, body.get("scenario"))
-        need_metadata = needs_run_metadata(list(req.disable or ()), list(req.manual or ()), req.connect or {})
+        connect = req.model_dump(include={"connect"}, exclude_unset=True).get("connect", {})
+        need_metadata = needs_run_metadata(list(req.disable or ()), list(req.manual or ()), connect)
         resolved = await self._configs.resolve_run(
             config,
             req,
@@ -1337,7 +1339,7 @@ class RunManager:
 
     def _reserve_xl_plan(
         self,
-        connect: Mapping[str, str],
+        connect: Mapping[str, ConnectValue],
         routes: Mapping[tuple[str, str], ListedTarget],
         expected_xl: Mapping[str, tuple[int, int, int, int]] | None,
     ) -> XlBridgePlan | None:
@@ -1359,9 +1361,7 @@ class RunManager:
                 {"mutated": False},
             )
         selected: dict[str, DirectXlSelection] = {}
-        for network, target in connect.items():
-            if target == NO_CONNECTION:
-                continue
+        for network, _, target in connect_endpoints(connect):
             route = routes.get((network, target))
             if route is None or route.backend != "xl":
                 continue

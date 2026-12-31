@@ -3,11 +3,13 @@
 // GUI server's, and whether a target can be chosen is the launcher's `usable`.
 import { onUiTextChange, uiText } from './ui-text';
 import { reconcileConnectChoice, selectConnectChoice, stepConnectLink } from '../front-low';
+import { hasConnectTarget } from '../protocol/connect';
 import { watch } from '../index';
 import type {
   CheckResult,
   ConnectEntry,
   ConnectTarget,
+  EthernetConnect,
   Finding,
   Front,
   Intent,
@@ -75,7 +77,7 @@ function findingsFor(
   const locks = Array.isArray(because) && because.includes(network);
   const others = new Set(
     Object.entries(intent.connect ?? {})
-      .filter(([name, target]) => name !== network && target !== 'none')
+      .filter(([name, target]) => name !== network && hasConnectTarget(target))
       .map(([name]) => name),
   );
   const lines: { text: string; finding: Finding }[] = [];
@@ -110,7 +112,7 @@ function targetText(target: ConnectTarget): string {
  * atomically inside `LaunchDraft`).
  */
 export class VsilConnectElement extends DraftPart {
-  static override observedAttributes = ['network', 'file'];
+  static override observedAttributes = ['network', 'file', 'network-kind'];
 
   get network(): string {
     return this.getAttribute('network') ?? '';
@@ -126,9 +128,17 @@ export class VsilConnectElement extends DraftPart {
     this.reflectNonEmpty('file', value);
   }
 
+  get networkKind(): 'can' | 'ethernet' | null {
+    const kind = this.getAttribute('network-kind');
+    return kind === 'can' || kind === 'ethernet' ? kind : null;
+  }
+  set networkKind(value: 'can' | 'ethernet' | null) {
+    this.reflectNonEmpty('network-kind', value);
+  }
+
   constructor() {
     super();
-    this.upgrade('draft', 'network', 'file');
+    this.upgrade('draft', 'network', 'file', 'networkKind');
   }
 
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
@@ -140,16 +150,45 @@ export class VsilConnectElement extends DraftPart {
         `<${this.localName}> needs the attribute network="<name>" (a can or ethernet network of the configuration file)`,
       );
     }
-    const select = h('select', {}, new Option(noneText(), 'none'));
-    const notes = h('ul', { id: `vsil-connect-notes-${++ids}`, class: 'vsil-why' });
+    const ethernet = this.networkKind === 'ethernet';
+    const empty = () => new Option(ethernet ? uiText('nic-none') : noneText(), 'none');
+    const warning = h('p', { id: `vsil-connect-warning-${++ids}`, class: 'vsil-nic-warning', role: 'status' });
+    warning.hidden = true;
+    const notes = h('ul', { id: `vsil-connect-notes-${ids}`, class: 'vsil-why' });
     const findings = h('ul', { id: `vsil-connect-findings-${ids}`, class: 'vsil-findings' });
-    select.setAttribute('aria-describedby', `${notes.id} ${findings.id}`);
-    root.append(select, notes, findings);
+
+    const makePicker = (side: keyof EthernetConnect | null) => {
+      const select = h('select', {}, empty());
+      const describedBy = [notes.id, findings.id];
+      const label = side ? h('label', { for: `vsil-connect-${side}-${ids}` }) : null;
+      if (side && label) {
+        setData(select, 'nic', side);
+        select.id = label.htmlFor;
+        describedBy.push(warning.id);
+        root.append(h('div', { class: 'vsil-nic-choice' }, label, select));
+      } else {
+        select.setAttribute('aria-label', network);
+        root.append(select);
+      }
+      select.setAttribute('aria-describedby', describedBy.join(' '));
+      return {
+        side,
+        select,
+        label,
+        offered: new Map<string, ConnectTarget>(),
+        ambiguous: new Set<string>(),
+        written: null as HTMLOptionElement | null,
+      };
+    };
+    const pickers = ethernet ? [makePicker('physical'), makePicker('virtual')] : [makePicker(null)];
+    root.append(warning, notes, findings);
     setData(this, 'network', network);
 
     if (frontMismatch) {
-      select.disabled = true;
-      select.value = 'none';
+      for (const { select, side, label } of pickers) {
+        select.disabled = true;
+        if (label && side) label.textContent = uiText(side === 'physical' ? 'physical-nic' : 'virtual-nic');
+      }
       setData(this, 'chosen', 'none');
       setData(this, 'reason', 'client-mismatch');
       this.own(() => {
@@ -163,42 +202,89 @@ export class VsilConnectElement extends DraftPart {
     }
 
     const activeFile = () => draft.get().file;
-    const chosen = () => draft.get().selection.connect[network] ?? 'none';
+    const selection = () => {
+      const connect = draft.get().selection.connect;
+      return Object.hasOwn(connect, network) ? connect[network] : undefined;
+    };
+    const nics = (): EthernetConnect => {
+      const value = selection();
+      if (typeof value !== 'string') return value ?? {};
+      if (value === 'none') return {};
+      // tap: is the explicit legacy backend, not a convention for NIC names.
+      return value.startsWith('tap:') ? { virtual: value } : { physical: value };
+    };
+    const chosen = (side: keyof EthernetConnect | null) => {
+      if (side) return nics()[side] ?? 'none';
+      const value = selection();
+      return typeof value === 'string' ? value : 'none';
+    };
     const pinnedExpectXl = (): XlExpectation | null =>
       draft.get().selection.expect_xl[network] ?? null;
     const say = (list: HTMLElement, lines: readonly string[]) =>
       list.replaceChildren(...lines.map((line) => h('li', {}, line)));
 
-    /** The lines of the notes: what the last list could not give, and a choice that went back to SIL Kit only. */
     let listNotes: string[] = [];
-    let reverted: string | null = null;
-    const sayNotes = () => say(notes, reverted === null ? listNotes : [...listNotes, reverted]);
+    let reverted: string[] = [];
+    const sayNotes = () => say(notes, [...listNotes, ...reverted]);
 
-    const write = (value: string, expectXl?: XlExpectation | null) =>
-      draft.setConnect(
-        network,
-        value,
-        expectXl !== undefined ? { expect_xl: expectXl } : undefined,
-      );
+    const write = (side: keyof EthernetConnect | null, value: string, expectXl?: XlExpectation | null) => {
+      if (!side) {
+        draft.setConnect(network, value, expectXl !== undefined ? { expect_xl: expectXl } : undefined);
+        return;
+      }
+      const next = { ...nics() };
+      if (value === 'none') delete next[side];
+      else next[side] = value;
+      draft.setConnect(network, next);
+    };
 
-    /** Targets from the last `connections()` listing, keyed by `value` (excluding duplicates). */
-    const offeredTargets = new Map<string, ConnectTarget>();
-    const ambiguousValues = new Set<string>();
+    const otherTarget = (side: keyof EthernetConnect | null) =>
+      side ? chosen(side === 'physical' ? 'virtual' : 'physical') : 'none';
 
-    /** The option of a choice that the list does not have, shown as written (the page put it into the draft). */
-    let written: HTMLOptionElement | null = null;
     const show = () => {
-      const value = chosen();
-      if (written && written.value !== value) {
-        written.remove();
-        written = null;
+      const selected = nics();
+      for (const picker of pickers) {
+        const { select, side, offered, ambiguous } = picker;
+        const value = chosen(side);
+        if (picker.written && picker.written.value !== value) {
+          picker.written.remove();
+          picker.written = null;
+        }
+        if (![...select.options].some((option) => option.value === value)) {
+          picker.written = new Option(value, value);
+          select.add(picker.written);
+        }
+        for (const option of select.options) {
+          if (option.value === 'none') continue;
+          const entry = offered.get(option.value);
+          option.disabled =
+            !entry?.usable ||
+            (entry.backend === 'xl' && !entry.xl) ||
+            ambiguous.has(option.value) ||
+            (option.value !== value && option.value === otherTarget(side));
+        }
+        select.value = value;
       }
-      if (![...select.options].some((o) => o.value === value)) {
-        written = new Option(value, value);
-        select.add(written);
-      }
-      select.value = value;
-      setData(this, 'chosen', value);
+      setData(this, 'chosen', chosen(ethernet ? 'physical' : null));
+      if (!ethernet) return;
+
+      const backend = selected.physical ? pickers[0]?.offered.get(selected.physical)?.backend : null;
+      const warningKey =
+        selected.physical && selected.virtual
+          ? 'dual-nic-routes'
+          : selected.physical && backend !== 'packet' && !selected.physical.startsWith('packet:')
+            ? 'windows-shared-nic'
+            : null;
+      warning.hidden = warningKey === null;
+      const warningText = warningKey ? uiText(warningKey) : '';
+      if (warning.textContent !== warningText) warning.textContent = warningText;
+    };
+
+    const resetPicker = (picker: (typeof pickers)[number]) => {
+      picker.select.replaceChildren(empty());
+      picker.written = null;
+      picker.offered.clear();
+      picker.ambiguous.clear();
     };
 
     /** The user has opened the choice: a refused check may list the network again (once). */
@@ -222,7 +308,7 @@ export class VsilConnectElement extends DraftPart {
       abortList();
       const ac = new AbortController();
       listAbort = ac;
-      select.setAttribute('aria-busy', 'true');
+      for (const { select } of pickers) select.setAttribute('aria-busy', 'true');
       const current = client
         .connections({ network }, { file: requestedFile, signal: ac.signal })
         .then(
@@ -258,7 +344,7 @@ export class VsilConnectElement extends DraftPart {
           if (listing === current) listing = null;
           if (listAbort === ac) listAbort = null;
           if (seq === listSeq && listing === null) {
-            select.removeAttribute('aria-busy');
+            for (const { select } of pickers) select.removeAttribute('aria-busy');
           }
         });
       if (alive() && seq === listSeq && !ac.signal.aborted && activeFile() === requestedFile) {
@@ -267,50 +353,58 @@ export class VsilConnectElement extends DraftPart {
       return current;
     };
 
-    /** The targets in the answer's order, under the name of their backend; a backend that has no list is a note. */
     const fill = (entries: readonly ConnectEntry[]) => {
-      select.replaceChildren(new Option(noneText(), 'none'));
-      written = null;
-      listNotes = [];
-      offeredTargets.clear();
-      ambiguousValues.clear();
-      for (const entry of entries) {
-        if ('error' in entry) continue;
-        if (offeredTargets.has(entry.value)) {
-          ambiguousValues.add(entry.value);
-          offeredTargets.delete(entry.value);
-        } else if (!ambiguousValues.has(entry.value)) {
-          offeredTargets.set(entry.value, entry);
+      listNotes = entries.flatMap((entry) =>
+        'error' in entry ? [entry.backend ? `${entry.backend}: ${entry.error}` : entry.error] : [],
+      );
+      const next = { ...nics() };
+      let invalidLegacy = false;
+      let firstReverted: string | null = null;
+      const newReverts: string[] = [];
+      for (const picker of pickers) {
+        resetPicker(picker);
+        const { select, side, offered, ambiguous } = picker;
+        const targets = entries.filter((entry): entry is ConnectTarget => {
+          if ('error' in entry) return false;
+          if (!side || entry.backend === 'npcap') return true;
+          return entry.backend === (side === 'physical' ? 'packet' : 'tap');
+        });
+        const groups = new Map<string, HTMLOptGroupElement>();
+        for (const entry of targets) {
+          if (offered.has(entry.value)) {
+            ambiguous.add(entry.value);
+            offered.delete(entry.value);
+          } else if (!ambiguous.has(entry.value)) {
+            offered.set(entry.value, entry);
+          }
+          const label = entry.backend ?? '';
+          let group = groups.get(label);
+          if (!group) {
+            group = h('optgroup', { label });
+            groups.set(label, group);
+            select.append(group);
+          }
+          group.append(new Option(targetText(entry), entry.value));
+        }
+        const value = chosen(side);
+        const fallback = side ? `cleared the ${side} NIC` : undefined;
+        const decision = reconcileConnectChoice(value, side ? null : pinnedExpectXl(), targets, fallback);
+        if (decision.action === 'revert') {
+          firstReverted ??= value;
+          newReverts.push(decision.reason);
+          if (side) delete next[side];
+          else invalidLegacy = true;
         }
       }
-      let group = null as HTMLOptGroupElement | null;
-      for (const entry of entries) {
-        if ('error' in entry) {
-          listNotes.push(entry.backend ? `${entry.backend}: ${entry.error}` : entry.error);
-          continue;
-        }
-        const label = entry.backend ?? '';
-        if (group?.label !== label) {
-          group = h('optgroup', { label });
-          select.append(group);
-        }
-        const option = new Option(targetText(entry), entry.value);
-        const missingXlIdentity = entry.backend === 'xl' && !entry.xl;
-        option.disabled = !entry.usable || missingXlIdentity || ambiguousValues.has(entry.value);
-        group.append(option);
+      if (firstReverted !== null) {
+        reverted = newReverts;
+        setData(this, 'reverted', firstReverted);
+        const previous = selection();
+        // A stale legacy target is cleared as a legacy value. Only an edit creates a NIC selection.
+        draft.setConnect(network, invalidLegacy || typeof previous === 'string' ? 'none' : next);
       }
-      // Reconcile existing choice without ever auto-backfilling or silently swapping a Vector XL pin.
-      const value = chosen();
-      const decision = reconcileConnectChoice(value, pinnedExpectXl(), entries);
-      if (decision.action === 'revert') {
-        reverted = decision.reason;
-        setData(this, 'reverted', value);
-        sayNotes();
-        write('none');
-      } else {
-        sayNotes();
-        show();
-      }
+      sayNotes();
+      show();
     };
 
     let checks = 0;
@@ -367,7 +461,7 @@ export class VsilConnectElement extends DraftPart {
               alive() &&
               asked === checks &&
               listSeq === retrySeq &&
-              chosen() !== 'none'
+              hasConnectTarget(selection())
             ) {
               check();
             }
@@ -378,32 +472,16 @@ export class VsilConnectElement extends DraftPart {
 
     let observedFile: string | null = activeFile();
 
-    let openCheckTimer: ReturnType<typeof setTimeout> | undefined;
-    /** Tracks an active closed-`<select>` keyboard session (arrow stepping / type-ahead). */
-    let closedKeyListed = false;
-
-    const clearOpenCheck = () => {
-      clearTimeout(openCheckTimer);
-      openCheckTimer = undefined;
-    };
-    const resetOpenSession = () => {
-      clearOpenCheck();
-      closedKeyListed = false;
-    };
-
     /** Invalidates cached candidates, DOM options, and in-flight requests while preserving any draft choice. */
     const invalidateList = () => {
       listSeq++;
       listing = null;
-      select.removeAttribute('aria-busy');
+      for (const { select } of pickers) select.removeAttribute('aria-busy');
       opened = false;
       relisted = false;
-      offeredTargets.clear();
-      ambiguousValues.clear();
-      resetOpenSession();
+      for (const picker of pickers) resetPicker(picker);
+      for (const reset of resetOpenSessions) reset();
       checks++;
-      select.replaceChildren(new Option(noneText(), 'none'));
-      written = null;
       listNotes = [];
       setData(this, 'error', null);
       sayNotes();
@@ -418,7 +496,7 @@ export class VsilConnectElement extends DraftPart {
       observedFile = nextFile;
       clearTimeout(timer);
       checked = null;
-      reverted = null;
+      reverted = [];
       setData(this, 'reverted', null);
       findings.replaceChildren();
       invalidateList();
@@ -433,7 +511,7 @@ export class VsilConnectElement extends DraftPart {
         snap.scenarios.status === 'idle' &&
         !snap.selection.freeRun &&
         snap.selection.scenario !== null &&
-        chosen() !== 'none'
+        hasConnectTarget(selection())
       ) {
         void draft.reloadScenarios().catch(() => undefined);
         if (!alive() || draft.get() !== snap) return;
@@ -446,7 +524,7 @@ export class VsilConnectElement extends DraftPart {
       show();
       clearTimeout(timer);
       const target = snap.checkRequest;
-      if (chosen() === 'none' || target === null || snap.check.status === 'deferred') {
+      if (!hasConnectTarget(selection()) || target === null || snap.check.status === 'deferred') {
         checks++;
         stopAsking();
         checked = null;
@@ -472,93 +550,118 @@ export class VsilConnectElement extends DraftPart {
       opened = true;
       void list();
     };
-    const scheduleOpenCheck = (fetchIfOpen: boolean) => {
-      clearOpenCheck();
-      openCheckTimer = setTimeout(() => {
-        openCheckTimer = undefined;
-        if (!alive() || pickerOpen(select) !== true) return;
-        closedKeyListed = false;
-        if (fetchIfOpen) open();
-      }, 0);
-    };
+    const resetOpenSessions: (() => void)[] = [];
+    for (const { side, select, offered, ambiguous } of pickers) {
+      let openCheckTimer: ReturnType<typeof setTimeout> | undefined;
+      /** Tracks an active closed-`<select>` keyboard session (arrow stepping / type-ahead). */
+      let closedKeyListed = false;
 
-    select.addEventListener('pointerdown', (event) => {
-      if (!alive() || (event instanceof PointerEvent && event.button !== 0)) return;
-      if (pickerOpen(select) === null) {
-        resetOpenSession();
-        open();
-        return;
-      }
-      scheduleOpenCheck(true);
-    });
-    select.addEventListener('blur', resetOpenSession);
-    select.addEventListener('keydown', (event) => {
-      if (!alive()) return;
-      if (event.key === 'Escape') {
-        resetOpenSession();
-        return;
-      }
-      if (pickerOpen(select) === true || event.repeat || event.ctrlKey || event.metaKey) return;
-      if (event.altKey) {
-        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      const clearOpenCheck = () => {
+        clearTimeout(openCheckTimer);
+        openCheckTimer = undefined;
+      };
+      const resetOpenSession = () => {
+        clearOpenCheck();
+        closedKeyListed = false;
+      };
+
+      resetOpenSessions.push(resetOpenSession);
+      const scheduleOpenCheck = (fetchIfOpen: boolean) => {
+        clearOpenCheck();
+        openCheckTimer = setTimeout(() => {
+          openCheckTimer = undefined;
+          if (!alive() || pickerOpen(select) !== true) return;
+          closedKeyListed = false;
+          if (fetchIfOpen) open();
+        }, 0);
+      };
+
+      select.addEventListener('pointerdown', (event) => {
+        if (!alive() || (event instanceof PointerEvent && event.button !== 0)) return;
+        if (pickerOpen(select) === null) {
           resetOpenSession();
           open();
+          return;
         }
-        return;
-      }
-      if (event.key === 'F4') {
-        resetOpenSession();
-        open();
-        return;
-      }
-      if (event.key === ' ') {
-        if (closedKeyListed) scheduleOpenCheck(true);
-        else {
+        scheduleOpenCheck(true);
+      });
+      select.addEventListener('blur', resetOpenSession);
+      select.addEventListener('keydown', (event) => {
+        if (!alive()) return;
+        if (event.key === 'Escape') {
+          resetOpenSession();
+          return;
+        }
+        if (pickerOpen(select) === true || event.repeat || event.ctrlKey || event.metaKey) return;
+        if (event.altKey) {
+          if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            resetOpenSession();
+            open();
+          }
+          return;
+        }
+        if (event.key === 'F4') {
           resetOpenSession();
           open();
+          return;
         }
-        return;
-      }
-      if (event.key === 'Enter') {
-        if (closedKeyListed) scheduleOpenCheck(false);
-        else {
-          resetOpenSession();
+        if (event.key === ' ') {
+          if (closedKeyListed) scheduleOpenCheck(true);
+          else {
+            resetOpenSession();
+            open();
+          }
+          return;
+        }
+        if (event.key === 'Enter') {
+          if (closedKeyListed) scheduleOpenCheck(false);
+          else {
+            resetOpenSession();
+            open();
+          }
+          return;
+        }
+        if (NAVIGATION_KEYS.has(event.key) || event.key.length === 1) {
+          if (closedKeyListed) return;
+          closedKeyListed = true;
           open();
+          scheduleOpenCheck(false);
         }
-        return;
-      }
-      if (NAVIGATION_KEYS.has(event.key) || event.key.length === 1) {
-        if (closedKeyListed) return;
-        closedKeyListed = true;
-        open();
-        scheduleOpenCheck(false);
-      }
-    });
-    // Native <select> popups in Chromium swallow `keydown` for Escape, delivering only `keyup`.
-    select.addEventListener('keyup', (event) => {
-      if (event.key === 'Escape' || event.key === 'Enter') resetOpenSession();
-    });
-    select.addEventListener('change', () => {
-      if (!alive()) return;
-      const value = select.value;
-      const ambiguous = ambiguousValues.has(value);
-      const offered = ambiguous ? undefined : offeredTargets.get(value);
-      const picked = selectConnectChoice(value, offered, { ambiguous });
-      if ('revert' in picked) {
-        reverted = picked.revert;
-        setData(this, 'reverted', value);
+      });
+      // Native <select> popups in Chromium swallow `keydown` for Escape, delivering only `keyup`.
+      select.addEventListener('keyup', (event) => {
+        if (event.key === 'Escape' || event.key === 'Enter') resetOpenSession();
+      });
+      select.addEventListener('change', () => {
+        if (!alive()) return;
+        const value = select.value;
+        if (side && value !== 'none' && value === otherTarget(side)) {
+          reverted = ['Choose a different NIC for each connection.'];
+          setData(this, 'reverted', value);
+          sayNotes();
+          show();
+          return;
+        }
+        const picked = selectConnectChoice(value, offered.get(value), {
+          ambiguous: ambiguous.has(value),
+          fallback: side ? `cleared the ${side} NIC` : undefined,
+        });
+        if ('revert' in picked) {
+          reverted = [picked.revert];
+          setData(this, 'reverted', value);
+          relisted = false;
+          sayNotes();
+          write(side, 'none');
+          if (alive()) show();
+          return;
+        }
+        reverted = [];
+        setData(this, 'reverted', null);
         relisted = false;
         sayNotes();
-        write('none');
-        if (alive()) show();
-        return;
-      }
-      reverted = null;
-      setData(this, 'reverted', null);
-      relisted = false;
-      sayNotes();
-      write(picked.target, picked.expect_xl);
-    });
+        write(side, picked.target, picked.expect_xl);
+      });
+    }
 
     // On disconnect/reconnect or server restart, invalidate cached candidates, DOM options, and
     // in-flight listing requests without clearing or auto-backfilling any pinned draft choice.
@@ -581,24 +684,30 @@ export class VsilConnectElement extends DraftPart {
     );
 
     this.own(draft.subscribe(sync));
-    this.own(
-      onUiTextChange(() => {
-        const noneOption = [...select.options].find((o) => o.value === 'none');
-        if (noneOption) noneOption.textContent = noneText();
-      }),
-    );
-    // Disconnect cleans up only local DOM/timers/requests; NEVER clears `connect` from the draft.
+    const updateLabels = () => {
+      for (const { select, side, label } of pickers) {
+        const noneOption = [...select.options].find((option) => option.value === 'none');
+        if (noneOption) noneOption.textContent = empty().text;
+        if (label && side) label.textContent = uiText(side === 'physical' ? 'physical-nic' : 'virtual-nic');
+      }
+      show();
+    };
+    this.own(onUiTextChange(updateLabels));
+    updateLabels();
+    // Keep the draft selections across DOM detach and reattach.
     this.own(() => {
-      resetOpenSession();
+      for (const reset of resetOpenSessions) reset();
       clearTimeout(timer);
       abortList();
       stopAsking();
       checks++;
       listSeq++;
       listing = null;
-      offeredTargets.clear();
-      ambiguousValues.clear();
-      select.removeAttribute('aria-busy');
+      for (const { select, offered, ambiguous } of pickers) {
+        offered.clear();
+        ambiguous.clear();
+        select.removeAttribute('aria-busy');
+      }
       setData(this, 'network', null);
       setData(this, 'chosen', null);
       setData(this, 'reverted', null);
@@ -643,7 +752,13 @@ function row(outside: Outside): HTMLElement {
     {},
     h('span', { class: 'vsil-network' }, outside.network),
     ' → ',
-    h('span', { class: 'vsil-target' }, outside.target ?? '-'),
+    h(
+      'span',
+      { class: 'vsil-target' },
+      outside.virtual_target
+        ? [outside.target, outside.virtual_target].filter((target) => target && target !== 'none').join(', ')
+        : outside.target ?? '-',
+    ),
     ': ',
     h(
       'span',

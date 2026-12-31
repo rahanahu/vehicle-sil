@@ -11,7 +11,7 @@ import {
   signal,
 } from '@angular/core';
 import { MatCardModule } from '@angular/material/card';
-import { CheckResult, Front, LaunchDraft } from '@vehicle-sil/gui-client';
+import { CheckResult, ConnectSelection, Front, LaunchDraft } from '@vehicle-sil/gui-client';
 import '@vehicle-sil/gui-client/elements';
 import { GUI_FRONT, readableSignal } from '../core/session/gui-client';
 import { extractRemediationCommands } from './labels';
@@ -63,6 +63,7 @@ export class PartHost implements OnInit {
   readonly appPart = input.required<'vsil-connect' | 'vsil-outside'>();
   /** 部品の `network` 属性（`<vsil-connect>`）。 */
   readonly partNetwork = input<string | null>(null);
+  readonly partNetworkKind = input<string | null>(null);
   /** 部品へ直接渡す `LaunchDraft`（`<vsil-connect>`）。渡したときは `file` 属性を付けない。 */
   readonly partDraft = input<LaunchDraft | null>(null);
   /** 部品の `file` 属性（`.draft` を渡さない単独利用時のみ）。 */
@@ -82,6 +83,8 @@ export class PartHost implements OnInit {
     }
     const network = this.partNetwork();
     if (network !== null) part.setAttribute('network', network);
+    const kind = this.partNetworkKind();
+    if (kind !== null) part.setAttribute('network-kind', kind);
     // Omit `file` attribute when passing `.draft` so <vsil-connect> binds directly to Angular's LaunchDraft.
     const file = draft === null ? this.partFile() : null;
     if (file !== null) part.setAttribute('file', file);
@@ -111,18 +114,18 @@ export class PartHost implements OnInit {
       <h3 i18n>外につなぐ</h3>
       <p class="hint" i18n>つなぐ先の一覧は、GUI サーバーが動いている PC のものです。</p>
       @for (network of networks(); track network.key) {
-        <!-- eslint-disable-next-line @angular-eslint/template/label-has-associated-control -- the select is drawn inside the part -->
-        <label class="network" [attr.data-testid]="'connect-' + network.name">
+        <div class="network" role="group" [attr.aria-label]="network.name" [attr.data-testid]="'connect-' + network.name">
           <span class="name">
             {{ network.name }} <span class="kind" lang="en">({{ network.kind }})</span>
           </span>
           <span
             [appPart]="'vsil-connect'"
             [partNetwork]="network.name"
+            [partNetworkKind]="network.kind"
             [partDraft]="draft()"
             (remediationsChange)="setRemediations(network.key, $event)"
           ></span>
-        </label>
+        </div>
         @if (remediationsFor(network.key); as notes) {
           @if (notes.length > 0) {
             <div class="remediation-box" data-testid="outside-remediations">
@@ -231,6 +234,15 @@ export class PartHost implements OnInit {
     :host-context([dir='rtl']) ::ng-deep select {
       background-position: left 9px center;
     }
+    :host ::ng-deep .vsil-nic-choice {
+      display: grid;
+      gap: var(--app-space-1);
+      margin-block-end: var(--app-space-2);
+    }
+    :host ::ng-deep .vsil-nic-warning {
+      margin: 0 0 var(--app-space-2);
+      color: var(--mat-sys-on-surface-variant);
+    }
     :host ::ng-deep ul {
       margin: 0;
       padding-inline-start: var(--app-space-4);
@@ -322,9 +334,13 @@ export class OutsideRows {
 
 /** 外につなぐ先の 1 行（「ETH_EXT → fake0」を並べたもの）。つながないなら null。 */
 export function connectText(
-  connect: Readonly<Record<string, string>>,
+  connect: Readonly<Record<string, ConnectSelection>>,
   list: Intl.ListFormat,
 ): string | null {
-  const pairs = Object.entries(connect).map(([network, target]) => `${network} → ${target}`);
+  const pairs = Object.entries(connect).flatMap(([network, value]) => {
+    const targets = typeof value === 'string' ? [value] : [value.physical, value.virtual];
+    const active = targets.filter((target): target is string => !!target && target !== 'none');
+    return active.length ? [`${network} → ${list.format(active)}`] : [];
+  });
   return pairs.length > 0 ? list.format(pairs) : null;
 }

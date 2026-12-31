@@ -33,8 +33,9 @@ from .config_save import (check_text, check_unchanged, decide, existing_file, ne
 from .contracts import (CHECK_FIELDS, CheckFileRequest, CheckTextRequest, ConnectionsRequest, DescribeRequest, RunRequest,
                         ScenarioSaveRequest, format_validation_error, model_allowed_fields,
                         validate_model_defer_file)
+from .contracts.connect import ConnectValue, connect_endpoints
 from .descriptions import Descriptions
-from .launcher import (DESCRIPTIONS_NAME, NO_CONNECTION, InvalidRequest, Launcher,
+from .launcher import (DESCRIPTIONS_NAME, InvalidRequest, Launcher,
                        cached_check_command, check_command, connections_command, describe_command,
                        file_only_check_command, hide_request,
                        save_check_command, scenario_only_check_command, text_check_command,
@@ -1446,7 +1447,8 @@ class ConfigService:
                   "record_can": True if req.record_can else None,
                   "can_max_bytes": req.can_max_bytes,
                   "strict": req.strict or None, "speed": speed,
-                  "start_paused": req.start_paused or None, "connect": req.connect or None,
+                  "start_paused": req.start_paused or None,
+                  "connect": req.model_dump(include={"connect"}, exclude_unset=True).get("connect"),
                   "time_policy": req.time_policy, "stop_at_ms": req.stop_at_ms,
                   "late_tolerance_ms": req.late_tolerance_ms}
         return {k: v for k, v in intent.items() if v is not None}, disable, manual
@@ -1454,7 +1456,7 @@ class ConfigService:
     def validate_connect_targets(
         self,
         relative: str,
-        connect: dict[str, str],
+        connect: dict[str, ConnectValue],
         networks: list[str] | None,
         checked_stamp: tuple | None = None,
         checked_sha256: str | None = None,
@@ -1462,7 +1464,7 @@ class ConfigService:
     ) -> dict[tuple[str, str], ListedTarget]:
         """Validate the allowlist and return the routes verified by this same check."""
         routes: dict[tuple[str, str], ListedTarget] = {}
-        external = [(network, target) for network, target in connect.items() if target != NO_CONNECTION]
+        external = list(connect_endpoints(connect))
         if not external:
             return routes
         try:
@@ -1479,7 +1481,7 @@ class ConfigService:
             or any(
                 (listed := self._targets.get((relative, network))) is not None
                 and (listed[1] is not None or (len(listed) > 3 and listed[3] is not None))
-                for network, _ in external
+                for network, _, _ in external
             )
         )
         current_sha256 = file_sha256(resolved) if need_sha256 else None
@@ -1501,7 +1503,7 @@ class ConfigService:
             or (checked_sha256 is not None and current_sha256 != checked_sha256)
             or (checked_version is not None and not version_matches(checked_version))
         )
-        for network, target in external:
+        for network, side, target in external:
             if checked_changed:
                 raise Refused(400, "target-not-listed",
                               f"{relative} has changed since this run was checked, so the networks that it connects "
@@ -1525,6 +1527,16 @@ class ConfigService:
                        f"({usable_text(tuple(listed[2]))})")
             else:
                 route = listed[2].get(target) if isinstance(listed[2], dict) else None
+                if side is not None:
+                    backends = ("packet", "npcap") if side == "physical" else ("tap", "npcap")
+                    if route is None or route.kind != "ethernet" or route.backend not in backends:
+                        raise Refused(400, "target-not-listed",
+                                      f"{target!r} is not a usable {side} NIC for {network!r}",
+                                      {"network": network, "target": target, "side": side})
+                    if (network, target) in routes:
+                        raise Refused(400, "invalid-field",
+                                      f"{network!r} uses the same NIC {target!r} for both connections",
+                                      {"network": network, "target": target, "side": side})
                 if route is not None:
                     routes[network, target] = route
                 elif target.startswith(("virtual:", "physical:", "xl:")):

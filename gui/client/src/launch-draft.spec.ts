@@ -3,7 +3,12 @@ import { BATCH_MS } from './connection';
 import { connectWithTransport } from './front';
 import { ActionError, type AbortSignalLike } from './front-types';
 import { HttpError } from './http';
-import { createLaunchDraft, type LaunchDraft, type LaunchDraftStartOptions } from './launch-draft';
+import {
+  createLaunchDraft,
+  type LaunchDraft,
+  type LaunchDraftSnapshot,
+  type LaunchDraftStartOptions,
+} from './launch-draft';
 import { createSpeedPreference } from './speed-preference';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
@@ -2312,7 +2317,7 @@ describe('createLaunchDraft', () => {
       file: string | null;
       scenario: string | null;
       variant: string | null;
-      connect: Readonly<Record<string, string>>;
+      connect: LaunchDraftSnapshot['selection']['connect'];
     }[] = [];
     let startedInSub = false;
     let immediateStartPromise: Promise<unknown> | null = null;

@@ -1,3 +1,4 @@
+import type { ConnectSelection } from './protocol/connect';
 import type { AbortSignalLike } from './abort-signal';
 import type { ManualInputs } from './manual-inputs';
 import type { LaunchDraft, LaunchDraftOptions } from './launch-draft';
@@ -406,7 +407,7 @@ export interface Intent {
    * true, as written there, or `'none'` (SIL Kit only; the same as leaving the network out). The server refuses a value
    * that its last list of that network did not give (`target-not-listed`).
    */
-  connect?: Record<string, string>;
+  connect?: Record<string, ConnectSelection>;
   /** A run connected outside keeps real time (`realtime`, the launcher's default) unless `free` is chosen. */
   time_policy?: Open<'realtime' | 'free'>;
 }
@@ -456,6 +457,8 @@ export type ConnectEntry = ConnectTarget | ConnectListError;
 export interface Outside {
   network: string;
   target: string | null;
+  /** The explicit host-side Ethernet target, when one was selected. */
+  virtual_target?: string;
   /** The bridge (`bridge.<network>`). */
   participant: string | null;
   /** Ethernet: `up`, `down` or `unknown` (null before the bridge has said). */

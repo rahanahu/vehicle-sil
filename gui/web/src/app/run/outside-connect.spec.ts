@@ -181,7 +181,8 @@ describe('OutsideChoice', () => {
     const select = eth.querySelector('select')!;
     expect(select.value).toBe('none');
     expect(eth.getAttribute('data-chosen')).toBe('none');
-    expect(select.closest('label')?.textContent).toContain('ETH_EXT');
+    expect(select.closest('[role=group]')?.getAttribute('aria-label')).toBe('ETH_EXT');
+    expect(eth.querySelectorAll('select')).toHaveLength(2);
     expect(fake.connections).not.toHaveBeenCalled();
   });
 
@@ -190,7 +191,8 @@ describe('OutsideChoice', () => {
     await fixture.whenStable();
     fake.connections.mockResolvedValue([
       target('fake0', 'up, connected, in use by a vehicle-sil bridge (process 4321)'),
-      target('tap:lo', 'loopback', false),
+      { ...target('tap:lo', 'loopback', false), backend: 'tap' },
+      { ...target('tap:lab', 'up'), backend: 'tap' },
     ]);
     const select = part('ETH_EXT')!.querySelector('select')!;
     select.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));
@@ -202,17 +204,23 @@ describe('OutsideChoice', () => {
     expect(select.querySelector('option[value="fake0"]')?.textContent).toContain(
       'in use by a vehicle-sil bridge (process 4321)',
     );
-    expect(select.querySelector<HTMLOptionElement>('option[value="tap:lo"]')?.disabled).toBe(true);
+    const virtual = part('ETH_EXT')!.querySelector<HTMLSelectElement>('select[data-nic=virtual]')!;
+    expect(select.querySelector('option[value="tap:lo"]')).toBeNull();
+    expect(virtual.querySelector<HTMLOptionElement>('option[value="tap:lo"]')?.disabled).toBe(true);
 
     select.value = 'fake0';
     select.dispatchEvent(new Event('change'));
-    expect(draft.get().selection.connect).toEqual({ ETH_EXT: 'fake0' });
+    expect(draft.get().selection.connect).toEqual({ ETH_EXT: { physical: 'fake0' } });
+
+    virtual.value = 'tap:lab';
+    virtual.dispatchEvent(new Event('change'));
+    expect(draft.get().selection.connect).toEqual({ ETH_EXT: { physical: 'fake0', virtual: 'tap:lab' } });
 
     // Detaching <vsil-connect> does NOT clear LaunchDraft.selection.connect
     fixture.componentInstance.check.set(null);
     await fixture.whenStable();
     expect(element().querySelector('vsil-connect')).toBeNull();
-    expect(draft.get().selection.connect).toEqual({ ETH_EXT: 'fake0' });
+    expect(draft.get().selection.connect).toEqual({ ETH_EXT: { physical: 'fake0', virtual: 'tap:lab' } });
   });
 
   it('pins Vector XL 4-tuple on explicit choice in Angular LaunchDraft and reverts on re-list serial change without backfill', async () => {

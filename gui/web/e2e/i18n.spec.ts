@@ -55,9 +55,9 @@ test.describe('from /run', () => {
     await openAdvancedOptions(page);
     const card = page.getByTestId('config-card');
     await expect(card.getByRole('heading', { name: 'Connect outside' })).toBeVisible();
-    await expect(page.getByTestId('connect-ETH_EXT').locator('option[value="none"]')).toHaveText(
-      'SIL Kit only (not connected)',
-    );
+    const ethernet = page.getByTestId('connect-ETH_EXT');
+    await expect(ethernet.getByRole('combobox', { name: 'Physical NIC' })).toHaveValue('none');
+    await expect(ethernet.getByRole('combobox', { name: 'Virtual NIC' })).toHaveValue('none');
     expect(await card.innerText()).not.toMatch(/[぀-ヿ一-鿿]/);
 
     // Full run in English: status band, phase, result, log count

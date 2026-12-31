@@ -524,7 +524,7 @@ export class RunPage {
     let count = 0;
     if (!this.pauseAfterScenario() && this.stopAtText().trim() !== '') count++;
     if (sel.start_paused) count++;
-    if (Object.keys(sel.connect).length > 0) count++;
+    if (connectText(sel.connect, this.list) !== null) count++;
     if (hasScenario && this.recordAfterFailMs().trim() !== '') count++;
     if (sel.record_events) count++;
     if (sel.record_can) count++;

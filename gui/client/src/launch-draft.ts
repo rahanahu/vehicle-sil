@@ -6,6 +6,7 @@ import { isRunBusy } from './front-staged';
 // Owns config/scenario list loading, revision-guarded async checks, running-edit deferred checks,
 // and pre-send vs post-send abort-safe start / disconnectMonitorAndStart orchestration.
 import { parseXlTargetValue } from './front-outside';
+import type { ConnectSelection } from './protocol/connect';
 import { bindLaunchOwner, launchStartGuard, type LaunchStartGuard } from './launch-owner';
 import { actionError } from './front-actions';
 import { until } from './front-wait';
@@ -174,7 +175,7 @@ export interface LaunchDraft extends Readable<LaunchDraftSnapshot> {
   // Tight mutation surface (all via reduceLaunchDraft with atomic commit before notify)
   update(patch: LaunchDraftPatch): void;
   setFreeRun(enabled: boolean): void;
-  setConnect(network: string, target: string | 'none', options?: SetConnectOptions): void;
+  setConnect(network: string, target: ConnectSelection, options?: SetConnectOptions): void;
   /** Rejects the whole edit if the selected file identifies a non-parameter. */
   stageParameters(writes: StagedParameterInput): void;
   clearStagedParameters(targets?: readonly (string | VariableRef)[]): void;
@@ -301,7 +302,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
   let checkResult: CheckResult | null = null;
   let checkResultKey: string | null = null;
   let checkResultScenario: string | null = null;
-  let lastCheckedConnect: Readonly<Record<string, string>> = {};
+  let lastCheckedConnect: Readonly<Record<string, ConnectSelection>> = {};
   let checkError: ActionError | null = null;
   let checkErrorKey: string | null = null;
   // The controller already identifies a request across every async boundary.
@@ -1537,7 +1538,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
 
     setConnect: (
       network: string,
-      target: string | 'none',
+      target: ConnectSelection,
       connectOptions?: SetConnectOptions,
     ): void => {
       applyAction({

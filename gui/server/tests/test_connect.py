@@ -56,6 +56,52 @@ def test_the_list_of_one_network_and_a_run_connected_to_a_target_of_it(tmp_path:
     run_stub_gui(main, tmp_path)
 
 
+def test_ethernet_nic_selections_are_checked_and_restored_from_session_intent(tmp_path: Path) -> None:
+    async def main(c: Client) -> None:
+        physical = {"physical": "fake0"}
+        virtual = {"virtual": "tap:fake-tap"}
+        dual = physical | virtual
+
+        async def check(selection: dict | str) -> tuple[int, dict]:
+            return await c.post("api/check", {"file": FILE, "connect": {"ETH_EXT": selection}})
+
+        status, reply = await check({})
+        assert status == 200, reply
+        assert reply["check"]["networks"][1]["outside"] is None
+        refused(*await check(dual), "target-not-listed")
+        for bad in ({"other": "fake0"}, {"physical": None}, {"virtual": "none"}, {"virtual": []}):
+            refused(*await check(bad), "invalid-field")
+
+        await listed(c)
+        for bad in ({"virtual": "fake0"}, {"physical": "tap:fake-tap"}, physical | {"virtual": "tap:lo"}):
+            refused(*await check(bad), "target-not-listed")
+        for selection in (physical, virtual, dual, "tap:fake-tap"):
+            status, reply = await check(selection)
+            assert status == 200, reply
+            assert reply["check"]["time_lock"] == {"locked": True, "because": ["ETH_EXT"]}
+            outside = reply["check"]["networks"][1]["outside"]
+            if isinstance(selection, str):
+                assert outside["target"] == selection and "virtual_target" not in outside
+            else:
+                assert outside["target"] == selection.get("physical", "none")
+                assert outside.get("virtual_target") == selection.get("virtual")
+
+        sock = await c.ws()
+        await sock.until(is_synced)
+        status, reply = await c.post("api/run", {"file": FILE, "connect": {"ETH_EXT": dual}, "stop_at_ms": 1000})
+        assert status == 200, reply
+        messages = await sock.until(is_ended)
+        session = messages[-1]["session"]
+        assert session["intent"]["connect"] == {"ETH_EXT": dual}
+        state_rows = [row for m in messages if m["type"] == "event" and m["event"]["event"] == "state"
+                      for row in m["event"].get("outside", [])]
+        assert any(row["target"] == "fake0" and row.get("virtual_target") == "tap:fake-tap" for row in state_rows)
+        status, reply = await c.post("api/check", {"file": session["file"], **session["intent"]})
+        assert status == 200 and reply["check"]["result"] == "passed", reply
+
+    run_stub_gui(main, tmp_path)
+
+
 @pytest.mark.skipif(not POSIX, reason="the stand-in launcher is a script")
 def test_connect_and_time_policy_go_to_the_launcher_in_the_request_file(tmp_path: Path) -> None:
     seen = tmp_path / "seen"
@@ -123,7 +169,7 @@ def test_a_target_that_the_last_list_did_not_give_as_usable_is_refused(tmp_path:
                                 "target-not-listed")
                 assert error["detail"] == {"network": "ETH_EXT", "target": target}
                 assert (f"the last list of 'ETH_EXT' of connect.yaml does not have {target!r} as usable (the usable "
-                        'ones: "fake0", "fake1", "fake-echo", "fake-wifi", "fake-down" and 10 more)') \
+                        'ones: "fake0", "fake1", "fake-echo", "fake-wifi", "fake-down" and 11 more)') \
                     in error["message"], error
         # Another network, another file: their own lists
         refused(*await c.post("api/check", {"file": FILE, "connect": {"J1939_CAN": "fake0"}}), "target-not-listed")

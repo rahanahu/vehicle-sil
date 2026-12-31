@@ -45,9 +45,10 @@ test('outside network connection: lazy list on open, 1x real-time lock badge, ac
     await openAdvancedOptions(page);
 
     const eth = page.getByTestId('connect-ETH_EXT');
-    const select = eth.locator('select');
+    const select = eth.getByRole('combobox', { name: 'Physical NIC' });
+    const virtual = eth.getByRole('combobox', { name: 'Virtual NIC' });
     await expect(select).toHaveValue('none');
-    await expect(select.locator('option[value="none"]')).toHaveText('SIL Kit only (not connected)');
+    await expect(select.locator('option[value="none"]')).toHaveText('None');
     await expect(page.getByTestId('connect-summary')).toHaveCount(0);
     expect(listed()).toEqual([]);
 
@@ -61,7 +62,7 @@ test('outside network connection: lazy list on open, 1x real-time lock badge, ac
     expect(listed()).toEqual([
       { path: '/api/connections', body: { file: 'connect.yaml', network: 'ETH_EXT' } },
     ]);
-    await expect(select.locator('option[value="tap:lo"]')).toBeDisabled();
+    await expect(virtual.locator('option[value="tap:lo"]')).toBeDisabled();
 
     await select.selectOption('fake0');
     await expect(page.getByTestId('connect-summary')).toContainText('ETH_EXT → fake0');
@@ -75,16 +76,20 @@ test('outside network connection: lazy list on open, 1x real-time lock badge, ac
     await expect.poll(() => findLayoutProblems(page)).toEqual([]);
     await page.setViewportSize({ width: 1200, height: 800 });
 
+    await virtual.selectOption('tap:fake-tap');
+    await expect(eth.getByRole('status')).toContainText('OS routes');
+
     // Start run: verifies connect payload, active outside row, real-time lock badge, and next-run draft stays visible (D7)
     await start(page);
     expect(posted.filter((p) => p.path === '/api/run')).toEqual([
-      { path: '/api/run', body: expect.objectContaining({ connect: { ETH_EXT: 'fake0' } }) },
+      { path: '/api/run', body: expect.objectContaining({ connect: { ETH_EXT: { physical: 'fake0', virtual: 'tap:fake-tap' } } }) },
     ]);
     await expect(lockBadge).toBeVisible();
     await selectRunTab(page, 'diagnostics');
     const row = page.getByTestId('outside').locator('li');
     await expect(row).toHaveAttribute('data-network', 'ETH_EXT', { timeout: RUN_TIMEOUT });
     await expect(row).toContainText('fake0');
+    await expect(row).toContainText('tap:fake-tap');
     await expect(page.getByTestId('pause')).toHaveAttribute('aria-disabled', 'true');
     for (const control of [
       'header-speed-max',
@@ -125,6 +130,7 @@ test('outside network connection: lazy list on open, 1x real-time lock badge, ac
     await expect(page.getByTestId('check-outcome')).toBeVisible({ timeout: RUN_TIMEOUT });
     await openAdvancedOptions(page);
     await expect(select).toHaveValue('none');
+    await expect(virtual).toHaveValue('none');
     await expect(page.getByTestId('connect-summary')).toHaveCount(0);
   } finally {
     await stopOnServer(page).catch(() => undefined);
@@ -156,7 +162,7 @@ test('outside network connection: single list per open without duplicate POST on
     await choose(page, 'connect.yaml');
     await openAdvancedOptions(page);
 
-    const ethSelect = page.getByTestId('connect-ETH_EXT').locator('select');
+    const ethSelect = page.getByTestId('connect-ETH_EXT').getByRole('combobox', { name: 'Physical NIC' });
     await expect(ethSelect).toHaveValue('none');
     expect(listed).toEqual([]);
 

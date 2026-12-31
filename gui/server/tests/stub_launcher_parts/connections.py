@@ -38,6 +38,9 @@ def handle_connections(argv: list[str]) -> int:
                      "detail": "not Ethernet (link type 772), down",
                      "usable": False, "reason": "not Ethernet (link type 772)",
                      "in_use": False, "in_use_by": [], "in_use_count": 0,
+                 }, {
+                     "value": "tap:fake-tap", "label": "fake-tap", "detail": "up, TAP adapter",
+                     "usable": True, "reason": None,
                  }]}},
             ],
         })

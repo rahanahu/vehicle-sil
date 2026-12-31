@@ -38,6 +38,13 @@ export const DEFAULT_UI_TEXT = {
   'no-cases': '(no cases)',
   'choose-case': '(choose a case)',
   'sil-kit-only': 'SIL Kit only (not connected)',
+  'nic-none': 'None',
+  'physical-nic': 'Physical NIC',
+  'virtual-nic': 'Virtual NIC',
+  'windows-shared-nic':
+    'On Windows, this physical NIC also serves local apps. Traffic from this PC to SIL ECUs can be sent on the physical network.',
+  'dual-nic-routes':
+    'Configure IP addresses and OS routes so local apps reach SIL ECUs through the virtual NIC.',
   'bridge-role': 'role: bridge',
   'real-time-locked': 'real-time locked',
   'free-time-policy': 'free time policy',
