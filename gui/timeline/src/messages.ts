@@ -43,6 +43,8 @@ const en: MessageDictionary = {
 
   // --- what the page says about parts it does not draw
   'compare.and': ' and ',
+  'compare.or': ' or ',
+  'compare.any': ({ expected }) => `any(${expected})`,
   'compare.availability': ({ state }) => `availability ${state}`,
   'compare.transition': ({ op }) => `transition ${op}`,
   'type.real': 'a number',
@@ -66,6 +68,8 @@ const en: MessageDictionary = {
     `±${max}, which this page cannot hold exactly: shown rounded.`,
   'band.unknownMode': ({ step, mode }) =>
     `the condition of step ${step} is not drawn: this page does not know the mode "${mode}".`,
+  'band.unknownCombinator': ({ step, combinator }) =>
+    `the condition of step ${step} is not drawn: this page does not know the combinator "${combinator}".`,
   'band.unknownOp': ({ step, op }) =>
     `the condition of step ${step} is not drawn: this page does not know "${op}".`,
   'variable.unknownType': ({ type }) =>
@@ -96,6 +100,9 @@ const en: MessageDictionary = {
   'readout.expectNg': ({ expected, delta }) =>
     delta ? `expected ${expected} (NG, ${delta})` : `expected ${expected} (NG)`,
   'readout.expectPending': ({ expected }) => `expected ${expected}`,
+  'readout.expectAnyOk': ({ expected }) => `expected any(${expected}) (OK)`,
+  'readout.expectAnyNg': ({ expected }) => `expected any(${expected}) (NG)`,
+  'readout.expectAnyPending': ({ expected }) => `expected any(${expected})`,
 
   // --- the writes of a failed step
   'writes.heading': ({ at }) => `Writes for ${at}`,
@@ -326,6 +333,11 @@ const en: MessageDictionary = {
     `All conditions must match together at least once between ${from} and ${to}`,
   'step.matchAt': ({ from }) => `Must match at ${from}`,
   'step.matchThroughout': ({ from, to }) => `Must match throughout ${from} to ${to}`,
+  'step.matchAnyOnce': ({ from, to }) =>
+    `Any one condition must hold at least once between ${from} and ${to} (all branches observed)`,
+  'step.matchAnyAt': ({ from }) => `Any one condition must hold at ${from} (all branches observed)`,
+  'step.matchAnyThroughout': ({ from, to }) =>
+    `Any one condition must hold throughout ${from} to ${to} (all branches observed)`,
   'step.tooltipLine': ({ line, file }) => (file ? `${file} · line ${line}` : `line ${line}`),
   'lane.range': ({ min, max }) => `${min} to ${max}`,
   'lane.ecuStep': ({ ms }) => `step ${ms}`,
@@ -345,6 +357,7 @@ const en: MessageDictionary = {
   'legend.held': 'kept in the ECU',
   'legend.base': 'base',
   'legend.expect': 'expect',
+  'legend.expectAny': 'expect (any)',
   'legend.baseline': 'baseline',
   'fit.toDeclared': ({ min, max }) => `Scale to declared range (${min} to ${max})`,
   'fit.toValues': ({ min, max }) => `Scale to fit values (${min} to ${max})`,
@@ -372,7 +385,10 @@ const en: MessageDictionary = {
   'band.stepStatus': ({ status }) => `step ${status}`,
   'band.title': ({ step, mode, compare, range, limit, result }) =>
     `Step ${step} (${mode}): ${compare}, ${range}${limit}: ${result}`,
+  'band.titleAny': ({ step, mode, compare, range, limit, result }) =>
+    `Step ${step} (${mode}, any): ${compare}, ${range}${limit}: ${result}`,
   'band.expect': ({ compare }) => `expect ${compare}`,
+  'band.expectAny': ({ compare }) => `expect (any) ${compare}`,
   'band.sliceRange': ({ compare, from, to }) => `${compare} (${from} to ${to})`,
   'mark.noValueAt': ({ at }) => `No value at ${at}`,
   'mark.was': ({ value, at }) => `It was ${value} (sample of ${at}): the condition did not hold`,
@@ -621,6 +637,8 @@ const ja: MessageDictionary = {
 
   // --- 描かない部分について
   'compare.and': ' かつ ',
+  'compare.or': ' または ',
+  'compare.any': ({ expected }) => `いずれか(${expected})`,
   'compare.availability': ({ state }) => `利用状態 ${state}`,
   'compare.transition': ({ op }) => `遷移 ${op}`,
   'type.real': '数',
@@ -642,6 +660,8 @@ const ja: MessageDictionary = {
     `${what}の値のうち ${count} 個は ±${max} を超えていて、このページでは正確に持てません。丸めて出します。`,
   'band.unknownMode': ({ step, mode }) =>
     `手順 ${step} の条件は描きません。このページは mode "${mode}" を知りません。`,
+  'band.unknownCombinator': ({ step, combinator }) =>
+    `手順 ${step} の条件は描きません。このページは combinator "${combinator}" を知りません。`,
   'band.unknownOp': ({ step, op }) =>
     `手順 ${step} の条件は描きません。このページは "${op}" を知りません。`,
   'variable.unknownType': ({ type }) =>
@@ -672,6 +692,9 @@ const ja: MessageDictionary = {
   'readout.expectNg': ({ expected, delta }) =>
     delta ? `期待 ${expected}（NG、${delta}）` : `期待 ${expected}（NG）`,
   'readout.expectPending': ({ expected }) => `期待 ${expected}`,
+  'readout.expectAnyOk': ({ expected }) => `期待 いずれか(${expected})（OK）`,
+  'readout.expectAnyNg': ({ expected }) => `期待 いずれか(${expected})（NG）`,
+  'readout.expectAnyPending': ({ expected }) => `期待 いずれか(${expected})`,
 
   // --- 失敗した手順の書き込み
   'writes.heading': ({ at }) => `${at} の書き込み`,
@@ -898,6 +921,12 @@ const ja: MessageDictionary = {
   'step.matchOnce': ({ from, to }) => `${from} から ${to} までにすべての条件が同時に成立すれば成功`,
   'step.matchAt': ({ from }) => `${from} に成立すること`,
   'step.matchThroughout': ({ from, to }) => `${from} から ${to} まで成立し続けること`,
+  'step.matchAnyOnce': ({ from, to }) =>
+    `${from} から ${to} までにいずれか 1 つの条件が成立すれば成功（全枝の観測が必要）`,
+  'step.matchAnyAt': ({ from }) =>
+    `${from} にいずれか 1 つの条件が成立すること（全枝の観測が必要）`,
+  'step.matchAnyThroughout': ({ from, to }) =>
+    `${from} から ${to} までいずれか 1 つの条件が成立し続けること（全枝の観測が必要）`,
   'step.tooltipLine': ({ line, file }) => (file ? `${file} · ${line} 行` : `${line} 行`),
   'lane.range': ({ min, max }) => `${min} から ${max}`,
   'lane.ecuStep': ({ ms }) => `刻み ${ms}`,
@@ -916,6 +945,7 @@ const ja: MessageDictionary = {
   'legend.held': 'ECU に残った値',
   'legend.base': '基準',
   'legend.expect': '期待値',
+  'legend.expectAny': '期待値（いずれか）',
   'legend.baseline': '基準',
   'fit.toDeclared': ({ min, max }) => `宣言の範囲（${min} 〜 ${max}）に切替`,
   'fit.toValues': ({ min, max }) => `値に合わせた範囲（${min} 〜 ${max}）に切替`,
@@ -942,7 +972,10 @@ const ja: MessageDictionary = {
   'band.stepStatus': ({ status }) => `手順は ${status}`,
   'band.title': ({ step, mode, compare, range, limit, result }) =>
     `手順 ${step}（${mode}）: ${compare}、${range}${limit}: ${result}`,
+  'band.titleAny': ({ step, mode, compare, range, limit, result }) =>
+    `手順 ${step}（${mode}、いずれか）: ${compare}、${range}${limit}: ${result}`,
   'band.expect': ({ compare }) => `期待 ${compare}`,
+  'band.expectAny': ({ compare }) => `期待（いずれか） ${compare}`,
   'band.sliceRange': ({ compare, from, to }) => `${compare}（${from} から ${to}）`,
   'mark.noValueAt': ({ at }) => `${at} に値がない`,
   'mark.was': ({ value, at }) => `値は ${value}（${at} のサンプル）: 条件は成り立たなかった`,

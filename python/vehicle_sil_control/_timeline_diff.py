@@ -457,6 +457,23 @@ def _last_observed_in_range(
     return series.values[idx], (0.0 if t_obs == 0.0 else t_obs)
 
 
+def _watch_combinator(step: Mapping[str, Any] | None) -> str | None:
+    if not isinstance(step, Mapping):
+        return None
+    watch = step.get("watch")
+    if not isinstance(watch, Mapping):
+        return None
+    comb = watch.get("combinator")
+    return comb if isinstance(comb, str) else "all"
+
+
+def _watch_combinator_differs(comb_a: str | None, comb_b: str | None) -> bool:
+    if comb_a == comb_b:
+        return False
+    # Legacy timelines without a watch object compare equivalent to default implicit "all".
+    return {comb_a, comb_b} != {None, "all"}
+
+
 def _step_failure_write_info(step: Mapping[str, Any] | None) -> tuple[int | None, str | None]:
     if not isinstance(step, Mapping):
         return None, None
@@ -1074,6 +1091,10 @@ def _diff_timeline_pair_with_reasons(
                 s_fields.add("kind")
             if text_a != text_b:
                 s_fields.add("text")
+            comb_a = _watch_combinator(sa)
+            comb_b = _watch_combinator(sb)
+            if _watch_combinator_differs(comb_a, comb_b):
+                s_fields.add("watch_combinator")
             fw_a, fw_var_a = _step_failure_write_info(sa)
             fw_b, fw_var_b = _step_failure_write_info(sb)
             if fw_a != fw_b:
@@ -1091,7 +1112,7 @@ def _diff_timeline_pair_with_reasons(
                     can_evidence_fields=can_ev_reasons,
                     can_signal_fields=can_sig_reasons,
                 )
-                step_diffs.append({
+                step_diff_entry: dict[str, Any] = {
                     "index": idx,
                     "change": "changed",
                     "kind": sb.get("kind"),
@@ -1112,7 +1133,11 @@ def _diff_timeline_pair_with_reasons(
                     "condition_diffs": cond_diffs,
                     "write_diffs": write_diffs,
                     "can_evidence_diff": can_ev_diff,
-                })
+                }
+                if "watch_combinator" in s_fields:
+                    step_diff_entry["before_watch_combinator"] = comb_a
+                    step_diff_entry["after_watch_combinator"] = comb_b
+                step_diffs.append(step_diff_entry)
 
     # Variable comparison over [0, common_end_ms], per (variable, source).
     vars_a = before._select_variables(variables=variables, participants=participants)

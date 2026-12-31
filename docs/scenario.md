@@ -296,7 +296,25 @@ A condition is a comparison, nothing more. A bare value means "equal". A mapping
       Dashboard.dashboard.engine_lost: { ne: { variable: Engine.ecu.connected } }
 ```
 
-- Variable-to-variable type rules: `integer` and `real` variables can be compared with each other across all 7 operators (exact 64-bit integer and integer-to-double comparison without `2^53` precision loss); `bool` variables take `eq` or `ne` with another `bool`; `enum` variables take `eq` or `ne` with another `enum` whose `(name, value)` item set is identical regardless of order (when underlying integer values match, use `variables.<name>.map` in `simulation.yaml` to align item names or shared subsets). Comparing a variable with itself is an error (`scenario-value`), and `${name}` parameters are not allowed inside `variable:` (`scenario-param`; `tolerance` still accepts `"${name}"`). Arithmetic expressions, inline `scale`/`offset`, `or`/`not`, and past-time offsets are not supported.
+- Variable-to-variable type rules: `integer` and `real` variables can be compared with each other across all 7 operators (exact 64-bit integer and integer-to-double comparison without `2^53` precision loss); `bool` variables take `eq` or `ne` with another `bool`; `enum` variables take `eq` or `ne` with another `enum` whose `(name, value)` item set is identical regardless of order (when underlying integer values match, use `variables.<name>.map` in `simulation.yaml` to align item names or shared subsets). Comparing a variable with itself is an error (`scenario-value`), and `${name}` parameters are not allowed inside `variable:` (`scenario-param`; `tolerance` still accepts `"${name}"`). Arithmetic expressions, inline `scale`/`offset`, general `not`, nested `any`/`all`, and past-time offsets are not supported.
+- **Single-layer OR (`any:`)**: in standalone `expect` and `wait_until` steps, write `any:` with a non-empty list of single-variable, single-comparison items to pass when at least one branch holds at an evaluation point where **every** branch has a healthy, fresh, finite observation:
+
+```yaml
+  - at_ms: 100
+    expect:
+      any:
+        - Engine.engine.speed: { lt: 10 }
+        - Engine.engine.speed: { gt: 20 }
+  - wait_until:
+      any:
+        - Engine.engine.speed: { ge: 1700 }
+        - Dashboard.dashboard.engine_speed: { ge: 1700 }
+    timeout_ms: 500
+```
+
+  - **Syntax rules and static rejections (`check`)**: `any:` must be the only key in `expect:` or `wait_until:` (mixing sibling keys is rejected), its value must be a non-empty list, and each list item must map exactly one `<participant>.<variable>` to a constant scalar value or one comparison operator (including `{ near: ..., tolerance: ... }` and `${param}` values). Nested `any:`/`all:`/`not:`, multi-key items, multiple comparison operators in one item (`{ ge: 10, le: 20 }`), `availability:`, `transition:`, `{ variable: ... }`, `any:` inside conditional `set`'s `if:` guard, `expect:` beside `ramp`/`wave`, and `samples: as_sent` are all rejected at check time. General `not:` is not provided (use `ne`). If any variable referenced in `any:` is `absent: true` or belongs to a participant excluded by the chosen variant, the entire step is skipped rather than dropping one branch.
+  - **Healthy-observation semantics (`samples: every_step`)**: a `true` branch never hides an unhealthy branch (disconnected or stopped ECU, missing/stale sample under `every_step`, unobserved first step, no value yet after startup/restart, non-finite `NaN`/`Inf`, or an `Invalid`/unobserved `--derived` variable). For point `expect` and `hold_for_ms`, any unhealthy branch fails (or marks the run `incomplete` for missing `every_step` coverage), while healthy branch handoff across samples is allowed during `hold_for_ms`; when all branches are healthy and all evaluate to `false`, every branch is recorded in the failure. For `wait_until` and `expect` with `within_ms`, the step keeps waiting while any branch is unhealthy and passes at the first evaluation point where all branches are healthy, `every_step` coverage holds, and at least one branch is `true`.
+  - **Timeline compatibility**: `run --timeline` emits `"combinator": "any"` on `steps[].watch` only for `any:` steps (omitted for implicit AND steps so existing AND timelines are unchanged). Older timeline readers that ignore unknown keys are not guaranteed to interpret `"combinator": "any"`.
 - **I/O availability (`availability`)**: a condition mapping can also check the ECU-reported I/O availability of the left-hand variable (`VariableOptions::availability` / `set_availability()`) with `availability: active | inactive | unknown` (or `"${param}"` expanding to one of those three strings; YAML 1.1 boolean words such as `on`, `off`, `yes`, `no`, `true`, `false` are rejected with `scenario-value`).
 
 ```yaml

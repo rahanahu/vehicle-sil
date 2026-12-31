@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -91,6 +92,7 @@ class TimelineSchema(unittest.TestCase):
             ("steps.watch.conditions.", "availability"),
             ("steps.watch.conditions.", "transition"),
             ("steps.watch.conditions.compare.", "variable"),
+            ("steps.watch.", "combinator"),
             ("steps.failure.conditions.", "compared"),
             ("steps.failure.conditions.", "expected_availability"),
             ("steps.failure.conditions.", "actual_availability"),
@@ -1237,6 +1239,75 @@ class TimelineOfARun(unittest.TestCase):
         ]
         self.assertGreaterEqual(len(var_compares), 4)
         self.assertTrue(all(comp["value"] is None for comp in var_compares))
+
+    def test_the_timeline_of_single_layer_any_is_valid(self):
+        example = Path(EXAMPLE_DIR)
+        with tempfile.TemporaryDirectory(prefix="vehicle-sil-timeline-any-") as directory:
+            out = Path(directory) / "speed_bounds_any.timeline.json"
+            proc = subprocess.run(
+                [LAUNCH, "run", "simulation.yaml", "--scenario", "scenarios/speed_bounds_any.yaml",
+                 "--timeline", str(out)],
+                cwd=example, capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL, timeout=120,
+            )
+            self.assertEqual(proc.returncode, 0, f"speed_bounds_any.yaml did not pass:\n{proc.stdout[-2000:]}\n"
+                                                 f"{proc.stderr[-2000:]}")
+            data = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(problems(TIMELINE, data), [],
+                             "the timeline file of speed_bounds_any.yaml is not valid for schema/timeline.schema.json")
+            self.assertEqual(data["scenario"]["status"], "passed")
+            any_watches = [
+                step["watch"] for step in data["steps"]
+                if step["watch"] is not None and step["watch"].get("combinator") == "any"
+            ]
+            self.assertEqual(len(any_watches), 3)
+            # Validate stdlib-only python -S CLI loads the real emitted timeline cleanly.
+            env = {**os.environ, "PYTHONPATH": str(ROOT / "python")}
+            cli = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "summary", str(out), "--json"],
+                env=env, capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL, timeout=60,
+            )
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            summary = json.loads(cli.stdout)
+            self.assertEqual(summary["scenario"]["status"], "passed")
+
+            # Also validate a real failing same-variable 2-branch any: timeline against schema & CLI.
+            fail_scen = Path(directory) / "any_fail.yaml"
+            fail_scen.write_text(
+                "vehicle_sil_scenario: 2\n"
+                "name: any fail\n"
+                "steps:\n"
+                "  - at_ms: 0\n"
+                "    set: { Engine.engine.throttle: 50 }\n"
+                "  - at_ms: 20\n"
+                "    expect:\n"
+                "      any:\n"
+                "        - Engine.engine.speed: { lt: 10 }\n"
+                "        - Engine.engine.speed: { gt: 9000 }\n",
+                encoding="utf-8",
+            )
+            fail_out = Path(directory) / "any_fail.timeline.json"
+            proc_fail = subprocess.run(
+                [LAUNCH, "run", "simulation.yaml", "--scenario", str(fail_scen), "--timeline", str(fail_out)],
+                cwd=example, capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL, timeout=120,
+            )
+            self.assertEqual(proc_fail.returncode, 1, proc_fail.stdout[-2000:])
+            fail_data = json.loads(fail_out.read_text(encoding="utf-8"))
+            self.assertEqual(problems(TIMELINE, fail_data), [],
+                             "failing any: timeline is not valid for schema/timeline.schema.json")
+            self.assertEqual(fail_data["steps"][1]["watch"]["combinator"], "any")
+            fail_conds = fail_data["steps"][1]["failure"]["conditions"]
+            self.assertEqual([c["condition"] for c in fail_conds], [0, 1])
+            cli_fail = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "summary", str(fail_out), "--json"],
+                env=env, capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL, timeout=60,
+            )
+            self.assertEqual(cli_fail.returncode, 0, cli_fail.stderr)
+            self.assertEqual(json.loads(cli_fail.stdout)["scenario"]["status"], "failed")
+
+            # Invalid watch.combinator value is rejected by timeline.schema.json.
+            bad = copy.deepcopy(data)
+            bad["steps"][1]["watch"]["combinator"] = "xor"
+            self.assertNotEqual(problems(TIMELINE, bad), [])
 
     def test_the_timeline_of_a_manual_run_is_valid(self):
         example = Path(EXAMPLE_DIR)

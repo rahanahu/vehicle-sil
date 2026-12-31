@@ -4365,3 +4365,144 @@ TEST_CASE(timeline_conditional_set_unusable_failure_and_condition_provenance)
         CHECK(tl_json.find("\"generation\": 1") != std::string::npos);
     }
 }
+
+TEST_CASE(timeline_any_combinator_primary_and_fallback_paths_and_and_invariance)
+{
+    // 1. Implicit AND timeline omits "combinator" (byte-for-byte unchanged).
+    {
+        const std::string and_tl = timeline_of(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Body.level: 10 }\n"
+            "  - at_ms: 20\n"
+            "    expect: { Body.level: { ge: 5, le: 15 } }\n",
+            10ms);
+        CHECK(and_tl.find("\"combinator\"") == std::string::npos);
+    }
+
+    // 2. Same-variable 2-branch `any:` PASS emits "combinator": "any" on watch.
+    {
+        const std::string pass_tl = timeline_of(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Body.level: 5 }\n"
+            "  - at_ms: 20\n"
+            "    expect:\n"
+            "      any:\n"
+            "        - Body.level: { lt: 10 }\n"
+            "        - Body.level: { gt: 20 }\n",
+            10ms);
+        CHECK(pass_tl.find("\"status\": \"passed\"") != std::string::npos);
+        CHECK(pass_tl.find("\"combinator\": \"any\"") != std::string::npos);
+    }
+
+    // 3. Same-variable 2-branch `any:` FAIL emits distinct condition indices 0 and 1 on BOTH
+    //    primary (input.record != nullptr) AND fallback (input.record == nullptr) paths!
+    {
+        const ScenarioCatalog cat = catalog();
+        const Scenario s = read(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Body.level: 15 }\n"
+            "  - at_ms: 20\n"
+            "    expect:\n"
+            "      any:\n"
+            "        - Body.level: { lt: 10 }\n"
+            "        - Body.level: { gt: 20 }\n",
+            cat);
+        World world;
+        world.tick = 10ms;
+        TimelineRecord rec(s);
+        world.record = &rec;
+        ScenarioRun run = world.run(s, 5s);
+        run.file = "any_fail.yaml";
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[1].failure.has_value());
+        CHECK_EQ(run.steps[1].failure->conditions.size(), std::size_t{2});
+        CHECK(run.steps[1].failure->conditions[0].condition == std::optional<std::size_t>{0});
+        CHECK(run.steps[1].failure->conditions[1].condition == std::optional<std::size_t>{1});
+
+        TimelineInput primary_in;
+        primary_in.file = "simulation.yaml";
+        primary_in.time_step_ms = 10;
+        primary_in.scenario = &s;
+        primary_in.run = &run;
+        primary_in.catalog = &cat;
+        primary_in.record = &rec;
+        const std::string primary_json = format_timeline_json(primary_in);
+
+        TimelineInput fallback_in = primary_in;
+        fallback_in.record = nullptr;
+        const std::string fallback_json = format_timeline_json(fallback_in);
+
+        for (const std::string& json : {primary_json, fallback_json})
+        {
+            CHECK(json.find("\"combinator\": \"any\"") != std::string::npos);
+            const auto pos0 = json.find("\"condition\": 0,");
+            const auto pos1 = json.find("\"condition\": 1,");
+            CHECK(pos0 != std::string::npos);
+            CHECK(pos1 != std::string::npos);
+            CHECK(pos0 < pos1);
+            // Must NOT emit duplicate "condition": 0!
+            CHECK(json.find("\"condition\": 0,", pos0 + 1) == std::string::npos);
+        }
+    }
+
+    // 4. Separate-step coexistence of `transition:` and `any:` in the same scenario:
+    //    transition step emits `"transition": "rising"` with empty `"compare": []` (no `"combinator"`),
+    //    while `any:` step emits `"combinator": "any"` with distinct condition indices 0 and 1 on both paths.
+    {
+        const ScenarioCatalog cat = catalog();
+        const Scenario s = read(
+            "vehicle_sil_scenario: 2\n"
+            "steps:\n"
+            "  - at_ms: 0\n"
+            "    set: { Body.level: 15, Door.lamp: false }\n"
+            "  - at_ms: 20\n"
+            "    set: { Door.lamp: true }\n"
+            "  - at_ms: 20\n"
+            "    expect: { Door.lamp: { transition: rising } }\n"
+            "  - at_ms: 30\n"
+            "    expect:\n"
+            "      any:\n"
+            "        - Body.level: { lt: 10 }\n"
+            "        - Body.level: { gt: 20 }\n",
+            cat);
+        World world;
+        world.tick = 10ms;
+        TimelineRecord rec(s);
+        world.record = &rec;
+        ScenarioRun run = world.run(s, 5s);
+        run.file = "transition_and_any_fail.yaml";
+        CHECK(run.status == ScenarioStatus::Failed);
+        CHECK(run.steps[2].status == StepStatus::Passed);
+        CHECK(run.steps[3].status == StepStatus::Failed);
+
+        TimelineInput primary_in;
+        primary_in.file = "simulation.yaml";
+        primary_in.time_step_ms = 10;
+        primary_in.scenario = &s;
+        primary_in.run = &run;
+        primary_in.catalog = &cat;
+        primary_in.record = &rec;
+        const std::string primary_json = format_timeline_json(primary_in);
+        TimelineInput fallback_in = primary_in;
+        fallback_in.record = nullptr;
+        const std::string fallback_json = format_timeline_json(fallback_in);
+
+        for (const std::string& json : {primary_json, fallback_json})
+        {
+            CHECK(json.find("\"transition\": \"rising\"") != std::string::npos);
+            CHECK(json.find("\"combinator\": \"any\"") != std::string::npos);
+            const auto pos0 = json.find("\"condition\": 0,");
+            const auto pos1 = json.find("\"condition\": 1,");
+            CHECK(pos0 != std::string::npos);
+            CHECK(pos1 != std::string::npos);
+            CHECK(pos0 < pos1);
+            CHECK(json.find("\"condition\": 0,", pos0 + 1) == std::string::npos);
+        }
+    }
+}

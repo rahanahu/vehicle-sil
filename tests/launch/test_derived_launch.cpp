@@ -335,6 +335,67 @@ void test_check_file_zero_load_and_readonly_diagnostics()
         CHECK(std::any_of(checked.findings.begin(), checked.findings.end(),
                           [](const config::Finding& f) { return f.code == "scenario-not-writable"; }));
     }
+
+    // 3. check_file with --derived + single-layer `any:` passes with zero library loading,
+    //    and rejects `any:` inside conditional `set` `if:` and with `samples: as_sent`.
+    {
+        const auto sc_any_ok = dir / "scenario_derived_any_ok.yaml";
+        const auto sc_any_if = dir / "scenario_derived_any_if.yaml";
+        const auto sc_any_as_sent = dir / "scenario_derived_any_as_sent.yaml";
+        {
+            std::ofstream f(sc_any_ok);
+            f << "vehicle_sil_scenario: 2\n"
+                 "steps:\n"
+                 "  - at_ms: 10\n"
+                 "    expect:\n"
+                 "      any:\n"
+                 "        - PressureEcu.probe.echo: { gt: 10 }\n"
+                 "        - Derived.flag: { ge: 1 }\n";
+        }
+        {
+            std::ofstream f(sc_any_if);
+            f << "vehicle_sil_scenario: 2\n"
+                 "steps:\n"
+                 "  - at_ms: 10\n"
+                 "    if:\n"
+                 "      any:\n"
+                 "        - Derived.flag: { ge: 1 }\n"
+                 "    set: { PressureEcu.probe.cmd: 1 }\n";
+        }
+        {
+            std::ofstream f(sc_any_as_sent);
+            f << "vehicle_sil_scenario: 2\n"
+                 "samples: as_sent\n"
+                 "steps:\n"
+                 "  - at_ms: 10\n"
+                 "    expect:\n"
+                 "      any:\n"
+                 "        - Derived.flag: { ge: 1 }\n";
+        }
+
+        RunRequest req;
+        req.host.config = sim_path.string();
+        req.host.descriptions = desc_path.string();
+        req.host.derived_manifest = manifest_path.string();
+        req.intent.scenario = sc_any_ok.string();
+        const Checked ok_checked = check_file(req);
+        CHECK(ok_checked.passed());
+        CHECK(!std::filesystem::exists(sentinel_marker));
+
+        req.intent.scenario = sc_any_if.string();
+        const Checked if_checked = check_file(req);
+        CHECK(!if_checked.passed());
+        CHECK(std::any_of(if_checked.findings.begin(), if_checked.findings.end(),
+                          [](const config::Finding& f) { return f.code == "scenario-any"; }));
+        CHECK(!std::filesystem::exists(sentinel_marker));
+
+        req.intent.scenario = sc_any_as_sent.string();
+        const Checked as_sent_checked = check_file(req);
+        CHECK(!as_sent_checked.passed());
+        CHECK(std::any_of(as_sent_checked.findings.begin(), as_sent_checked.findings.end(),
+                          [](const config::Finding& f) { return f.code == "scenario-any"; }));
+        CHECK(!std::filesystem::exists(sentinel_marker));
+    }
 }
 
 } // namespace

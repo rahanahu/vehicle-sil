@@ -396,6 +396,12 @@ export function watchBands(
           .filter((n): n is number => typeof n === 'number')
       : [];
   const targetVar = byName ? byName.get(variable) : null;
+  const rawCombinator = w.combinator;
+  if (rawCombinator !== undefined && !knows(KNOWN.combinator, rawCombinator)) {
+    notes.push(tr('band.unknownCombinator', { step: step.index, combinator: rawCombinator }));
+    return { bands: [], notes };
+  }
+  const combinator: 'all' | 'any' = rawCombinator === 'any' ? 'any' : 'all';
   w.conditions.forEach((c, index) => {
     if (!isObject(c) || c.variable !== variable) return;
     if (!knows(KNOWN.mode, w.mode)) {
@@ -439,6 +445,7 @@ export function watchBands(
       step: step.index,
       condition: index,
       mode: w.mode,
+      combinator,
       from,
       to: bandTo,
       until: Math.max(until, from),
@@ -548,7 +555,42 @@ export function expectedAt(
   const hasActual = Boolean(
     actual && !actual.missing && actual.value !== undefined && actual.value !== null,
   );
+  const handledAnySteps = new Set<number>();
   for (const b of active) {
+    if (b.combinator === 'any') {
+      if (handledAnySteps.has(b.step)) continue;
+      handledAnySteps.add(b.step);
+      const group = active.filter((x) => x.combinator === 'any' && x.step === b.step);
+      const branchTexts: string[] = [];
+      let anyOk = false;
+      let anyFailedEnd = false;
+      for (const gb of group) {
+        const gsl = activeBandSlice(gb, at);
+        const gExp =
+          gb.dynamic && gsl
+            ? compareText(gsl.resolved, v.info, tr)
+            : compareText(gb.compare, v.info, tr);
+        if (gExp) branchTexts.push(gExp);
+        if (gb.failed && Math.abs(at - gb.to) <= TIME_EPS) anyFailedEnd = true;
+        const hasValCmp =
+          gb.compare.length > 0 && (gb.transition === null || gb.transition === undefined);
+        if (hasValCmp && gsl && hasActual && sliceMatchesValue(gsl, actual?.value)) {
+          anyOk = true;
+        }
+      }
+      if (!branchTexts.length) continue;
+      const expected = branchTexts.join(tr('compare.or'));
+      if (anyOk && !anyFailedEnd) {
+        parts.push(tr('readout.expectAnyOk', { expected }));
+      } else if (anyFailedEnd) {
+        elevate('bad');
+        parts.push(tr('readout.expectAnyNg', { expected }));
+      } else {
+        elevate('neutral');
+        parts.push(tr('readout.expectAnyPending', { expected }));
+      }
+      continue;
+    }
     const sl = activeBandSlice(b, at);
     const hasValCmp = b.compare.length > 0;
     const hasAvail = b.availability !== null && b.availability !== undefined;

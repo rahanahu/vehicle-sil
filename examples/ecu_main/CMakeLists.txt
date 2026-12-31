@@ -33,6 +33,8 @@ configure_file(scenarios/throttle_repeat.yaml scenarios/throttle_repeat.yaml COP
 configure_file(scenarios/throttle_cases.yaml scenarios/throttle_cases.yaml COPYONLY)
 # Runtime variable-to-variable comparisons across the two ECUs (--scenario scenarios/speed_tracking.yaml).
 configure_file(scenarios/speed_tracking.yaml scenarios/speed_tracking.yaml COPYONLY)
+# Single-layer OR (any:) in expect and wait_until (--scenario scenarios/speed_bounds_any.yaml).
+configure_file(scenarios/speed_bounds_any.yaml scenarios/speed_bounds_any.yaml COPYONLY)
 # The browser GUI's dashboard of simulation.yaml and the panel it loads (docs/gui.md).
 configure_file(simulation.dashboard.yaml simulation.dashboard.yaml COPYONLY)
 # The same two at the speed of a clock and without an end, to watch in the GUI (scripts/run-gui.py).

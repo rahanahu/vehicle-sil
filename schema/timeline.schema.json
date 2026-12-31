@@ -805,6 +805,13 @@
                 "type": "string",
                 "description": "\"at\": the values at from_ms (to_ms is null). \"always\": at from_ms and at every sample until to_ms (hold_for_ms). \"once\": at from_ms or at some sample until to_ms (within_ms, wait_until; when it became true is the step's at_ms). \"during\": at every sample of a time from from_ms to to_ms, and no value from before (the expect beside a ramp or a wave; to_ms is the ECU step that applies the end value, which may be later than the step's end_ms)."
               },
+              "combinator": {
+                "enum": [
+                  "all",
+                  "any"
+                ],
+                "description": "How conditions are combined: \"all\" (default when omitted; every condition must hold) or \"any\" (single-layer OR; at least one branch must hold while every branch has healthy, fresh observations). Omitted for implicit AND steps so legacy timelines stay unchanged; older timeline readers that ignore unknown keys are not guaranteed to interpret \"any\"."
+              },
               "from_ms": {
                 "type": [
                   "number",
@@ -821,7 +828,7 @@
               },
               "conditions": {
                 "type": "array",
-                "description": "One per variable: all must be true.",
+                "description": "Conditions evaluated by the watch (all must be true when combinator is omitted or \"all\"; at least one must be true while all branches are healthy when combinator is \"any\").",
                 "items": {
                   "type": "object",
                   "required": [

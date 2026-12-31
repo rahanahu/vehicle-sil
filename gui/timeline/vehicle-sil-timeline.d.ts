@@ -459,6 +459,7 @@ export interface TimelineDocumentWatchCondition {
 /** Watch block inside a serialized step. */
 export interface TimelineDocumentWatch {
   mode: string;
+  combinator?: 'all' | 'any' | string;
   from_ms: number;
   to_ms?: number | null;
   conditions: TimelineDocumentWatchCondition[];
@@ -863,6 +864,7 @@ export interface TimelineWatchBand {
   step: number;
   condition: number;
   mode: string;
+  combinator: 'all' | 'any';
   from: number;
   to: number;
   until: number;
@@ -1243,6 +1245,8 @@ export interface TimelineStepDiff {
   readonly afterFailureWrite: number | null;
   readonly beforeFailureWriteVariable: string | null;
   readonly afterFailureWriteVariable: string | null;
+  readonly beforeWatchCombinator?: string | null;
+  readonly afterWatchCombinator?: string | null;
   readonly conditionDiffs: TimelineStepConditionDiff[];
   readonly writeDiffs: TimelineStepWriteDiff[];
   readonly canEvidenceDiff: TimelineStepCanEvidenceDiff | null;

@@ -848,6 +848,8 @@ private:
                                     const std::function<void(const YamlNode&)>& on_value_node);
     void read_conditions(const YamlNode& node, ScenarioStep& step, StepReadState& state, const std::string& action,
                          std::vector<ScenarioCondition>* target = nullptr);
+    void read_any_conditions(const YamlMapEntry& any_entry, const YamlNode& parent_node, ScenarioStep& step,
+                             StepReadState& state, const std::string& action);
     bool read_condition_tolerance(const YamlNode& node, double& tolerance_out);
     std::optional<control::Availability> read_condition_availability(const YamlNode& node, const std::string& lhs_text);
     std::optional<Transition> read_condition_transition(const YamlNode& node, const std::string& lhs_text);

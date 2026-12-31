@@ -978,7 +978,12 @@ export function variableLane(
         : null,
       writtenStates.has('held') ? h('span', { class: 'key held' }, c.t('legend.held')) : null,
       v.written && v.written.base ? h('span', { class: 'key base' }, c.t('legend.base')) : null,
-      v.bands.length ? h('span', { class: 'key expect' }, c.t('legend.expect')) : null,
+      v.bands.some((b) => b.combinator !== 'any')
+        ? h('span', { class: 'key expect' }, c.t('legend.expect'))
+        : null,
+      v.bands.some((b) => b.combinator === 'any')
+        ? h('span', { class: 'key expect' }, c.t('legend.expectAny'))
+        : null,
       compareV && (compareV.written || compareV.sampled)
         ? h('span', { class: 'key ghost' }, c.t('legend.baseline'))
         : null,
@@ -1563,7 +1568,7 @@ function bandTitle(c: TimelineContext, b: WatchBand, info: RawVariable): string 
     : b.status === 'passed'
       ? c.t('band.held')
       : c.t('band.stepStatus', { status: c.statusWord(b.status) });
-  return c.t('band.title', {
+  return c.t(b.combinator === 'any' ? 'band.titleAny' : 'band.title', {
     step: b.step,
     mode: b.mode,
     compare: conditionText(b.compare, b.availability, info, c.t, b.transition),
@@ -1732,7 +1737,9 @@ function drawBandsNumber(
       );
     const compareStr = conditionText(b.compare, b.availability, v.info, c.t, b.transition);
     if (!coveredByNgBadge && compareStr && visX1 > 0 && visX0 < scale.width) {
-      const fullLabel = c.t('band.expect', { compare: compareStr });
+      const fullLabel = c.t(b.combinator === 'any' ? 'band.expectAny' : 'band.expect', {
+        compare: compareStr,
+      });
       const maxLabelPx = Math.max(48, Math.min(220, scale.width - 16));
       const label = truncateLabel(fullLabel, maxLabelPx);
       const pillH = 14;
@@ -1826,7 +1833,7 @@ function drawBandsState(
       );
       const visX0 = Math.max(0, x0);
       const visX1 = Math.min(scale.width, x1);
-      const textVal = c.t('band.expect', {
+      const textVal = c.t(b.combinator === 'any' ? 'band.expectAny' : 'band.expect', {
         compare: conditionText(b.compare, b.availability, info, c.t, b.transition),
       });
       const textW = estimateTextWidth(textVal);
@@ -1872,7 +1879,9 @@ function drawBandsState(
       const visSx0 = Math.max(0, sx0);
       const visSx1 = Math.min(scale.width, sx1);
       const visW = visSx1 - visSx0;
-      const label = c.t('band.expect', { compare: resolvedText });
+      const label = c.t(b.combinator === 'any' ? 'band.expectAny' : 'band.expect', {
+        compare: resolvedText,
+      });
       const candidates: [string, number][] = [
         [label, estimateTextWidth(label)],
         [resolvedText, estimateTextWidth(resolvedText)],
@@ -1913,6 +1922,32 @@ function expectedForConditionMark(
     v.bands.find((b) => b.failed && at >= b.from - 1e-6 && at <= b.to + 1e-6) ??
     v.bands.find((b) => b.failed);
   if (failedBand) {
+    if (failedBand.combinator === 'any') {
+      const anyBands = v.bands.filter(
+        (b) =>
+          b.failed &&
+          b.combinator === 'any' &&
+          b.step === failedBand.step &&
+          at >= b.from - 1e-6 &&
+          at <= b.to + 1e-6,
+      );
+      const group =
+        anyBands.length > 0
+          ? anyBands
+          : v.bands.filter((b) => b.failed && b.combinator === 'any' && b.step === failedBand.step);
+      const branchTexts: string[] = [];
+      for (const gb of group) {
+        const gsl = activeBandSlice(gb, at);
+        const txt =
+          gb.dynamic && gsl
+            ? conditionText(gsl.resolved, gb.availability, v.info, c.t)
+            : conditionText(gb.compare, gb.availability, v.info, c.t);
+        if (txt) branchTexts.push(txt);
+      }
+      if (branchTexts.length > 0) {
+        return c.t('compare.any', { expected: branchTexts.join(c.t('compare.or')) });
+      }
+    }
     const sl = activeBandSlice(failedBand, at);
     if (failedBand.dynamic && sl) {
       const resolved = conditionText(sl.resolved, failedBand.availability, v.info, c.t);
@@ -1923,12 +1958,33 @@ function expectedForConditionMark(
   }
   const fConds = m?.failure?.conditions;
   if (Array.isArray(fConds)) {
+    const stepWatch = m?.failure?.step?.watch;
+    const isAny =
+      stepWatch !== null &&
+      typeof stepWatch === 'object' &&
+      !Array.isArray(stepWatch) &&
+      stepWatch.combinator === 'any';
+    if (isAny) {
+      const matches = fConds.filter(
+        (fc) =>
+          fc.variable === v.name &&
+          (fc.sampleMs ?? fc.availabilityMs ?? m?.failure?.at) === at &&
+          Object.is(fc.value, value) &&
+          fc.compare,
+      );
+      const group =
+        matches.length > 0 ? matches : fConds.filter((fc) => fc.variable === v.name && fc.compare);
+      const branchTexts = group.map((fc) => fc.compare).filter((s): s is string => Boolean(s));
+      if (branchTexts.length > 0) {
+        return c.t('compare.any', { expected: branchTexts.join(c.t('compare.or')) });
+      }
+    }
     const match =
       fConds.find(
         (fc) =>
           fc.variable === v.name &&
           (fc.sampleMs ?? fc.availabilityMs ?? m?.failure?.at) === at &&
-          fc.value === value &&
+          Object.is(fc.value, value) &&
           fc.compare,
       ) ?? fConds.find((fc) => fc.variable === v.name && fc.compare);
     if (match?.compare) return match.compare;

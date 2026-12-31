@@ -3203,29 +3203,61 @@ std::string Reader::step_text(const ScenarioStep& step, const StepReadState& sta
     };
     const std::size_t motion = state.beside ? state.motion_absent : state.absent.size();
     const bool standaloneCond = !state.beside && (step.kind == StepKind::Expect || step.kind == StepKind::WaitUntil);
-    absent(0, motion, standaloneCond);
-    for (const auto& w : step.writes)
+    if (standaloneCond && step.condition_combinator == ConditionCombinator::Any)
     {
-        const ScenarioVariable& var = scenario_.variables[w.variable];
-        out += sep() + (w.text.empty() ? var.text + " = " + value_text(w.value, &var) : w.text);
+        std::string anyParts;
+        bool firstAny = true;
+        const auto addAny = [&](const std::string& part) {
+            anyParts += (std::exchange(firstAny, false) ? "" : " or ") + part;
+        };
+        for (std::size_t i = 0; i < motion; ++i)
+        {
+            const std::string& name = state.absent[i];
+            if (state.condition_formatted_absent.count(name) > 0 && state.condition_bare_absent.count(name) == 0)
+            {
+                continue;
+            }
+            if (std::find(state.absent.begin(), state.absent.begin() + static_cast<std::ptrdiff_t>(i), name) ==
+                state.absent.begin() + static_cast<std::ptrdiff_t>(i))
+            {
+                addAny(name);
+            }
+        }
+        for (const auto& c : step.conditions)
+        {
+            addAny(c.text);
+        }
+        if (!anyParts.empty())
+        {
+            out += " any(" + anyParts + ")";
+        }
     }
-    for (const auto& r : step.motions)
+    else
     {
-        out += sep() + r.text;
-    }
-    for (const auto& o : step.overlays)
-    {
-        out += sep() + o.text;
-    }
-    if (state.beside)
-    {
-        out += state.unchecked ? ", expect not checked:" : ", expecting";
-        first = true;
-        absent(motion, state.absent.size(), true);
-    }
-    for (const auto& c : step.conditions)
-    {
-        out += sep() + c.text;
+        absent(0, motion, standaloneCond);
+        for (const auto& w : step.writes)
+        {
+            const ScenarioVariable& var = scenario_.variables[w.variable];
+            out += sep() + (w.text.empty() ? var.text + " = " + value_text(w.value, &var) : w.text);
+        }
+        for (const auto& r : step.motions)
+        {
+            out += sep() + r.text;
+        }
+        for (const auto& o : step.overlays)
+        {
+            out += sep() + o.text;
+        }
+        if (state.beside)
+        {
+            out += state.unchecked ? ", expect not checked:" : ", expecting";
+            first = true;
+            absent(motion, state.absent.size(), true);
+        }
+        for (const auto& c : step.conditions)
+        {
+            out += sep() + c.text;
+        }
     }
     if (!step.if_conditions.empty())
     {
@@ -3309,6 +3341,11 @@ std::vector<ScenarioLineText> scenario_inputs_text(const Scenario& scenario)
 const char* scenario_samples_name(ScenarioSamples samples)
 {
     return samples == ScenarioSamples::AsSent ? "as_sent" : "every_step";
+}
+
+const char* condition_combinator_name(ConditionCombinator combinator)
+{
+    return combinator == ConditionCombinator::Any ? "any" : "all";
 }
 
 bool Scenario::uses_availability() const noexcept

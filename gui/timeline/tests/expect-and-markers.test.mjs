@@ -1041,3 +1041,682 @@ test('discrete bool/enum lanes avoid colliding .expect-label and .state-label wi
     }
   });
 });
+
+test('single-layer any: renders pass/fail step details, band labels, legend, and expectedAt OR semantics', async () => {
+  const { readTimeline } = await import('../src/reader.ts');
+
+  const makeAnyTl = (status, actual) =>
+    makeDynamicTimeline({
+      scenario: {
+        file: 'scenarios/any.yaml',
+        name: 'any test',
+        status,
+        over_at_ms: 30,
+        end_ms: null,
+        ...(status === 'failed' ? { failed_at_ms: 20 } : {}),
+      },
+      recorded_to_ms: 20,
+      variables: [
+        {
+          name: 'Engine.speed',
+          participant: 'Engine',
+          type: 'real',
+          causality: 'output',
+          watched: true,
+        },
+        {
+          name: 'Dashboard.speed',
+          participant: 'Dashboard',
+          type: 'real',
+          causality: 'output',
+          watched: true,
+        },
+      ],
+      steps: [
+        makeStep({
+          index: 1,
+          line: 4,
+          kind: 'expect',
+          text: 'expect any(Engine.speed lt 10 or Engine.speed gt 20)',
+          status,
+          start_ms: 20,
+          at_ms: 20,
+          end_ms: 20,
+          code: status === 'failed' ? 'scenario-failed' : null,
+          watch: {
+            mode: 'at',
+            combinator: 'any',
+            from_ms: 20,
+            to_ms: null,
+            conditions: [
+              { variable: 'Engine.speed', compare: [{ op: 'lt', value: 10, tolerance: null }] },
+              { variable: 'Engine.speed', compare: [{ op: 'gt', value: 20, tolerance: null }] },
+            ],
+          },
+          failure:
+            status === 'failed'
+              ? {
+                  at_ms: 20,
+                  code: 'scenario-failed',
+                  conditions: [
+                    {
+                      condition: 0,
+                      variable: 'Engine.speed',
+                      expected: [{ op: 'lt', value: 10, tolerance: null }],
+                      actual,
+                      sample_ms: 20,
+                    },
+                    {
+                      condition: 1,
+                      variable: 'Engine.speed',
+                      expected: [{ op: 'gt', value: 20, tolerance: null }],
+                      actual,
+                      sample_ms: 20,
+                    },
+                  ],
+                  writes: [],
+                  write: null,
+                }
+              : null,
+        }),
+      ],
+      series: [
+        makeSeries(
+          'Engine.speed',
+          'sampled',
+          [
+            [0, actual],
+            [20, actual],
+          ],
+          { last_ms: 20 },
+        ),
+        makeSeries(
+          'Dashboard.speed',
+          'sampled',
+          [
+            [0, 0],
+            [20, 0],
+          ],
+          { last_ms: 20 },
+        ),
+      ],
+    });
+
+  // 1. Reader accepts valid combinator "any" and rejects invalid combinator "xor".
+  const passTl = makeAnyTl('passed', 5);
+  assert.equal(readTimeline(passTl).error, undefined);
+  const badTl = JSON.parse(JSON.stringify(passTl));
+  badTl.steps[0].watch.combinator = 'xor';
+  assert.ok(readTimeline(badTl).error, 'invalid combinator rejected');
+
+  // 2. Same-variable pass: value 5 satisfies < 10 -> expectedAt is OK (not NG despite failing > 20!).
+  const pm = model(passTl);
+  const pEng = pm.byName.get('Engine.speed');
+  assert.equal(pEng.bands.length, 2);
+  assert.equal(pEng.bands[0].combinator, 'any');
+  assert.equal(pEng.bands[1].combinator, 'any');
+  const okReadout = expectedAt(pEng, 20, { value: 5 });
+  assert.equal(okReadout.status, 'ok');
+  assert.match(okReadout.text, /any\(lt 10 or gt 20\).*OK/);
+
+  // 3. Same-variable fail: value 15 fails both -> expectedAt is bad (NG).
+  const failTl = makeAnyTl('failed', 15);
+  const fm = model(failTl);
+  const fEng = fm.byName.get('Engine.speed');
+  const ngReadout = expectedAt(fEng, 20, { value: 15 });
+  assert.equal(ngReadout.status, 'bad');
+  assert.match(ngReadout.text, /any\(lt 10 or gt 20\).*NG/);
+
+  // 4. DOM rendering for BOTH pass and fail shows step.matchAny*, expect (any) band labels, and legend.
+  await withMockDom(async ({ Element }) => {
+    for (const tl of [passTl, failTl]) {
+      const el = await mount(Element, tl);
+      const shadow = el._shadow;
+      const details = shadow.getElementById('step-details');
+      assert.match(details.textContent, /Any one condition must hold at 20 ms/);
+      const legends = shadow.querySelectorAll('.expect');
+      assert.ok(
+        legends.some((n) => n.textContent.includes('expect (any)')),
+        'lane legend distinguishes expect (any)',
+      );
+      if (tl === passTl) {
+        const expectTags = shadow.querySelectorAll('.expect-tag');
+        assert.ok(
+          expectTags.some((tag) => tag.textContent.includes('expect (any)')),
+          'numeric band renders legible expect (any) label',
+        );
+      } else {
+        const marks = findNodes(shadow, (n) => (n.getAttribute?.('class') || '') === 'mark bad');
+        assert.equal(marks.length, 1, 'same-variable multi-branch any: failure emits one mark');
+        const ngBadges = shadow.querySelectorAll('[data-testid=ng-diff-badge]');
+        assert.equal(
+          ngBadges.length,
+          1,
+          'failed any: point band renders a single deduplicated NG diff badge',
+        );
+        const badgeText = findNodes(ngBadges[0], (n) => n.tagName === 'text')[0]?.textContent || '';
+        assert.equal(
+          badgeText,
+          'NG · Expected any(lt 10 or gt 20) / Actual 15',
+          'NG diff badge combines all failed same-variable any: branches',
+        );
+      }
+      const titles = findNodes(shadow, (n) => n.tagName === 'title').map((n) => n.textContent);
+      assert.ok(
+        titles.some((txt) => txt.includes('(at, any):')),
+        'band tooltip includes any combinator',
+      );
+    }
+  });
+
+  // 5. Cross-variable hold_for_ms failure: at holding times (at < fail_at_ms), non-matching branch
+  //    stays neutral (never false NG); at fail_at_ms both failed branches report bad (NG).
+  const crossHoldFail = makeDynamicTimeline({
+    scenario: {
+      file: 'scenarios/cross_hold_fail.yaml',
+      name: 'cross hold fail',
+      status: 'failed',
+      over_at_ms: 300,
+      end_ms: null,
+      failed_at_ms: 290,
+    },
+    recorded_to_ms: 290,
+    variables: [
+      {
+        name: 'Engine.speed',
+        participant: 'Engine',
+        type: 'real',
+        causality: 'output',
+        watched: true,
+      },
+      {
+        name: 'Dashboard.speed',
+        participant: 'Dashboard',
+        type: 'real',
+        causality: 'output',
+        watched: true,
+      },
+    ],
+    steps: [
+      makeStep({
+        index: 1,
+        line: 5,
+        kind: 'expect',
+        text: 'expect any(Engine.speed lt 1500 or Dashboard.speed gt 5000) (for 300 ms)',
+        status: 'failed',
+        start_ms: 50,
+        at_ms: 290,
+        end_ms: 350,
+        code: 'scenario-failed',
+        watch: {
+          mode: 'always',
+          combinator: 'any',
+          from_ms: 50,
+          to_ms: 350,
+          conditions: [
+            { variable: 'Engine.speed', compare: [{ op: 'lt', value: 1500, tolerance: null }] },
+            { variable: 'Dashboard.speed', compare: [{ op: 'gt', value: 5000, tolerance: null }] },
+          ],
+        },
+        failure: {
+          at_ms: 290,
+          code: 'scenario-failed',
+          conditions: [
+            {
+              condition: 0,
+              variable: 'Engine.speed',
+              expected: [{ op: 'lt', value: 1500, tolerance: null }],
+              actual: 1500,
+              sample_ms: 290,
+            },
+            {
+              condition: 1,
+              variable: 'Dashboard.speed',
+              expected: [{ op: 'gt', value: 5000, tolerance: null }],
+              actual: 1050,
+              sample_ms: 290,
+            },
+          ],
+          writes: [],
+          write: null,
+        },
+      }),
+    ],
+    series: [
+      makeSeries(
+        'Engine.speed',
+        'sampled',
+        [
+          [50, 300],
+          [170, 900],
+          [290, 1500],
+        ],
+        { last_ms: 290 },
+      ),
+      makeSeries(
+        'Dashboard.speed',
+        'sampled',
+        [
+          [50, 50],
+          [170, 550],
+          [290, 1050],
+        ],
+        { last_ms: 290 },
+      ),
+    ],
+  });
+  const chm = model(crossHoldFail);
+  const chEng = chm.byName.get('Engine.speed');
+  const chDash = chm.byName.get('Dashboard.speed');
+  assert.deepEqual(expectedAt(chEng, 50, { value: 300 }), {
+    text: 'expected any(lt 1500) (OK)',
+    status: 'ok',
+  });
+  assert.deepEqual(expectedAt(chDash, 50, { value: 50 }), {
+    text: 'expected any(gt 5000)',
+    status: 'neutral',
+  });
+  assert.deepEqual(expectedAt(chDash, 170, { value: 550 }), {
+    text: 'expected any(gt 5000)',
+    status: 'neutral',
+  });
+  assert.deepEqual(expectedAt(chEng, 290, { value: 1500 }), {
+    text: 'expected any(lt 1500) (NG)',
+    status: 'bad',
+  });
+  assert.deepEqual(expectedAt(chDash, 290, { value: 1050 }), {
+    text: 'expected any(gt 5000) (NG)',
+    status: 'bad',
+  });
+
+  // 6. Unhealthy-other-branch failure (only Dashboard.speed failed due to disconnect; Engine.speed
+  //    is healthy and not in failure.conditions): Engine.speed must NOT be marked bad (NG).
+  const otherUnhealthy = makeDynamicTimeline({
+    scenario: {
+      file: 'scenarios/other_unhealthy.yaml',
+      name: 'other unhealthy',
+      status: 'failed',
+      over_at_ms: 30,
+      end_ms: null,
+      failed_at_ms: 20,
+    },
+    recorded_to_ms: 20,
+    variables: [
+      {
+        name: 'Engine.speed',
+        participant: 'Engine',
+        type: 'real',
+        causality: 'output',
+        watched: true,
+      },
+      {
+        name: 'Dashboard.speed',
+        participant: 'Dashboard',
+        type: 'real',
+        causality: 'output',
+        watched: true,
+      },
+    ],
+    steps: [
+      makeStep({
+        index: 1,
+        line: 5,
+        kind: 'expect',
+        text: 'expect any(Engine.speed lt 10 or Engine.speed gt 20 or Dashboard.speed gt 100)',
+        status: 'failed',
+        start_ms: 20,
+        at_ms: 20,
+        end_ms: 20,
+        code: 'scenario-failed',
+        watch: {
+          mode: 'at',
+          combinator: 'any',
+          from_ms: 20,
+          to_ms: null,
+          conditions: [
+            { variable: 'Engine.speed', compare: [{ op: 'lt', value: 10, tolerance: null }] },
+            { variable: 'Engine.speed', compare: [{ op: 'gt', value: 20, tolerance: null }] },
+            { variable: 'Dashboard.speed', compare: [{ op: 'gt', value: 100, tolerance: null }] },
+          ],
+        },
+        failure: {
+          at_ms: 20,
+          code: 'scenario-failed',
+          conditions: [
+            {
+              condition: 2,
+              variable: 'Dashboard.speed',
+              expected: [{ op: 'gt', value: 100, tolerance: null }],
+              actual: null,
+              sample_ms: null,
+            },
+          ],
+          writes: [],
+          write: null,
+        },
+      }),
+    ],
+    series: [
+      makeSeries(
+        'Engine.speed',
+        'sampled',
+        [
+          [0, 15],
+          [20, 15],
+        ],
+        { last_ms: 20 },
+      ),
+      makeSeries('Dashboard.speed', 'sampled', [[0, 50]], { last_ms: 10 }),
+    ],
+  });
+  const oum = model(otherUnhealthy);
+  assert.deepEqual(expectedAt(oum.byName.get('Engine.speed'), 20, { value: 15 }), {
+    text: 'expected any(lt 10 or gt 20)',
+    status: 'neutral',
+  });
+  assert.deepEqual(expectedAt(oum.byName.get('Dashboard.speed'), 20, null), {
+    text: 'expected any(gt 100) (NG)',
+    status: 'bad',
+  });
+
+  // 7. Same-variable multi-branch any: hold_for_ms + discrete enum failures render a single
+  //    deduplicated mark and NG diff badge combining all failed branches (EN and JA).
+  const sameVarHoldFail = makeDynamicTimeline({
+    steps: [
+      makeStep({
+        index: 0,
+        kind: 'expect',
+        text: 'expect any(Engine.speed lt 10 or Engine.speed gt 20) (for 20 ms)',
+        status: 'failed',
+        start_ms: 10,
+        at_ms: 30,
+        end_ms: 30,
+        code: 'scenario-failed',
+        watch: {
+          mode: 'always',
+          combinator: 'any',
+          from_ms: 10,
+          to_ms: 30,
+          conditions: [
+            { variable: 'Engine.speed', compare: [{ op: 'lt', value: 10, tolerance: null }] },
+            { variable: 'Engine.speed', compare: [{ op: 'gt', value: 20, tolerance: null }] },
+          ],
+        },
+        failure: {
+          at_ms: 30,
+          code: 'scenario-failed',
+          conditions: [
+            {
+              condition: 0,
+              variable: 'Engine.speed',
+              expected: [{ op: 'lt', value: 10, tolerance: null }],
+              actual: 15,
+              sample_ms: 30,
+            },
+            {
+              condition: 1,
+              variable: 'Engine.speed',
+              expected: [{ op: 'gt', value: 20, tolerance: null }],
+              actual: 15,
+              sample_ms: 30,
+            },
+          ],
+          writes: [],
+          write: null,
+        },
+      }),
+    ],
+    variables: [{ name: 'Engine.speed', participant: 'Engine', type: 'real', watched: true }],
+    series: [
+      makeSeries(
+        'Engine.speed',
+        'sampled',
+        [
+          [0, 5],
+          [20, 5],
+          [30, 15],
+        ],
+        { last_ms: 30 },
+      ),
+    ],
+  });
+  const sameVarEnumFail = makeDynamicTimeline({
+    steps: [
+      makeStep({
+        index: 0,
+        kind: 'expect',
+        text: 'expect any(Gearbox.gear eq DRIVE or Gearbox.gear eq SPORT)',
+        status: 'failed',
+        start_ms: 20,
+        at_ms: 20,
+        end_ms: 20,
+        code: 'scenario-failed',
+        watch: {
+          mode: 'at',
+          combinator: 'any',
+          from_ms: 20,
+          to_ms: 20,
+          conditions: [
+            { variable: 'Gearbox.gear', compare: [{ op: 'eq', value: 1, tolerance: null }] },
+            { variable: 'Gearbox.gear', compare: [{ op: 'eq', value: 2, tolerance: null }] },
+          ],
+        },
+        failure: {
+          at_ms: 20,
+          code: 'scenario-failed',
+          conditions: [
+            {
+              condition: 0,
+              variable: 'Gearbox.gear',
+              expected: [{ op: 'eq', value: 1, tolerance: null }],
+              actual: 0,
+              sample_ms: 20,
+            },
+            {
+              condition: 1,
+              variable: 'Gearbox.gear',
+              expected: [{ op: 'eq', value: 2, tolerance: null }],
+              actual: 0,
+              sample_ms: 20,
+            },
+          ],
+          writes: [],
+          write: null,
+        },
+      }),
+    ],
+    variables: [
+      {
+        name: 'Gearbox.gear',
+        participant: 'Gearbox',
+        type: 'enum',
+        watched: true,
+        items: [
+          { name: 'PARK', value: 0 },
+          { name: 'DRIVE', value: 1 },
+          { name: 'SPORT', value: 2 },
+        ],
+      },
+    ],
+    series: [
+      makeSeries(
+        'Gearbox.gear',
+        'sampled',
+        [
+          [0, 0],
+          [20, 0],
+        ],
+        { last_ms: 20 },
+      ),
+    ],
+  });
+
+  await withMockDom(async ({ Element }) => {
+    for (const [label, doc, expectedBadge, lang] of [
+      ['hold_for_ms EN', sameVarHoldFail, 'NG · Expected any(lt 10 or gt 20) / Actual 15', 'en'],
+      [
+        'enum EN',
+        sameVarEnumFail,
+        'NG · Expected any(eq DRIVE (1) or eq SPORT (2)) / Actual PARK (0)',
+        'en',
+      ],
+      ['hold_for_ms JA', sameVarHoldFail, 'NG · 期待 いずれか(lt 10 または gt 20) / 実測 15', 'ja'],
+    ]) {
+      const el = await mount(Element, doc);
+      if (lang !== 'en') {
+        el.setAttribute('lang', lang);
+        el.attributeChangedCallback('lang', null, lang);
+        await flush();
+      }
+      el.resetView();
+      const shadow = el._shadow;
+      const marks = findNodes(shadow, (n) => (n.getAttribute?.('class') || '') === 'mark bad');
+      assert.equal(marks.length, 1, `${label}: single deduplicated mark`);
+      const ngBadges = shadow.querySelectorAll('[data-testid=ng-diff-badge]');
+      assert.equal(ngBadges.length, 1, `${label}: single deduplicated NG diff badge`);
+      const badgeText = findNodes(ngBadges[0], (n) => n.tagName === 'text')[0]?.textContent || '';
+      assert.equal(badgeText, expectedBadge, `${label}: NG diff badge shows combined any(...)`);
+    }
+  });
+
+  // 8. Separate-step coexistence of transition: (empty compare: []) and any: on the same timeline;
+  //    neither the transition step nor a synthetic empty-compare any: band ever falsely passes as OK.
+  const coexistDoc = makeDynamicTimeline({
+    variables: [
+      {
+        name: 'Dashboard.engine_lost',
+        participant: 'Dashboard',
+        type: 'bool',
+        causality: 'output',
+        watched: true,
+      },
+      {
+        name: 'Engine.speed',
+        participant: 'Engine',
+        type: 'real',
+        causality: 'output',
+        watched: true,
+      },
+    ],
+    steps: [
+      makeStep({
+        index: 0,
+        kind: 'wait_until',
+        text: 'wait_until Dashboard.engine_lost transition rising (timeout 20 ms)',
+        status: 'passed',
+        start_ms: 0,
+        at_ms: 10,
+        end_ms: 20,
+        watch: {
+          mode: 'once',
+          from_ms: 0,
+          to_ms: 20,
+          conditions: [{ variable: 'Dashboard.engine_lost', compare: [], transition: 'rising' }],
+        },
+      }),
+      makeStep({
+        index: 1,
+        kind: 'expect',
+        text: 'expect any(Engine.speed lt 10 or Engine.speed gt 20)',
+        status: 'failed',
+        start_ms: 30,
+        at_ms: 30,
+        end_ms: 30,
+        code: 'scenario-failed',
+        watch: {
+          mode: 'at',
+          combinator: 'any',
+          from_ms: 30,
+          to_ms: 30,
+          conditions: [
+            { variable: 'Engine.speed', compare: [{ op: 'lt', value: 10, tolerance: null }] },
+            { variable: 'Engine.speed', compare: [{ op: 'gt', value: 20, tolerance: null }] },
+          ],
+        },
+        failure: {
+          at_ms: 30,
+          code: 'scenario-failed',
+          conditions: [
+            {
+              condition: 0,
+              variable: 'Engine.speed',
+              expected: [{ op: 'lt', value: 10, tolerance: null }],
+              actual: 15,
+              sample_ms: 30,
+            },
+            {
+              condition: 1,
+              variable: 'Engine.speed',
+              expected: [{ op: 'gt', value: 20, tolerance: null }],
+              actual: 15,
+              sample_ms: 30,
+            },
+          ],
+          writes: [],
+          write: null,
+        },
+      }),
+    ],
+    series: [
+      makeSeries(
+        'Dashboard.engine_lost',
+        'sampled',
+        [
+          [0, false],
+          [10, true],
+        ],
+        { last_ms: 30 },
+      ),
+      makeSeries(
+        'Engine.speed',
+        'sampled',
+        [
+          [0, 15],
+          [30, 15],
+        ],
+        { last_ms: 30 },
+      ),
+    ],
+  });
+  const com = model(coexistDoc);
+  // Transition step at mid-window (t=5 < to=10) stays neutral (never false OK on empty compare: []).
+  assert.deepEqual(expectedAt(com.byName.get('Dashboard.engine_lost'), 5, { value: false }), {
+    text: 'expected transition rising',
+    status: 'neutral',
+  });
+  // Transition step at passed endpoint (t=10) is ok.
+  assert.deepEqual(expectedAt(com.byName.get('Dashboard.engine_lost'), 10, { value: true }), {
+    text: 'expected transition rising (OK)',
+    status: 'ok',
+  });
+  // Any step at failure time (t=30) is bad (NG).
+  assert.deepEqual(expectedAt(com.byName.get('Engine.speed'), 30, { value: 15 }), {
+    text: 'expected any(lt 10 or gt 20) (NG)',
+    status: 'bad',
+  });
+  // Synthetic any: band with empty compare: [] must never evaluate as OK.
+  const syntheticEmptyAny = {
+    info: { name: 'Engine.speed', type: 'real' },
+    bands: [
+      {
+        step: 0,
+        condition: 0,
+        mode: 'at',
+        combinator: 'any',
+        from: 10,
+        to: 10,
+        until: 10,
+        status: 'passed',
+        failed: false,
+        compare: [{ op: 'lt', value: 10, tolerance: null }],
+        availability: null,
+        transition: null,
+        dynamic: false,
+        slices: [{ from: 10, to: 10, atEnd: true, resolved: [] }],
+      },
+    ],
+  };
+  syntheticEmptyAny.bands[0].compare = [];
+  syntheticEmptyAny.bands[0].transition = 'rising';
+  assert.equal(expectedAt(syntheticEmptyAny, 10, { value: 15 }), null);
+});

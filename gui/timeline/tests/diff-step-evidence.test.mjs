@@ -533,3 +533,180 @@ test('earliestDivergenceMs considers step at_ms when only step text changed', ()
   assert.equal(diff.identical, false);
   assert.equal(earliestDivergenceMs(diff), 2500);
 });
+
+test('diffTimelines detects watch.combinator changes and diffs same-variable multi-branch any: failures', () => {
+  const makeTl = ({ status, combinator, actual }) => ({
+    vehicle_sil_timeline: 4,
+    vehicle_sil: '0.16.0',
+    file: 'simulation.yaml',
+    variant: null,
+    params: [],
+    time_step_ms: 10,
+    recorded_to_ms: 20,
+    scenario: {
+      file: 'any.yaml',
+      name: 'any',
+      status,
+      over_at_ms: 30,
+      end_ms: null,
+      ...(status === 'failed' ? { failed_at_ms: 20 } : {}),
+    },
+    variables: [{ name: 'Engine.speed', participant: 'Engine', type: 'real', watched: true }],
+    steps: [
+      {
+        index: 1,
+        kind: 'expect',
+        text: 'expect any(Engine.speed lt 10 or Engine.speed gt 20)',
+        status,
+        start_ms: 20,
+        at_ms: 20,
+        end_ms: 20,
+        code: status === 'failed' ? 'scenario-failed' : null,
+        watch: {
+          mode: 'at',
+          ...(combinator !== undefined ? { combinator } : {}),
+          from_ms: 20,
+          to_ms: null,
+          conditions: [
+            { variable: 'Engine.speed', compare: [{ op: 'lt', value: 10, tolerance: null }] },
+            { variable: 'Engine.speed', compare: [{ op: 'gt', value: 20, tolerance: null }] },
+          ],
+        },
+        failure:
+          status === 'failed'
+            ? {
+                at_ms: 20,
+                code: 'scenario-failed',
+                conditions: [
+                  {
+                    condition: 0,
+                    variable: 'Engine.speed',
+                    expected: [{ op: 'lt', value: 10, tolerance: null }],
+                    actual,
+                    sample_ms: 20,
+                  },
+                  {
+                    condition: 1,
+                    variable: 'Engine.speed',
+                    expected: [{ op: 'gt', value: 20, tolerance: null }],
+                    actual,
+                    sample_ms: 20,
+                  },
+                ],
+                writes: [],
+                write: null,
+              }
+            : null,
+      },
+    ],
+    series: [
+      {
+        variable: 'Engine.speed',
+        source: 'sampled',
+        encoding: 'changes',
+        columns: ['at_ms', 'value'],
+        samples: 2,
+        first_ms: 0,
+        last_ms: 20,
+        not_applied_from: null,
+        points: [
+          [0, actual],
+          [20, actual],
+        ],
+      },
+    ],
+    lines: [],
+    findings: [],
+    limits: { points_per_series: 100000, points_total: 1000000, dropped: [] },
+  });
+
+  const passAny = makeTl({ status: 'passed', combinator: 'any', actual: 5 });
+  const passAllOmitted = makeTl({ status: 'passed', combinator: undefined, actual: 5 });
+  const passAllExplicit = makeTl({ status: 'passed', combinator: 'all', actual: 5 });
+
+  assert.equal(diffTimelines(passAny, JSON.parse(JSON.stringify(passAny))).identical, true);
+  assert.equal(diffTimelines(passAllOmitted, passAllExplicit).identical, true);
+
+  const combDiff = diffTimelines(passAllOmitted, passAny);
+  assert.equal(combDiff.identical, false);
+  assert.equal(combDiff.stepDiffs.length, 1);
+  assert.equal(combDiff.stepDiffs[0].beforeWatchCombinator, 'all');
+  assert.equal(combDiff.stepDiffs[0].afterWatchCombinator, 'any');
+
+  // Watchless step (watch: null) vs any: step reports beforeWatchCombinator: null -> 'any'.
+  const setStep = JSON.parse(JSON.stringify(passAllOmitted));
+  setStep.steps[0].kind = 'set';
+  setStep.steps[0].text = 'set Engine.speed = 5';
+  setStep.steps[0].watch = null;
+  const setVsAny = diffTimelines(setStep, passAny);
+  assert.equal(setVsAny.identical, false);
+  assert.equal(setVsAny.stepDiffs[0].beforeWatchCombinator, null);
+  assert.equal(setVsAny.stepDiffs[0].afterWatchCombinator, 'any');
+
+  const failA = makeTl({ status: 'failed', combinator: 'any', actual: 15 });
+  const failB = makeTl({ status: 'failed', combinator: 'any', actual: 16 });
+  assert.equal(diffTimelines(failA, JSON.parse(JSON.stringify(failA))).identical, true);
+  const failDiff = diffTimelines(failA, failB);
+  assert.equal(failDiff.identical, false);
+  assert.deepEqual(
+    failDiff.stepDiffs[0].conditionDiffs.map((c) => c.condition),
+    [0, 1],
+  );
+  assert.equal(failDiff.stepDiffs[0].conditionDiffs[0].afterActual, 16);
+  assert.equal(failDiff.stepDiffs[0].conditionDiffs[1].afterActual, 16);
+
+  // Separate-step coexistence of transition: (compare: []) and any: in the same timeline.
+  const makeCoexist = ({ status, actual }) => {
+    const tl = makeTl({ status, combinator: 'any', actual });
+    tl.variables.push({
+      name: 'Dashboard.engine_lost',
+      participant: 'Dashboard',
+      type: 'bool',
+      causality: 'output',
+      watched: true,
+    });
+    tl.series.push({
+      variable: 'Dashboard.engine_lost',
+      source: 'sampled',
+      encoding: 'raw',
+      last_ms: 20,
+      t_ms: [0, 10],
+      values: [false, true],
+    });
+    const transStep = {
+      index: 0,
+      line: 3,
+      kind: 'wait_until',
+      text: 'wait_until Dashboard.engine_lost transition rising (timeout 20 ms)',
+      status: 'passed',
+      start_ms: 0,
+      at_ms: 10,
+      end_ms: 20,
+      code: '',
+      message: '',
+      watch: {
+        mode: 'once',
+        from_ms: 0,
+        to_ms: 20,
+        conditions: [{ variable: 'Dashboard.engine_lost', compare: [], transition: 'rising' }],
+      },
+      failure: null,
+    };
+    const anyStep = { ...tl.steps[0], index: 1 };
+    tl.steps = [transStep, anyStep];
+    return tl;
+  };
+  const coPass = makeCoexist({ status: 'passed', actual: 5 });
+  const coFail = makeCoexist({ status: 'failed', actual: 15 });
+  assert.equal(diffTimelines(coPass, JSON.parse(JSON.stringify(coPass))).identical, true);
+  const coDiff = diffTimelines(coPass, coFail);
+  assert.equal(coDiff.identical, false);
+  assert.deepEqual(
+    coDiff.stepDiffs.map((s) => s.index),
+    [1],
+  );
+  assert.deepEqual(
+    coDiff.stepDiffs[0].conditionDiffs.map((c) => c.condition),
+    [0, 1],
+  );
+});

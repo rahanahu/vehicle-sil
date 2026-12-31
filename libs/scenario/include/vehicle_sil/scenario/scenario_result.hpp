@@ -67,6 +67,8 @@ struct StepFailedCondition
     std::optional<control::Value> previous{};
     std::optional<SimTime> previous_sample{};
     std::optional<TransitionReason> transition_reason{};
+    /// 0-based index in `ScenarioStep::conditions` (populated by `describe_failure()`).
+    std::optional<std::size_t> condition{};
 };
 
 /// A write of the request a failed step failed on (self-contained, for run --json).

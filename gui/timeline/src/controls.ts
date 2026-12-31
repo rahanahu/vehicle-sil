@@ -149,12 +149,20 @@ export function renderStepBlock(
   const conditions = Array.isArray(watch?.conditions)
     ? watch.conditions.filter((cond) => isObject(cond) && typeof cond.variable === 'string')
     : [];
-  const modes: Record<string, string> = {
-    once: 'step.matchOnce',
-    at: 'step.matchAt',
-    always: 'step.matchThroughout',
-    during: 'step.matchThroughout',
-  };
+  const isAny = watch?.combinator === 'any';
+  const modes: Record<string, string> = isAny
+    ? {
+        once: 'step.matchAnyOnce',
+        at: 'step.matchAnyAt',
+        always: 'step.matchAnyThroughout',
+        during: 'step.matchAnyThroughout',
+      }
+    : {
+        once: 'step.matchOnce',
+        at: 'step.matchAt',
+        always: 'step.matchThroughout',
+        during: 'step.matchThroughout',
+      };
   const mode = watch && Object.hasOwn(modes, watch.mode) ? modes[watch.mode] : null;
   const titleEl = clickable
     ? h('button', {
