@@ -773,3 +773,262 @@ def test_values_text_edge_cases_mismatched_run_empty_diff_and_resync() -> None:
             await serve_task
 
     asyncio.run(main())
+
+
+def _peer_availability(msg: dict, peer_name: str = "Engine") -> dict[str, str]:
+    return {
+        var["name"]: var["availability"]
+        for peer in msg["variables"]["peers"]
+        if peer["name"] == peer_name
+        for var in peer["variables"]
+    }
+
+
+def test_pending_schema_timer_on_lost_ending_flushes_variables_before_final_values() -> None:
+    """New incarnation with changed declared availability (no on_availability) + on_lost(ending=True)
+    must emit variables(state='ready') -> final values -> variables(state='ended')."""
+    declared_inactive_vars = [
+        _variable("ecu.connected"),
+        _variable("io.lamp", availability="active"),
+        _variable("io.fog", availability="inactive"),
+        _variable("rpm", "output"),
+    ]
+
+    async def main() -> None:
+        ws, v, src, _runs, _emitted = _make_harness(run_id="run-schema-lost", ending=True)
+        client, sent, updated, serve_task = await _connect_client(ws)
+        try:
+            v.on_availability("Engine", "a", ["active", "active", "active", "active"])
+            v._tell_availability()
+            await _wait_until(sent, updated, lambda msgs: any(m.get("type") == "availability" for m in msgs))
+
+            watch = _attach_watch(ws, client, period_s=5.0)
+            src.samples["Engine"] = ListSample("a", 10 * MS, 1, [1, 1, 10, 1000], origin=1)
+            await v.refresh({"Engine"}, force=True)
+            client.put_deferred(watch)
+            await _wait_until(sent, updated, lambda msgs: any(m.get("type") == "values" for m in msgs))
+            cursor = len(sent)
+
+            # New incarnation changes declared availability of io.fog to inactive without calling on_availability.
+            v.on_peers([PeerInfo("Engine", "b", True, declared_inactive_vars, connection_id=2)], [])
+            assert v._schema_timer is not None
+            src.samples["Engine"] = ListSample("b", 20 * MS, 1, [1, 1, 88, 1200], origin=2)
+            await v.refresh({"Engine"}, force=True)
+
+            # Run ends via on_lost() inside batch while _schema_timer is still pending.
+            v.on_lost("eof", False)
+            await _wait_until(
+                sent,
+                updated,
+                lambda msgs: any(
+                    m.get("type") == "variables" and m["variables"]["state"] == "ended"
+                    for m in msgs[cursor:]
+                ),
+            )
+
+            tail = sent[cursor:]
+            ready_idx = next(
+                (i for i, m in enumerate(tail) if m.get("type") == "variables" and m["variables"]["state"] == "ready"),
+                None,
+            )
+            values_idx = next(
+                (
+                    i for i, m in enumerate(tail)
+                    if m.get("type") == "values" and m["peers"].get("Engine", {}).get("values", {}).get("io.fog") == 88
+                ),
+                None,
+            )
+            ended_idx = next(
+                (i for i, m in enumerate(tail) if m.get("type") == "variables" and m["variables"]["state"] == "ended"),
+                None,
+            )
+            assert ready_idx is not None, f"ready variables summary missing before final values: {tail}"
+            assert values_idx is not None and ended_idx is not None, tail
+            assert ready_idx < values_idx < ended_idx, tail
+            assert _peer_availability(tail[ready_idx])["io.fog"] == "inactive"
+        finally:
+            ws.hub.close_all()
+            await serve_task
+
+    asyncio.run(main())
+
+
+def test_pending_schema_timer_close_without_final_read_flushes_variables_before_final_values() -> None:
+    """Pending _schema_timer + close(want_final_read=False) must emit variables(state='ready') ->
+    final values -> variables(state='ended') when a watch flushes unsent values."""
+    declared_inactive_vars = [
+        _variable("ecu.connected"),
+        _variable("io.lamp", availability="active"),
+        _variable("io.fog", availability="inactive"),
+        _variable("rpm", "output"),
+    ]
+
+    async def main() -> None:
+        ws, v, src, _runs, _emitted = _make_harness(run_id="run-schema-close", ending=False)
+        client, sent, updated, serve_task = await _connect_client(ws)
+        try:
+            v.on_availability("Engine", "a", ["active", "active", "active", "active"])
+            v._tell_availability()
+            await _wait_until(sent, updated, lambda msgs: any(m.get("type") == "availability" for m in msgs))
+
+            watch = _attach_watch(ws, client, period_s=5.0)
+            src.samples["Engine"] = ListSample("a", 10 * MS, 1, [1, 1, 10, 1000], origin=1)
+            await v.refresh({"Engine"}, force=True)
+            client.put_deferred(watch)
+            await _wait_until(sent, updated, lambda msgs: any(m.get("type") == "values" for m in msgs))
+            cursor = len(sent)
+
+            v.on_peers([PeerInfo("Engine", "b", True, declared_inactive_vars, connection_id=2)], [])
+            assert v._schema_timer is not None
+            src.samples["Engine"] = ListSample("b", 20 * MS, 1, [1, 1, 89, 1250], origin=2)
+            await v.refresh({"Engine"}, force=True)
+
+            await v.close()
+            await _wait_until(
+                sent,
+                updated,
+                lambda msgs: any(
+                    m.get("type") == "variables" and m["variables"]["state"] == "ended"
+                    for m in msgs[cursor:]
+                ),
+            )
+
+            tail = sent[cursor:]
+            ready_idx = next(
+                (i for i, m in enumerate(tail) if m.get("type") == "variables" and m["variables"]["state"] == "ready"),
+                None,
+            )
+            values_idx = next(
+                (
+                    i for i, m in enumerate(tail)
+                    if m.get("type") == "values" and m["peers"].get("Engine", {}).get("values", {}).get("io.fog") == 89
+                ),
+                None,
+            )
+            ended_idx = next(
+                (i for i, m in enumerate(tail) if m.get("type") == "variables" and m["variables"]["state"] == "ended"),
+                None,
+            )
+            assert ready_idx is not None, f"ready variables summary missing before final values: {tail}"
+            assert values_idx is not None and ended_idx is not None, tail
+            assert ready_idx < values_idx < ended_idx, tail
+            assert _peer_availability(tail[ready_idx])["io.fog"] == "inactive"
+        finally:
+            ws.hub.close_all()
+            await serve_task
+
+    asyncio.run(main())
+
+
+def test_pending_schema_new_variable_and_availability_on_lost_ending_precedes_values() -> None:
+    """When on_peers adds a new variable and on_availability updates it before on_lost(ending=True),
+    the wire order must be variables(state='ready', defining the new variable and its availability) ->
+    final values -> variables(state='ended'), with no premature availability frame for the undefined variable."""
+    extended_vars = [*ENGINE_VARS, _variable("io.brake", availability="unknown")]
+
+    async def main() -> None:
+        # Case 1: Separate batch for on_peers + on_availability (_schema_timer pending), then on_lost(ending=True).
+        ws1, v1, src1, _runs1, _emitted1 = _make_harness(run_id="run-newvar-timer", ending=True)
+        client1, sent1, updated1, task1 = await _connect_client(ws1)
+        try:
+            watch1 = _attach_watch(ws1, client1, period_s=5.0)
+            src1.samples["Engine"] = ListSample("a", 10 * MS, 1, [1, 1, 10, 1000], origin=1)
+            await v1.refresh({"Engine"}, force=True)
+            client1.put_deferred(watch1)
+            await _wait_until(sent1, updated1, lambda msgs: any(m.get("type") == "values" for m in msgs))
+            cursor1 = len(sent1)
+
+            v1.on_peers([PeerInfo("Engine", "b", True, extended_vars, connection_id=2)], [])
+            v1.on_availability("Engine", "b", ["active", "active", "active", "active", "inactive"])
+            assert v1._schema_timer is not None
+            src1.samples["Engine"] = ListSample("b", 20 * MS, 1, [1, 1, 10, 1200, 99], origin=2)
+            await v1.refresh({"Engine"}, force=True)
+
+            v1.on_lost("eof", False)
+            await _wait_until(
+                sent1,
+                updated1,
+                lambda msgs: any(
+                    m.get("type") == "variables" and m["variables"]["state"] == "ended"
+                    for m in msgs[cursor1:]
+                ),
+            )
+
+            tail1 = sent1[cursor1:]
+            ready_idx1 = next(
+                (i for i, m in enumerate(tail1) if m.get("type") == "variables" and m["variables"]["state"] == "ready"),
+                None,
+            )
+            values_idx1 = next(
+                (
+                    i for i, m in enumerate(tail1)
+                    if m.get("type") == "values" and m["peers"].get("Engine", {}).get("values", {}).get("io.brake") == 99
+                ),
+                None,
+            )
+            ended_idx1 = next(
+                (i for i, m in enumerate(tail1) if m.get("type") == "variables" and m["variables"]["state"] == "ended"),
+                None,
+            )
+            assert ready_idx1 is not None, f"ready variables summary missing before values: {tail1}"
+            assert values_idx1 is not None and ended_idx1 is not None, tail1
+            assert ready_idx1 < values_idx1 < ended_idx1, tail1
+            assert _peer_availability(tail1[ready_idx1])["io.brake"] == "inactive"
+            assert not any(m.get("type") == "availability" for m in tail1[:ready_idx1]), tail1
+        finally:
+            ws1.hub.close_all()
+            await task1
+
+        # Case 2: Coalesced single batch (on_peers + on_availability + on_samples + on_lost(ending=True)),
+        # where _batch_schema_soon is set without _schema_timer ever being armed.
+        ws2, v2, src2, _runs2, _emitted2 = _make_harness(run_id="run-newvar-batch", ending=True)
+        client2, sent2, updated2, task2 = await _connect_client(ws2)
+        try:
+            watch2 = _attach_watch(ws2, client2, period_s=5.0)
+            src2.samples["Engine"] = ListSample("a", 10 * MS, 1, [1, 1, 10, 1000], origin=1)
+            await v2.refresh({"Engine"}, force=True)
+            client2.put_deferred(watch2)
+            await _wait_until(sent2, updated2, lambda msgs: any(m.get("type") == "values" for m in msgs))
+            cursor2 = len(sent2)
+
+            with v2.batch():
+                v2.on_peers([PeerInfo("Engine", "b", True, extended_vars, connection_id=2)], [])
+                v2.on_availability("Engine", "b", ["active", "active", "active", "active", "inactive"])
+                v2.on_samples({"Engine": ListSample("b", 20 * MS, 1, [1, 1, 10, 1200, 99], origin=2)})
+                v2.on_lost("eof", False)
+
+            await _wait_until(
+                sent2,
+                updated2,
+                lambda msgs: any(
+                    m.get("type") == "variables" and m["variables"]["state"] == "ended"
+                    for m in msgs[cursor2:]
+                ),
+            )
+
+            tail2 = sent2[cursor2:]
+            ready_idx2 = next(
+                (i for i, m in enumerate(tail2) if m.get("type") == "variables" and m["variables"]["state"] == "ready"),
+                None,
+            )
+            values_idx2 = next(
+                (
+                    i for i, m in enumerate(tail2)
+                    if m.get("type") == "values" and m["peers"].get("Engine", {}).get("values", {}).get("io.brake") == 99
+                ),
+                None,
+            )
+            ended_idx2 = next(
+                (i for i, m in enumerate(tail2) if m.get("type") == "variables" and m["variables"]["state"] == "ended"),
+                None,
+            )
+            assert ready_idx2 is not None, f"ready variables summary missing in coalesced batch: {tail2}"
+            assert values_idx2 is not None and ended_idx2 is not None, tail2
+            assert ready_idx2 < values_idx2 < ended_idx2, tail2
+            assert _peer_availability(tail2[ready_idx2])["io.brake"] == "inactive"
+            assert not any(m.get("type") == "availability" for m in tail2[:ready_idx2]), tail2
+        finally:
+            ws2.hub.close_all()
+            await task2
+
+    asyncio.run(main())
