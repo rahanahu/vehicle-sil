@@ -36,6 +36,7 @@
 #include <unistd.h>
 #endif
 #include <functional>
+#include <future>
 #include <iostream>
 #include <iterator>
 #include <mutex>
@@ -4160,6 +4161,8 @@ TEST_CASE(ecu_main_autonomous_late_join_controller_states_and_races)
     //    LateRace never hangs and finishes cleanly with exit 0 (observed normal shutdown, possibly
     //    after running steps if it joined before stop completed) or exit 3 (StartTimeoutError if
     //    controller had already disconnected before Running was confirmed), never exit 1 or crash.
+    // Keep one unconstrained race. Otherwise stop as soon as add_ecu has connected, so
+    // shutdown races late-join startup instead of repeatedly timing out on an absent controller.
     for (int round = 0; round < 6; ++round)
     {
         const vehicle_sil::unit::InProcessRegistry registry;
@@ -4179,6 +4182,8 @@ TEST_CASE(ecu_main_autonomous_late_join_controller_states_and_races)
         controller->start(scaled_timeout(60s));
         CHECK(controller->wait_until_paused(scaled_timeout(30s)) == std::optional(SimTime{}));
 
+        std::promise<void> connected;
+        auto ready = connected.get_future();
         std::atomic<int> exit_code{-1};
         std::atomic<int> steps{0};
         std::thread late_thread([&] {
@@ -4186,14 +4191,17 @@ TEST_CASE(ecu_main_autonomous_late_join_controller_states_and_races)
                                                 "--autonomous-late-join", "--start-timeout-ms", "1000", "--no-control"};
             const auto argv = argv_of(args);
             exit_code.store(vehicle_sil::ecu_main(static_cast<int>(argv.size()), argv.data(), kOptions, [&](Ecu& ecu) {
+                connected.set_value();
                 ecu.on_step([&](SimTime) { ++steps; });
             }));
         });
 
+        const bool raced = round == 0 || ready.wait_for(scaled_timeout(30s)) == std::future_status::ready;
         controller->stop("race stop");
         controller.reset();
         late_thread.join();
         anchor.stop("cleanup");
+        CHECK(raced);
         const int rc = exit_code.load();
         CHECK(rc == 0 || rc == 3);
         if (rc == 3)
