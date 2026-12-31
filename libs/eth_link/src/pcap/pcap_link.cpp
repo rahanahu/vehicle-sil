@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "pcap_link.hpp"
 
+#include "npcap_host.hpp"
+
 #include "vehicle_sil/text/display_width.hpp"
 
 #include <algorithm>
@@ -16,6 +18,8 @@
 
 namespace vehicle_sil::eth_link::detail {
 namespace {
+
+std::vector<PcapDevice> pcap_devices(const PcapLibrary& library, std::span<const PcapConnectionName> connections);
 
 /// The longest the receive thread waits before it looks at the stop request and the counters.
 constexpr auto kWaitLimit = std::chrono::milliseconds(100);
@@ -75,6 +79,19 @@ std::string_view identifier_of(std::string_view name) noexcept
         return {};
     }
     return name.substr(open + 1, close - open - 1);
+}
+
+const PcapConnectionName* connection_for(std::span<const PcapConnectionName> connections, std::string_view device)
+{
+    const auto id = identifier_of(device);
+    if (id.empty())
+    {
+        return nullptr;
+    }
+    const auto connection = std::find_if(connections.begin(), connections.end(), [id](const auto& candidate) {
+        return same_ignoring_case(id, without_braces(candidate.id));
+    });
+    return connection != connections.end() ? &*connection : nullptr;
 }
 
 /// A name as it is typed after --interface: in double quotes if it has a blank.
@@ -204,6 +221,9 @@ private:
     /// Npcap's pcap_open() with promiscuous mode or without: nullptr and the library's text in
     /// `why` if it fails.
     PcapHandle* try_open(const PcapDevice& device, bool promiscuous, std::string& why);
+    int initial_send_mode(PcapHandle* handle, const PcapDevice& device, std::vector<std::string>& warnings);
+    [[nodiscard]] int send_mode_for(std::span<const std::uint8_t> frame) const noexcept;
+    [[nodiscard]] std::string send_error(PcapHandle* handle, int result, int mode) const;
     void run();
     void fault(const std::string& detail);
     void warn(const std::string& detail);
@@ -231,6 +251,9 @@ private:
     /// runs, and only around calls that do not block.
     std::mutex handle_mutex_;
     PcapHandle* handle_ = nullptr;
+    int send_mode_ = 0; // under handle_mutex_; zero means default/unknown
+    bool host_delivery_ready_ = false; // set before starting the receive thread
+    std::optional<PcapConnectionName> own_connection_; // set before starting the receive thread
     unsigned dropped_seen_ = 0; // under handle_mutex_
     std::unique_ptr<PcapWaiter> waiter_;
     std::unique_ptr<PcapInterfaceWatch> watch_;     // receive thread only; may be null
@@ -392,7 +415,8 @@ void PcapLink::start(EventHandler handler)
     {
         return;
     }
-    const auto devices = pcap_devices(*library_);
+    const auto connections = library_->connection_names();
+    const auto devices = pcap_devices(*library_, connections);
     const PcapDevice& device = devices[choose_pcap_device(devices, options_.name, flavor_)];
     std::vector<std::string> warnings;
     if ((device.flags & kPcapIfWireless) != 0)
@@ -401,6 +425,7 @@ void PcapLink::start(EventHandler handler)
     }
     PcapHandle* const handle = open(device, warnings);
     OpenGuard guard(api_, handle);
+    const int send_mode = initial_send_mode(handle, device, warnings);
     auto waiter = library_->make_waiter(handle);
     watch_ = library_->make_watch(device.name);
     reported_state_ = LinkState::Unknown;
@@ -415,7 +440,7 @@ void PcapLink::start(EventHandler handler)
     {
         add(listed.hardware_address);
     }
-    for (const auto& connection : library_->connection_names())
+    for (const auto& connection : connections)
     {
         add(connection.hardware_address);
     }
@@ -439,10 +464,32 @@ void PcapLink::start(EventHandler handler)
     waiter_ = std::move(waiter);
     {
         const std::lock_guard lock(handle_mutex_);
-        handle_ = guard.release();
+        if (const auto* own = connection_for(connections, device.name))
+        {
+            own_connection_ = *own;
+        }
+        else
+        {
+            own_connection_.reset();
+        }
+        handle_ = handle;
+        send_mode_ = send_mode;
+        host_delivery_ready_ = send_mode != 0;
         dropped_seen_ = 0;
     }
-    thread_ = std::thread([this] { run(); });
+    try
+    {
+        thread_ = std::thread([this] { run(); });
+        guard.release();
+    }
+    catch (...)
+    {
+        const std::lock_guard lock(handle_mutex_);
+        handle_ = nullptr;
+        waiter_.reset();
+        handler_ = nullptr;
+        throw;
+    }
 }
 
 void PcapLink::stop() noexcept
@@ -474,6 +521,69 @@ void PcapLink::stop() noexcept
     handler_ = nullptr;
 }
 
+int PcapLink::initial_send_mode(PcapHandle* handle, const PcapDevice& device, std::vector<std::string>& warnings)
+{
+    if (flavor_ != PcapFlavor::Npcap || options_.host_mode == PcapHostMode::Disabled)
+    {
+        return 0;
+    }
+    const auto unavailable = [&](std::string reason) {
+        const std::string message = "Npcap host delivery on '" + display_name(device) + "' is unavailable (" + reason +
+                                    "). Host delivery requires Npcap 1.83 or newer.";
+        if (options_.host_mode == PcapHostMode::HostOnly)
+        {
+            throw LinkError(LinkErrorKind::Other, message);
+        }
+        warnings.push_back(message);
+        return 0;
+    };
+    if (api_.setmode == nullptr)
+    {
+        return unavailable("missing pcap_setmode");
+    }
+    const bool combined = options_.host_mode == PcapHostMode::Combined;
+    if (combined && api_.setmode(handle, kPcapSendToWire) != 0)
+    {
+        return unavailable("MODE_SENDTORX_CLEAR: " + trimmed(pcap_text(api_.geterr(handle))));
+    }
+    const int rx_result = api_.setmode(handle, kPcapSendToRx);
+    const std::string rx_error = rx_result != 0 ? trimmed(pcap_text(api_.geterr(handle))) : std::string{};
+    if (combined)
+    {
+        // Restore a known wire mode, including when the receive mode probe gave an error.
+        if (const int result = api_.setmode(handle, kPcapSendToWire); result != 0)
+        {
+            throw pcap_open_failed(flavor_, display_name(device), "pcap_setmode(MODE_SENDTORX_CLEAR)", result,
+                                   trimmed(pcap_text(api_.geterr(handle))),
+                                   library_->executable_path());
+        }
+    }
+    return rx_result != 0 ? unavailable("MODE_SENDTORX: " + rx_error) : combined ? kPcapSendToWire : kPcapSendToRx;
+}
+
+int PcapLink::send_mode_for(std::span<const std::uint8_t> frame) const noexcept
+{
+    if (!host_delivery_ready_)
+    {
+        return 0;
+    }
+    if (options_.host_mode == PcapHostMode::HostOnly || (own_connection_ && addressed_to_host(frame, *own_connection_)))
+    {
+        return kPcapSendToRx;
+    }
+    return kPcapSendToWire;
+}
+
+std::string PcapLink::send_error(PcapHandle* handle, int result, int mode) const
+{
+    const std::string why = trimmed(pcap_text(api_.geterr(handle)));
+    const std::string where = mode == kPcapSendToRx ? "delivering to Windows on '" + options_.name + "'"
+                                                   : "sending on '" + options_.name + "'";
+    return why.empty()                                ? where + " failed: result " + std::to_string(result)
+           : why.find("failed") != std::string::npos ? where + ": " + why
+                                                      : where + " failed: " + why;
+}
+
 TransmitResult PcapLink::transmit(std::span<const std::uint8_t> frame)
 {
     std::string error;
@@ -493,26 +603,31 @@ TransmitResult PcapLink::transmit(std::span<const std::uint8_t> frame)
         }
         else
         {
-            errno = 0;
-            const int result = api_.sendpacket(handle_, frame.data(), static_cast<int>(frame.size()));
-            if (result == 0)
+            // One handle both captures and injects, so NOCAPTURE_LOCAL excludes both send paths.
+            // The mode change and injection must be serialized with any other sender.
+            const int mode = send_mode_for(frame);
+            if (mode != send_mode_ && api_.setmode(handle_, mode) != 0)
             {
-                return TransmitResult::Ok;
+                send_mode_ = 0;
+                error = send_error(handle_, -1, mode) + " (pcap_setmode)";
             }
-            // The library has one result for every failure. Where it leaves the OS's error number
-            // in place (libpcap on Linux does), a full transmit queue can be told from the rest.
-            const int number = errno;
-            if (number == ENOBUFS || number == EAGAIN || number == EWOULDBLOCK)
+            else
             {
-                return TransmitResult::QueueFull;
+                send_mode_ = mode;
+                errno = 0;
+                const int result = api_.sendpacket(handle_, frame.data(), static_cast<int>(frame.size()));
+                if (result == 0)
+                {
+                    return TransmitResult::Ok;
+                }
+                // libpcap leaves the OS's error number in place when its send queue is full.
+                const int number = errno;
+                if (number == ENOBUFS || number == EAGAIN || number == EWOULDBLOCK)
+                {
+                    return TransmitResult::QueueFull;
+                }
+                error = send_error(handle_, result, mode);
             }
-            // Npcap's text says itself that the send failed ("send error: PacketSendPacket failed: ..."),
-            // libpcap's on Linux does not ("send: Network is down").
-            const std::string why = trimmed(pcap_text(api_.geterr(handle_)));
-            const std::string where = "sending on '" + options_.name + "'";
-            error = why.empty()                                ? where + " failed: result " + std::to_string(result)
-                    : why.find("failed") != std::string::npos ? where + ": " + why
-                                                               : where + " failed: " + why;
         }
     }
     set_last_error(std::move(error));
@@ -640,6 +755,7 @@ void PcapLink::run()
         {
             int result = 0;
             std::size_t size = 0;
+            bool whole_frame = false;
             std::string error;
             {
                 const std::lock_guard lock(handle_mutex_);
@@ -651,6 +767,7 @@ void PcapLink::run()
                     // The library's bytes are good until the next call on the capture, and
                     // the handler runs without the lock: take a copy.
                     size = std::min<std::size_t>(header->captured_bytes, buffer_.size());
+                    whole_frame = size == header->wire_bytes;
                     std::memcpy(buffer_.data(), bytes, size);
                 }
                 else if (result < 0)
@@ -676,6 +793,10 @@ void PcapLink::run()
                 break;
             }
             ++frames;
+            if (whole_frame && host_delivery_ready_ && own_connection_)
+            {
+                complete_host_checksums(std::span(buffer_).first(size), *own_connection_);
+            }
             LinkEvent event;
             event.kind = LinkEventKind::Frame;
             event.frame = std::span<const std::uint8_t>(buffer_.data(), size);
@@ -744,6 +865,7 @@ std::pair<PcapApi, std::vector<std::string>> bind_pcap_api(const std::function<v
     if (flavor == PcapFlavor::Npcap)
     {
         bind(api.open, "pcap_open");
+        api.setmode = reinterpret_cast<decltype(api.setmode)>(resolve("pcap_setmode"));
     }
     bind(api.next_ex, "pcap_next_ex");
     bind(api.sendpacket, "pcap_sendpacket");
@@ -804,9 +926,7 @@ std::optional<MacAddress> hardware_address_in([[maybe_unused]] const PcapAddress
     return std::nullopt;
 }
 
-} // namespace
-
-std::vector<PcapDevice> pcap_devices(const PcapLibrary& library)
+std::vector<PcapDevice> pcap_devices(const PcapLibrary& library, std::span<const PcapConnectionName> connections)
 {
     const PcapApi& api = library.api();
     char error[kPcapErrorTextBytes] = {};
@@ -833,24 +953,25 @@ std::vector<PcapDevice> pcap_devices(const PcapLibrary& library)
     {
         api.freealldevs(list);
     }
-    const auto connections = library.connection_names();
     for (auto& device : devices)
     {
-        const auto id = identifier_of(device.name);
-        for (const auto& connection : connections)
+        if (const auto* connection = connection_for(connections, device.name))
         {
-            if (!id.empty() && same_ignoring_case(id, without_braces(connection.id)))
+            device.connection = connection->name;
+            if (connection->hardware_address)
             {
-                device.connection = connection.name;
-                if (connection.hardware_address)
-                {
-                    device.hardware_address = connection.hardware_address;
-                }
-                break;
+                device.hardware_address = connection->hardware_address;
             }
         }
     }
     return devices;
+}
+
+} // namespace
+
+std::vector<PcapDevice> pcap_devices(const PcapLibrary& library)
+{
+    return pcap_devices(library, library.connection_names());
 }
 
 const std::string& display_name(const PcapDevice& device) noexcept

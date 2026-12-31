@@ -32,6 +32,16 @@ std::unique_ptr<eth_link::ExternalLink> make_external_link(const BridgeOptions& 
     return eth_link::make_pcap_link({options.interface_name, options.promiscuous, pcap_library()});
 }
 
+std::unique_ptr<eth_link::ExternalLink> make_host_link(const BridgeOptions& options)
+{
+    if (options.host_backend == Backend::Tap)
+    {
+        return eth_link::make_tap_link({options.host_interface_name, options.tap_create});
+    }
+    return eth_link::make_pcap_link({options.host_interface_name, options.promiscuous, pcap_library(),
+                                    eth_link::PcapHostMode::HostOnly});
+}
+
 std::string interface_list(const BridgeOptions& options)
 {
     if (!options.backend)

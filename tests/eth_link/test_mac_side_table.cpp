@@ -3,6 +3,7 @@
 
 #include "vehicle_sil/eth_link/mac_side_table.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <stdexcept>
 #include <thread>
@@ -208,4 +209,45 @@ TEST_CASE(mac_side_table_both_directions_at_once)
     CHECK_EQ(table.size(), std::size_t{2 * kAddresses});
     CHECK(table.on_external_source(numbered(7), true).outcome == FromExternal::SilKitSide);
     CHECK(table.on_silkit_source(numbered(kAddresses + 7)).outcome == FromSilKit::NewConflict);
+}
+
+TEST_CASE(mac_side_table_ages_inactive_addresses_and_reuses_the_space)
+{
+    using namespace std::chrono_literals;
+    MacSideTable::Clock::time_point now{};
+    MacSideTable table(3, 10s, [&] { return now; });
+    const auto host = numbered(3);
+    CHECK(table.add_silkit_address(kEcu));
+    CHECK(table.on_external_source(kOutside, true).outcome == FromExternal::Forward);
+    CHECK(table.on_external_source(host, true, Side::Host).outcome == FromExternal::Forward);
+    now += 5s;
+    CHECK(table.on_external_source(host, true, Side::Host).outcome == FromExternal::Forward);
+    CHECK(table.on_external_source(kOutside, false).outcome == FromExternal::Forward);
+    now += 5s;
+    CHECK(!table.side_of(kOutside));
+    CHECK(table.side_of(host) == Side::Host);
+    CHECK(table.side_of(kEcu) == Side::SilKit);
+    CHECK(!table.on_external_source(numbered(4), true).not_learned);
+    CHECK_EQ(table.size(), std::size_t{3});
+    now += 10s;
+    CHECK_EQ(table.size(), std::size_t{1});
+    CHECK(!table.on_external_source(host, true).not_learned);
+    CHECK(table.side_of(host) == Side::External);
+}
+
+TEST_CASE(mac_side_table_conflicts_between_external_ports_and_clears_on_restart)
+{
+    using namespace std::chrono_literals;
+    MacSideTable::Clock::time_point now{};
+    MacSideTable table(2, 1s, [&] { return now; });
+    CHECK(table.on_external_source(kOutside, true, Side::Host, false).outcome == FromExternal::Forward);
+    const auto conflict = table.on_external_source(kOutside, true, Side::External, false);
+    CHECK(conflict.outcome == FromExternal::NewConflict);
+    CHECK(conflict.previous_side == Side::Host);
+    now += 10s;
+    CHECK(table.on_external_source(kOutside, true, Side::Host, false).outcome == FromExternal::Blocked);
+    CHECK(table.side_of(kOutside) == Side::Both);
+    table.clear();
+    CHECK(table.on_silkit_source(kOutside).outcome == FromSilKit::Forward);
+    CHECK(table.side_of(kOutside) == Side::SilKit);
 }

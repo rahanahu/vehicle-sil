@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 
 // Older headers of the toolchain may lack these (Windows has them from 8 on, and 7 with an update).
 #ifndef LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
@@ -173,12 +174,11 @@ public:
 
     [[nodiscard]] std::unique_ptr<PcapInterfaceWatch> make_watch(const std::string&) const override { return nullptr; }
 
-    /// The names Windows shows for the network connections ("Ethernet 2") and their MAC addresses, by
-    /// adapter identifier.
+    /// The names and addresses Windows assigns to each adapter, by adapter identifier.
     [[nodiscard]] std::vector<PcapConnectionName> connection_names() const override
     {
         std::vector<PcapConnectionName> names;
-        const ULONG flags = GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+        const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
         ULONG size = 16 * 1024;
         std::vector<ULONG64> buffer; // 8 byte units: the alignment the adapter structures need
         ULONG result = ERROR_BUFFER_OVERFLOW;
@@ -202,6 +202,19 @@ public:
                     MacAddress address;
                     std::copy_n(adapter->PhysicalAddress, address.bytes.size(), address.bytes.begin());
                     name.hardware_address = address;
+                }
+                for (const auto* unicast = adapter->FirstUnicastAddress; unicast != nullptr; unicast = unicast->Next)
+                {
+                    const auto& socket = unicast->Address;
+                    if (socket.lpSockaddr != nullptr && socket.iSockaddrLength >= static_cast<int>(sizeof(sockaddr_in)) &&
+                        socket.lpSockaddr->sa_family == AF_INET &&
+                        (unicast->DadState == IpDadStatePreferred || unicast->DadState == IpDadStateDeprecated))
+                    {
+                        const auto* ipv4 = reinterpret_cast<const sockaddr_in*>(socket.lpSockaddr);
+                        std::array<std::uint8_t, 4> bytes{};
+                        std::memcpy(bytes.data(), &ipv4->sin_addr, bytes.size());
+                        name.ipv4_addresses.push_back(bytes);
+                    }
                 }
                 names.push_back(std::move(name));
             }

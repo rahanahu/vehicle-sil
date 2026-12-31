@@ -16,6 +16,7 @@ add_library(vehicle_sil_eth_link STATIC
   src/mac_side_table.cpp
   src/os_link_errors.cpp
   src/os_links.cpp
+  src/pcap/npcap_host.cpp
   src/pcap/pcap_errors.cpp
   src/pcap/pcap_link.cpp
 )

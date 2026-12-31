@@ -43,6 +43,18 @@ constexpr std::string_view kConflictMayBeOwnFrames =
     "transmissions back although it says it does not: with --backend npcap, install the current Npcap or try "
     "another adapter, and report it to vehicle-sil if it stays.";
 
+std::string_view port_name(MacSideTable::Side side) noexcept
+{
+    switch (side)
+    {
+    case MacSideTable::Side::SilKit: return "SIL Kit";
+    case MacSideTable::Side::External: return "the external link";
+    case MacSideTable::Side::Host: return "the host link";
+    case MacSideTable::Side::Both: return "multiple links";
+    }
+    return "unknown link";
+}
+
 /// What the bridge keeps of the last frame it sent out: its length and its first bytes, as one
 /// number that is never 0.
 std::uint64_t mark_of(std::span<const std::uint8_t> frame) noexcept
@@ -173,17 +185,20 @@ std::optional<std::string> format_health_change(const EthernetBridgeHealth& befo
 
 EthernetBridge::EthernetBridge(ethernet::IEthernetController& silkit, eth_link::ExternalLink& external,
                                EthernetBridgeOptions options) :
+  EthernetBridge(silkit, EthernetBridgeLinks{&external}, std::move(options))
+{
+}
+
+EthernetBridge::EthernetBridge(ethernet::IEthernetController& silkit, EthernetBridgeLinks links,
+                               EthernetBridgeOptions options) :
   silkit_(silkit),
-  external_(external),
+  ports_{ExternalPort{links.physical, MacSideTable::Side::External}, ExternalPort{links.host, MacSideTable::Side::Host}},
   filter_(std::move(options.filter)),
   table_(options.mac_guard ? std::make_unique<MacSideTable>(options.mac_table_size) : nullptr)
 {
-    if (table_)
+    if (links.physical == links.host)
     {
-        for (const auto& address : filter_.options().silkit_macs)
-        {
-            (void)table_->add_silkit_address(address);
-        }
+        throw std::invalid_argument("give at least one external Ethernet link and distinct links for physical and host");
     }
 }
 
@@ -201,30 +216,50 @@ void EthernetBridge::start()
     }
     {
         const std::lock_guard errors(error_mutex_);
-        link_state_ = LinkState::Unknown;
+        for (auto& port : ports_)
+        {
+            port.state = LinkState::Unknown;
+        }
         fault_.reset();
         warnings_.clear();
+        named_conflicts_ = 0;
     }
-    bool externalStarted = false;
+    if (table_)
+    {
+        table_->clear();
+        for (const auto& address : filter_.options().silkit_macs)
+        {
+            (void)table_->add_silkit_address(address);
+        }
+    }
     bool activated = false;
     try
     {
-        link_echoes_ = external_.echoes_own_transmissions();
-        if (link_echoes_ && !table_)
+        bool anyEchoes = false;
+        // Open both links before registering the SIL Kit handlers so they can forward right away.
+        for (auto& port : ports_)
         {
-            // Only the MAC table tells the bridge's own frames that come back from the others.
+            if (!port.link)
+            {
+                continue;
+            }
+            port.echoes = port.link->echoes_own_transmissions();
+            anyEchoes |= port.echoes;
+            port.last_sent_mark.store(0);
+            port.sent_frame_came_back.store(false);
+            port.started = true;
+            port.link->start([this, &port](const eth_link::LinkEvent& event) { on_external_event(port, event); });
+            // The receive handlers can use this only after running_ is published.
+            port.this_computer = port.link->this_computer_addresses();
+        }
+        if (ports_[0].link && ports_[1].link && ports_[0].link->device_identity() == ports_[1].link->device_identity())
+        {
+            throw std::invalid_argument("--interface and --host-interface resolve to the same Ethernet interface");
+        }
+        if (anyEchoes && !table_)
+        {
             warn(std::string(kEchoWithoutMacGuardWarning));
         }
-        // Without the table nothing else would show that a link returns them against its word.
-        watch_for_sent_frames_ = !link_echoes_ && !table_;
-        last_sent_mark_.store(0);
-        sent_frame_came_back_.store(false);
-        // The link first, so that frames arriving from SIL Kit can be sent right away.
-        external_.start([this](const eth_link::LinkEvent& event) { on_external_event(event); });
-        externalStarted = true;
-        // The link knows the addresses once it has started. Frames before this are not counted
-        // anyway: the controller is not activated yet.
-        this_computer_ = external_.this_computer_addresses();
         frame_handler_ = silkit_.AddFrameHandler(
             [this](ethernet::IEthernetController*, const ethernet::EthernetFrameEvent& event) { on_silkit_frame(event); },
             static_cast<SilKit::Services::DirectionMask>(SilKit::Services::TransmitDirection::RX));
@@ -244,7 +279,7 @@ void EthernetBridge::start()
     }
     catch (...)
     {
-        teardown(externalStarted, activated);
+        teardown(activated);
         throw;
     }
 }
@@ -277,11 +312,11 @@ void EthernetBridge::stop() noexcept
     const std::lock_guard lock(lifecycle_mutex_);
     if (running_.exchange(false))
     {
-        teardown(true, controller_started_.exchange(false));
+        teardown(controller_started_.exchange(false));
     }
 }
 
-void EthernetBridge::teardown(bool external_started, bool silkit_activated) noexcept
+void EthernetBridge::teardown(bool silkit_activated) noexcept
 {
     // 1. No more SIL Kit -> link traffic: RemoveFrameHandler waits for a running handler.
     try
@@ -298,9 +333,13 @@ void EthernetBridge::teardown(bool external_started, bool silkit_activated) noex
     }
     // 2. No more link -> SIL Kit traffic: stop() waits for the link's receive handler (and may
     //    report the last overruns).
-    if (external_started)
+    for (auto port = ports_.rbegin(); port != ports_.rend(); ++port)
     {
-        external_.stop();
+        if (port->started)
+        {
+            port->link->stop();
+            port->started = false;
+        }
     }
     // 3. The transmit acknowledgements and the controller last: nothing sends any more.
     try
@@ -354,7 +393,7 @@ void EthernetBridge::on_silkit_frame(const ethernet::EthernetFrameEvent& event)
         case MacSideTable::FromSilKit::Forward: break;
         case MacSideTable::FromSilKit::NewConflict:
             loop_suspected_.fetch_add(1);
-            warn_conflict(source, "the external link", "SIL Kit");
+            warn_conflict(source, port_name(check.previous_side), "SIL Kit");
             return;
         case MacSideTable::FromSilKit::Blocked: loop_suspected_.fetch_add(1); return;
         }
@@ -363,15 +402,27 @@ void EthernetBridge::on_silkit_frame(const ethernet::EthernetFrameEvent& event)
             mac_unguarded_.fetch_add(1);
         }
     }
-    if (watch_for_sent_frames_ && !sent_frame_came_back_.load(std::memory_order_relaxed))
+    const auto destination = destination_side(frame);
+    for (auto& port : ports_)
+    {
+        if (port.link && (!destination || destination == port.side))
+        {
+            transmit(port, frame);
+        }
+    }
+}
+
+void EthernetBridge::transmit(ExternalPort& port, std::span<const std::uint8_t> frame)
+{
+    if (!table_ && !port.echoes && !port.sent_frame_came_back.load(std::memory_order_relaxed))
     {
         // Before the frame goes out: it may come back before transmit() returns.
-        last_sent_mark_.store(mark_of(frame), std::memory_order_relaxed);
+        port.last_sent_mark.store(mark_of(frame), std::memory_order_relaxed);
     }
     TransmitResult result = TransmitResult::Failed;
     try
     {
-        result = external_.transmit(frame);
+        result = port.link->transmit(frame);
     }
     catch (const std::exception& e)
     {
@@ -388,7 +439,7 @@ void EthernetBridge::on_silkit_frame(const ethernet::EthernetFrameEvent& event)
     }
     switch (result)
     {
-    case TransmitResult::Ok: silkit_to_ext_.fetch_add(1); break;
+    case TransmitResult::Ok: port.sent.fetch_add(1); break;
     case TransmitResult::QueueFull:
         ext_queue_full_.fetch_add(1);
         set_last_error("the external link's transmit queue is full, frame dropped");
@@ -398,7 +449,7 @@ void EthernetBridge::on_silkit_frame(const ethernet::EthernetFrameEvent& event)
         ext_tx_failures_.fetch_add(1);
         // A link's own reason for a failed send says where it sent and that it failed ("sending on
         // 'Ethernet 2' failed: ..."): kept as it is. Any other reason (a fault before) gets the context.
-        const std::string why = external_.last_error();
+        const std::string why = port.link->last_error();
         if (why.starts_with("sending on '"))
         {
             set_last_error(why);
@@ -422,11 +473,11 @@ void EthernetBridge::on_silkit_transmit(const ethernet::EthernetFrameTransmitEve
     set_last_error("SIL Kit did not transmit a frame from the external link: ", describe_status(event.status));
 }
 
-void EthernetBridge::on_external_event(const eth_link::LinkEvent& event)
+void EthernetBridge::on_external_event(ExternalPort& port, const eth_link::LinkEvent& event)
 {
     switch (event.kind)
     {
-    case LinkEventKind::Frame: on_external_frame(event.frame, event.checksum_incomplete, event.sent_here); return;
+    case LinkEventKind::Frame: on_external_frame(port, event); return;
     case LinkEventKind::Overrun:
         ext_overruns_.fetch_add(event.count);
         set_last_error("the OS lost frames received on the external link");
@@ -434,7 +485,7 @@ void EthernetBridge::on_external_event(const eth_link::LinkEvent& event)
     case LinkEventKind::LinkState:
     {
         const std::lock_guard lock(error_mutex_);
-        link_state_ = event.state;
+        port.state = event.state;
         return;
     }
     case LinkEventKind::Fault:
@@ -446,19 +497,23 @@ void EthernetBridge::on_external_event(const eth_link::LinkEvent& event)
         }
         const std::lock_guard lock(error_mutex_);
         last_error_ = why;
-        fault_ = std::move(why);
+        if (!fault_)
+        {
+            fault_ = std::move(why);
+        }
         return;
     }
     case LinkEventKind::Warning: warn(std::string(event.detail)); return;
     }
 }
 
-void EthernetBridge::on_external_frame(std::span<const std::uint8_t> frame, bool checksum_incomplete, bool sent_here)
+void EthernetBridge::on_external_frame(ExternalPort& port, const eth_link::LinkEvent& event)
 {
     if (!running_.load())
     {
         return;
     }
+    const auto frame = event.frame;
     const auto verdict = filter_.from_external(frame);
     switch (verdict)
     {
@@ -476,7 +531,7 @@ void EthernetBridge::on_external_frame(std::span<const std::uint8_t> frame, bool
     const auto source = *eth_link::source_of(frame);
     if (table_)
     {
-        const auto check = table_->on_external_source(source, verdict == FrameVerdict::Pass);
+        const auto check = table_->on_external_source(source, verdict == FrameVerdict::Pass, port.side, port.echoes);
         if (check.table_full)
         {
             warn_table_full();
@@ -485,17 +540,12 @@ void EthernetBridge::on_external_frame(std::span<const std::uint8_t> frame, bool
         {
         case MacSideTable::FromExternal::Forward: break;
         case MacSideTable::FromExternal::SilKitSide:
-            if (is_own_frame_coming_back(frame))
-            {
-                own_tx_dropped_.fetch_add(1);
-                return;
-            }
-            // The link does not echo: someone else outside sends with an address of the SIL Kit side.
+            own_tx_dropped_.fetch_add(1);
+            return;
+        case MacSideTable::FromExternal::NewConflict:
             loop_suspected_.fetch_add(1);
-            if (table_->mark_both_sides(source))
-            {
-                warn_conflict(source, "SIL Kit", "the external link", kConflictMayBeOwnFrames);
-            }
+            warn_conflict(source, port_name(check.previous_side), port_name(port.side),
+                          check.previous_side == MacSideTable::Side::SilKit ? kConflictMayBeOwnFrames : std::string_view{});
             return;
         case MacSideTable::FromExternal::Blocked: loop_suspected_.fetch_add(1); return;
         }
@@ -515,27 +565,39 @@ void EthernetBridge::on_external_frame(std::span<const std::uint8_t> frame, bool
     // its adapters), not from the SIL Kit side (the table let it through; without the table, not
     // a --src-mac address). Before the filter: an answer counts even where the filter keeps it
     // out of SIL Kit.
-    if (!sent_here && !is_this_computer(source) && (table_ || !is_listed_silkit_address(source)))
+    const bool isThisComputer = port.this_computer &&
+                                std::find(port.this_computer->begin(), port.this_computer->end(), source) != port.this_computer->end();
+    if (!event.sent_here && !isThisComputer && (table_ || !is_listed_silkit_address(source)))
     {
-        ext_from_devices_.fetch_add(1);
+        port.received_from_devices.fetch_add(1);
     }
     if (verdict == FrameVerdict::Filtered)
     {
         filtered_from_ext_.fetch_add(1);
         return;
     }
-    if (watch_for_sent_frames_ && !sent_frame_came_back_.load(std::memory_order_relaxed) &&
-        mark_of(frame) == last_sent_mark_.load(std::memory_order_relaxed) && !sent_frame_came_back_.exchange(true))
+    const auto destination = destination_side(frame);
+    if (destination && destination != MacSideTable::Side::SilKit)
+    {
+        return;
+    }
+    if (!table_ && !port.echoes && !port.sent_frame_came_back.load(std::memory_order_relaxed) &&
+        mark_of(frame) == port.last_sent_mark.load(std::memory_order_relaxed) && !port.sent_frame_came_back.exchange(true))
     {
         // Forwarded all the same: without the MAC guard the bridge drops nothing by its origin.
         warn(std::string(kSentFrameCameBackWarning));
     }
     try
     {
+        const std::lock_guard lock(silkit_send_mutex_);
+        if (!controller_started_.load())
+        {
+            return;
+        }
         // SendFrame copies the bytes: the link's buffer is only valid during this call.
         silkit_.SendFrame(ethernet::EthernetFrame{SilKit::Util::Span<const std::uint8_t>(frame.data(), frame.size())});
         ext_to_silkit_.fetch_add(1);
-        if (checksum_incomplete)
+        if (event.checksum_incomplete)
         {
             // Passed on as it is: whether the receiver minds is the receiver's business. The link
             // has warned (once) and told what to do.
@@ -554,9 +616,14 @@ void EthernetBridge::on_external_frame(std::span<const std::uint8_t> frame, bool
     }
 }
 
-bool EthernetBridge::is_own_frame_coming_back(std::span<const std::uint8_t> /*frame*/) const noexcept
+std::optional<MacSideTable::Side> EthernetBridge::destination_side(std::span<const std::uint8_t> frame) const
 {
-    return link_echoes_;
+    const auto destination = *eth_link::destination_of(frame);
+    if (!table_ || destination.is_group())
+    {
+        return std::nullopt;
+    }
+    return table_->side_of(destination);
 }
 
 bool EthernetBridge::is_listed_silkit_address(const eth_link::MacAddress& source) const noexcept
@@ -565,17 +632,25 @@ bool EthernetBridge::is_listed_silkit_address(const eth_link::MacAddress& source
     return std::find(listed.begin(), listed.end(), source) != listed.end();
 }
 
-bool EthernetBridge::is_this_computer(const eth_link::MacAddress& source) const noexcept
+const std::optional<std::vector<eth_link::MacAddress>>& EthernetBridge::this_computer_addresses() const noexcept
 {
-    return this_computer_ && std::find(this_computer_->begin(), this_computer_->end(), source) != this_computer_->end();
+    return (ports_[0].link ? ports_[0] : ports_[1]).this_computer;
+}
+
+ExternalDeviceTraffic EthernetBridge::physical_traffic() const noexcept
+{
+    return {ports_[0].sent.load(), ports_[0].received_from_devices.load()};
 }
 
 EthernetBridgeStatistics EthernetBridge::statistics() const noexcept
 {
     EthernetBridgeStatistics s;
-    s.silkit_to_ext = silkit_to_ext_.load();
+    for (const auto& port : ports_)
+    {
+        s.silkit_to_ext += port.sent.load();
+        s.ext_from_devices += port.received_from_devices.load();
+    }
     s.ext_to_silkit = ext_to_silkit_.load();
-    s.ext_from_devices = ext_from_devices_.load();
     s.own_tx_dropped = own_tx_dropped_.load();
     s.loop_suspected = loop_suspected_.load();
     s.mac_unguarded = mac_unguarded_.load();
@@ -596,7 +671,19 @@ EthernetBridgeHealth EthernetBridge::health() const
     EthernetBridgeHealth result;
     result.statistics = statistics();
     const std::lock_guard lock(error_mutex_);
-    result.link_state = link_state_;
+    result.link_state = LinkState::Up;
+    for (const auto& port : ports_)
+    {
+        if (port.link && port.state == LinkState::Down)
+        {
+            result.link_state = LinkState::Down;
+            break;
+        }
+        if (port.link && port.state == LinkState::Unknown)
+        {
+            result.link_state = LinkState::Unknown;
+        }
+    }
     return result;
 }
 

@@ -155,12 +155,12 @@ std::string bridge_usage()
     return "usage:\n"
            "  vehicle_sil_ethernet_bridge --list-targets [--backend <backend>] [--json]\n"
            "  vehicle_sil_ethernet_bridge --registry-uri <silkit://host:port> --network <name>\n"
-           "                              [--backend <backend>] --interface <name> [options]\n"
+           "                              [--backend <backend>] [--interface <name>] [--host-interface <name>] [options]\n"
            "  vehicle_sil_ethernet_bridge --describe --network <name> [--backend <backend>]\n"
-           "                              --interface <name> [options]\n"
+           "                              [--interface <name>] [--host-interface <name>] [options]\n"
            "\n"
-           "Forwards Ethernet frames in both directions between a SIL Kit Ethernet network and an\n"
-           "Ethernet interface outside SIL Kit until Ctrl+C.\n"
+           "Forwards Ethernet frames between a SIL Kit Ethernet network and one or both selected\n"
+           "interfaces until Ctrl+C.\n"
            "\n"
            "  --list-targets           print the interfaces for the backend and exit: those of this computer\n"
            "                           for packet and tap, those the pcap library offers for npcap and pcap\n"
@@ -178,7 +178,9 @@ std::string bridge_usage()
            "                           npcap: a network adapter through Npcap (Windows);\n"
            "                           pcap: a network interface through libpcap (Linux).\n"
            "                           Default: packet on Linux, npcap on Windows\n"
-           "  --interface <name>       the interface to bridge, see --list-targets\n"
+           "  --interface <name>       external interface selected by --backend (see --list-targets)\n"
+           "  --host-interface <name>  local host interface: Linux TAP or Windows Npcap adapter\n"
+           "                           give at least one of --interface and --host-interface\n"
            "  --ethertype <hex>,...    pass only these EtherTypes (behind up to two VLAN tags), e.g. 0x88b5\n"
            "  --src-mac <mac>,...      pass only frames from these SIL Kit MAC addresses out, and only\n"
            "                           frames to them or to group addresses in\n"
@@ -192,8 +194,8 @@ std::string bridge_usage()
            "                           go on without and say so\n"
            "  --no-promiscuous         receive only frames to the interface's own address and to group\n"
            "                           addresses (packet, npcap, pcap)\n"
-           "  --tap-create             create the TAP device while the bridge runs (tap)\n"
-           "  --no-mac-guard           do not drop frames by the source MAC rule against loops\n"
+           "  --tap-create             create the host TAP while the bridge runs (or --interface with --backend tap)\n"
+           "  --no-mac-guard           turn off MAC learning and source conflict protection\n"
            "  --mac-table-size <n>     MAC addresses the rule remembers, 16..65536 (1024)\n"
            "  --help                   this text\n";
 }
@@ -260,7 +262,7 @@ BridgeOptions parse_bridge_options(const std::vector<std::string_view>& args, st
         }
         const std::string_view key = arg.substr(2);
         const bool known = key == "registry-uri" || key == "name" || key == "network" ||
-                           key == "backend" || key == "interface" || key == "ethertype" || key == "src-mac" ||
+                           key == "backend" || key == "interface" || key == "host-interface" || key == "ethertype" || key == "src-mac" ||
                            key == "vlan-tpid" || key == "max-frame-bytes" || key == "mac-table-size" ||
                            key == "start-timeout-ms" || key == "stats-every-ms";
         if (!known)
@@ -304,6 +306,14 @@ BridgeOptions parse_bridge_options(const std::vector<std::string_view>& args, st
         else if (key == "interface")
         {
             options.interface_name = value;
+        }
+        else if (key == "host-interface")
+        {
+            if (value.empty())
+            {
+                throw BridgeUsageError("--host-interface must not be empty");
+            }
+            options.host_interface_name = value;
         }
         else if (key == "ethertype")
         {
@@ -362,9 +372,17 @@ BridgeOptions parse_bridge_options(const std::vector<std::string_view>& args, st
     {
         throw BridgeUsageError("missing --backend: choose tap, packet, npcap or pcap");
     }
-    if (options.interface_name.empty())
+    if (options.interface_name.empty() && options.host_interface_name.empty())
     {
-        throw BridgeUsageError("missing --interface: name the interface to bridge (run --list-targets to see them)");
+        throw BridgeUsageError("give --interface or --host-interface (run --list-targets to see interfaces)");
+    }
+    if (!options.host_interface_name.empty())
+    {
+        options.host_backend = default_backend.value_or(*options.backend) == Backend::Npcap ? Backend::Npcap : Backend::Tap;
+        if (options.interface_name == options.host_interface_name)
+        {
+            throw BridgeUsageError("--interface and --host-interface must name distinct interfaces");
+        }
     }
     const bool restricted = !filter.ether_types.empty() || !filter.silkit_macs.empty();
     if (options.all_frames && restricted)
@@ -372,17 +390,19 @@ BridgeOptions parse_bridge_options(const std::vector<std::string_view>& args, st
         throw BridgeUsageError("--all-frames passes every frame, so it cannot be combined with --ethertype or "
                                "--src-mac: keep one or the other");
     }
-    const auto backend = *options.backend;
-    if (reaches_real_adapters(backend) && !options.all_frames && !restricted)
+    const auto physicalBackend = options.interface_name.empty() ? std::nullopt : options.backend;
+    const auto realBackend = physicalBackend && reaches_real_adapters(*physicalBackend) ? physicalBackend :
+                             options.host_backend == Backend::Npcap ? options.host_backend : std::nullopt;
+    if (realBackend && !options.all_frames && !restricted)
     {
-        throw BridgeUsageError("--backend " + std::string(to_string(backend)) +
+        throw BridgeUsageError("--backend " + std::string(to_string(*realBackend)) +
                                " sends to a real adapter: say what may pass with --ethertype, --src-mac or --all-frames.");
     }
-    if (options.tap_create && backend != Backend::Tap)
+    if (options.tap_create && options.host_backend != Backend::Tap && physicalBackend != Backend::Tap)
     {
         throw BridgeUsageError("--tap-create needs --backend tap");
     }
-    if (!promiscuousGiven.empty() && !reaches_real_adapters(backend))
+    if (!promiscuousGiven.empty() && !realBackend)
     {
         throw BridgeUsageError(std::string(promiscuousGiven) +
                                " needs --backend packet, npcap or pcap: a TAP device gets every frame the OS sends to it "

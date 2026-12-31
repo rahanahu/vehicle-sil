@@ -43,15 +43,36 @@ std::unique_ptr<eth_link::ExternalLink> make_external_link(const BridgeOptions& 
     }
     switch (*options.backend)
     {
-    case Backend::Tap: return eth_link::make_tap_link({options.interface_name, options.tap_create});
+    case Backend::Tap: return eth_link::make_tap_link({options.interface_name, options.tap_create && !options.host_backend});
     case Backend::Packet: return eth_link::make_packet_link({options.interface_name, options.promiscuous});
     case Backend::Npcap:
     case Backend::Pcap:
         // Loads the library: a computer without it is told so here, before SIL Kit is touched.
         tell_if_npcap_asks_for_elevation(*options.backend, stdout);
-        return eth_link::make_pcap_link({options.interface_name, options.promiscuous, pcap_library()});
+        return eth_link::make_pcap_link({options.interface_name, options.promiscuous, pcap_library(),
+                                        options.backend == Backend::Npcap ? eth_link::PcapHostMode::Combined
+                                                                          : eth_link::PcapHostMode::Disabled});
     }
     throw std::logic_error("unknown backend");
+}
+
+std::unique_ptr<eth_link::ExternalLink> make_host_link(const BridgeOptions& options)
+{
+    if (const auto why = backend_unavailable(options.host_backend, host_os()))
+    {
+        throw BackendUnavailableError(*why);
+    }
+    if (options.host_backend == Backend::Tap)
+    {
+        return eth_link::make_tap_link({options.host_interface_name, options.tap_create});
+    }
+    if (options.host_backend == Backend::Npcap)
+    {
+        tell_if_npcap_asks_for_elevation(Backend::Npcap, stdout);
+        return eth_link::make_pcap_link({options.host_interface_name, options.promiscuous, pcap_library(),
+                                        eth_link::PcapHostMode::HostOnly});
+    }
+    throw std::logic_error("unknown host interface backend");
 }
 
 std::string interface_list(const BridgeOptions& options)

@@ -15,6 +15,7 @@
 
 #include "vehicle_sil/eth_link/mac_address.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -104,6 +105,9 @@ inline constexpr int kPcapOpenPromiscuous = 1;
 inline constexpr int kPcapOpenNoCaptureLocal = 8;
 /// Frames are handed over as they arrive, not in batches (what pcap_set_immediate_mode() asks for).
 inline constexpr int kPcapOpenMaxResponsiveness = 16;
+/// Npcap's per-handle send modes (pcap_setmode).
+inline constexpr int kPcapSendToRx = 0x100;
+inline constexpr int kPcapSendToWire = 0x200;
 
 /// How the receive thread waits for packets: the library offers a different way on each OS.
 enum class PcapWaitKind
@@ -112,8 +116,8 @@ enum class PcapWaitKind
     Descriptor, ///< POSIX: pcap_get_selectable_fd(), a file descriptor
 };
 
-/// The functions, under vehicle-sil's names. All are set after bind_pcap_api() reported nothing
-/// missing, except the one of the other PcapWaitKind, and open, which is asked of Npcap only.
+/// The functions, under vehicle-sil's names. The other PcapWaitKind's function is absent.
+/// Only Npcap resolves open (required) and setmode (optional).
 struct PcapApi
 {
     const char* (*lib_version)() = nullptr;
@@ -134,6 +138,8 @@ struct PcapApi
     /// with the reason in `error`; a warning of the activation is not told.
     PcapHandle* (*open)(const char* source, int snaplen, int flags, int read_timeout_ms, void* authentication,
                         char* error) = nullptr;
+    /// Optional Npcap extension. Zero on success.
+    int (*setmode)(PcapHandle*, int mode) = nullptr;
 
     /// 1: a packet; 0: none now; negative: an error (geterr() tells).
     int (*next_ex)(PcapHandle*, PcapPacketHeader** header, const unsigned char** bytes) = nullptr;
@@ -196,6 +202,8 @@ struct PcapConnectionName
     std::string name;
     /// The adapter's MAC address, where it has one of 6 bytes.
     std::optional<MacAddress> hardware_address{};
+    /// The IPv4 unicast addresses assigned to this adapter, in network byte order.
+    std::vector<std::array<std::uint8_t, 4>> ipv4_addresses{};
 };
 
 /// The loaded library. Unloaded with the last owner.

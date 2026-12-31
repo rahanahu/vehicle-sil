@@ -151,6 +151,13 @@ std::unique_ptr<eth_link::ExternalLink> make_external_link(const BridgeOptions& 
     return std::make_unique<MissingLink>(options.interface_name);
 }
 
+std::unique_ptr<eth_link::ExternalLink> make_host_link(const BridgeOptions& options)
+{
+    BridgeOptions hostOptions = options;
+    hostOptions.interface_name = options.host_interface_name;
+    return make_external_link(hostOptions);
+}
+
 std::string interface_list(const BridgeOptions& options)
 {
     const std::vector<eth_link::InterfaceInfo> interfaces{{"fake0", true, 1, true, std::nullopt}, {"fake-fault", true, 1, true, std::nullopt}};

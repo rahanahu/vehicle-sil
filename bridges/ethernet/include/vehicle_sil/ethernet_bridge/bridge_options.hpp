@@ -69,6 +69,10 @@ struct BridgeOptions
     /// where neither is (no backend works on this operating system).
     std::optional<Backend> backend;
     std::string interface_name;
+    /// --host-interface: an additional interface for the local host stack. The backend is
+    /// selected by platform (TAP on Linux, Npcap on Windows).
+    std::string host_interface_name;
+    std::optional<Backend> host_backend;
     /// --all-frames: no EtherType or MAC restriction, also on a real adapter.
     bool all_frames = false;
     /// --promiscuous: On, --no-promiscuous: Off, neither: Auto (promiscuous mode where the

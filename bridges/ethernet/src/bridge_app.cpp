@@ -52,7 +52,8 @@ std::string format_start_line(const BridgeOptions& options, std::string_view lin
     std::string line = "bridging SIL Kit network '" + options.network + "' (participant '" + options.participant + "', " +
                        options.registry_uri + ") <-> " + std::string(link) + ": " +
                        eth_link::FrameFilter(options.bridge.filter).describe();
-    if (options.backend && reaches_real_adapters(*options.backend))
+    const auto primaryBackend = options.interface_name.empty() ? options.host_backend : options.backend;
+    if (primaryBackend && reaches_real_adapters(*primaryBackend))
     {
         const bool on = promiscuous.value_or(asked);
         line += on      ? "; promiscuous on"
