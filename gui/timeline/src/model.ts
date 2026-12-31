@@ -400,12 +400,22 @@ export function buildModel(tl: RawTimeline, tr: Translator = t): TimelineModel {
                 : `${valPart}${sep}${avText}`;
           }
         }
-        v.marks.push({
-          kind: 'condition',
-          at: c.sampleMs ?? c.availabilityMs ?? failure.at,
-          value: c.value,
-          text: markText,
-        });
+        const markAt = c.sampleMs ?? c.availabilityMs ?? failure.at;
+        const dup = v.marks.some(
+          (mk) =>
+            mk.kind === 'condition' &&
+            mk.at === markAt &&
+            Object.is(mk.value, c.value) &&
+            mk.text === markText,
+        );
+        if (!dup) {
+          v.marks.push({
+            kind: 'condition',
+            at: markAt,
+            value: c.value,
+            text: markText,
+          });
+        }
       }
       if (Array.isArray(c.compared)) {
         for (const rhs of c.compared) {

@@ -44,6 +44,7 @@ const en: MessageDictionary = {
   // --- what the page says about parts it does not draw
   'compare.and': ' and ',
   'compare.or': ' or ',
+  'compare.any': ({ expected }) => `any(${expected})`,
   'compare.availability': ({ state }) => `availability ${state}`,
   'compare.transition': ({ op }) => `transition ${op}`,
   'type.real': 'a number',
@@ -637,6 +638,7 @@ const ja: MessageDictionary = {
   // --- 描かない部分について
   'compare.and': ' かつ ',
   'compare.or': ' または ',
+  'compare.any': ({ expected }) => `いずれか(${expected})`,
   'compare.availability': ({ state }) => `利用状態 ${state}`,
   'compare.transition': ({ op }) => `遷移 ${op}`,
   'type.real': '数',

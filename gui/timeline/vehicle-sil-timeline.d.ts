@@ -459,6 +459,7 @@ export interface TimelineDocumentWatchCondition {
 /** Watch block inside a serialized step. */
 export interface TimelineDocumentWatch {
   mode: string;
+  combinator?: 'all' | 'any' | string;
   from_ms: number;
   to_ms?: number | null;
   conditions: TimelineDocumentWatchCondition[];

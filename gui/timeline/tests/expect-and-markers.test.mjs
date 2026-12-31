@@ -1186,8 +1186,20 @@ test('single-layer any: renders pass/fail step details, band labels, legend, and
           'numeric band renders legible expect (any) label',
         );
       } else {
+        const marks = findNodes(shadow, (n) => (n.getAttribute?.('class') || '') === 'mark bad');
+        assert.equal(marks.length, 1, 'same-variable multi-branch any: failure emits one mark');
         const ngBadges = shadow.querySelectorAll('[data-testid=ng-diff-badge]');
-        assert.ok(ngBadges.length >= 1, 'failed any: point band renders NG diff badge');
+        assert.equal(
+          ngBadges.length,
+          1,
+          'failed any: point band renders a single deduplicated NG diff badge',
+        );
+        const badgeText = findNodes(ngBadges[0], (n) => n.tagName === 'text')[0]?.textContent || '';
+        assert.equal(
+          badgeText,
+          'NG · Expected any(lt 10 or gt 20) / Actual 15',
+          'NG diff badge combines all failed same-variable any: branches',
+        );
       }
       const titles = findNodes(shadow, (n) => n.tagName === 'title').map((n) => n.textContent);
       assert.ok(
@@ -1405,5 +1417,165 @@ test('single-layer any: renders pass/fail step details, band labels, legend, and
   assert.deepEqual(expectedAt(oum.byName.get('Dashboard.speed'), 20, null), {
     text: 'expected any(gt 100) (NG)',
     status: 'bad',
+  });
+
+  // 7. Same-variable multi-branch any: hold_for_ms + discrete enum failures render a single
+  //    deduplicated mark and NG diff badge combining all failed branches (EN and JA).
+  const sameVarHoldFail = makeDynamicTimeline({
+    steps: [
+      makeStep({
+        index: 0,
+        kind: 'expect',
+        text: 'expect any(Engine.speed lt 10 or Engine.speed gt 20) (for 20 ms)',
+        status: 'failed',
+        start_ms: 10,
+        at_ms: 30,
+        end_ms: 30,
+        code: 'scenario-failed',
+        watch: {
+          mode: 'always',
+          combinator: 'any',
+          from_ms: 10,
+          to_ms: 30,
+          conditions: [
+            { variable: 'Engine.speed', compare: [{ op: 'lt', value: 10, tolerance: null }] },
+            { variable: 'Engine.speed', compare: [{ op: 'gt', value: 20, tolerance: null }] },
+          ],
+        },
+        failure: {
+          at_ms: 30,
+          code: 'scenario-failed',
+          conditions: [
+            {
+              condition: 0,
+              variable: 'Engine.speed',
+              expected: [{ op: 'lt', value: 10, tolerance: null }],
+              actual: 15,
+              sample_ms: 30,
+            },
+            {
+              condition: 1,
+              variable: 'Engine.speed',
+              expected: [{ op: 'gt', value: 20, tolerance: null }],
+              actual: 15,
+              sample_ms: 30,
+            },
+          ],
+          writes: [],
+          write: null,
+        },
+      }),
+    ],
+    variables: [{ name: 'Engine.speed', participant: 'Engine', type: 'real', watched: true }],
+    series: [
+      makeSeries(
+        'Engine.speed',
+        'sampled',
+        [
+          [0, 5],
+          [20, 5],
+          [30, 15],
+        ],
+        { last_ms: 30 },
+      ),
+    ],
+  });
+  const sameVarEnumFail = makeDynamicTimeline({
+    steps: [
+      makeStep({
+        index: 0,
+        kind: 'expect',
+        text: 'expect any(Gearbox.gear eq DRIVE or Gearbox.gear eq SPORT)',
+        status: 'failed',
+        start_ms: 20,
+        at_ms: 20,
+        end_ms: 20,
+        code: 'scenario-failed',
+        watch: {
+          mode: 'at',
+          combinator: 'any',
+          from_ms: 20,
+          to_ms: 20,
+          conditions: [
+            { variable: 'Gearbox.gear', compare: [{ op: 'eq', value: 1, tolerance: null }] },
+            { variable: 'Gearbox.gear', compare: [{ op: 'eq', value: 2, tolerance: null }] },
+          ],
+        },
+        failure: {
+          at_ms: 20,
+          code: 'scenario-failed',
+          conditions: [
+            {
+              condition: 0,
+              variable: 'Gearbox.gear',
+              expected: [{ op: 'eq', value: 1, tolerance: null }],
+              actual: 0,
+              sample_ms: 20,
+            },
+            {
+              condition: 1,
+              variable: 'Gearbox.gear',
+              expected: [{ op: 'eq', value: 2, tolerance: null }],
+              actual: 0,
+              sample_ms: 20,
+            },
+          ],
+          writes: [],
+          write: null,
+        },
+      }),
+    ],
+    variables: [
+      {
+        name: 'Gearbox.gear',
+        participant: 'Gearbox',
+        type: 'enum',
+        watched: true,
+        items: [
+          { name: 'PARK', value: 0 },
+          { name: 'DRIVE', value: 1 },
+          { name: 'SPORT', value: 2 },
+        ],
+      },
+    ],
+    series: [
+      makeSeries(
+        'Gearbox.gear',
+        'sampled',
+        [
+          [0, 0],
+          [20, 0],
+        ],
+        { last_ms: 20 },
+      ),
+    ],
+  });
+
+  await withMockDom(async ({ Element }) => {
+    for (const [label, doc, expectedBadge, lang] of [
+      ['hold_for_ms EN', sameVarHoldFail, 'NG · Expected any(lt 10 or gt 20) / Actual 15', 'en'],
+      [
+        'enum EN',
+        sameVarEnumFail,
+        'NG · Expected any(eq DRIVE (1) or eq SPORT (2)) / Actual PARK (0)',
+        'en',
+      ],
+      ['hold_for_ms JA', sameVarHoldFail, 'NG · 期待 いずれか(lt 10 または gt 20) / 実測 15', 'ja'],
+    ]) {
+      const el = await mount(Element, doc);
+      if (lang !== 'en') {
+        el.setAttribute('lang', lang);
+        el.attributeChangedCallback('lang', null, lang);
+        await flush();
+      }
+      el.resetView();
+      const shadow = el._shadow;
+      const marks = findNodes(shadow, (n) => (n.getAttribute?.('class') || '') === 'mark bad');
+      assert.equal(marks.length, 1, `${label}: single deduplicated mark`);
+      const ngBadges = shadow.querySelectorAll('[data-testid=ng-diff-badge]');
+      assert.equal(ngBadges.length, 1, `${label}: single deduplicated NG diff badge`);
+      const badgeText = findNodes(ngBadges[0], (n) => n.tagName === 'text')[0]?.textContent || '';
+      assert.equal(badgeText, expectedBadge, `${label}: NG diff badge shows combined any(...)`);
+    }
   });
 });
