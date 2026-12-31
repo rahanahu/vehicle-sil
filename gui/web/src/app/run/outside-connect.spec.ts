@@ -311,6 +311,30 @@ describe('OutsideChoice', () => {
     expect(draft.get().selection.connect).toEqual({ ETH_EXT: 'fake0' });
   });
 
+  it('replaces the picker when the same file and network name change kind', async () => {
+    const name = 'Bus';
+    fixture.componentInstance.check.set(checkWith([network(name, 'ethernet')]));
+    await fixture.whenStable();
+    const ethernet = part(name)!;
+    expect(ethernet.querySelectorAll('select[data-nic]')).toHaveLength(2);
+
+    fixture.componentInstance.check.set(checkWith([network(name, 'can')]));
+    await fixture.whenStable();
+    const can = part(name)!;
+    expect(can).not.toBe(ethernet);
+    expect(can.getAttribute('network-kind')).toBe('can');
+    expect(can.querySelectorAll('select')).toHaveLength(1);
+    expect(can.querySelectorAll('select[data-nic]')).toHaveLength(0);
+
+    fixture.componentInstance.check.set(checkWith([network(name, 'ethernet')]));
+    await fixture.whenStable();
+    const restored = part(name)!;
+    expect(restored).not.toBe(can);
+    expect(restored.getAttribute('network-kind')).toBe('ethernet');
+    expect(restored.querySelectorAll('select[data-nic]')).toHaveLength(2);
+    expect(fake.connections).not.toHaveBeenCalled();
+  });
+
   it('clears connect atomically via LaunchDraft when switching files even if the next file has the same network name', async () => {
     fixture.componentInstance.check.set(checkWith([network('ETH_EXT', 'ethernet')]));
     await fixture.whenStable();

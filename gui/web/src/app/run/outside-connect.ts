@@ -282,7 +282,13 @@ export class OutsideChoice {
     if (file === null) return [];
     return (this.check()?.networks ?? []).flatMap((network) =>
       network.name !== null && CONNECTABLE.includes(network.kind ?? '')
-        ? [{ key: `${file}\n${network.name}`, name: network.name, kind: network.kind }]
+        ? [
+            {
+              key: JSON.stringify([file, network.name, network.kind]),
+              name: network.name,
+              kind: network.kind,
+            },
+          ]
         : [],
     );
   });

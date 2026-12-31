@@ -136,6 +136,7 @@ describe('createLaunchDraft', () => {
     { paused: false },
     { paused: true },
     { paused: false, connect: { ETH1: { physical: 'eth0', virtual: 'tap:host0' }, ETH2: {} } },
+    { paused: false, connect: { ['__proto__']: { virtual: 'tap:host0' } } },
   ])(
     'resets the same run after a fresh check and observed end (%j)',
     async ({ paused, connect }) => {

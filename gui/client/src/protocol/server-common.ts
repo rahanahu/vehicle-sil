@@ -57,12 +57,12 @@ export const positiveInteger: Reader<number> = (value, path) => {
 export function partlyRecord<T>(read: Reader<T>, u?: Unreadable): Reader<Record<string, T>> {
   if (!u) return record(read);
   return (value, path) => {
-    const out: Record<string, T> = {};
+    const entries: [string, T][] = [];
     for (const [key, item] of Object.entries(object(value, path))) {
       const read1 = lenient(read, undefined, u)(item, `${path}.${key}`);
-      if (read1 !== undefined) out[key] = read1;
+      if (read1 !== undefined) entries.push([key, read1]);
     }
-    return out;
+    return Object.fromEntries(entries);
   };
 }
 

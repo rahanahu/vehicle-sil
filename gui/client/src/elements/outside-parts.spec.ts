@@ -111,52 +111,84 @@ afterEach(() => {
 });
 
 describe('<vsil-connect>', () => {
-  it('shows legacy TAP on the virtual side and migrates only when edited', async () => {
+  it('keeps choices for a network named __proto__ when listing SocketCAN targets again', async () => {
     const front = fakeFront();
-    const list: ConnectEntry[] = [
-      LIST[0]!,
+    const network = '__proto__';
+    front.spies.connections.mockResolvedValue([
       {
-        backend: 'tap',
-        value: 'tap:local',
-        label: 'local',
+        backend: 'socketcan',
+        value: 'can0',
+        label: 'can0',
         detail: '',
         usable: true,
         reason: null,
       },
-    ];
-    front.spies.connections.mockResolvedValue(list);
-    const part = await mount('vsil-connect', front, {
-      network: 'ETH_EXT',
-      'network-kind': 'ethernet',
-    });
-    const { draft } = scope(front);
-    const physical = part.querySelector<HTMLSelectElement>('[data-nic=physical]')!;
-    const virtual = part.querySelector<HTMLSelectElement>('[data-nic=virtual]')!;
-    draft.setConnect('ETH_EXT', 'tap:local');
-    expect(physical.value).toBe('none');
-    expect(virtual.value).toBe('tap:local');
-    await open(virtual);
-    expect(front.spies.connections).toHaveBeenCalledTimes(1);
-    expect(options(physical).map(([value]) => value)).toEqual(['none', 'eth0']);
-    expect(options(virtual).map(([value]) => value)).toEqual(['none', 'tap:local']);
-    expect(draft.get().selection.connect).toEqual({ ETH_EXT: 'tap:local' });
+    ]);
+    const part = await mount('vsil-connect', front, { network, 'network-kind': 'can' });
+    const select = part.querySelector('select')!;
+    await open(select);
+    choose(select, 'can0');
+    await open(select);
+    await settleCheck();
 
-    choose(physical, 'eth0');
-    expect(draft.get().selection.connect).toEqual({
-      ETH_EXT: { physical: 'eth0', virtual: 'tap:local' },
-    });
-    expect(part.querySelector('[role=status]')?.textContent).toContain('OS routes');
-    choose(virtual, 'none');
-    expect(draft.get().selection.connect).toEqual({ ETH_EXT: { physical: 'eth0' } });
-    expect(part.querySelector<HTMLElement>('[role=status]')?.hidden).toBe(true);
-
-    draft.setConnect('ETH_EXT', { physical: 'eth0', virtual: 'tap:missing' });
-    await open(virtual);
-    expect(draft.get().selection.connect).toEqual({ ETH_EXT: { physical: 'eth0' } });
-    expect(lines(part, 'vsil-why')[0]).toContain('cleared the virtual NIC');
-    choose(physical, 'none');
-    expect(draft.get().selection.connect).toEqual({ ETH_EXT: {} });
+    const connect = { [network]: 'can0' };
+    expect(select.value).toBe('can0');
+    expect(Object.entries(scope(front).draft.get().selection.connect)).toEqual([[network, 'can0']]);
+    expect(front.spies.check).toHaveBeenCalledWith(
+      expect.objectContaining({ connect }),
+      expect.anything(),
+    );
   });
+
+  it.each(['ETH_EXT', '__proto__'])(
+    'shows legacy TAP on the virtual side of %s and migrates only when edited',
+    async (network) => {
+      const front = fakeFront();
+      const list: ConnectEntry[] = [
+        LIST[0]!,
+        {
+          backend: 'tap',
+          value: 'tap:local',
+          label: 'local',
+          detail: '',
+          usable: true,
+          reason: null,
+        },
+      ];
+      front.spies.connections.mockResolvedValue(list);
+      const part = await mount('vsil-connect', front, {
+        network,
+        'network-kind': 'ethernet',
+      });
+      const { draft } = scope(front);
+      const physical = part.querySelector<HTMLSelectElement>('[data-nic=physical]')!;
+      const virtual = part.querySelector<HTMLSelectElement>('[data-nic=virtual]')!;
+      draft.setConnect(network, 'tap:local');
+      expect(physical.value).toBe('none');
+      expect(virtual.value).toBe('tap:local');
+      await open(virtual);
+      expect(front.spies.connections).toHaveBeenCalledTimes(1);
+      expect(options(physical).map(([value]) => value)).toEqual(['none', 'eth0']);
+      expect(options(virtual).map(([value]) => value)).toEqual(['none', 'tap:local']);
+      expect(draft.get().selection.connect).toEqual({ [network]: 'tap:local' });
+
+      choose(physical, 'eth0');
+      expect(draft.get().selection.connect).toEqual({
+        [network]: { physical: 'eth0', virtual: 'tap:local' },
+      });
+      expect(part.querySelector('[role=status]')?.textContent).toContain('OS routes');
+      choose(virtual, 'none');
+      expect(draft.get().selection.connect).toEqual({ [network]: { physical: 'eth0' } });
+      expect(part.querySelector<HTMLElement>('[role=status]')?.hidden).toBe(true);
+
+      draft.setConnect(network, { physical: 'eth0', virtual: 'tap:missing' });
+      await open(virtual);
+      expect(draft.get().selection.connect).toEqual({ [network]: { physical: 'eth0' } });
+      expect(lines(part, 'vsil-why')[0]).toContain('cleared the virtual NIC');
+      choose(physical, 'none');
+      expect(draft.get().selection.connect).toEqual({ [network]: {} });
+    },
+  );
 
   it('offers Npcap adapters for both sides without assigning them by name', async () => {
     const front = fakeFront();

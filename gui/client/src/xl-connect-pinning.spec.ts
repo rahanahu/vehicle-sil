@@ -344,6 +344,38 @@ describe('Vector XL channel identity parsing and reconciliation', () => {
 describe('LaunchDraft and RunHandle Vector XL pinning', () => {
   const harness = useFrontHarness();
 
+  it('keeps a Vector XL pin for __proto__ through draft updates, Check and Start', async () => {
+    const rig = await harness.open();
+    await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
+    const draft = createLaunchDraft(rig.front, {
+      mode: 'fixed',
+      file: 'sim.yaml',
+      loadScenarios: 'on-demand',
+    });
+    const network = '__proto__';
+    const connect = { [network]: 'virtual:1' };
+    const pin = [100, 0, 10, 0] as const;
+    draft.setConnect(network, 'virtual:1', { expect_xl: pin });
+    expect(Object.entries(draft.get().selection.expect_xl)).toEqual([[network, pin]]);
+    draft.update({ connect });
+    expect(Object.entries(draft.get().selection.expect_xl)).toEqual([[network, pin]]);
+
+    const check = draft.check();
+    const checkReq = rig.http.expectOne('api/check');
+    expect(checkReq.request.body).toMatchObject({ connect });
+    expect(checkReq.request.body).not.toHaveProperty('expect_xl');
+    checkReq.flush(makeCheckResponse('sim.yaml', [{ name: network, kind: 'can' }]));
+    await check;
+
+    const started = draft.start();
+    const runReq = rig.http.expectOne('api/run');
+    expect(runReq.request.body).toMatchObject({ connect, expect_xl: { [network]: pin } });
+    runReq.flush({ instance: 'x', run_id: '1' });
+    await rig.deliver({ type: 'session', session: summary({}, '1') });
+    await expect(started).resolves.toMatchObject({ run_id: '1' });
+    draft.dispose();
+  });
+
   it('sends expect_xl only on POST api/run (never POST api/check) and supports virtual, physical, multi-XL, and non-XL mix', async () => {
     const rig = await harness.open();
     await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });

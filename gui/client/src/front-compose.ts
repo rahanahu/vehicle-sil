@@ -539,7 +539,9 @@ export function sameData(a: unknown, b: unknown): boolean {
   const ka = Object.keys(a);
   const kb = Object.keys(b);
   if (ka.length !== kb.length) return false;
-  return ka.every((key) =>
-    sameData((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]),
+  return ka.every(
+    (key) =>
+      Object.hasOwn(b, key) &&
+      sameData((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]),
   );
 }

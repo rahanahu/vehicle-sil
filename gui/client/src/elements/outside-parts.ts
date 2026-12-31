@@ -227,8 +227,10 @@ export class VsilConnectElement extends DraftPart {
       const value = selection();
       return typeof value === 'string' ? value : 'none';
     };
-    const pinnedExpectXl = (): XlExpectation | null =>
-      draft.get().selection.expect_xl[network] ?? null;
+    const pinnedExpectXl = (): XlExpectation | null => {
+      const pins = draft.get().selection.expect_xl;
+      return Object.hasOwn(pins, network) ? pins[network]! : null;
+    };
     const say = (list: HTMLElement, lines: readonly string[]) =>
       list.replaceChildren(...lines.map((line) => h('li', {}, line)));
 

@@ -342,26 +342,26 @@ function cloneAndValidateExpectXl(raw: unknown): Record<string, XlExpectation> {
   if (entries.length === 0) {
     throw new ActionError('invalid-argument', 'options.expect_xl must not be empty', 'refused');
   }
-  const cloned: Record<string, XlExpectation> = {};
-  for (const [network, tuple] of entries) {
-    if (network.length === 0) {
-      throw new ActionError(
-        'invalid-argument',
-        'options.expect_xl network names must be non-empty strings',
-        'refused',
-      );
-    }
-    const validated = validateXlExpectation(tuple);
-    if (validated === null) {
-      throw new ActionError(
-        'invalid-argument',
-        `options.expect_xl['${network}'] must be a 4-tuple of uint32 integers`,
-        'refused',
-      );
-    }
-    cloned[network] = validated;
-  }
-  return cloned;
+  return Object.fromEntries(
+    entries.map(([network, tuple]) => {
+      if (network.length === 0) {
+        throw new ActionError(
+          'invalid-argument',
+          'options.expect_xl network names must be non-empty strings',
+          'refused',
+        );
+      }
+      const validated = validateXlExpectation(tuple);
+      if (validated === null) {
+        throw new ActionError(
+          'invalid-argument',
+          `options.expect_xl['${network}'] must be a 4-tuple of uint32 integers`,
+          'refused',
+        );
+      }
+      return [network, validated] as const;
+    }),
+  );
 }
 
 function validateRunStartOptions(raw: unknown): RunStartOptions {

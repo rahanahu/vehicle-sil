@@ -422,10 +422,8 @@ function normalizeExpectXl(
   if (!isObject(raw)) {
     throw new ActionError('invalid-argument', 'expect_xl must be an object', 'refused');
   }
-  const keys = Object.keys(raw).sort();
-  const out: Record<string, XlExpectation> = {};
-  let count = 0;
-  for (const key of keys) {
+  const entries: [string, XlExpectation][] = [];
+  for (const key of Object.keys(raw).sort()) {
     if (key.length === 0) {
       throw new ActionError(
         'invalid-argument',
@@ -441,12 +439,13 @@ function normalizeExpectXl(
         'refused',
       );
     }
-    const target = connect[key];
-    if (target === undefined || parseXlTargetValue(target) === null) continue;
-    out[key] = validated;
-    count += 1;
+    if (Object.hasOwn(connect, key) && parseXlTargetValue(connect[key]) !== null) {
+      entries.push([key, validated]);
+    }
   }
-  return count === 0 ? DEFAULT_LAUNCH_DRAFT_SELECTION.expect_xl : Object.freeze(out);
+  return entries.length === 0
+    ? DEFAULT_LAUNCH_DRAFT_SELECTION.expect_xl
+    : Object.freeze(Object.fromEntries(entries));
 }
 
 function sameExpectXlMap(
@@ -654,7 +653,7 @@ export function reduceLaunchDraft(
         throw new ActionError('invalid-argument', 'network must be a non-empty string', 'refused');
       }
       const copy = { ...prevSelection.connect, [action.network]: action.target };
-      const expectCopy: Record<string, XlExpectation> = { ...prevSelection.expect_xl };
+      let expectCopy = { ...prevSelection.expect_xl };
       if (action.target === 'none' || action.target === '') {
         delete copy[action.network];
         delete expectCopy[action.network];
@@ -675,7 +674,7 @@ export function reduceLaunchDraft(
               'refused',
             );
           }
-          expectCopy[action.network] = validated;
+          expectCopy = { ...expectCopy, [action.network]: validated };
         } else {
           // Changing or rewriting a target without an explicit new XL pin must never retain an old pin.
           delete expectCopy[action.network];
@@ -864,16 +863,11 @@ export function reduceLaunchDraft(
           return normalizeExpectXl(patch.expect_xl, nextConnect);
         }
         if ('connect' in patch && patch.connect !== undefined) {
-          const retained: Record<string, XlExpectation> = {};
-          for (const [net, pin] of Object.entries(prevSelection.expect_xl)) {
-            if (
-              Object.hasOwn(nextConnect, net) &&
-              nextConnect[net] === prevSelection.connect[net]
-            ) {
-              retained[net] = pin;
-            }
-          }
-          return normalizeExpectXl(retained, nextConnect);
+          const retained = Object.entries(prevSelection.expect_xl).filter(
+            ([net]) =>
+              Object.hasOwn(nextConnect, net) && nextConnect[net] === prevSelection.connect[net],
+          );
+          return normalizeExpectXl(Object.fromEntries(retained), nextConnect);
         }
         return prevSelection.expect_xl;
       })();
@@ -1122,7 +1116,9 @@ export function resolveEffectiveTimeLock(
     Object.keys(connect).filter((net) => hasConnectTarget(connect[net]));
   const activeConnectNetworks = active(selection.connect).sort();
   const removedConnect = new Set(
-    active(lastCheckedConnect).filter((net) => !hasConnectTarget(selection.connect[net])),
+    active(lastCheckedConnect).filter(
+      (net) => !Object.hasOwn(selection.connect, net) || !hasConnectTarget(selection.connect[net]),
+    ),
   );
   // Under realtime/default policy, any remaining external lock cause from check.raw.time_lock.because
   // (including a role: bridge observed under a prior time_policy: 'free' check) re-locks immediately.
