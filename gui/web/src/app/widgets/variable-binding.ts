@@ -50,6 +50,8 @@ export interface BindOptions {
   needsValue?: boolean;
   /** Explicit bus and other immediate operations keep their existing write semantics. */
   immediate?: boolean;
+  /** Synchronous callback invoked whenever the underlying variable watch publishes a new state. */
+  onStateChange?: () => void;
 }
 
 /**
@@ -70,6 +72,8 @@ export interface VariableBinding {
   readonly reading: Signal<VariableReading | undefined>;
   /** 履歴（古い順。BindOptions.history を頼んだときだけ）。 */
   readonly history: Signal<HistoryPoint[]>;
+  /** 現在の watch から未メモ化の最新履歴を直接読む（同一バッチ内の途中遷移観測用）。 */
+  liveHistory(): HistoryPoint[];
   /** 値の状態（古い、まだない、止まっている時刻の値、など）。 */
   readonly condition: Signal<ValueCondition>;
   /** 値を待つ前の、画面外で購読を保留している状態。 */
@@ -200,7 +204,10 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
         visible: visible(),
       }),
     );
-    const stop = opened.state.subscribe((next) => state.set(next));
+    const stop = opened.state.subscribe((next) => {
+      state.set(next);
+      options.onStateChange?.();
+    });
     bound.set(opened);
     state.set(opened.state.get());
     onCleanup(() => {
@@ -295,6 +302,10 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
       state(); // 値が届くたびに読み直させる
       return historyAsked() ? (bound()?.history() ?? []) : [];
     }),
+    liveHistory: () => {
+      if (untracked(showingOtherConfig)) return [];
+      return untracked(historyAsked) ? (untracked(bound)?.history() ?? []) : [];
+    },
     condition,
     deferred,
     block,

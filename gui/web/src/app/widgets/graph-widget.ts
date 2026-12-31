@@ -224,6 +224,7 @@ export class GraphWidget {
         ? asked
         : GRAPH_POINTS;
     },
+    onStateChange: () => this.syncGaps(),
   });
 
   private readonly frontStatus = readableSignal(this.front.status);
@@ -261,10 +262,7 @@ export class GraphWidget {
   constructor() {
     // Observe upstream link/peer transitions synchronously so brief outages completing between
     // Angular change-detection passes are never missed.
-    const sync = () => {
-      if (!this.initialized) return;
-      untracked(() => this.observeGaps(this.variable.history()));
-    };
+    const sync = () => this.syncGaps();
     const stops = [
       this.front.status.subscribe(sync),
       this.lowClient.connection.epoch.subscribe(sync),
@@ -273,6 +271,11 @@ export class GraphWidget {
     this.destroyRef.onDestroy(() => {
       for (const stop of stops) stop();
     });
+  }
+
+  private syncGaps(): void {
+    if (!this.initialized) return;
+    untracked(() => this.observeGaps(this.variable.liveHistory()));
   }
 
   private observeGaps(history: readonly HistoryPoint[]): ReadonlySet<number> {

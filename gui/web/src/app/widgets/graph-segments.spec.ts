@@ -479,6 +479,99 @@ describe('GraphWidget gap segmentation (cases 1-7 and wire races)', () => {
     expect(svg.querySelectorAll('polyline.line')).toHaveLength(2);
   });
 
+  it('(5-buffered-close) avoids phantom gap when pre-close values frame is buffered in Connection.pending before socket.close()', async () => {
+    const fixture = await mountGraph();
+    await rig.deliver(fixture, valuesMsg(100, { 'engine.speed': 800 }, { connectionId: 1 }));
+    await rig.deliver(fixture, valuesMsg(200, { 'engine.speed': 800 }, { connectionId: 1 }));
+
+    // Queue a pre-close values(300) frame without letting BATCH_MS expire, then close the socket.
+    const sock1 = rig.fake.last();
+    sock1.send(valuesMsg(300, { 'engine.speed': 800 }, { connectionId: 1 }));
+    sock1.close();
+    await vi.advanceTimersByTimeAsync(100);
+    fixture.detectChanges();
+
+    // Reconnect and deliver post-reconnect samples [600, 700].
+    await vi.advanceTimersByTimeAsync(1500);
+    const sock2 = rig.fake.last();
+    expect(sock2).not.toBe(sock1);
+    rig.resetStreamSeq();
+    sock2.open();
+    await rig.deliver(fixture, hello('ready', '1'), synced('1'));
+    const watchMsg = [...sock2.sent]
+      .reverse()
+      .find(
+        (m): m is { type: 'watch'; id: number } =>
+          typeof m === 'object' && m !== null && (m as { type?: unknown }).type === 'watch',
+      );
+    expect(watchMsg).toBeDefined();
+
+    await rig.deliver(
+      fixture,
+      valuesMsg(600, { 'engine.speed': 800 }, { connectionId: 1, watchId: watchMsg!.id }),
+      valuesMsg(700, { 'engine.speed': 800 }, { connectionId: 1, watchId: watchMsg!.id }),
+    );
+
+    const svg = rig.element<SVGElement>(fixture, 'svg');
+    const lines = [...svg.querySelectorAll('polyline.line')];
+    expect(svg.dataset['segments']).toBe('2');
+    expect(svg.dataset['gaps']).toBe('1');
+    expect(svg.querySelectorAll('circle.dot')).toHaveLength(0);
+    expect(lines).toHaveLength(2);
+    expect(parsePolylineXs(lines[0])).toHaveLength(3);
+    expect(parsePolylineXs(lines[1])).toHaveLength(2);
+  });
+
+  it('(4-same-batch) keeps pre-swap sample in pre-gap segment when values(300) and variables(swap) arrive in one batch', async () => {
+    const fixture = await mountGraph();
+    await rig.deliver(fixture, valuesMsg(100, { 'engine.speed': 800 }, { connectionId: 1 }));
+    await rig.deliver(fixture, valuesMsg(200, { 'engine.speed': 800 }, { connectionId: 1 }));
+
+    await rig.deliver(
+      fixture,
+      valuesMsg(300, { 'engine.speed': 800 }, { connectionId: 1 }),
+      peerMsg(true, 2, 'inc-Engine-2'),
+      valuesMsg(600, { 'engine.speed': 800 }, { connectionId: 2 }),
+      valuesMsg(700, { 'engine.speed': 800 }, { connectionId: 2 }),
+    );
+
+    const svg = rig.element<SVGElement>(fixture, 'svg');
+    const lines = [...svg.querySelectorAll('polyline.line')];
+    expect(svg.dataset['segments']).toBe('2');
+    expect(svg.dataset['gaps']).toBe('1');
+    expect(svg.querySelectorAll('circle.dot')).toHaveLength(0);
+    expect(lines).toHaveLength(2);
+    expect(parsePolylineXs(lines[0])).toHaveLength(3);
+    expect(parsePolylineXs(lines[1])).toHaveLength(2);
+  });
+
+  it('(3-same-batch-fallback) keeps pre-stop sample in pre-gap segment when values(300) and variables(connected=false) arrive in one batch without sample_connection_id', async () => {
+    const fixture = await mountGraph();
+    await rig.deliver(fixture, valuesMsg(100, { 'engine.speed': 800 }));
+    await rig.deliver(fixture, valuesMsg(200, { 'engine.speed': 800 }));
+
+    await rig.deliver(
+      fixture,
+      valuesMsg(300, { 'engine.speed': 800 }),
+      peerMsg(false, 0, 'inc-Engine'),
+    );
+    await rig.deliver(
+      fixture,
+      peerMsg(true, 2, 'inc-Engine-2'),
+      valuesMsg(600, { 'engine.speed': 800 }),
+      valuesMsg(700, { 'engine.speed': 800 }),
+    );
+
+    const svg = rig.element<SVGElement>(fixture, 'svg');
+    const lines = [...svg.querySelectorAll('polyline.line')];
+    expect(svg.dataset['segments']).toBe('2');
+    expect(svg.dataset['gaps']).toBe('1');
+    expect(svg.querySelectorAll('circle.dot')).toHaveLength(0);
+    expect(lines).toHaveLength(2);
+    expect(parsePolylineXs(lines[0])).toHaveLength(3);
+    expect(parsePolylineXs(lines[1])).toHaveLength(2);
+  });
+
   it('(5) splits at pre-disconnect boundary across WS disconnect and multi-frame same-value resync burst', async () => {
     const fixture = await mountGraph();
     await rig.deliver(fixture, valuesMsg(1150, { 'engine.speed': 800 }, { connectionId: 1 }));
@@ -1013,5 +1106,108 @@ describe('workbench-waves gap segmentation and tracker', () => {
     );
     expect(run2Track.segments).toBe(1);
     expect(run2Track.gaps).toBe(0);
+  });
+
+  it('handles same-batch mid-flush swap without bridging pre-swap sample, validates malformed inherited breaks, and relays inherited breaks', () => {
+    const tracker = new WorkbenchWaveGapTracker();
+    const traces = [speedTrace];
+    const mkPeer = (
+      connected: boolean,
+      connectionId: number,
+      incarnation: string,
+    ): VariablePeer => ({
+      name: 'Engine',
+      connected,
+      step0_eligible: true,
+      connection_id: connectionId,
+      incarnation,
+      variables: [],
+    });
+    const mkReading = (sampleMs: number, value: number, connectionId: number) => ({
+      Engine: {
+        'engine.speed': {
+          value,
+          sampleMs,
+          simMs: sampleMs,
+          paused: false,
+          sampleConnection: connectionId,
+        },
+      },
+    });
+
+    // Initial [100, 200] on cid=1.
+    const hist: WavePoint[] = [
+      { sampleMs: 100, value: 800 },
+      { sampleMs: 200, value: 800 },
+    ];
+    tracker.observe({
+      runKey: '1:inst:run1',
+      online: true,
+      runState: 'running',
+      connectionEpoch: 1,
+      variablesStatus: 'ready',
+      peers: [mkPeer(true, 1, 'inc-1')],
+      readings: mkReading(200, 800, 1),
+      traces,
+      histories: [hist],
+    });
+
+    // Mid-batch: values(300, cid=1) updated live history, then variables(cid=2) fires before publish.
+    hist.push({ sampleMs: 300, value: 800 });
+    tracker.observe({
+      runKey: '1:inst:run1',
+      online: true,
+      runState: 'running',
+      connectionEpoch: 1,
+      variablesStatus: 'ready',
+      peers: [mkPeer(true, 2, 'inc-2')],
+      readings: mkReading(200, 800, 1),
+      traces,
+      histories: [hist],
+    });
+
+    // End of batch: post-swap values(600, 700, cid=2) published.
+    hist.push({ sampleMs: 600, value: 800 }, { sampleMs: 700, value: 800 });
+    const breaks = tracker.observe({
+      runKey: '1:inst:run1',
+      online: true,
+      runState: 'running',
+      connectionEpoch: 1,
+      variablesStatus: 'ready',
+      peers: [mkPeer(true, 2, 'inc-2')],
+      readings: mkReading(700, 800, 2),
+      traces,
+      histories: [hist],
+    });
+    expect([...(breaks.get(refKey(speedTrace)) ?? [])]).toEqual([300]);
+    const [track] = buildWaveTracks(traces, [hist], computeWaveDomain([hist]), breaks);
+    expect(track.segments).toBe(2);
+    expect(track.gaps).toBe(1);
+    expect(track.dots).toEqual([]);
+
+    // Malformed BroadcastChannel break payloads must never throw.
+    const existing = new Map<string, number[]>([[refKey(speedTrace), [100]]]);
+    for (const malformed of [
+      null,
+      undefined,
+      {},
+      'not-an-array',
+      42,
+      [null, 123, ['only-key'], [123, [200]], [refKey(speedTrace), 'not-array']],
+    ]) {
+      expect(() =>
+        mergeInheritedBreaks(existing, malformed as unknown as [string, number[]][]),
+      ).not.toThrow();
+    }
+    const sanitized = mergeInheritedBreaks(existing, [
+      null,
+      [123, [50]],
+      [refKey(speedTrace), [Number.NaN, Number.POSITIVE_INFINITY, 'bad', 300]],
+    ] as unknown as [string, number[]][]);
+    expect(sanitized.get(refKey(speedTrace))).toEqual([100, 300]);
+
+    // A fresh tab that has inherited breaks but hasn't observed locally still relays them.
+    const freshTab = new WorkbenchWaveGapTracker();
+    expect(freshTab.exportBreaks(traces, sanitized)).toEqual([[refKey(speedTrace), [100, 300]]]);
   });
 });

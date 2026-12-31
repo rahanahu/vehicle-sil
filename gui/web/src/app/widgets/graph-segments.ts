@@ -205,13 +205,23 @@ export class WaveformGapTracker {
     }
 
     // WebSocket connection epoch changed between observations (handles reconnects that completed
-    // between renders).
+    // between renders as well as socket-close epoch bumps fired before state transitions to closed).
     const epochChanged =
       this.lastLinkEpoch !== null &&
       obs.connectionEpoch !== null &&
       obs.connectionEpoch !== this.lastLinkEpoch;
-    if (epochChanged && this.lastSampleMs !== null) {
-      this.gapPending = true;
+    if (epochChanged) {
+      if (this.lastSampleMs !== null) {
+        this.gapPending = true;
+      }
+      // Do not commit a break until a strictly newer post-reconnect sample arrives; on socket
+      // close, Connection flushes buffered pre-close values and bumps link epoch before setting
+      // link state to 'closed'.
+      const hasNewerSample =
+        latestMs !== null && this.lastSampleMs !== null && latestMs > this.lastSampleMs;
+      if (!hasNewerSample) {
+        return this.breakAfterMs;
+      }
     }
 
     // 1. Detect connection-ID change first (handles post-restart `values(cid: new)` arriving
@@ -303,8 +313,32 @@ export class WaveformGapTracker {
       peerChanged &&
       (readingConn === null || peerConnId !== this.lastLiveConn);
 
-    if (unattributedPeerSwap && this.lastSampleMs !== null) {
-      this.gapPending = true;
+    if (unattributedPeerSwap) {
+      // When variables(swap) fires mid-batch after pre-swap values wrote into HistoryStore but
+      // before watches publish the updated reading, anchor lastSampleMs to the pre-swap live
+      // history tail and wait for the post-swap sample instead of splitting prematurely.
+      const readingLagsHistory =
+        reading === undefined ||
+        (readingConn !== null &&
+          peerConnId !== null &&
+          readingConn === this.lastLiveConn &&
+          peerConnId !== readingConn) ||
+        (latestMs !== null && reading.sampleMs < latestMs);
+      if (readingLagsHistory) {
+        if (!this.gapPending && latestMs !== null) {
+          this.lastSampleMs = latestMs;
+        }
+        if (this.lastSampleMs !== null) {
+          this.gapPending = true;
+        }
+        if (peerKey !== '') {
+          this.lastPeerKey = peerKey;
+        }
+        return this.breakAfterMs;
+      }
+      if (this.lastSampleMs !== null) {
+        this.gapPending = true;
+      }
     }
 
     if (hasCurrentSample) {

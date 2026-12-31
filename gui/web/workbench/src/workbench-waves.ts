@@ -187,12 +187,14 @@ export function mergeInheritedHistories(
 
 export function mergeInheritedBreaks(
   current: ReadonlyMap<string, number[]>,
-  incoming: readonly [string, number[]][] | undefined,
+  incoming: unknown,
 ): Map<string, number[]> {
-  if (!incoming || incoming.length === 0) return new Map(current);
   const result = new Map(current);
-  for (const [key, breaks] of incoming) {
-    if (!Array.isArray(breaks) || breaks.length === 0) continue;
+  if (!Array.isArray(incoming) || incoming.length === 0) return result;
+  for (const entry of incoming) {
+    if (!Array.isArray(entry) || entry.length < 2) continue;
+    const [key, breaks] = entry as [unknown, unknown];
+    if (typeof key !== 'string' || !Array.isArray(breaks) || breaks.length === 0) continue;
     const merged = new Set<number>(result.get(key) ?? []);
     for (const b of breaks) {
       if (typeof b === 'number' && Number.isFinite(b)) merged.add(b);
@@ -410,13 +412,26 @@ export class WorkbenchWaveGapTracker {
     return result;
   }
 
-  exportBreaks(traces: readonly WaveSelection[]): [string, number[]][] {
+  exportBreaks(
+    traces: readonly WaveSelection[],
+    inherited?: ReadonlyMap<string, readonly number[]>,
+  ): [string, number[]][] {
     const out: [string, number[]][] = [];
     for (const trace of traces) {
       const id = refKey(trace);
-      const breaks = this.trackers.get(id)?.breaks();
-      if (breaks && breaks.size > 0) {
-        out.push([id, [...breaks].sort((a, b) => a - b)]);
+      const merged = new Set<number>();
+      const tracked = this.trackers.get(id)?.breaks();
+      if (tracked) {
+        for (const b of tracked) merged.add(b);
+      }
+      const ext = inherited?.get(id);
+      if (ext) {
+        for (const b of ext) {
+          if (typeof b === 'number' && Number.isFinite(b)) merged.add(b);
+        }
+      }
+      if (merged.size > 0) {
+        out.push([id, [...merged].sort((a, b) => a - b)]);
       }
     }
     return out;
