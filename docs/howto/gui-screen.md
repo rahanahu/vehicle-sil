@@ -311,13 +311,15 @@ When starting `vehicle-sil-gui` from a test script, pass `--no-browser --json`, 
 A `can` or `ethernet` network of your configuration file can be connected to a real bus through the launcher's bridge (see [simulation-connect.md](../simulation-connect.md)). Two parts do it:
 
 ```html
-<label>ETH_EXT <vsil-connect network="ETH_EXT"></vsil-connect></label>
+<div role="group" aria-label="ETH_EXT">
+  <vsil-connect network="ETH_EXT" network-kind="ethernet"></vsil-connect>
+</div>
 <vsil-outside></vsil-outside>
 ```
 
 | Element | What it shows or does |
 |---|---|
-| `<vsil-connect network="...">` | Where the network is connected in the next run. It starts at `SIL Kit only (not connected)`. It asks for the list of targets only when you open it, and the list is that of the PC where the GUI server runs, not of the PC of the browser. After you choose, it shows what the check says about that choice, in the launcher's words (for example, that the run then keeps real time). **Start** of `<vsil-run-controls>` starts with the choice. |
+| `<vsil-connect network="...">` | Where the network is connected in the next run. Add `network-kind="ethernet"` to show the independent **Physical NIC** and **Virtual NIC** dropdowns, both initially **None**. CAN uses a single dropdown that starts at **SIL Kit only (not connected)**. It asks for the list of targets only when you open it, and the list is that of the PC where the GUI server runs, not of the PC of the browser. After you choose, it shows what the check says about that choice, in the launcher's words (for example, that the run then keeps real time). **Start** of `<vsil-run-controls>` starts with the choice. |
 | `<vsil-outside>` | While the run goes, one row for each network that it connected: the link or the bus, the condition and the frame counts. Nothing when there is none. |
 
 A run connected outside keeps real time, so pause and step cannot be used. To use them anyway, and only when what is connected there can take messages that do not come in real time, set the time policy from a script of your own: `owner.draft.update({ time_policy: 'free' })`.
