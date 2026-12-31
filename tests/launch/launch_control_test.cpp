@@ -3311,9 +3311,14 @@ void run_watch_zero_ms_wake_and_live_can_before_state(const fs::path& ecu, const
             checkpoints.push_back({p20, 20, "in-scenario step"});
 
             // Resume across 10 scenario steps (20ms -> 120ms) to handover:
+            // Wait for the paused 20ms guard_from() observer wake to finish before sampling
+            // wake_before_resume so its post-unlock wake cannot cross into the unpaused window.
             // guard_from() must NOT trigger observer wakes while paused == false. Only `resume` (+1),
-            // `pause_for_handover` (+1), and `handover_from_scenario` wait_signal notify (+1) fire
-            // (delta <= 3 vs >= 13 with a per-step wake storm).
+            // handover `guard_from(nullopt)` (+1), and `handover_from_scenario` wait_signal notify (+1)
+            // fire (delta <= 3 vs >= 13 with a per-step wake storm).
+            require(vehicle_sil::runner::detail::TimeCommandsAccess::wait_gate_observer_settled(
+                        controls.time(), scaled_timeout(5s)),
+                    "timed out waiting for 20ms paused-step gate observer wake to settle");
             const std::uint64_t wake_before_resume =
                 vehicle_sil::runner::detail::TimeCommandsAccess::gate_wake_seq(controls.time());
             require(controls.time().apply(vehicle_sil::runner::Command::make("resume"), "stdin").accepted,
@@ -3628,8 +3633,14 @@ void run_watch_zero_ms_wake_and_live_can_before_state(const fs::path& ecu, const
                         std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(e50).count()) + " ms)");
             checkpoints.push_back({p50, 50, "dynamic expect_can step(50ms)"});
 
-            // Resume until Tick == 10 completes the dynamic scenario (around 100ms): verify
-            // expect_can passes and guard_from produces no observer wake storm while unpaused.
+            // Resume until Tick == 10 completes the dynamic scenario (around 100ms):
+            // Wait for the paused 50ms guard_from() observer wake to finish before sampling
+            // wake_before_resume so its post-unlock wake cannot cross into the unpaused window.
+            // Verify expect_can passes and guard_from produces no observer wake storm while unpaused
+            // (only `resume` (+1) and `end_dynamic_scenario` (+1), delta <= 2).
+            require(vehicle_sil::runner::detail::TimeCommandsAccess::wait_gate_observer_settled(
+                        controls.time(), scaled_timeout(5s)),
+                    "timed out waiting for 50ms paused-step gate observer wake to settle");
             const std::uint64_t wake_before_resume =
                 vehicle_sil::runner::detail::TimeCommandsAccess::gate_wake_seq(controls.time());
             require(controls.time().apply(vehicle_sil::runner::Command::make("resume", 4), "stdin").accepted,

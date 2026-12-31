@@ -3154,3 +3154,103 @@ TEST_CASE(stop_command_throwing_on_command_still_records_stop_and_wakes_hold)
         CHECK((Clock::now() - t0) < scaled_timeout(500ms));
     }
 }
+
+TEST_CASE(wait_gate_observer_settled_waits_for_in_flight_observer_and_handles_detach)
+{
+    using vehicle_sil::test::scaled_timeout;
+    using vehicle_sil::unit::InProcessRegistry;
+    using namespace vehicle_sil;
+    using namespace vehicle_sil::runner;
+    using namespace vehicle_sil::runner::detail;
+
+    StopRequests stops;
+    RunControls controls(stops, /*start_paused=*/true);
+    controls.set_time_lock({});
+
+    // Unattached: returns immediately.
+    CHECK(TimeCommandsAccess::wait_gate_observer_settled(controls.time(), scaled_timeout(5s)));
+
+    InProcessRegistry registry;
+    SimulationControllerOptions options;
+    options.registry_uri = registry.uri;
+    options.required_participants = {"Member"};
+    options.time_control = TimeControlOptions{.step = 10ms, .start_paused = true};
+    SimulationController controller(options);
+    attach_controller(controls.time(), controller, 10, std::nullopt);
+    CHECK(TimeCommandsAccess::wait_gate_observer_settled(controls.time(), scaled_timeout(5s)));
+
+    struct HookState
+    {
+        std::atomic<bool> block_first{true};
+        std::atomic<int> calls{0};
+        std::promise<void> entered;
+        std::promise<void> release;
+        std::shared_future<void> release_f = release.get_future().share();
+    };
+    auto hook = std::make_shared<HookState>();
+    auto entered_f = hook->entered.get_future();
+
+    TimeCommandsAccess::set_gate_wake(controls.time(), [hook] {
+        hook->calls.fetch_add(1, std::memory_order_acq_rel);
+        if (hook->block_first.exchange(false, std::memory_order_acq_rel))
+        {
+            hook->entered.set_value();
+            hook->release_f.wait();
+        }
+    });
+    struct ResetHook
+    {
+        TimeCommands& commands;
+        ~ResetHook() noexcept
+        {
+            try
+            {
+                TimeCommandsAccess::set_gate_wake(commands, {});
+                commands.detach("cleanup");
+            }
+            catch (...)
+            {
+            }
+        }
+    } const reset_hook{controls.time()};
+
+    const std::uint64_t seq_before = TimeCommandsAccess::gate_wake_seq(controls.time());
+    std::jthread pauser([&controller] { controller.pause(); });
+    struct ReleaseOnExit
+    {
+        std::shared_ptr<HookState> hook;
+        bool released = false;
+        ~ReleaseOnExit() noexcept
+        {
+            if (!released)
+            {
+                try
+                {
+                    hook->release.set_value();
+                }
+                catch (...)
+                {
+                }
+            }
+        }
+    } release_guard{hook};
+    CHECK(entered_f.wait_for(scaled_timeout(5s)) == std::future_status::ready);
+
+    // While the in-flight gate observer is still blocked, wait_gate_observer_settled() must not
+    // report settled early.
+    CHECK(!TimeCommandsAccess::wait_gate_observer_settled(controls.time(), 20ms));
+
+    hook->release.set_value();
+    release_guard.released = true;
+    pauser.join();
+
+    // Once the observer returns, wait_gate_observer_settled() succeeds immediately and gate_wake_seq
+    // reflects the completed notification.
+    CHECK(TimeCommandsAccess::wait_gate_observer_settled(controls.time(), scaled_timeout(5s)));
+    CHECK(TimeCommandsAccess::gate_wake_seq(controls.time()) > seq_before);
+    CHECK(hook->calls.load(std::memory_order_acquire) >= 1);
+
+    TimeCommandsAccess::set_gate_wake(controls.time(), {});
+    controls.time().detach("done");
+    CHECK(TimeCommandsAccess::wait_gate_observer_settled(controls.time(), scaled_timeout(5s)));
+}
