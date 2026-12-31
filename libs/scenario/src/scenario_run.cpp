@@ -2453,6 +2453,11 @@ void ScenarioEngine::apply_derived_outputs(SimTime t, const std::vector<DerivedO
         }
         if (!any_valid_var)
         {
+            if (affected_peers == nullptr && scenario_.samples == ScenarioSamples::EveryStep &&
+                !sampling_[dp].disconnected_at.has_value())
+            {
+                latch_watch_coverage_before_unavailable(dp, t, "invalidation");
+            }
             sampling_[dp].observed_first_step.reset();
             sampling_[dp].last_sample_time.reset();
             sampling_[dp].last_grid_sample_time.reset();

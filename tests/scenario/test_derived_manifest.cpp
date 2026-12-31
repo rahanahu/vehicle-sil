@@ -1819,7 +1819,7 @@ steps:
     {
         const std::string sc_text =
             std::string("vehicle_sil_scenario: 2\n") +
-            (every_step ? "samples: every_step\n" : "") +
+            (every_step ? "samples: every_step\n" : "samples: as_sent\n") +
             "steps:\n"
             "  - at_ms: 20\n"
             "    expect: { EcuB.y: { eq: { variable: Derived.out.a } } }\n";
@@ -1960,7 +1960,7 @@ steps:
     {
         const std::string sc_if =
             std::string("vehicle_sil_scenario: 2\n") +
-            (every_step ? "samples: every_step\n" : "") +
+            (every_step ? "samples: every_step\n" : "samples: as_sent\n") +
             "steps:\n"
             "  - at_ms: 40\n"
             "    if: { Derived.out.a: { ge: 5 } }\n"
@@ -2120,6 +2120,284 @@ steps:
                         "derived variable invalid at 30 ms");
         expect_not_contains(rhs_derived ? "beside_rhs" : "beside_lhs", eng.run().steps[0].message, "disconnected");
         CHECK(eng.run().steps[0].code == "scenario-failed");
+    }
+
+    // 10. Single-output (all outputs invalid) derived participant under samples: every_step
+    //     for within_ms, wait_until, and expect: any: within_ms (both valid->invalid and 0ms-invalid),
+    //     plus prior-missing-sample preservation and unobserved Held staying Incomplete.
+    {
+        const std::string single_manifest = R"({
+          "vehicle_sil_derived": 1,
+          "plugins": [
+            {
+              "id": "p_single",
+              "plugin": "single",
+              "participant": "Derived",
+              "step_ms": 10,
+              "trigger": "EcuA.x",
+              "inputs": ["EcuA.x"],
+              "outputs": ["only"]
+            }
+          ]
+        })";
+        const DerivedManifestRead smr = read_derived_manifest(single_manifest, "derived_single.json");
+        CHECK(smr.manifest.has_value());
+
+        ScenarioCatalog scat;
+        {
+            CatalogParticipant a;
+            a.name = "EcuA";
+            a.step = 10ms;
+            a.variables.push_back(make_real_var("x", control::Causality::Output));
+            scat.push_back(std::move(a));
+
+            CatalogParticipant b;
+            b.name = "EcuB";
+            b.step = 10ms;
+            b.variables.push_back(make_real_var("y", control::Causality::Output));
+            scat.push_back(std::move(b));
+
+            CatalogParticipant d;
+            d.name = "Derived";
+            d.step = 10ms;
+            d.variables.push_back(make_real_var("only", control::Causality::Output));
+            scat.push_back(std::move(d));
+        }
+        ScenarioContext sctx;
+        sctx.derived_manifest = &*smr.manifest;
+
+        const auto make_single_peers = [](const Scenario& sc) {
+            std::vector<EnginePeer> peers(sc.participants.size());
+            for (std::size_t i = 0; i < sc.participants.size(); ++i)
+            {
+                peers[i].connected = true;
+                peers[i].first_step = sc.participants[i].name == "Derived" ? std::nullopt : std::optional<SimTime>(SimTime{0ns});
+                if (sc.participants[i].name == "EcuA")
+                {
+                    peers[i].schema = {make_real_var("x", control::Causality::Output)};
+                }
+                else if (sc.participants[i].name == "EcuB")
+                {
+                    peers[i].schema = {make_real_var("y", control::Causality::Output)};
+                }
+                else
+                {
+                    peers[i].schema = {make_real_var("only", control::Causality::Output)};
+                }
+            }
+            return peers;
+        };
+
+        struct SingleEval final : DerivedEvaluator
+        {
+            std::vector<std::string> dnames{"Derived"};
+            std::vector<std::string> sparts{"EcuA"};
+            std::vector<std::string> svars{"EcuA.x"};
+            std::function<DerivedOutputState(std::int64_t)> mode;
+
+            const std::vector<std::string>& derived_participant_names() const override { return dnames; }
+            const std::vector<std::string>& watched_participants() const override { return sparts; }
+            const std::vector<std::string>& watched_variables() const override { return svars; }
+
+            DerivedEvalResult evaluate(std::int64_t at_ns,
+                                       std::int64_t /*tick_ns*/,
+                                       const std::vector<DerivedInputSample>& inputs,
+                                       std::vector<DerivedOutputValue>& outputs) override
+            {
+                outputs.clear();
+                const std::int64_t at_ms = at_ns / 1'000'000LL;
+                const DerivedInputSample& s = inputs[0];
+                const bool healthy = (s.flags & 1u) != 0 && (s.flags & 2u) == 0 && (s.flags & 4u) != 0 && s.value.has_value();
+                const DerivedOutputState st = healthy && mode ? mode(at_ms) : DerivedOutputState::Invalid;
+                outputs.push_back(DerivedOutputValue{
+                    "Derived", "only", st,
+                    st == DerivedOutputState::NewSample ? std::optional<double>(*s.value) : std::nullopt});
+                return {};
+            }
+        };
+
+        const auto feed_sa = [](ScenarioEngine& eng, std::size_t a_idx, std::int64_t ms, std::uint64_t seq, double x) {
+            auto snap = std::make_shared<control::Snapshot>();
+            snap->time = SimTime{std::chrono::milliseconds(ms)};
+            snap->sequence = seq;
+            snap->values = {x};
+            eng.sample(a_idx, snap);
+        };
+
+        struct SingleCase
+        {
+            const char* label;
+            const char* yaml;
+            const char* expected_code;
+            std::int64_t invalid_from_ms;
+        };
+        const SingleCase cases[] = {
+            {
+                "single_within_valid_to_invalid",
+                "vehicle_sil_scenario: 2\n"
+                "samples: every_step\n"
+                "steps:\n"
+                "  - at_ms: 10\n"
+                "    expect: { Derived.only: { eq: 99 } }\n"
+                "    within_ms: 30\n",
+                "scenario-failed",
+                30,
+            },
+            {
+                "single_within_invalid_from_zero",
+                "vehicle_sil_scenario: 2\n"
+                "samples: every_step\n"
+                "steps:\n"
+                "  - at_ms: 10\n"
+                "    expect: { Derived.only: { eq: 99 } }\n"
+                "    within_ms: 30\n",
+                "scenario-failed",
+                0,
+            },
+            {
+                "single_wait_until_valid_to_invalid",
+                "vehicle_sil_scenario: 2\n"
+                "samples: every_step\n"
+                "steps:\n"
+                "  - at_ms: 10\n"
+                "    wait_until: { Derived.only: { eq: 99 } }\n"
+                "    timeout_ms: 30\n",
+                "scenario-timeout",
+                30,
+            },
+            {
+                "single_wait_until_invalid_from_zero",
+                "vehicle_sil_scenario: 2\n"
+                "samples: every_step\n"
+                "steps:\n"
+                "  - at_ms: 10\n"
+                "    wait_until: { Derived.only: { eq: 99 } }\n"
+                "    timeout_ms: 30\n",
+                "scenario-timeout",
+                0,
+            },
+            {
+                "single_any_within_valid_to_invalid",
+                "vehicle_sil_scenario: 2\n"
+                "samples: every_step\n"
+                "steps:\n"
+                "  - at_ms: 10\n"
+                "    expect:\n"
+                "      any:\n"
+                "        - EcuB.y: { ge: 10 }\n"
+                "        - Derived.only: { gt: 100 }\n"
+                "    within_ms: 30\n",
+                "scenario-failed",
+                30,
+            },
+            {
+                "single_any_within_invalid_from_zero",
+                "vehicle_sil_scenario: 2\n"
+                "samples: every_step\n"
+                "steps:\n"
+                "  - at_ms: 10\n"
+                "    expect:\n"
+                "      any:\n"
+                "        - EcuB.y: { ge: 10 }\n"
+                "        - Derived.only: { gt: 100 }\n"
+                "    within_ms: 30\n",
+                "scenario-failed",
+                0,
+            },
+        };
+
+        for (const SingleCase& tc : cases)
+        {
+            const ScenarioRead sr = read_scenario(tc.yaml, scat, sctx);
+            CHECK(sr.scenario.has_value());
+            NoOpPort port;
+            SingleEval eval;
+            eval.mode = [inv = tc.invalid_from_ms](std::int64_t ms) {
+                return ms >= inv ? DerivedOutputState::Invalid : DerivedOutputState::NewSample;
+            };
+            ScenarioEngine eng(*sr.scenario, 10ms, port);
+            eng.set_derived_evaluator(&eval);
+            eng.begin(make_single_peers(*sr.scenario));
+            const std::size_t a_idx = find_part(*sr.scenario, "EcuA");
+            const std::size_t b_idx = find_part(*sr.scenario, "EcuB");
+            for (std::int64_t ms = 0; ms <= 50 && !eng.over(); ms += 10)
+            {
+                const std::uint64_t seq = static_cast<std::uint64_t>(ms / 10 + 1);
+                feed_sa(eng, a_idx, ms, seq, 10.0);
+                if (b_idx < sr.scenario->participants.size())
+                {
+                    feed_b(eng, b_idx, ms, seq, ms >= tc.invalid_from_ms ? 20.0 : 5.0);
+                }
+                (void)eng.tick(SimTime{std::chrono::milliseconds(ms + 10)});
+            }
+            CHECK(eng.over());
+            CHECK(eng.run().status == ScenarioStatus::Failed);
+            CHECK(eng.run().steps[0].code == tc.expected_code);
+            expect_contains(tc.label, eng.run().steps[0].message, "derived variable invalid at 40 ms");
+            expect_not_contains(tc.label, eng.run().steps[0].message, "disconnected");
+        }
+
+        // Prior missing sample (Held at 20 ms) BEFORE invalidation at 30 ms must stay Incomplete (scenario-missing-sample).
+        {
+            const std::string sc_prior_miss =
+                "vehicle_sil_scenario: 2\n"
+                "samples: every_step\n"
+                "steps:\n"
+                "  - at_ms: 10\n"
+                "    expect: { Derived.only: { eq: 99 } }\n"
+                "    within_ms: 30\n";
+            const ScenarioRead sr = read_scenario(sc_prior_miss, scat, sctx);
+            CHECK(sr.scenario.has_value());
+            NoOpPort port;
+            SingleEval eval;
+            eval.mode = [](std::int64_t ms) {
+                if (ms == 20)
+                {
+                    return DerivedOutputState::Held;
+                }
+                return ms >= 30 ? DerivedOutputState::Invalid : DerivedOutputState::NewSample;
+            };
+            ScenarioEngine eng(*sr.scenario, 10ms, port);
+            eng.set_derived_evaluator(&eval);
+            eng.begin(make_single_peers(*sr.scenario));
+            const std::size_t a_idx = find_part(*sr.scenario, "EcuA");
+            for (std::int64_t ms = 0; ms <= 50 && !eng.over(); ms += 10)
+            {
+                feed_sa(eng, a_idx, ms, static_cast<std::uint64_t>(ms / 10 + 1), 10.0);
+                (void)eng.tick(SimTime{std::chrono::milliseconds(ms + 10)});
+            }
+            CHECK(eng.over());
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+            CHECK(eng.run().steps[0].code == "scenario-missing-sample");
+        }
+
+        // Unobserved Held (never emitted NewSample or Invalid) must stay Incomplete (scenario-first-step-unobserved).
+        {
+            const std::string sc_held =
+                "vehicle_sil_scenario: 2\n"
+                "samples: every_step\n"
+                "steps:\n"
+                "  - at_ms: 10\n"
+                "    expect: { Derived.only: { eq: 99 } }\n"
+                "    within_ms: 30\n";
+            const ScenarioRead sr = read_scenario(sc_held, scat, sctx);
+            CHECK(sr.scenario.has_value());
+            NoOpPort port;
+            SingleEval eval;
+            eval.mode = [](std::int64_t) { return DerivedOutputState::Held; };
+            ScenarioEngine eng(*sr.scenario, 10ms, port);
+            eng.set_derived_evaluator(&eval);
+            eng.begin(make_single_peers(*sr.scenario));
+            const std::size_t a_idx = find_part(*sr.scenario, "EcuA");
+            for (std::int64_t ms = 0; ms <= 50 && !eng.over(); ms += 10)
+            {
+                feed_sa(eng, a_idx, ms, static_cast<std::uint64_t>(ms / 10 + 1), 10.0);
+                (void)eng.tick(SimTime{std::chrono::milliseconds(ms + 10)});
+            }
+            CHECK(eng.over());
+            CHECK(eng.run().status == ScenarioStatus::Incomplete);
+            CHECK(eng.run().steps[0].code == "scenario-first-step-unobserved");
+        }
     }
 }
 

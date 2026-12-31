@@ -1045,7 +1045,10 @@ TEST_CASE(scenario_any_derived_invalid_unobserved_stop_and_restart_never_hidden)
             }
         }
         CHECK(eng.over());
-        CHECK(eng.run().status != ScenarioStatus::Passed);
+        CHECK(eng.run().status == ScenarioStatus::Failed);
+        CHECK(eng.run().steps[0].code == "scenario-timeout");
+        CHECK(eng.run().steps[0].message.find("derived variable invalid at 30 ms") != std::string::npos);
+        CHECK(eng.run().steps[0].message.find("disconnected") == std::string::npos);
     }
 }
 

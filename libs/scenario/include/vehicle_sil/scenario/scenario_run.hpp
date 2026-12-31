@@ -775,6 +775,7 @@ private:
     void observe_extra(SimTime p, bool inclusive_p = false);
     void observe_started_peer_before_p(std::string_view name, SimTime p);
     void apply_observed_disconnect(std::size_t participant, SimTime t, bool update_watches);
+    void latch_watch_coverage_before_unavailable(std::size_t participant, SimTime t, std::string_view event_label);
     void apply_observed_availability(std::size_t participant, SimTime t, const control::AvailabilitySnapshot& snap);
     void apply_observed_sample(std::size_t participant, SimTime t, const control::Snapshot& sample,
                                bool update_watches);
