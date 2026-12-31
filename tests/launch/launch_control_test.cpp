@@ -6340,7 +6340,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         const fs::path sub = dir / tag;
         fs::create_directories(sub);
         std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
-        std::ofstream(sub / "B.behaviour") << "pid\nvariables\ndetached-stdout-holder "
+        std::ofstream(sub / "B.behaviour") << "pid\nvariables\ndetached-pipe-only-holder "
                                            << process::shown_path(helper) << "\n"
                                            << (forced_mode ? "" : "stop-linger-ms 400\n");
         write_abc_sim_yaml(sub, ecu, {"A", "B"});
@@ -6438,8 +6438,9 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         const std::string text = launch::format_run_text(report);
         require(outB.completion == runner::PeerStopCompletion::HandedOver,
                 tag + ": expected HandedOver, got " + outB.detail);
-        require(report.result() == launch::RunResult::Failed && report.exit_code() == 1 && report.warnings() == 0,
-                tag + ": unconfirmed output reap expected failure with no warnings:\n" + text);
+        require(report.result() == launch::RunResult::Failed && report.exit_code() == 1 &&
+                    report.errors() == 1 && report.warnings() == 0,
+                tag + ": unconfirmed output reap expected 1 error and 0 warnings:\n" + text);
         require(report.run && report.run->participants[1].reap_unconfirmed,
                 tag + ": expected reap_unconfirmed == true:\n" + text);
         for (const std::string& line : cap.snapshot())
@@ -6623,7 +6624,7 @@ void individual_stop_handover_and_boundary_races(const fs::path& ecu, const fs::
         const fs::path sub = dir / "forced_held_stdout_throwing_handover";
         fs::create_directories(sub);
         std::ofstream(sub / "A.behaviour") << "pid\nvariables\n";
-        std::ofstream(sub / "B.behaviour") << "pid\nvariables\ndetached-stdout-holder "
+        std::ofstream(sub / "B.behaviour") << "pid\nvariables\ndetached-pipe-only-holder "
                                            << process::shown_path(helper) << "\n";
         write_abc_sim_yaml(sub, ecu, {"A", "B"});
 
@@ -8109,15 +8110,24 @@ void individual_stop_natural_stop_reaps_frozen_peer(const fs::path& ecu, const f
         write_abc_sim_yaml(sub, ecu, {"A", "B"});
 
         std::atomic<bool> sync_hit{false};
+        std::atomic<bool> sync_wait_ok{false};
         std::promise<void> sync_entered_p;
         auto sync_entered_f = sync_entered_p.get_future();
         std::mutex sync_mu;
         std::condition_variable sync_cv;
         bool operator_stop_sent = false;
+        bool cleanup_aborted = false;
         const auto release_sync_wait = [&] {
             {
                 const std::lock_guard lock(sync_mu);
                 operator_stop_sent = true;
+            }
+            sync_cv.notify_all();
+        };
+        const auto abort_sync_wait = [&] {
+            {
+                const std::lock_guard lock(sync_mu);
+                cleanup_aborted = true;
             }
             sync_cv.notify_all();
         };
@@ -8126,19 +8136,21 @@ void individual_stop_natural_stop_reaps_frozen_peer(const fs::path& ecu, const f
             {
                 sync_entered_p.set_value();
                 std::unique_lock lock(sync_mu);
-                sync_cv.wait_for(lock, scaled_timeout(15s), [&] { return operator_stop_sent; });
+                const bool synced =
+                    sync_cv.wait_for(lock, scaled_timeout(15s), [&] { return operator_stop_sent || cleanup_aborted; });
+                sync_wait_ok.store(synced && operator_stop_sent, std::memory_order_release);
             }
         };
         vehicle_sil::detail::set_start_probe(&probe);
         struct ResetProbe
         {
-            std::function<void()> release;
+            std::function<void()> abort_wait;
             ~ResetProbe()
             {
-                release();
+                abort_wait();
                 vehicle_sil::detail::set_start_probe(nullptr);
             }
-        } const reset_probe{release_sync_wait};
+        } const reset_probe{abort_sync_wait};
 
         EventCapture cap;
         launch::EventStreamOptions eopts;
@@ -8245,6 +8257,8 @@ void individual_stop_natural_stop_reaps_frozen_peer(const fs::path& ecu, const f
         const launch::RunReport report = launch::run_file(asked, watching, lent);
         driver.join();
         const std::string text = launch::format_run_text(report);
+        require(sync_hit.load(std::memory_order_acquire) && sync_wait_ok.load(std::memory_order_acquire),
+                "operator stop after final sync: AfterStopSync wait timed out before operator stop was sent");
         require(complete_calls.load(std::memory_order_acquire) == 1,
                 "operator stop after final sync: expected exactly 1 completion");
         require(outB.completion == runner::PeerStopCompletion::HandedOver && outB.forced && !outB.reap_unconfirmed,
@@ -8465,7 +8479,7 @@ void individual_stop_natural_stop_reaps_frozen_peer(const fs::path& ecu, const f
             std::atomic<long>& pid;
             ~HolderCleanup()
             {
-                const long p = pid.load(std::memory_order_acquire);
+                const long p = pid.exchange(0, std::memory_order_acq_rel);
                 if (p > 0)
                 {
                     static_cast<void>(::kill(static_cast<pid_t>(p), SIGKILL));
@@ -8540,6 +8554,18 @@ void individual_stop_natural_stop_reaps_frozen_peer(const fs::path& ecu, const f
             require(done_f.wait_for(scaled_timeout(20s)) == std::future_status::ready,
                     tag + ": complete timeout (deadlocked on open output streams)");
             outB = done_f.get();
+            if (!handover_mode)
+            {
+                // RunWatch has already committed Failed + reap_unconfirmed at op.force_deadline
+                // while holder kept B's pipes and SIL Kit sockets open. Release holder now so A
+                // and Controller shut down cleanly without post-failure SIL Kit socket stalls.
+                const long hp = holder_pid.exchange(0, std::memory_order_acq_rel);
+                if (hp > 0)
+                {
+                    static_cast<void>(::kill(static_cast<pid_t>(hp), SIGKILL));
+                    wait_pid_gone(hp, 10s);
+                }
+            }
         });
 
         launch::RunLent lent;
@@ -8580,8 +8606,8 @@ void individual_stop_natural_stop_reaps_frozen_peer(const fs::path& ecu, const f
         require(!process_alive_posix(pidB.load(std::memory_order_acquire)), tag + ": B PID still alive");
         wait_pid_gone(pidA.load(std::memory_order_acquire), 10s);
         require(report.result() == launch::RunResult::Failed && report.exit_code() == 1 &&
-                    report.errors() >= 1 && report.warnings() == 0,
-                tag + ": expected Failed (1) with 0 warnings:\n" + text);
+                    report.errors() == 1 && report.warnings() == 0,
+                tag + ": expected Failed (1) with 1 error and 0 warnings:\n" + text);
         require(report.run && report.run->participants[1].reap_unconfirmed,
                 tag + ": expected participant B reap_unconfirmed == true:\n" + text);
     }
