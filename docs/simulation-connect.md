@@ -351,6 +351,8 @@ The text after the `--connect` arguments starts in one column. The arguments are
 | `networks[].list` | The bridge's list as the bridge wrote it, every key passed on: the form of "[Lists of devices](bridge-contract.md#lists-of-devices)". For a bridge that gives no list, a list of the same form that the launcher makes (below). `null` where `tool` is `null`. |
 | `findings` | Why the file cannot be read, the usage error, explicit `--connect` unknown-network errors (`connect-network`), unused request-file network notes (`connect-network-unused`), or the errors of the file, as in `check --json`; otherwise empty. |
 
+Each `usable` value describes one endpoint in isolation. Run `vehicle_sil_launch check` with the same selections to validate the combination, including reuse of an adapter across networks.
+
 `value` of a target with `usable: true` is what `--connect <network>=<value>` takes (a program passes it as one argument, without a shell): the name that the bridge lists, with `<backend>:` before it where `--connect` needs it (a backend that is not the default of this OS, a name that is `none` or begins with a backend's word). The launcher writes it in `value` in place of the bridge's own text. the launcher sets `usable: false` and the `reason` of a target that `--connect` does not take (the `cannot be used` and `cannot be connected` lines above), so the text and the JSON say the same. When the launcher cannot get a list from the bridge, it makes one with no targets and the error. The bridge's own codes (`library-missing`, `permission-denied`, `backend-unavailable`, `driver-missing`, `failed`) come in the bridge's list.
 
 | `error.code` | When |

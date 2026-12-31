@@ -351,6 +351,8 @@ BODY_LIN (lin): SIL Kit only (there is no bridge for LIN)
 | `networks[].list` | ブリッジが書いたとおりの一覧で、キーはすべてそのまま渡します。形は「[デバイスの一覧](bridge-contract.md#デバイスの一覧)」です。一覧を出さないブリッジには、ランチャーが同じ形の一覧を作ります（下）。`tool` が `null` のものは `null` です。 |
 | `findings` | ファイルを読めない理由、使い方の誤り、明示した `--connect` の不明なネットワークの誤り（`connect-network`）、要求ファイルの使われないネットワークの注記（`connect-network-unused`）、ファイルの誤りです（`check --json` と同じ形）。ほかは空です。 |
 
+各接続先の `usable` は、そのインターフェース単体の利用可否です。同じ NIC を複数のネットワークで指定した場合など、組み合わせの検証には同じ引数で `vehicle_sil_launch check` を実行してください。
+
 `usable: true` の先の `value` は、`--connect <network>=<value>` がそのまま受ける値です（プログラムは、シェルを通さずに 1 つの引数として渡します）。ブリッジが一覧にした名前の前に、`--connect` が要るときは `<backend>:` を付けます（この OS の既定でない backend、`none` や backend の語で始まる名前）。ランチャーは、ブリッジ自身の文の代わりにこの値を `value` に書きます。`--connect` が受けない先（上の `cannot be used` と `cannot be connected` の行）は、ランチャーが `usable: false` にして `reason` を入れるので、文と JSON は同じことを言います。ブリッジから一覧を受け取れないときは、ランチャーが、先なしで誤りを入れた一覧を作ります。ブリッジ自身の code（`library-missing`、`permission-denied`、`backend-unavailable`、`driver-missing`、`failed`）は、ブリッジの一覧に入って来ます。
 
 | `error.code` | いつ |
