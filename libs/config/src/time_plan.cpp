@@ -146,6 +146,7 @@ TimeLock time_lock(const SimulationConfig& config, std::span<const ConnectReques
         if (request.connects())
         {
             lock.connected.push_back(request.network);
+            lock.has_virtual_target = lock.has_virtual_target || request.virtual_target.has_value();
         }
     }
     for (const ParticipantConfig& p : config.participants)
@@ -179,11 +180,12 @@ std::string detail::connected_outside(const TimeLock& lock, const RequestOrigin&
             return std::find(origin.connected.begin(), origin.connected.end(), network) != origin.connected.end();
         };
         const std::size_t inFile = static_cast<std::size_t>(std::count_if(lock.connected.begin(), lock.connected.end(), fromFile));
-        const std::string words = inFile == 0 ? "--connect"
-                                  : inFile == lock.connected.size() ? "connect in " + origin.file
-                                                                    : "connect in " + origin.file + " and --connect";
-        out = words + (inFile != 0 && inFile != lock.connected.size() ? " connect " : " connects ") + and_list(lock.connected) +
-              " to a real bus";
+        const std::string cli = lock.has_virtual_target ? "the CLI interface selections" : "--connect";
+        const bool mixed = inFile != 0 && inFile != lock.connected.size();
+        const std::string words = inFile == 0 ? cli : "connect in " + origin.file + (mixed ? " and " + cli : "");
+        const bool plural = mixed || (inFile == 0 && lock.has_virtual_target);
+        out = words + (plural ? " connect " : " connects ") + and_list(lock.connected) +
+              (lock.has_virtual_target ? " outside the simulation" : " to a real bus");
     }
     if (!lock.bridges.empty())
     {
@@ -202,6 +204,10 @@ std::string detail::connected_outside(const TimeLock& lock, const RequestOrigin&
 std::string detail::not_connected(const TimeLock& lock)
 {
     std::string out = lock.connected.empty() ? "" : "without --connect";
+    if (!out.empty() && lock.has_virtual_target)
+    {
+        out += " or --connect-virtual";
+    }
     for (std::size_t i = 0; i < lock.bridges.size(); ++i)
     {
         out += (i > 0 ? " --disable " : out.empty() ? "with --disable " : " and with --disable ") + lock.bridges[i];
@@ -244,7 +250,8 @@ std::string run_not_connected(const TimeLock& lock, const RequestOrigin& origin)
     // What else connects the run: the --connect of the command line, the bridges of the file.
     if (ofFile.size() < lock.connected.size())
     {
-        out += ", and leave the other --connect out";
+        out += lock.has_virtual_target ? ", and leave the other --connect or --connect-virtual options out"
+                                       : ", and leave the other --connect out";
     }
     if (!lock.bridges.empty())
     {

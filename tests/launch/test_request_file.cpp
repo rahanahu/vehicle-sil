@@ -167,6 +167,11 @@ TEST_CASE(a_request_file_accepts_independent_ethernet_interfaces)
     CHECK(merged.intent.connect[2].target == "physical:1" && !merged.intent.connect[2].virtual_target);
     CHECK(time_lock(SimulationConfig{}, merged.intent.connect, TimePolicy::Realtime).connected == list("A", "B", "CAN"));
     CHECK(!time_lock(SimulationConfig{}, merged.intent.connect, TimePolicy::Free).locked);
+    const auto virtual_only = time_lock(SimulationConfig{}, std::span(merged.intent.connect).subspan(1, 1),
+                                        TimePolicy::Realtime);
+    CHECK(virtual_only.locked && virtual_only.because() == list("B"));
+    CHECK(lines(time_lock_findings(virtual_only, {}, {}, true, {})).find("without --connect or --connect-virtual")
+          != std::string::npos);
 
     const auto invalid = read_request_file(
         with(R"("connect": {"A": {"virtual": "a", "virtual": "b"}, "B": {"physical": false}, "C": {"mode": "dual"}})"),

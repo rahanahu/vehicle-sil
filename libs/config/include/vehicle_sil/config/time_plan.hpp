@@ -96,10 +96,11 @@ struct TimeLock
     /// The run starts at speed 1 and not paused: the policy is TimePolicy::Realtime and
     /// `connected` or `bridges` has a name.
     bool locked = false;
-    /// The networks that --connect connects (a target other than kNoTarget), in the order given.
+    /// The networks with a physical or virtual connection, in the order given.
     std::vector<std::string> connected{};
     /// The enabled participants with role: bridge, in the file's order.
     std::vector<std::string> bridges{};
+    bool has_virtual_target = false;
 
     /// `connected`, then `bridges`: what locks the time, or would with TimePolicy::Realtime
     /// (check --json: time_lock.because).
@@ -110,8 +111,8 @@ struct TimeLock
 
 /// The time lock of a check or a run of `config` (after --variant, --disable and --enable) with
 /// the --connect requests `connect` and `policy`. What connects a run outside:
-/// - a --connect request whose target is not kNoTarget (whether or not the rest of the check
-///   accepts it);
+/// - a connection request that specifies an interface or channel (whether or not the rest of
+///   the check accepts it);
 /// - an enabled participant with role: bridge, also one with describe: false.
 /// A disabled participant does not count, and neither does a real-time peer (an ecu or a test
 /// participant without a step): that is the user's own software, which can be written to stand
