@@ -20,6 +20,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -175,6 +176,71 @@ def _write_fake_ccache(directory: Path, body: str) -> Path:
     wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" -S "{script_py}" "$@"\n', encoding="utf-8", newline="\n")
     wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     return wrapper
+
+
+def _make_inprocess_ccache_run_text(
+    *,
+    direct: int,
+    preprocessed: int,
+    misses: int,
+    fail_print_stats: bool = False,
+    fail_human_stats: bool = False,
+    fail_evict: bool = False,
+    delete_stale_on_evict: bool = False,
+    recorded_calls: list[list[str]] | None = None,
+):
+    """In-process `_run_text` stub for `policy.prune_and_decide` mock tests.
+
+    Exercises real `read_ccache_stats`, `parse_print_stats`, `parse_human_stats`,
+    `run_ccache_prune`, and on-disk `dir_size_bytes` without spawning per-call
+    `.cmd` + `python -S` subprocess pairs on Windows.
+    """
+
+    def fake_run_text(
+        cmd: list[str],
+        *,
+        env: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        args = cmd[1:]
+        if recorded_calls is not None:
+            recorded_calls.append(list(args))
+        if args == ["--print-stats"]:
+            if fail_print_stats:
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+            stdout = (
+                f"direct_cache_hit\t{direct}\n"
+                f"preprocessed_cache_hit\t{preprocessed}\n"
+                f"cache_miss\t{misses}\n"
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout, "")
+        if args == ["-s"]:
+            if fail_human_stats:
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+            total = direct + preprocessed + misses
+            hits = direct + preprocessed
+            if total == 0:
+                stdout = "Local storage:\n  Cache size (GiB): 0.0 / 0.8 ( 0.00%)\n"
+            else:
+                stdout = (
+                    f"Cacheable calls: {total} / {total}\n  Hits: {hits} / {total}\n"
+                    f"    Direct: {direct}\n    Preprocessed: {preprocessed}\n  Misses: {misses} / {total}\n"
+                    f"Local storage:\n  Cache size (GiB): 0.1 / 0.8 (12.50%)\n"
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout, "")
+        if len(args) >= 2 and args[0] == "--evict-older-than":
+            if fail_evict:
+                return subprocess.CompletedProcess(
+                    cmd, 1, "", "ccache: error: unknown option: --evict-older-than\n"
+                )
+            if delete_stale_on_evict and env and "CCACHE_DIR" in env:
+                stale = Path(env["CCACHE_DIR"]) / "stale.blob"
+                if stale.exists():
+                    stale.unlink()
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    return fake_run_text
 
 
 class ThresholdAndParsingTests(unittest.TestCase):
@@ -394,22 +460,18 @@ class PlanBudgetTests(unittest.TestCase):
         )
 
         # Prove prune_and_decide admits a 1.869 GB pruned cache under all 3 plans (no size-cap-exceeded!).
-        for label, plan in (
-            ("only-control-missing", plan1),
-            ("tight-2050mb-free", plan_205),
-            ("all-caches-missing", plan2),
-        ):
-            with self.subTest(label=label), tempfile.TemporaryDirectory() as td:
-                tmp = Path(td)
-                ccache_dir = tmp / ".ccache"
-                ccache_dir.mkdir()
-                fake_bin = _write_fake_ccache(
-                    tmp,
-                    "import sys\n"
-                    "if sys.argv[1:] == ['--print-stats']:\n"
-                    "    print('direct_cache_hit\\t0\\npreprocessed_cache_hit\\t0\\ncache_miss\\t1200')\n",
-                )
+        fake_run = _make_inprocess_ccache_run_text(direct=0, preprocessed=0, misses=1200)
+        with tempfile.TemporaryDirectory() as td:
+            ccache_dir = Path(td) / ".ccache"
+            ccache_dir.mkdir()
+            for label, plan in (
+                ("only-control-missing", plan1),
+                ("tight-2050mb-free", plan_205),
+                ("all-caches-missing", plan2),
+            ):
                 with (
+                    self.subTest(label=label),
+                    mock.patch.object(policy, "_run_text", fake_run),
                     mock.patch.object(policy, "dir_size_bytes", return_value=1_869_000_000),
                     mock.patch.object(policy, "measure_zstd_tar_bytes", return_value=1_869_000_000),
                 ):
@@ -421,7 +483,7 @@ class PlanBudgetTests(unittest.TestCase):
                         matched_key="",
                         build_start_epoch=1000,
                         now_epoch=1200,
-                        ccache_bin=str(fake_bin),
+                        ccache_bin="fake-ccache",
                     )
                 self.assertTrue(dec.should_save, f"{label}: {dec}")
                 self.assertEqual(dec.reason, "cold-restore")
@@ -791,16 +853,10 @@ class PlanBudgetTests(unittest.TestCase):
 
         # 4. Downstream prune-and-decide safety under tight grants: unpruned/grown candidates exceeding
         # `grant` are strictly rejected (`size-cap-exceeded`), while real pruned snapshots save cleanly.
+        fake_run = _make_inprocess_ccache_run_text(direct=500, preprocessed=0, misses=80)
         with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            ccache_dir = tmp / ".ccache"
+            ccache_dir = Path(td) / ".ccache"
             ccache_dir.mkdir()
-            fake_bin = _write_fake_ccache(
-                tmp,
-                "import sys\n"
-                "if sys.argv[1:] == ['--print-stats']:\n"
-                "    print('direct_cache_hit\\t500\\npreprocessed_cache_hit\\t0\\ncache_miss\\t80')\n",
-            )
             cases = [
                 ("win-unpruned-583mb-rejected", "windows-mingw-release", tight_win_grant, 583_000_000, False, "size-cap-exceeded"),
                 ("win-grown-400mb-rejected", "windows-mingw-release", tight_win_grant, 400_000_000, False, "size-cap-exceeded"),
@@ -811,6 +867,7 @@ class PlanBudgetTests(unittest.TestCase):
             for label, preset, grant, measured_zstd, exp_save, exp_reason in cases:
                 with (
                     self.subTest(label=label),
+                    mock.patch.object(policy, "_run_text", fake_run),
                     mock.patch.object(policy, "dir_size_bytes", return_value=measured_zstd * 2),
                     mock.patch.object(policy, "measure_zstd_tar_bytes", return_value=measured_zstd),
                     contextlib.redirect_stderr(io.StringIO()),
@@ -823,7 +880,7 @@ class PlanBudgetTests(unittest.TestCase):
                         matched_key=f"ccache-{preset}-old",
                         build_start_epoch=1000,
                         now_epoch=1200,
-                        ccache_bin=str(fake_bin),
+                        ccache_bin="fake-ccache",
                     )
                 self.assertEqual((dec.should_save, dec.reason), (exp_save, exp_reason), label)
 
@@ -1191,16 +1248,10 @@ class PlanBudgetTests(unittest.TestCase):
             self.assertTrue(expected_s2_linux.issubset(seen_s2), f"S2 stride={stride} missing {expected_s2_linux - seen_s2}")
         self.assertTrue(seen_s2_t3_reserve, "Tier 3 pruned WinRel leader must leave 100 MB for Linux Tier 2")
 
+        fake_run = _make_inprocess_ccache_run_text(direct=500, preprocessed=0, misses=80)
         with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            ccache_dir = tmp / ".ccache"
+            ccache_dir = Path(td) / ".ccache"
             ccache_dir.mkdir()
-            fake_bin = _write_fake_ccache(
-                tmp,
-                "import sys\n"
-                "if sys.argv[1:] == ['--print-stats']:\n"
-                "    print('direct_cache_hit\\t500\\npreprocessed_cache_hit\\t0\\ncache_miss\\t80')\n",
-            )
             for preset, pruned_size in (
                 ("linux-clang-tsan", 128_600_000),
                 ("linux-gcc-release", 84_000_000),
@@ -1209,6 +1260,7 @@ class PlanBudgetTests(unittest.TestCase):
             ):
                 with (
                     self.subTest(s2_save=preset),
+                    mock.patch.object(policy, "_run_text", fake_run),
                     mock.patch.object(policy, "dir_size_bytes", return_value=pruned_size * 2),
                     mock.patch.object(policy, "measure_zstd_tar_bytes", return_value=pruned_size),
                 ):
@@ -1220,7 +1272,7 @@ class PlanBudgetTests(unittest.TestCase):
                         matched_key=f"ccache-{preset}-old",
                         build_start_epoch=1000,
                         now_epoch=1200,
-                        ccache_bin=str(fake_bin),
+                        ccache_bin="fake-ccache",
                     )
                 self.assertEqual((dec.should_save, dec.reason), (True, "miss-threshold"), preset)
                 self.assertLessEqual(
@@ -1414,17 +1466,12 @@ class PlanBudgetTests(unittest.TestCase):
         self.assertEqual((paired_winrel_grant, full_winrel_grant), (120_000_000, 220_000_000))
 
         # Prove prune-and-decide rejects 150M under 120M paired grant and saves cleanly under 220M full grant.
+        fake_run_c3 = _make_inprocess_ccache_run_text(direct=500, preprocessed=0, misses=80)
         with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            ccache_dir = tmp / ".ccache"
+            ccache_dir = Path(td) / ".ccache"
             ccache_dir.mkdir()
-            fake_bin = _write_fake_ccache(
-                tmp,
-                "import sys\n"
-                "if sys.argv[1:] == ['--print-stats']:\n"
-                "    print('direct_cache_hit\\t500\\npreprocessed_cache_hit\\t0\\ncache_miss\\t80')\n",
-            )
             with (
+                mock.patch.object(policy, "_run_text", fake_run_c3),
                 mock.patch.object(policy, "dir_size_bytes", return_value=300_000_000),
                 mock.patch.object(policy, "measure_zstd_tar_bytes", return_value=150_000_000),
                 contextlib.redirect_stderr(io.StringIO()),
@@ -1437,7 +1484,7 @@ class PlanBudgetTests(unittest.TestCase):
                     matched_key="ccache-windows-mingw-release-old",
                     build_start_epoch=1000,
                     now_epoch=1200,
-                    ccache_bin=str(fake_bin),
+                    ccache_bin="fake-ccache",
                 )
                 dec_ok = policy.prune_and_decide(
                     preset="windows-mingw-release",
@@ -1447,7 +1494,7 @@ class PlanBudgetTests(unittest.TestCase):
                     matched_key="ccache-windows-mingw-release-old",
                     build_start_epoch=1000,
                     now_epoch=1200,
-                    ccache_bin=str(fake_bin),
+                    ccache_bin="fake-ccache",
                 )
             self.assertEqual((dec_rej.should_save, dec_rej.reason), (False, "size-cap-exceeded"))
             self.assertEqual((dec_ok.should_save, dec_ok.reason), (True, "miss-threshold"))
@@ -1698,17 +1745,12 @@ class PlanBudgetTests(unittest.TestCase):
         self.assertTrue(seen_b2_reserved and seen_b2_full)
 
         # Prove prune-and-decide rejects 55 MB under 54.13 MB reserved grant and saves under 227 MB full grant.
+        fake_run_b2 = _make_inprocess_ccache_run_text(direct=500, preprocessed=0, misses=80)
         with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            ccache_dir = tmp / ".ccache"
+            ccache_dir = Path(td) / ".ccache"
             ccache_dir.mkdir()
-            fake_bin = _write_fake_ccache(
-                tmp,
-                "import sys\n"
-                "if sys.argv[1:] == ['--print-stats']:\n"
-                "    print('direct_cache_hit\\t500\\npreprocessed_cache_hit\\t0\\ncache_miss\\t80')\n",
-            )
             with (
+                mock.patch.object(policy, "_run_text", fake_run_b2),
                 mock.patch.object(policy, "dir_size_bytes", return_value=110_000_000),
                 mock.patch.object(policy, "measure_zstd_tar_bytes", return_value=55_000_000),
                 contextlib.redirect_stderr(io.StringIO()),
@@ -1721,7 +1763,7 @@ class PlanBudgetTests(unittest.TestCase):
                     matched_key="ccache-windows-mingw-release-old",
                     build_start_epoch=1000,
                     now_epoch=1200,
-                    ccache_bin=str(fake_bin),
+                    ccache_bin="fake-ccache",
                 )
                 dec_full = policy.prune_and_decide(
                     preset="windows-mingw-release",
@@ -1731,7 +1773,7 @@ class PlanBudgetTests(unittest.TestCase):
                     matched_key="ccache-windows-mingw-release-old",
                     build_start_epoch=1000,
                     now_epoch=1200,
-                    ccache_bin=str(fake_bin),
+                    ccache_bin="fake-ccache",
                 )
             self.assertEqual((dec_res.should_save, dec_res.reason), (False, "size-cap-exceeded"))
             self.assertEqual((dec_full.should_save, dec_full.reason), (True, "miss-threshold"))
@@ -2369,26 +2411,32 @@ sys.exit(0)
             ("budget not allowed skips", "refs/heads/main", "{}", "", False, 0, 0, 100, None, False, "budget-not-allowed"),
             ("PR ref skips upload", "refs/pull/77/merge", '{"linux-gcc-debug": 500000000}', "", False, 0, 0, 100, None, False, "non-main-ref"),
         ]
-        for desc, ref, allow_json, matched_key, exact_hit, direct, pre, misses, age_days, exp_save, exp_reason in cases:
+        measured_zstd: int | None = None
+        for idx, (desc, ref, allow_json, matched_key, exact_hit, direct, pre, misses, age_days, exp_save, exp_reason) in enumerate(cases):
             with self.subTest(desc=desc), tempfile.TemporaryDirectory() as td:
-                tmp = Path(td)
-                ccache_dir = tmp / ".ccache"
+                ccache_dir = Path(td) / ".ccache"
                 self._populate_dir(ccache_dir, keep_bytes=4096, stale_bytes=8192)
-                fake_bin, _ = self._make_fake_ccache_stats(
-                    tmp, direct=direct, preprocessed=pre, misses=misses, delete_stale_on_evict=True
+                fake_run = _make_inprocess_ccache_run_text(
+                    direct=direct, preprocessed=pre, misses=misses, delete_stale_on_evict=True
                 )
-                dec = policy.prune_and_decide(
-                    preset="linux-gcc-debug",
-                    ccache_dir=ccache_dir,
-                    ref=ref,
-                    allow_json=allow_json,
-                    cache_age_days=age_days,
-                    matched_key=matched_key,
-                    exact_hit=exact_hit,
-                    build_start_epoch=1000,
-                    now_epoch=1200,
-                    ccache_bin=str(fake_bin),
-                )
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch.object(policy, "_run_text", fake_run))
+                    if idx > 0 and measured_zstd is not None:
+                        stack.enter_context(mock.patch.object(policy, "measure_zstd_tar_bytes", return_value=measured_zstd))
+                    dec = policy.prune_and_decide(
+                        preset="linux-gcc-debug",
+                        ccache_dir=ccache_dir,
+                        ref=ref,
+                        allow_json=allow_json,
+                        cache_age_days=age_days,
+                        matched_key=matched_key,
+                        exact_hit=exact_hit,
+                        build_start_epoch=1000,
+                        now_epoch=1200,
+                        ccache_bin="fake-ccache",
+                    )
+                if idx == 0:
+                    measured_zstd = dec.post_prune_zstd_bytes
                 self.assertEqual((dec.should_save, dec.reason), (exp_save, exp_reason), desc)
                 self.assertEqual((dec.pre_prune_bytes, dec.post_prune_bytes), (12288, 4096), desc)
                 if TAR_BIN and ZSTD_BIN:
@@ -2396,50 +2444,50 @@ sys.exit(0)
 
     def test_human_stats_fallback_and_stats_unavailable_safe_side(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            ccache_dir = tmp / ".ccache"
+            ccache_dir = Path(td) / ".ccache"
             self._populate_dir(ccache_dir)
-            fake_fallback, _ = self._make_fake_ccache_stats(tmp, direct=688, preprocessed=0, misses=37, fail_print_stats=True)
-            dec = policy.prune_and_decide(
-                preset="linux-gcc-debug", ccache_dir=ccache_dir, ref="refs/heads/main",
-                allow_json='{"linux-gcc-debug": 500000000}', matched_key="ccache-old",
-                build_start_epoch=1000, now_epoch=1200, ccache_bin=str(fake_fallback),
-            )
+            fake_fallback = _make_inprocess_ccache_run_text(direct=688, preprocessed=0, misses=37, fail_print_stats=True)
+            with mock.patch.object(policy, "_run_text", fake_fallback):
+                dec = policy.prune_and_decide(
+                    preset="linux-gcc-debug", ccache_dir=ccache_dir, ref="refs/heads/main",
+                    allow_json='{"linux-gcc-debug": 500000000}', matched_key="ccache-old",
+                    build_start_epoch=1000, now_epoch=1200, ccache_bin="fake-ccache", measure_zstd=False,
+                )
             self.assertEqual((dec.should_save, dec.reason, dec.hits, dec.misses), (True, "miss-threshold", 688, 37))
 
         with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            ccache_dir = tmp / ".ccache"
+            ccache_dir = Path(td) / ".ccache"
             self._populate_dir(ccache_dir)
-            fake_broken, _ = self._make_fake_ccache_stats(
-                tmp, direct=0, preprocessed=0, misses=0, fail_print_stats=True, fail_human_stats=True
+            fake_broken = _make_inprocess_ccache_run_text(
+                direct=0, preprocessed=0, misses=0, fail_print_stats=True, fail_human_stats=True
             )
             stderr_buf = io.StringIO()
-            with contextlib.redirect_stderr(stderr_buf):
+            with mock.patch.object(policy, "_run_text", fake_broken), contextlib.redirect_stderr(stderr_buf):
                 dec2 = policy.prune_and_decide(
                     preset="linux-gcc-debug", ccache_dir=ccache_dir, ref="refs/heads/main",
                     allow_json='{"linux-gcc-debug": 500000000}', matched_key="",
-                    build_start_epoch=1000, now_epoch=1200, ccache_bin=str(fake_broken),
+                    build_start_epoch=1000, now_epoch=1200, ccache_bin="fake-ccache", measure_zstd=False,
                 )
             self.assertEqual((dec2.should_save, dec2.reason), (False, "stats-unavailable"))
             self.assertIn("warning", stderr_buf.getvalue().lower())
 
     def test_size_cap_exceeded_with_and_without_zstd_and_unsupported_evict(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            ccache_dir = tmp / ".ccache"
+            ccache_dir = Path(td) / ".ccache"
             self._populate_dir(ccache_dir, keep_bytes=32_768, stale_bytes=0)
-            fake_bin, log_file = self._make_fake_ccache_stats(tmp, direct=0, preprocessed=0, misses=50, fail_evict=True)
+            calls: list[list[str]] = []
+            fake_run = _make_inprocess_ccache_run_text(
+                direct=0, preprocessed=0, misses=50, fail_evict=True, recorded_calls=calls
+            )
 
             stderr_buf = io.StringIO()
-            with contextlib.redirect_stderr(stderr_buf):
+            with mock.patch.object(policy, "_run_text", fake_run), contextlib.redirect_stderr(stderr_buf):
                 dec = policy.prune_and_decide(
                     preset="windows-mingw-release", ccache_dir=ccache_dir, ref="refs/heads/main",
                     allow_json='{"windows-mingw-release": 10000}', matched_key="",
-                    build_start_epoch=1000, now_epoch=1200, ccache_bin=str(fake_bin), zstd_bin="",
+                    build_start_epoch=1000, now_epoch=1200, ccache_bin="fake-ccache", zstd_bin="",
                 )
             self.assertEqual((dec.should_save, dec.reason, dec.evict_age, dec.post_prune_zstd_bytes), (False, "size-cap-exceeded", "unsupported", -1))
-            calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
             self.assertIn(["-c"], calls)
             self.assertIn("exceeds", stderr_buf.getvalue())
 
@@ -2529,22 +2577,23 @@ sys.exit(0)
             )
             self.assertIn("exceeds", err_plus1.getvalue())
 
-            # (c) Large raw overflow (520 MB sparse file vs 390 MB cap) via CLI --no-measure-zstd
+            # (c) Large raw overflow (520 MB sparse file vs 390 MB cap) via CLI entrypoint --no-measure-zstd
             sparse_dir = tmp / "msys64_sparse"
             sparse_dir.mkdir()
             with (sparse_dir / "big.img").open("wb") as fh:
                 fh.truncate(520_000_000)
             gh_raw_out = tmp / "dir_raw_out.txt"
-            proc_raw = subprocess.run(
-                [
-                    sys.executable, "-S", str(SCRIPT), "check-dir-budget",
-                    "--label", "msys2-control", "--dir", str(sparse_dir),
-                    "--max-bytes", "390000000", "--no-measure-zstd",
-                    "--github-output", str(gh_raw_out),
-                ],
-                capture_output=True, text=True, encoding="utf-8",
-            )
-            self.assertEqual(proc_raw.returncode, 0, proc_raw.stderr)
+            raw_stdout, raw_stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(raw_stdout), contextlib.redirect_stderr(raw_stderr):
+                rc_raw = policy.main(
+                    [
+                        "check-dir-budget",
+                        "--label", "msys2-control", "--dir", str(sparse_dir),
+                        "--max-bytes", "390000000", "--no-measure-zstd",
+                        "--github-output", str(gh_raw_out),
+                    ]
+                )
+            self.assertEqual(rc_raw, 0, raw_stderr.getvalue())
             raw_out = dict(line.split("=", 1) for line in gh_raw_out.read_text(encoding="utf-8").splitlines() if "=" in line)
             self.assertEqual(
                 (raw_out["should_save"], raw_out["reason"], raw_out["raw_bytes"], raw_out["zstd_bytes"], raw_out["effective_bytes"]),
@@ -2554,21 +2603,75 @@ sys.exit(0)
 
 @unittest.skipIf(CCACHE_BIN is None or C_COMPILER is None, "real ccache and a C compiler are required")
 class RealCcacheLifecycleTests(unittest.TestCase):
-    def _compile(self, src: Path, obj: Path, env: dict[str, str]) -> None:
-        assert CCACHE_BIN is not None and C_COMPILER is not None
-        proc = subprocess.run([CCACHE_BIN, C_COMPILER, "-c", str(src), "-o", str(obj)], env=env, capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 0, f"compile failed:\n{proc.stdout}\n{proc.stderr}")
+    _SEED_FILES: dict[str, str] = {
+        "keep1.c": "int keep1(void) { return 1; }\n",
+        "keep2.c": "int keep2(void) { return 2; }\n",
+        "stale.c": "int stale(void) { return 99; }\n",
+    }
 
-    def _backdate_ccache(self, ccache_dir: Path, seconds_ago: int = 3600) -> float:
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._seed_tmp = tempfile.TemporaryDirectory()
+        seed_root = Path(cls._seed_tmp.name)
+        cls._seed_src = seed_root / "src"
+        cls._seed_src.mkdir()
+        cls._seed_ccache = seed_root / ".ccache"
+        env = {**os.environ, "CCACHE_DIR": str(cls._seed_ccache), "CCACHE_NOHASHDIR": "1"}
+        assert CCACHE_BIN is not None and C_COMPILER is not None
+        for name, content in cls._SEED_FILES.items():
+            (cls._seed_src / name).write_text(content, encoding="utf-8")
+            obj = Path(name).with_suffix(".o").name
+            proc = subprocess.run(
+                [CCACHE_BIN, C_COMPILER, "-c", name, "-o", obj],
+                cwd=cls._seed_src,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"seed compile failed for {name}:\n{proc.stdout}\n{proc.stderr}")
+        subprocess.run([CCACHE_BIN, "-z"], env=env, check=True, capture_output=True)
+        cls._seed_old_ts = cls._backdate_ccache_dir(cls._seed_ccache, seconds_ago=3600)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._seed_tmp.cleanup()
+
+    @staticmethod
+    def _backdate_ccache_dir(ccache_dir: Path, seconds_ago: int = 3600) -> float:
         old_ts = time.time() - seconds_ago
         for path in ccache_dir.rglob("*"):
             if path.is_file():
                 os.utime(path, (old_ts, old_ts))
         return old_ts
 
+    def _compile(self, src: Path, obj: Path, env: dict[str, str], *, cwd: Path | None = None) -> None:
+        assert CCACHE_BIN is not None and C_COMPILER is not None
+        src_arg = src.name if cwd is not None else str(src)
+        obj_arg = obj.name if cwd is not None else str(obj)
+        proc = subprocess.run(
+            [CCACHE_BIN, C_COMPILER, "-c", src_arg, "-o", obj_arg],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, f"compile failed:\n{proc.stdout}\n{proc.stderr}")
+
+    def _backdate_ccache(self, ccache_dir: Path, seconds_ago: int = 3600) -> float:
+        return self._backdate_ccache_dir(ccache_dir, seconds_ago=seconds_ago)
+
     def _zero_stats(self, env: dict[str, str]) -> None:
         assert CCACHE_BIN is not None
         subprocess.run([CCACHE_BIN, "-z"], env=env, check=True, capture_output=True)
+
+    def _prepare_seeded_case(self, tmp: Path) -> tuple[Path, dict[str, str], float]:
+        ccache_dir = tmp / ".ccache"
+        shutil.copytree(self._seed_ccache, ccache_dir)
+        for name, content in self._SEED_FILES.items():
+            (tmp / name).write_text(content, encoding="utf-8")
+        env = {**os.environ, "CCACHE_DIR": str(ccache_dir), "CCACHE_NOHASHDIR": "1"}
+        return ccache_dir, env, self._seed_old_ts
 
     @staticmethod
     def _ccache_entry_files(ccache_dir: Path) -> list[Path]:
@@ -2590,75 +2693,32 @@ class RealCcacheLifecycleTests(unittest.TestCase):
         return entries
 
     def _restore_ccache_copy(self, src_dir: Path, dst_parent: Path) -> Path:
-        """Restore a pruned ccache directory into a fresh parent via tar (preserving mtimes) or copytree."""
+        """Restore a pruned ccache directory into a fresh parent via in-memory tar (preserving mtimes)."""
         dst_parent.mkdir(parents=True, exist_ok=True)
         restored = dst_parent / src_dir.name
-        if TAR_BIN:
-            resolved_src = src_dir.resolve()
-            p_pack: subprocess.Popen[bytes] | None = None
-            p_unpack: subprocess.Popen[bytes] | None = None
-            try:
-                p_pack = subprocess.Popen(
-                    [TAR_BIN, "-cf", "-", resolved_src.name],
-                    cwd=str(resolved_src.parent),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    stdin=subprocess.DEVNULL,
-                )
-                p_unpack = subprocess.Popen(
-                    [TAR_BIN, "-xf", "-"],
-                    cwd=str(dst_parent.resolve()),
-                    stdin=p_pack.stdout,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
-                if p_pack.stdout is not None:
-                    p_pack.stdout.close()
-                out_u, err_u = p_unpack.communicate()
-                err_p = p_pack.stderr.read() if p_pack.stderr is not None else b""
-                rc_p = p_pack.wait()
-                self.assertEqual(rc_p, 0, f"tar pack failed: {err_p.decode('utf-8', errors='replace')}")
-                self.assertEqual(
-                    p_unpack.returncode,
-                    0,
-                    f"tar unpack failed: {out_u.decode('utf-8', errors='replace')} {err_u.decode('utf-8', errors='replace')}",
-                )
-            finally:
-                for proc in (p_unpack, p_pack):
-                    if proc is None:
-                        continue
-                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
-                        if pipe is not None:
-                            try:
-                                pipe.close()
-                            except OSError:
-                                pass
-                    if proc.poll() is None:
-                        proc.kill()
-                        proc.wait(timeout=5)
-            return restored
-        shutil.copytree(src_dir, restored)
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            tf.add(src_dir, arcname=src_dir.name)
+        buf.seek(0)
+        with tarfile.open(fileobj=buf, mode="r") as tf:
+            if sys.version_info >= (3, 12):
+                tf.extractall(dst_parent, filter="data")
+            else:
+                tf.extractall(dst_parent)
         return restored
 
     def test_direct_hit_refreshes_result_and_manifest_and_survives_prune(self) -> None:
         assert CCACHE_BIN is not None
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            ccache_dir = tmp / ".ccache"
-            env = {**os.environ, "CCACHE_DIR": str(ccache_dir)}
-            keep_c, stale_c = tmp / "keep.c", tmp / "stale.c"
-            keep_c.write_text("int keep_val(void) { return 41; }\n", encoding="utf-8")
-            stale_c.write_text("int stale_val(void) { return 42; }\n", encoding="utf-8")
+            ccache_dir, env, old_ts = self._prepare_seeded_case(tmp)
+            keep_c, stale_c = tmp / "keep1.c", tmp / "stale.c"
 
-            self._compile(keep_c, tmp / "keep.o", env)
-            self._compile(stale_c, tmp / "stale.o", env)
             before_entries = self._ccache_entry_files(ccache_dir)
-            self.assertGreaterEqual(len(before_entries), 4, f"expected >= 4 cache entries, got {before_entries}")
-            old_ts = self._backdate_ccache(ccache_dir, seconds_ago=3600)
+            self.assertGreaterEqual(len(before_entries), 6, f"expected >= 6 cache entries, got {before_entries}")
 
-            self._zero_stats(env)
             build_start = int(time.time())
-            self._compile(keep_c, tmp / "keep.o", env)
+            self._compile(keep_c, tmp / "keep1.o", env, cwd=tmp)
             stats_before = policy.read_ccache_stats(CCACHE_BIN, env=env)
             assert stats_before is not None
             self.assertEqual((stats_before.direct_hits, stats_before.misses), (1, 0))
@@ -2668,49 +2728,51 @@ class RealCcacheLifecycleTests(unittest.TestCase):
                 dec = policy.prune_and_decide(
                     preset="linux-gcc-debug", ccache_dir=ccache_dir, ref="refs/heads/main",
                     allow_json='{"linux-gcc-debug": 500000000}', matched_key="ccache-old",
-                    build_start_epoch=build_start, ccache_bin=CCACHE_BIN, env=env,
+                    build_start_epoch=build_start, ccache_bin=CCACHE_BIN, measure_zstd=False, env=env,
                 )
             self.assertEqual((dec.should_save, dec.reason), (False, "below-threshold"))
 
             after_entries = self._ccache_entry_files(ccache_dir)
             refreshed = [p for p in after_entries if p.stat().st_mtime > old_ts + 60]
 
-            # Restore pruned cache into a fresh directory (tar if available, else copytree) and prove
+            # Restore pruned cache into a fresh directory via tar round-trip and prove
             # both manifest + result survival via observable direct-hit and preprocessed-hit behavior.
             restored_dir = self._restore_ccache_copy(ccache_dir, tmp / "restored")
-            env_restored = {**os.environ, "CCACHE_DIR": str(restored_dir)}
-
-            # 1. Identical rebuild of keep.c -> direct hit (proves manifest + result both survived & restored).
+            env_restored = {**os.environ, "CCACHE_DIR": str(restored_dir), "CCACHE_NOHASHDIR": "1"}
             self._zero_stats(env_restored)
-            self._compile(keep_c, tmp / "keep.o", env_restored)
+
+            # 1. Identical rebuild of keep1.c -> direct hit (proves manifest + result both survived & restored).
+            self._compile(keep_c, tmp / "keep1.o", env_restored, cwd=tmp)
             s_keep = policy.read_ccache_stats(CCACHE_BIN, env=env_restored)
             assert s_keep is not None
             self.assertEqual((s_keep.direct_hits, s_keep.preprocessed_hits, s_keep.misses), (1, 0, 0))
 
-            # 2. Same-line comment append on keep.c -> direct miss, preprocessed hit (proves result survived independently).
-            keep_c.write_text("int keep_val(void) { return 41; } /* same-line comment */\n", encoding="utf-8")
-            self._zero_stats(env_restored)
-            self._compile(keep_c, tmp / "keep.o", env_restored)
+            # 2. Same-line comment append on keep1.c -> direct miss, preprocessed hit (proves result survived independently).
+            keep_c.write_text("int keep1(void) { return 1; } /* same-line comment */\n", encoding="utf-8")
+            self._compile(keep_c, tmp / "keep1.o", env_restored, cwd=tmp)
             s_pre = policy.read_ccache_stats(CCACHE_BIN, env=env_restored)
             assert s_pre is not None
-            self.assertEqual((s_pre.direct_hits, s_pre.preprocessed_hits, s_pre.misses), (0, 1, 0))
+            self.assertEqual(
+                (s_pre.direct_hits - s_keep.direct_hits, s_pre.preprocessed_hits - s_keep.preprocessed_hits, s_pre.misses - s_keep.misses),
+                (0, 1, 0),
+            )
 
             # 3. stale.c evicted when --evict-older-than is supported, preserved on older ccache fallback.
-            self._zero_stats(env_restored)
-            self._compile(stale_c, tmp / "stale.o", env_restored)
+            self._compile(stale_c, tmp / "stale.o", env_restored, cwd=tmp)
             s_stale = policy.read_ccache_stats(CCACHE_BIN, env=env_restored)
             assert s_stale is not None
+            stale_delta = (s_stale.hits - s_pre.hits, s_stale.misses - s_pre.misses)
 
             if CCACHE_SUPPORTS_EVICT:
                 self.assertLess(len(after_entries), len(before_entries), f"expected pruning: before={before_entries}, after={after_entries}")
                 self.assertGreaterEqual(len(refreshed), 2, f"expected >= 2 refreshed entries (manifest + result), got {refreshed}")
                 self.assertGreater(dec.pre_prune_bytes, dec.post_prune_bytes)
-                self.assertEqual((s_stale.hits, s_stale.misses), (0, 1))
+                self.assertEqual(stale_delta, (0, 1))
             else:
                 # Non-blocking fallback on older ccache without --evict-older-than: preserves existing entries.
                 self.assertEqual(dec.evict_age, "unsupported")
                 self.assertIn("--evict-older-than", stderr_buf.getvalue())
-                self.assertEqual((s_stale.hits, s_stale.misses), (1, 0))
+                self.assertEqual(stale_delta, (1, 0))
 
     def test_preprocessed_hit_refreshes_entry_and_survives_prune(self) -> None:
         assert CCACHE_BIN is not None
@@ -2740,7 +2802,7 @@ class RealCcacheLifecycleTests(unittest.TestCase):
                 dec = policy.prune_and_decide(
                     preset="linux-gcc-debug", ccache_dir=ccache_dir, ref="refs/heads/main",
                     allow_json="{}", matched_key="ccache-old",
-                    build_start_epoch=build_start, ccache_bin=CCACHE_BIN, env=env,
+                    build_start_epoch=build_start, ccache_bin=CCACHE_BIN, measure_zstd=False, env=env,
                 )
 
             self._zero_stats(env)
@@ -2749,37 +2811,27 @@ class RealCcacheLifecycleTests(unittest.TestCase):
             assert s_p is not None
             self.assertEqual((s_p.hits, s_p.misses), (1, 0))
 
-            self._zero_stats(env)
             self._compile(old_c, tmp / "old.o", env)
             s_old = policy.read_ccache_stats(CCACHE_BIN, env=env)
             assert s_old is not None
+            old_delta = (s_old.hits - s_p.hits, s_old.misses - s_p.misses)
             if CCACHE_SUPPORTS_EVICT:
-                self.assertEqual((s_old.hits, s_old.misses), (0, 1))
+                self.assertEqual(old_delta, (0, 1))
             else:
                 self.assertEqual(dec.evict_age, "unsupported")
-                self.assertEqual((s_old.hits, s_old.misses), (1, 0))
+                self.assertEqual(old_delta, (1, 0))
 
     def test_full_build_prune_restore_small_change_and_revert_lifecycle(self) -> None:
         assert CCACHE_BIN is not None
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            ccache_b1 = tmp / "ccache_run1"
-            env_b1 = {**os.environ, "CCACHE_DIR": str(ccache_b1)}
-            keep1, keep2, obsolete = tmp / "keep1.c", tmp / "keep2.c", tmp / "obsolete.c"
-            keep1.write_text("int keep1(void) { return 1; }\n", encoding="utf-8")
-            keep2.write_text("int keep2(void) { return 2; }\n", encoding="utf-8")
-            obsolete.write_text("int obsolete(void) { return 99; }\n", encoding="utf-8")
-
-            self._compile(keep1, tmp / "keep1.o", env_b1)
-            self._compile(keep2, tmp / "keep2.o", env_b1)
-            self._compile(obsolete, tmp / "obsolete.o", env_b1)
-            self._backdate_ccache(ccache_b1, seconds_ago=3600)
+            ccache_b1, env_b1, _ = self._prepare_seeded_case(tmp)
+            keep1, keep2 = tmp / "keep1.c", tmp / "keep2.c"
 
             keep2.write_text("int keep2(void) { return 20; }\n", encoding="utf-8")
-            self._zero_stats(env_b1)
             b2_start = int(time.time())
-            self._compile(keep1, tmp / "keep1.o", env_b1)
-            self._compile(keep2, tmp / "keep2.o", env_b1)
+            self._compile(keep1, tmp / "keep1.o", env_b1, cwd=tmp)
+            self._compile(keep2, tmp / "keep2.o", env_b1, cwd=tmp)
 
             stderr_buf = io.StringIO()
             with contextlib.redirect_stderr(stderr_buf):
@@ -2799,14 +2851,14 @@ class RealCcacheLifecycleTests(unittest.TestCase):
 
             saved_snapshot = tmp / "saved_snapshot"
             shutil.copytree(ccache_b1, saved_snapshot)
+            self._zero_stats({**os.environ, "CCACHE_DIR": str(saved_snapshot), "CCACHE_NOHASHDIR": "1"})
 
             # Run 3: identical Build 2 sources on fresh restore -> 100% hit.
             restored_r3 = tmp / "ccache_run3"
             shutil.copytree(saved_snapshot, restored_r3)
-            env_r3 = {**os.environ, "CCACHE_DIR": str(restored_r3)}
-            self._zero_stats(env_r3)
-            self._compile(keep1, tmp / "keep1.o", env_r3)
-            self._compile(keep2, tmp / "keep2.o", env_r3)
+            env_r3 = {**os.environ, "CCACHE_DIR": str(restored_r3), "CCACHE_NOHASHDIR": "1"}
+            self._compile(keep1, tmp / "keep1.o", env_r3, cwd=tmp)
+            self._compile(keep2, tmp / "keep2.o", env_r3, cwd=tmp)
             s_r3 = policy.read_ccache_stats(CCACHE_BIN, env=env_r3)
             assert s_r3 is not None
             self.assertEqual((s_r3.hits, s_r3.misses), (2, 0))
@@ -2814,17 +2866,16 @@ class RealCcacheLifecycleTests(unittest.TestCase):
             # Run 4: small change -> below threshold, skips save while still measuring sizes.
             restored_r4 = tmp / "ccache_run4"
             shutil.copytree(saved_snapshot, restored_r4)
-            env_r4 = {**os.environ, "CCACHE_DIR": str(restored_r4)}
+            env_r4 = {**os.environ, "CCACHE_DIR": str(restored_r4), "CCACHE_NOHASHDIR": "1"}
             keep1.write_text("int keep1(void) { return 101; }\n", encoding="utf-8")
-            self._zero_stats(env_r4)
             r4_start = int(time.time())
-            self._compile(keep1, tmp / "keep1.o", env_r4)
-            self._compile(keep2, tmp / "keep2.o", env_r4)
+            self._compile(keep1, tmp / "keep1.o", env_r4, cwd=tmp)
+            self._compile(keep2, tmp / "keep2.o", env_r4, cwd=tmp)
             with contextlib.redirect_stderr(io.StringIO()):
                 dec_r4 = policy.prune_and_decide(
                     preset="linux-gcc-debug", ccache_dir=restored_r4, ref="refs/heads/main",
                     allow_json='{"linux-gcc-debug": 500000000}', matched_key="ccache-b2",
-                    build_start_epoch=r4_start, ccache_bin=CCACHE_BIN, env=env_r4,
+                    build_start_epoch=r4_start, ccache_bin=CCACHE_BIN, measure_zstd=False, env=env_r4,
                 )
             self.assertEqual((dec_r4.should_save, dec_r4.reason, dec_r4.hits, dec_r4.misses), (False, "below-threshold", 1, 1))
             self.assertGreater(dec_r4.pre_prune_bytes, 0)
@@ -2833,11 +2884,10 @@ class RealCcacheLifecycleTests(unittest.TestCase):
             # Run 5: revert keep1 on fresh restore from saved Build 2 snapshot -> 100% hit.
             restored_r5 = tmp / "ccache_run5"
             shutil.copytree(saved_snapshot, restored_r5)
-            env_r5 = {**os.environ, "CCACHE_DIR": str(restored_r5)}
+            env_r5 = {**os.environ, "CCACHE_DIR": str(restored_r5), "CCACHE_NOHASHDIR": "1"}
             keep1.write_text("int keep1(void) { return 1; }\n", encoding="utf-8")
-            self._zero_stats(env_r5)
-            self._compile(keep1, tmp / "keep1.o", env_r5)
-            self._compile(keep2, tmp / "keep2.o", env_r5)
+            self._compile(keep1, tmp / "keep1.o", env_r5, cwd=tmp)
+            self._compile(keep2, tmp / "keep2.o", env_r5, cwd=tmp)
             s_r5 = policy.read_ccache_stats(CCACHE_BIN, env=env_r5)
             assert s_r5 is not None
             self.assertEqual((s_r5.hits, s_r5.misses), (2, 0))
@@ -2846,19 +2896,11 @@ class RealCcacheLifecycleTests(unittest.TestCase):
         assert CCACHE_BIN is not None
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            ccache_dir = tmp / ".ccache"
-            env = {**os.environ, "CCACHE_DIR": str(ccache_dir)}
-            keep_c, unbuilt_c = tmp / "keep.c", tmp / "unbuilt.c"
-            keep_c.write_text("int keep_f(void) { return 1; }\n", encoding="utf-8")
-            unbuilt_c.write_text("int unbuilt_f(void) { return 2; }\n", encoding="utf-8")
+            ccache_dir, env, _ = self._prepare_seeded_case(tmp)
+            keep_c, unbuilt_c = tmp / "keep1.c", tmp / "stale.c"
 
-            self._compile(keep_c, tmp / "keep.o", env)
-            self._compile(unbuilt_c, tmp / "unbuilt.o", env)
-            self._backdate_ccache(ccache_dir, seconds_ago=3600)
-
-            self._zero_stats(env)
             build_start = int(time.time())
-            self._compile(keep_c, tmp / "keep.o", env)
+            self._compile(keep_c, tmp / "keep1.o", env, cwd=tmp)
             dec = policy.prune_and_decide(
                 preset="linux-gcc-debug", ccache_dir=ccache_dir, ref="refs/heads/main",
                 allow_json='{"linux-gcc-debug": 500000000}', matched_key="",
@@ -2867,11 +2909,10 @@ class RealCcacheLifecycleTests(unittest.TestCase):
             self.assertEqual((dec.should_save, dec.reason, dec.evict_age), (False, "filtered-build", "none"))
             self.assertEqual(dec.pre_prune_bytes, dec.post_prune_bytes)
 
-            self._zero_stats(env)
-            self._compile(unbuilt_c, tmp / "unbuilt.o", env)
+            self._compile(unbuilt_c, tmp / "stale.o", env, cwd=tmp)
             s_unbuilt = policy.read_ccache_stats(CCACHE_BIN, env=env)
             assert s_unbuilt is not None
-            self.assertEqual((s_unbuilt.hits, s_unbuilt.misses), (1, 0))
+            self.assertEqual((s_unbuilt.hits - dec.hits, s_unbuilt.misses - dec.misses), (1, 0))
 
 
 if __name__ == "__main__":

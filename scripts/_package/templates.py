@@ -11,11 +11,20 @@ SH_WRAPPER = r"""#!/bin/sh
 set -e
 invoked="$0"
 case "$invoked" in
-  */*) ;;
+  */*|*\\*) ;;
   *) invoked=$(command -v -- "$0" 2>/dev/null || printf '%s' "$0") ;;
 esac
-self=$(readlink -f -- "$invoked" 2>/dev/null || printf '%s' "$invoked")
-tools=$(CDPATH= cd -- "$(dirname -- "$self")/.." && pwd)
+if [ -L "$invoked" ]; then
+  self=$(readlink -f -- "$invoked" 2>/dev/null || printf '%s' "$invoked")
+else
+  self="$invoked"
+fi
+case "$self" in
+  *\\*) self_dir=$(dirname -- "$self") ;;
+  */*) self_dir=${self%/*}; [ -n "$self_dir" ] || self_dir="/" ;;
+  *) self_dir="." ;;
+esac
+tools=$(CDPATH= cd -P -- "$self_dir" && cd .. && pwd -P)
 python_dir="$tools/python"
 stubs_dir="$python_dir/vehicle_sil_control/_generated"
 reqs="$python_dir/requirements.txt"
@@ -38,8 +47,18 @@ unset_ci() {
     unset "$_v"
   done
   if [ "$is_msys" -eq 1 ]; then
-    for _k in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p'); do
-      _u=$(printf '%s' "$_k" | tr '[:lower:]' '[:upper:]')
+    for _pair in $(env | sed -n '
+      s/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/
+      t p
+      d
+      :p
+      h
+      y/abcdefghijklmnopqrstuvwxyz/ABCDEFGHIJKLMNOPQRSTUVWXYZ/
+      G
+      s/\n/=/p
+    '); do
+      _u=${_pair%%=*}
+      _k=${_pair#*=}
       for _v in "$@"; do
         if [ "$_u" = "$_v" ]; then
           unset "$_k" 2>/dev/null || true
@@ -148,12 +167,26 @@ CONTROL_SH_WRAPPER = r"""#!/bin/sh
 set -e
 invoked="$0"
 case "$invoked" in
-  */*) ;;
+  */*|*\\*) ;;
   *) invoked=$(command -v -- "$0" 2>/dev/null || printf '%s' "$0") ;;
 esac
-caller_bin=$(CDPATH= cd -- "$(dirname -- "$invoked")" && pwd)
-self=$(readlink -f -- "$invoked" 2>/dev/null || printf '%s' "$invoked")
-tools=$(CDPATH= cd -- "$(dirname -- "$self")/.." && pwd)
+case "$invoked" in
+  *\\*) invoked_dir=$(dirname -- "$invoked") ;;
+  */*) invoked_dir=${invoked%/*}; [ -n "$invoked_dir" ] || invoked_dir="/" ;;
+  *) invoked_dir="." ;;
+esac
+caller_bin=$(CDPATH= cd -- "$invoked_dir" && pwd)
+if [ -L "$invoked" ]; then
+  self=$(readlink -f -- "$invoked" 2>/dev/null || printf '%s' "$invoked")
+  case "$self" in
+    *\\*) self_dir=$(dirname -- "$self") ;;
+    */*) self_dir=${self%/*}; [ -n "$self_dir" ] || self_dir="/" ;;
+    *) self_dir="." ;;
+  esac
+else
+  self_dir="$invoked_dir"
+fi
+tools=$(CDPATH= cd -P -- "$self_dir" && cd .. && pwd -P)
 python_dir="$tools/python"
 is_msys=0
 uv_managed=""
@@ -170,8 +203,18 @@ unset_ci() {
     unset "$_v"
   done
   if [ "$is_msys" -eq 1 ]; then
-    for _k in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p'); do
-      _u=$(printf '%s' "$_k" | tr '[:lower:]' '[:upper:]')
+    for _pair in $(env | sed -n '
+      s/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/
+      t p
+      d
+      :p
+      h
+      y/abcdefghijklmnopqrstuvwxyz/ABCDEFGHIJKLMNOPQRSTUVWXYZ/
+      G
+      s/\n/=/p
+    '); do
+      _u=${_pair%%=*}
+      _k=${_pair#*=}
       for _v in "$@"; do
         if [ "$_u" = "$_v" ]; then
           unset "$_k" 2>/dev/null || true
@@ -191,9 +234,8 @@ has_help=0
 subcmd=""
 skip_next=0
 for arg in "$@"; do
-  lower=$(printf '%s' "$arg" | tr '[:upper:]' '[:lower:]')
-  case "$lower" in
-    *.yaml|*.yml) has_yaml=1 ;;
+  case "$arg" in
+    *.[Yy][Aa][Mm][Ll]|*.[Yy][Mm][Ll]) has_yaml=1 ;;
   esac
   if [ "$skip_next" -eq 1 ]; then
     skip_next=0

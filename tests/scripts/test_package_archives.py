@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import importlib.util
 import io
@@ -437,8 +438,8 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         log_file = self.dir / "py-calls.log"
         fake_py = fake_bin / "python3"
         fake_py.write_text(
-            f'#!/bin/sh\nlog="{log_file.as_posix()}"\n'
-            'printf "PY=%s|PYTHONPATH=%s|ARGS=%s\\n" "$0" "${PYTHONPATH:-}" "$*" >> "$log"\n'
+            f'#!/bin/sh\nlog="${{FAKE_LOG:-{log_file.as_posix()}}}"\n'
+            'printf "PY=%s|PYTHONPATH=%s|PYHOME=%s|ARGS=%s\\n" "$0" "${PYTHONPATH:-}" "${PythonHome:-}" "$*" >> "$log"\n'
             'if [ "${1:-}" = "-P" ] && [ "${2:-}" = "-c" ]; then\n'
             '  case "${3:-}" in *yaml*) [ "${FAKE_HAS_YAML:-0}" = "1" ] || exit 1 ;; esac\n'
             '  case "${3:-}" in *grpc*) [ "${FAKE_HAS_GRPC:-0}" = "1" ] || exit 1 ;; esac\n'
@@ -451,7 +452,8 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         venv_py = project_dir / ".venv" / "bin" / "python"
         venv_py.parent.mkdir(parents=True)
         venv_py.write_text(
-            f'#!/bin/sh\nprintf "VENV=%s|ARGS=%s\\n" "$0" "$*" >> "{log_file.as_posix()}"\nexit 0\n',
+            f'#!/bin/sh\nlog="${{FAKE_LOG:-{log_file.as_posix()}}}"\n'
+            'printf "VENV=%s|ARGS=%s\\n" "$0" "$*" >> "$log"\nexit 0\n',
             encoding="utf-8", newline="\n",
         )
         venv_py.chmod(0o755)
@@ -460,7 +462,8 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         unrelated_venv = unrelated_cwd / ".venv" / "bin" / "python"
         unrelated_venv.parent.mkdir(parents=True)
         unrelated_venv.write_text(
-            f'#!/bin/sh\nprintf "UNRELATED=%s\\n" "$0" >> "{log_file.as_posix()}"\nexit 1\n',
+            f'#!/bin/sh\nlog="${{FAKE_LOG:-{log_file.as_posix()}}}"\n'
+            'printf "UNRELATED=%s\\n" "$0" >> "$log"\nexit 1\n',
             encoding="utf-8", newline="\n",
         )
         unrelated_venv.chmod(0o755)
@@ -483,47 +486,90 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
                     (posix_bin / util).symlink_to(found)
             base_env = {"PATH": f"{fake_bin}:{posix_bin}", "FAKE_HAS_YAML": "0", "FAKE_HAS_GRPC": "0"}
 
-        # Stdlib shortcut (-S -P) for offline/help; nonexistent `can-log` does not hit shortcut.
-        for args in ([], ["timeline", "summary", "a.timeline.json"], ["--server", "127.0.0.1:8510", "timeline", "--help"], ["migrate-check", "--help"]):
-            log_file.write_text("", encoding="utf-8")
-            p = subprocess.run([*run_wrapper, *args], cwd=self.dir, env=base_env, capture_output=True, text=True)
-            self.assertEqual(p.returncode, 0, f"{args}: {p.stderr}")
-            self.assertIn("|ARGS=-S -P -m vehicle_sil_control", log_file.read_text(encoding="utf-8"))
+        def _run_case(
+            cmd: list[str],
+            cwd: Path,
+            env_over: dict[str, str],
+            case_log: Path | None = None,
+            *,
+            full_env: dict[str, str] | None = None,
+        ) -> tuple[subprocess.CompletedProcess[str], str]:
+            env = dict(full_env) if full_env is not None else {**base_env, **env_over}
+            if case_log is not None:
+                env["FAKE_LOG"] = case_log.as_posix()
+            proc = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
+            logged = case_log.read_text(encoding="utf-8") if case_log is not None and case_log.exists() else ""
+            return proc, logged
 
-        log_file.write_text("", encoding="utf-8")
-        self.assertEqual(subprocess.run([*run_wrapper, "can-log"], cwd=self.dir, env=base_env, capture_output=True, text=True).returncode, 0)
-        self.assertNotIn("-S -P -m", log_file.read_text(encoding="utf-8"))
+        stdlib_cases = [
+            ([], "stdlib_empty"),
+            (["timeline", "summary", "a.timeline.json"], "stdlib_tl"),
+            (["--server", "127.0.0.1:8510", "timeline", "--help"], "stdlib_srv_help"),
+            (["migrate-check", "--help"], "stdlib_mig_help"),
+        ]
+        dep_cases = [
+            (["timeline", "j1939", "a.timeline.json", "--codec", "BUS.YML"], {}, 2, "dep_yml"),
+            (["can", "--summary"], {}, 2, "dep_can_none"),
+            (["migrate-check", "dir/"], {"FAKE_HAS_YAML": "1"}, 0, "dep_mig_yaml"),
+            (["can", "--summary"], {"FAKE_HAS_YAML": "1"}, 2, "dep_can_yaml"),
+            (["can", "--summary"], {"FAKE_HAS_GRPC": "1"}, 0, "dep_can_grpc"),
+            (["can", "--codec", "bus.yaml"], {"FAKE_HAS_GRPC": "1"}, 2, "dep_can_grpc_yaml"),
+        ]
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 4)) as pool:
+            futs: dict[str, concurrent.futures.Future[tuple[subprocess.CompletedProcess[str], str]]] = {}
+            for args, label in stdlib_cases:
+                extra = {"PythonHome": "/bogus-mixed-case"} if os.name == "nt" and label == "stdlib_empty" else {}
+                futs[label] = pool.submit(_run_case, [*run_wrapper, *args], self.dir, extra, self.dir / f"{label}.log")
+            futs["can_log"] = pool.submit(_run_case, [*run_wrapper, "can-log"], self.dir, {}, self.dir / "can_log.log")
+            for args, env_over, _exp_rc, label in dep_cases:
+                futs[label] = pool.submit(_run_case, [*run_wrapper, *args], self.dir, env_over, self.dir / f"{label}.log")
+            futs["venv"] = pool.submit(_run_case, [*run_wrapper, "migrate-check", "simulation.yaml"], project_dir, {}, self.dir / "venv.log")
+            futs["fallthrough"] = pool.submit(
+                _run_case, [*run_wrapper, "can", "--summary"], unrelated_cwd,
+                {"FAKE_HAS_YAML": "1", "FAKE_HAS_GRPC": "1"}, self.dir / "fall.log",
+            )
+            if os.name == "nt":
+                win_env = dict(os.environ, VEHICLE_SIL_PYTHON=sys.executable)
+                win_env.pop("PYTHONPATH", None)
+                futs["win_cmd"] = pool.submit(
+                    _run_case,
+                    ["cmd", "/c", str(self.win_stage / "bin" / "vehicle-sil-control.cmd"), "--token", "", "timeline", "--help"],
+                    self.dir, {}, None, full_env=win_env,
+                )
+            results = {k: f.result() for k, f in futs.items()}
+
+        # Stdlib shortcut (-S -P) for offline/help; nonexistent `can-log` does not hit shortcut.
+        for args, label in stdlib_cases:
+            p, logged = results[label]
+            self.assertEqual(p.returncode, 0, f"{args}: {p.stderr}")
+            self.assertIn("|ARGS=-S -P -m vehicle_sil_control", logged)
+            if os.name == "nt" and label == "stdlib_empty":
+                self.assertIn("|PYHOME=|", logged)
+
+        p_canlog, log_canlog = results["can_log"]
+        self.assertEqual(p_canlog.returncode, 0)
+        self.assertNotIn("-S -P -m", log_canlog)
 
         # Missing deps fail with setup hint; YAML-only vs gRPC-only enforce exact requirements.
-        for args, env_over, expect_rc in (
-            (["timeline", "j1939", "a.timeline.json", "--codec", "BUS.YML"], {}, 2),
-            (["can", "--summary"], {}, 2),
-            (["migrate-check", "dir/"], {"FAKE_HAS_YAML": "1"}, 0),
-            (["can", "--summary"], {"FAKE_HAS_YAML": "1"}, 2),
-            (["can", "--summary"], {"FAKE_HAS_GRPC": "1"}, 0),
-            (["can", "--codec", "bus.yaml"], {"FAKE_HAS_GRPC": "1"}, 2),
-        ):
-            p = subprocess.run([*run_wrapper, *args], cwd=self.dir, env={**base_env, **env_over}, capture_output=True, text=True)
+        for args, env_over, expect_rc, label in dep_cases:
+            p, _ = results[label]
             self.assertEqual(p.returncode, expect_rc, (args, env_over, p.stderr))
             if expect_rc != 0:
                 self.assertIn("Run: python3 get_tools.py --setup-venv", p.stderr)
 
         # Nearby .venv used with -P (no -S); unrelated broken .venv falls through to system python3.
-        log_file.write_text("", encoding="utf-8")
-        p_venv = subprocess.run([*run_wrapper, "migrate-check", "simulation.yaml"], cwd=project_dir, env=base_env, capture_output=True, text=True)
+        p_venv, log_venv = results["venv"]
         self.assertEqual(p_venv.returncode, 0, p_venv.stderr)
-        self.assertIn("|ARGS=-P -m vehicle_sil_control ", log_file.read_text(encoding="utf-8"))
+        self.assertIn("|ARGS=-P -m vehicle_sil_control ", log_venv)
 
-        log_file.write_text("", encoding="utf-8")
-        p_fall = subprocess.run([*run_wrapper, "can", "--summary"], cwd=unrelated_cwd, env={**base_env, "FAKE_HAS_YAML": "1", "FAKE_HAS_GRPC": "1"}, capture_output=True, text=True)
+        p_fall, log_fall = results["fallthrough"]
         self.assertEqual(p_fall.returncode, 0, p_fall.stderr)
-        lines = log_file.read_text(encoding="utf-8").splitlines()
+        lines = log_fall.splitlines()
         self.assertTrue(any("UNRELATED=" in ln for ln in lines) and any("PY=" in ln for ln in lines), lines)
 
         if os.name == "nt":
-            win_env = dict(os.environ, VEHICLE_SIL_PYTHON=sys.executable)
-            win_env.pop("PYTHONPATH", None)
-            p_win = subprocess.run(["cmd", "/c", str(self.win_stage / "bin" / "vehicle-sil-control.cmd"), "--token", "", "timeline", "--help"], cwd=self.dir, env=win_env, capture_output=True, text=True)
+            p_win, _ = results["win_cmd"]
             self.assertEqual(p_win.returncode, 0, p_win.stderr)
 
     def test_gui_wrappers_stubs_uv_failure_and_recovery(self) -> None:
@@ -553,8 +599,9 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         fake_uv = fake_bin / "uv"
         fake_uv.write_text(
             f'#!/bin/sh\nlog="{call_log.as_posix()}"\n'
-            'printf "UV|STUBS=%s|LAUNCH=%s|PYTHONPATH=%s|ARGS=%s\\n" '
-            '"${VEHICLE_SIL_CONTROL_STUBS:-}" "${VEHICLE_SIL_LAUNCH:-}" "${PYTHONPATH:-}" "$*" >> "$log"\n'
+            'printf "UV|STUBS=%s|LAUNCH=%s|PYTHONPATH=%s|PYHOME=%s|UVPY=%s|ARGS=%s\\n" '
+            '"${VEHICLE_SIL_CONTROL_STUBS:-}" "${VEHICLE_SIL_LAUNCH:-}" "${PYTHONPATH:-}" '
+            '"${PythonHome:-}" "${Uv_Python:-}" "$*" >> "$log"\n'
             'if [ "${FAKE_UV_FAIL:-0}" = "1" ]; then\n'
             '  echo "error: simulated uv network failure" >&2\n'
             '  exit 1\n'
@@ -628,13 +675,20 @@ class ControlOnlyRequirementsTest(unittest.TestCase):
         p_msys_uv_fail = subprocess.run(
             [sh_exe, str(wrapper)],
             cwd=self.dir,
-            env={"PATH": f"{msys_bin}:{fake_bin}:/usr/bin:/bin", "FAKE_UV_FAIL": "1"},
+            env={
+                "PATH": f"{msys_bin}:{fake_bin}:/usr/bin:/bin",
+                "FAKE_UV_FAIL": "1",
+                "PythonHome": "/bogus-mixed-pyhome",
+                "Uv_Python": "3.99",
+            },
             capture_output=True,
             text=True,
         )
         self.assertEqual(p_msys_uv_fail.returncode, 2)
         self.assertIn("error: simulated uv network failure", p_msys_uv_fail.stderr)
-        self.assertIn("--managed-python", call_log.read_text(encoding="utf-8"))
+        msys_log = call_log.read_text(encoding="utf-8")
+        self.assertIn("--managed-python", msys_log)
+        self.assertIn("|PYHOME=|UVPY=|", msys_log)
         self.assertIn("pacman -S mingw-w64-ucrt-x86_64-uv", p_msys_uv_fail.stderr)
 
         # 4. Linux without uv: unusable VEHICLE_SIL_PYTHON exits 2 with unpacked venv guidance; usable Python runs -m vehicle_sil_gui.

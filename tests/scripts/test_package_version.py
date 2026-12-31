@@ -41,20 +41,40 @@ class PackageVersionSyncTest(unittest.TestCase):
         "template/README.ja.md",
     )
 
+    _SYNTHETIC_UV_LOCK = (
+        'version = 1\n'
+        'revision = 3\n'
+        'requires-python = ">=3.11"\n\n'
+        '[[package]]\nname = "aiohttp"\nversion = "3.14.5"\n\n'
+        '[[package]]\nname = "grpcio"\nversion = "1.85.1"\n\n'
+        '[[package]]\nname = "protobuf"\nversion = "7.36.2"\n\n'
+        '[[package]]\nname = "vehicle-sil-control"\nversion = "0.1.0"\n\n'
+        '[[package]]\nname = "vehicle-sil-dev"\nversion = "0.0.0"\n\n'
+        '[[package]]\nname = "vehicle-sil-gui"\nversion = "0.1.0"\n'
+    )
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._cached_texts = {rel: (ROOT / rel).read_text(encoding="utf-8") for rel in cls.VERSION_FILES}
+        cls._cached_uv_lock = (ROOT / "uv.lock").read_text(encoding="utf-8")
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
         self.addCleanup(self.tmp.cleanup)
 
-    def _copy_version_tree(self, *, with_uv_lock: bool = True) -> Path:
+    def _copy_version_tree(self, *, with_uv_lock: bool = True, real_uv_lock: bool = False) -> Path:
         tree = self.dir / "repo"
-        names = [*self.VERSION_FILES]
-        if with_uv_lock:
-            names.append("uv.lock")
-        for rel in names:
+        for rel, text in self._cached_texts.items():
             dst = tree / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_text((ROOT / rel).read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+            dst.write_text(text, encoding="utf-8", newline="\n")
+        if with_uv_lock:
+            (tree / "uv.lock").write_text(
+                self._cached_uv_lock if real_uv_lock else self._SYNTHETIC_UV_LOCK,
+                encoding="utf-8",
+                newline="\n",
+            )
         return tree
 
     def _set_cmake_version(self, tree: Path, base: str, prerelease: str = "") -> None:
@@ -342,7 +362,7 @@ class PackageVersionSyncTest(unittest.TestCase):
         self.assertEqual(rc_empty, 1)
         self.assertIn("the tag is ", err.getvalue())
 
-        p = subprocess.run([sys.executable, str(PACKAGE), "version", "--dry-run"], capture_output=True, text=True)
+        p = subprocess.run([sys.executable, "-S", str(PACKAGE), "version", "--dry-run"], capture_output=True, text=True)
         self.assertEqual(p.returncode, 2, (p.stdout, p.stderr))
         self.assertIn("package: error:", p.stderr)
 
@@ -427,7 +447,7 @@ class PackageVersionSyncTest(unittest.TestCase):
         if uv is None:
             self.skipTest("uv is required for real uv lock --check --offline verification")
 
-        tree = self._copy_version_tree(with_uv_lock=True)
+        tree = self._copy_version_tree(with_uv_lock=True, real_uv_lock=True)
         empty_cache = self.dir / "empty-uv-cache"
         empty_cache.mkdir()
         root_pyproject_before = (tree / "pyproject.toml").read_bytes()
@@ -506,7 +526,7 @@ class PackageVersionSyncTest(unittest.TestCase):
         if uv is None:
             self.skipTest("uv is required for real uv lock --check --offline verification")
 
-        tree = self._copy_version_tree(with_uv_lock=True)
+        tree = self._copy_version_tree(with_uv_lock=True, real_uv_lock=True)
         self._set_cmake_version(tree, "0.7.0", "rc.1")
         py_toml = tree / "python" / "pyproject.toml"
         py_toml.write_text(
