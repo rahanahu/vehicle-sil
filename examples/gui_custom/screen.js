@@ -221,7 +221,11 @@ export function buildWaveformSegments(points, breakAfterMs, simMs, windowMs) {
     }
     if (current.length > 0) {
       const prev = current[current.length - 1];
-      if (pt.sampleMs <= prev.sampleMs || hasBreakBetween(prev.sampleMs, pt.sampleMs)) {
+      if (
+        pt.gapBefore === true ||
+        pt.sampleMs <= prev.sampleMs ||
+        hasBreakBetween(prev.sampleMs, pt.sampleMs)
+      ) {
         flush();
       }
     }
@@ -279,6 +283,7 @@ export function mountCustomScreen(front, doc, deps) {
     watch,
     ActionError,
     createWaveforms,
+    toWaveformSegments,
     createMomentary,
     bindMomentary,
     bindActionButton,
@@ -326,7 +331,6 @@ export function mountCustomScreen(front, doc, deps) {
   };
 
   const throttlePeer = peerOf(throttleRef);
-  const speedPeer = peerOf(speedRef);
   const manual = front.createManualInputs();
   const throttleVar = front.variable(throttleRef);
   const speedVar = front.variable(speedRef);
@@ -340,13 +344,6 @@ export function mountCustomScreen(front, doc, deps) {
   let explicitRunKey = '';
   let explicitRunActive = false;
   let explicitAttempt = 0;
-  let waveRunKey = '';
-  let lastWaveSampleMs = null;
-  let lastLiveConn = null;
-  let stoppedPeerConn = null;
-  let lastSpeedPeerKey = '';
-  let waveGapPending = false;
-  const waveBreakAfterMs = new Set();
   let lastMomentaryOutcome = null;
   let actionMessageFromStatus = false;
 
@@ -542,115 +539,18 @@ export function mountCustomScreen(front, doc, deps) {
       }
     }
 
-    if (runKey !== waveRunKey) {
-      waveRunKey = runKey;
-      waveBreakAfterMs.clear();
-      lastWaveSampleMs = null;
-      lastLiveConn = null;
-      stoppedPeerConn = null;
-      lastSpeedPeerKey = '';
-      waveGapPending = false;
-    }
-
     const series = waves.series.get();
     const points = series[0]?.points ?? [];
-    const rawLatestMs = points.length > 0 ? points[points.length - 1]?.sampleMs : null;
-    const latestMs =
-      typeof rawLatestMs === 'number' && Number.isFinite(rawLatestMs) ? rawLatestMs : null;
-
-    const speedPeerInfo = front.peers.get().find((p) => p.name === speedPeer) ?? null;
-    const speedPeerKey = speedPeerInfo
-      ? `${speedPeerInfo.connected ? '1' : '0'}:${speedPeerInfo.connection_id ?? ''}:${speedPeerInfo.incarnation ?? ''}`
-      : '';
-    const speedPeerChanged = lastSpeedPeerKey !== '' && speedPeerKey !== lastSpeedPeerKey;
-
-    const cond = speedView.condition;
-    const rawConn = 'reading' in cond ? cond.reading?.sampleConnection : null;
-    const readingConn =
-      typeof rawConn === 'number' && Number.isSafeInteger(rawConn) && rawConn > 0 ? rawConn : null;
-
-    // 1. Detect connection-ID change first (handles post-restart `values` arriving before `variables`).
-    const connChanged =
-      lastLiveConn !== null && readingConn !== null && readingConn !== lastLiveConn;
-    if (connChanged) {
-      if (lastWaveSampleMs !== null) {
-        waveBreakAfterMs.add(lastWaveSampleMs);
-      }
-      lastLiveConn = readingConn;
-      waveGapPending = false;
-      if (latestMs !== null) {
-        lastWaveSampleMs = latestMs;
-      }
-    }
-
-    // 2. Detect genuine outages (never arm on Pause `awaiting-stop-point` / `resuming` / `holding`).
-    const wsDown =
-      !online ||
-      (cond.kind === 'stale' && (cond.why === 'connection' || cond.why === 'reconnecting'));
-    const peerConnId =
-      typeof speedPeerInfo?.connection_id === 'number' && speedPeerInfo.connection_id > 0
-        ? speedPeerInfo.connection_id
-        : null;
-    const rawPeerDown =
-      speedPeerInfo?.connected === false || (cond.kind === 'stale' && cond.why === 'peer');
-    if (!rawPeerDown) {
-      stoppedPeerConn = null;
-    }
-    const knownDownConn = peerConnId ?? stoppedPeerConn;
-    const aheadOfDownPeer =
-      readingConn !== null && knownDownConn !== null && readingConn > knownDownConn;
-    const peerDown = rawPeerDown && !aheadOfDownPeer;
-    if (peerDown && stoppedPeerConn === null) {
-      stoppedPeerConn = peerConnId ?? lastLiveConn;
-    }
-
-    // 3. Update gap-pending state and last observed pre-gap sample timestamp.
-    if (wsDown) {
-      // Freeze lastWaveSampleMs while offline/reconnecting so multi-frame reconnect bursts break at the real gap.
-      if (lastWaveSampleMs !== null) {
-        waveGapPending = true;
-      }
-    } else if (peerDown) {
-      // Allow a same-batch trailing pre-stop sample from the SAME old connection without bridging post-restart samples.
-      if (
-        latestMs !== null &&
-        (!waveGapPending || (readingConn !== null && readingConn === lastLiveConn))
-      ) {
-        lastWaveSampleMs = latestMs;
-      }
-      if (lastWaveSampleMs !== null) {
-        waveGapPending = true;
-      }
-    } else if (aheadOfDownPeer) {
-      if (latestMs !== null) {
-        lastWaveSampleMs = latestMs;
-      }
-    } else if (speedView.current_value !== null) {
-      const fallbackPeerChange = readingConn === null && speedPeerChanged;
-      if ((waveGapPending || fallbackPeerChange) && lastWaveSampleMs !== null) {
-        waveBreakAfterMs.add(lastWaveSampleMs);
-        waveGapPending = false;
-      }
-      if (readingConn !== null) {
-        lastLiveConn = readingConn;
-      }
-      if (latestMs !== null) {
-        lastWaveSampleMs = latestMs;
-      }
-    }
-    if (speedPeerKey !== '') {
-      lastSpeedPeerKey = speedPeerKey;
-    }
-    if (points.length > 0 && waveBreakAfterMs.size > 0) {
-      const oldestMs = points[0].sampleMs;
-      for (const b of waveBreakAfterMs) {
-        if (b < oldestMs) waveBreakAfterMs.delete(b);
-      }
-    }
-
-    const waveSegments = active
-      ? buildWaveformSegments(points, waveBreakAfterMs, clock.sim_ms, waveWindowMs)
-      : [];
+    const waveSegments =
+      active && typeof clock.sim_ms === 'number' && Number.isFinite(clock.sim_ms)
+        ? typeof toWaveformSegments === 'function'
+          ? toWaveformSegments(points, {
+              fromMs: clock.sim_ms - waveWindowMs,
+              toMs: clock.sim_ms,
+              booleanAsNumber: false,
+            }).map((seg) => seg.points)
+          : buildWaveformSegments(points, null, clock.sim_ms, waveWindowMs)
+        : [];
     drawWaveformSegments(els.rpmWave, waveSegments, active ? clock.sim_ms : null, waveWindowMs);
     if (els.waveMeta) {
       els.waveMeta.textContent =

@@ -132,6 +132,7 @@ export interface WatchRegistryHost {
   onMinPeriodChange?: (minPeriodMs: number | null) => void;
   onSync?: () => void;
   isUnavailable?: (key: string) => boolean;
+  isPeerDisconnected?: (key: string) => boolean;
 }
 
 /**
@@ -176,7 +177,7 @@ export class WatchRegistry {
   private unregisteredBuckets = false;
 
   constructor(private readonly host: WatchRegistryHost) {
-    this.histories = new HistoryStore(host.isUnavailable);
+    this.histories = new HistoryStore(host.isUnavailable, host.isPeerDisconnected);
   }
 
   /** Messages sent right after connecting (after authentication): all current subscriptions. */

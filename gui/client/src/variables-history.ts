@@ -168,7 +168,10 @@ export class HistoryStore {
   /** Total memory taken for histories (in points). */
   private historyReserved = 0;
 
-  constructor(private readonly isUnavailable?: (key: string) => boolean) {}
+  constructor(
+    private readonly isUnavailable?: (key: string) => boolean,
+    private readonly isPeerDisconnected?: (key: string) => boolean,
+  ) {}
 
   clear(): void {
     this.histories.clear();
@@ -272,26 +275,34 @@ export class HistoryStore {
       if (validConn !== null) this.lastConnectionIds.set(key, validConn);
       return true;
     }
+    const prevConn = this.lastConnectionIds.get(key);
+    const pending = this.pendingBreaks.get(key) ?? GAP_NONE;
+    const connChanged = validConn !== null && prevConn !== undefined && validConn !== prevConn;
+    const sameOldConn = validConn !== null && prevConn !== undefined && validConn === prevConn;
+    const isPeerPending = pending === GAP_PEER_DISCONNECTED || pending === GAP_PEER_CHANGE;
     if (sampleMs > last) {
-      const prevConn = this.lastConnectionIds.get(key);
-      const pending = this.pendingBreaks.get(key) ?? GAP_NONE;
-      const connChanged = validConn !== null && prevConn !== undefined && validConn !== prevConn;
-      let gapCode = pending;
+      // Under sample-provenance-v1, positive connection_id increases monotonically across restarts:
+      // a trailing sample from the same old connection must not consume a pending peer break.
+      const deferPeerBreak = isPeerPending && sameOldConn;
+      let gapCode = deferPeerBreak ? GAP_NONE : pending;
       if (gapCode === GAP_NONE && connChanged) gapCode = GAP_PEER_CHANGE;
       if (gapCode === GAP_NONE && this.resyncPendingKeys.has(key)) gapCode = GAP_RESYNC;
-      this.pendingBreaks.delete(key);
+      if (!deferPeerBreak) this.pendingBreaks.delete(key);
       this.resyncPendingKeys.delete(key);
       history.push(sampleMs, value, mayGrow, gapCode);
       if (validConn !== null) this.lastConnectionIds.set(key, validConn);
       return true;
     }
     if (sampleMs === last) {
-      const prevConn = this.lastConnectionIds.get(key);
-      const pending = this.pendingBreaks.get(key) ?? GAP_NONE;
-      const connChanged = validConn !== null && prevConn !== undefined && validConn !== prevConn;
-      let gapCode = pending;
+      // Cached re-deliveries of the pre-stop sample (same old connection, or same step while
+      // disconnected on legacy servers without sample_connection_id) must not retroactively mark
+      // the pre-stop point with gapBefore.
+      const deferPeerBreak =
+        isPeerPending &&
+        (sameOldConn || (validConn === null && this.isPeerDisconnected?.(key) === true));
+      let gapCode = deferPeerBreak ? GAP_NONE : pending;
       if (gapCode === GAP_NONE && connChanged) gapCode = GAP_PEER_CHANGE;
-      this.resyncPendingKeys.delete(key);
+      if (!deferPeerBreak) this.resyncPendingKeys.delete(key);
       let changed: boolean;
       if (gapCode !== GAP_NONE) {
         this.pendingBreaks.delete(key);

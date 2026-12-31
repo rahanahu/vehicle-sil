@@ -1146,4 +1146,238 @@ describe('VariablesFeed and WatchRegistry upstream waveform continuity', () => {
     expect(store.resyncPendingKeys.size).toBe(0);
     feed.dispose();
   });
+
+  it('does not consume peer-disconnected break on cached same-connection re-deliveries or trailing pre-stop samples', async () => {
+    const { front, deliver, activeWatchId } = makeRig();
+    try {
+      await deliver(
+        makeVarHello(
+          makeVarSession(1, {
+            variables: makePeersSummary([
+              { name: 'Engine', incarnation: 'inc-e1', connection_id: 2 },
+              { name: 'Dashboard', incarnation: 'inc-d1', connection_id: 1 },
+            ]),
+          }),
+        ),
+        makeSynced(1),
+      );
+      const waves = createWaveforms(front, { history: 100 });
+      waves.setSignals(['Engine.engine.speed', 'Dashboard.dash.speed']);
+      await vi.advanceTimersByTimeAsync(0);
+      const wid = activeWatchId();
+
+      // Pre-stop samples on Engine (cid=2) and Dashboard (cid=1).
+      await deliver(
+        makeValuesMsg(wid, 100, false, {
+          Engine: { sample_ms: 100, sample_connection_id: 2, values: { 'engine.speed': 550 } },
+          Dashboard: { sample_ms: 100, sample_connection_id: 1, values: { 'dash.speed': 550 } },
+        }),
+        makeValuesMsg(wid, 120, false, {
+          Engine: { sample_ms: 120, sample_connection_id: 2, values: { 'engine.speed': 650 } },
+          Dashboard: { sample_ms: 120, sample_connection_id: 1, values: { 'dash.speed': 650 } },
+        }),
+      );
+
+      // Engine disconnects while Dashboard keeps advancing and server re-sends Engine's cached
+      // pre-stop sample (sample_ms=120, cid=2) as well as a trailing pre-stop sample (130, cid=2).
+      await deliver({
+        type: 'variables',
+        run_id: '1',
+        variables: makePeersSummary([
+          { name: 'Engine', connected: false, incarnation: 'inc-e1', connection_id: 2 },
+          { name: 'Dashboard', connected: true, incarnation: 'inc-d1', connection_id: 1 },
+        ]),
+      });
+      await deliver(
+        makeValuesMsg(wid, 130, false, {
+          Engine: { sample_ms: 120, sample_connection_id: 2, values: { 'engine.speed': 650 } },
+          Dashboard: { sample_ms: 130, sample_connection_id: 1, values: { 'dash.speed': 650 } },
+        }),
+      );
+      await deliver(
+        makeValuesMsg(wid, 150, false, {
+          Engine: { sample_ms: 120, sample_connection_id: 2, values: { 'engine.speed': 650 } },
+          Dashboard: { sample_ms: 150, sample_connection_id: 1, values: { 'dash.speed': 650 } },
+        }),
+      );
+      await deliver(
+        makeValuesMsg(wid, 155, false, {
+          Engine: { sample_ms: 130, sample_connection_id: 2, values: { 'engine.speed': 650 } },
+          Dashboard: { sample_ms: 155, sample_connection_id: 1, values: { 'dash.speed': 650 } },
+        }),
+      );
+
+      // Engine restarts on cid=3 and emits new samples.
+      await deliver({
+        type: 'variables',
+        run_id: '1',
+        variables: makePeersSummary([
+          { name: 'Engine', connected: true, incarnation: 'inc-e2', connection_id: 3 },
+          { name: 'Dashboard', connected: true, incarnation: 'inc-d1', connection_id: 1 },
+        ]),
+      });
+      await deliver(
+        makeValuesMsg(wid, 170, false, {
+          Engine: { sample_ms: 165, sample_connection_id: 3, values: { 'engine.speed': 650 } },
+          Dashboard: { sample_ms: 170, sample_connection_id: 1, values: { 'dash.speed': 650 } },
+        }),
+        makeValuesMsg(wid, 190, false, {
+          Engine: { sample_ms: 185, sample_connection_id: 3, values: { 'engine.speed': 650 } },
+          Dashboard: { sample_ms: 190, sample_connection_id: 1, values: { 'dash.speed': 650 } },
+        }),
+      );
+
+      const [engineSeries, dashSeries] = waves.series.get();
+      expect(engineSeries!.points).toEqual([
+        { sampleMs: 100, value: 550 },
+        { sampleMs: 120, value: 650 },
+        { sampleMs: 130, value: 650 },
+        { sampleMs: 165, value: 650, gapBefore: true, gapKind: 'peer-change' },
+        { sampleMs: 185, value: 650 },
+      ]);
+      const engineSegs = toWaveformSegments(engineSeries!.points);
+      expect(engineSegs).toHaveLength(2);
+      expect(engineSegs[0]?.points.map((p) => p.sampleMs)).toEqual([100, 120, 130]);
+      expect(engineSegs[1]?.points.map((p) => p.sampleMs)).toEqual([165, 185]);
+      expect(engineSegs[1]?.gapBefore).toBe('peer-change');
+      expect(toWaveformSegments(dashSeries!.points)).toHaveLength(1);
+      waves.close();
+    } finally {
+      front.close();
+    }
+  });
+
+  it('does not consume peer-disconnected break on cached same-step re-deliveries while disconnected on legacy servers without sample_connection_id', async () => {
+    const { front, deliver, activeWatchId } = makeRig();
+    try {
+      await deliver(
+        makeVarHello(
+          makeVarSession(1, {
+            variables: makePeersSummary([
+              { name: 'Engine', incarnation: 'inc-e1', connection_id: 1 },
+            ]),
+          }),
+        ),
+        makeSynced(1),
+      );
+      const waves = createWaveforms(front, { history: 100 });
+      waves.setSignals(['Engine.engine.speed']);
+      await vi.advanceTimersByTimeAsync(0);
+      const wid = activeWatchId();
+
+      await deliver(
+        makeValuesMsg(wid, 100, false, {
+          Engine: { sample_ms: 100, values: { 'engine.speed': 1200 } },
+        }),
+        makeValuesMsg(wid, 200, false, {
+          Engine: { sample_ms: 200, values: { 'engine.speed': 1200 } },
+        }),
+      );
+      await deliver({
+        type: 'variables',
+        run_id: '1',
+        variables: makePeersSummary([
+          { name: 'Engine', connected: false, incarnation: 'inc-e1', connection_id: 0 },
+        ]),
+      });
+      // Cached same-step re-delivery while still disconnected (no sample_connection_id).
+      await deliver(
+        makeValuesMsg(wid, 250, false, {
+          Engine: { sample_ms: 200, values: { 'engine.speed': 1200 } },
+        }),
+      );
+      await deliver({
+        type: 'variables',
+        run_id: '1',
+        variables: makePeersSummary([
+          { name: 'Engine', connected: true, incarnation: 'inc-e2', connection_id: 2 },
+        ]),
+      });
+      await deliver(
+        makeValuesMsg(wid, 500, false, {
+          Engine: { sample_ms: 500, values: { 'engine.speed': 1200 } },
+        }),
+        makeValuesMsg(wid, 600, false, {
+          Engine: { sample_ms: 600, values: { 'engine.speed': 1200 } },
+        }),
+      );
+
+      const pts = waves.series.get()[0]!.points;
+      expect(pts).toEqual([
+        { sampleMs: 100, value: 1200 },
+        { sampleMs: 200, value: 1200 },
+        { sampleMs: 500, value: 1200, gapBefore: true, gapKind: 'peer-change' },
+        { sampleMs: 600, value: 1200 },
+      ]);
+      const segs = toWaveformSegments(pts);
+      expect(segs).toHaveLength(2);
+      expect(segs[0]?.points.map((p) => p.sampleMs)).toEqual([100, 200]);
+      expect(segs[1]?.points.map((p) => p.sampleMs)).toEqual([500, 600]);
+      waves.close();
+    } finally {
+      front.close();
+    }
+  });
+
+  it('does not retroactively split the final sample when a delayed cached values frame arrives after variables(state=ended) on legacy servers', async () => {
+    const { front, deliver, activeWatchId } = makeRig();
+    try {
+      await deliver(
+        makeVarHello(
+          makeVarSession(1, {
+            variables: makePeersSummary([
+              { name: 'Engine', incarnation: 'inc-e1', connection_id: 1 },
+            ]),
+          }),
+        ),
+        makeSynced(1),
+      );
+      const waves = createWaveforms(front, { history: 100 });
+      waves.setSignals(['Engine.engine.speed']);
+      await vi.advanceTimersByTimeAsync(0);
+      const wid = activeWatchId();
+
+      await deliver(
+        makeValuesMsg(wid, 100, false, {
+          Engine: { sample_ms: 100, values: { 'engine.speed': 550 } },
+        }),
+        makeValuesMsg(wid, 120, false, {
+          Engine: { sample_ms: 120, values: { 'engine.speed': 650 } },
+        }),
+      );
+      await deliver({
+        type: 'variables',
+        run_id: '1',
+        variables: makePeersSummary([
+          { name: 'Engine', connected: false, incarnation: 'inc-e1', connection_id: 0 },
+        ]),
+      });
+      await deliver({
+        type: 'variables',
+        run_id: '1',
+        variables: {
+          ...makePeersSummary([
+            { name: 'Engine', connected: false, incarnation: 'inc-e1', connection_id: 0 },
+          ]),
+          state: 'ended',
+        },
+      });
+      // Delayed cached values frame for the last pre-stop sample arrives after variables(state=ended).
+      await deliver(
+        makeValuesMsg(wid, 120, false, {
+          Engine: { sample_ms: 120, values: { 'engine.speed': 650 } },
+        }),
+      );
+
+      const pts = waves.series.get()[0]!.points;
+      expect(pts).toEqual([
+        { sampleMs: 100, value: 550 },
+        { sampleMs: 120, value: 650 },
+      ]);
+      expect(toWaveformSegments(pts)).toHaveLength(1);
+      waves.close();
+    } finally {
+      front.close();
+    }
+  });
 });

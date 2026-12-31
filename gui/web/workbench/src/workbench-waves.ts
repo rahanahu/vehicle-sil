@@ -1,18 +1,13 @@
-import type {
-  ValueCondition,
-  VariablePeer,
-  VariableReading,
-  VariableRef,
-} from '@vehicle-sil/gui-client';
-import type { WatchValues } from '@vehicle-sil/gui-client/low';
-import {
-  WaveformGapTracker,
-  historyTimeBounds,
-  splitHistorySegments,
-} from '../../src/app/widgets/graph-segments';
+import type { VariableRef } from '@vehicle-sil/gui-client';
+import { toWaveformSegments, type WaveformGapKind } from '@vehicle-sil/gui-client/ui';
 
 export type WaveSelection = VariableRef & { type: string; unit: string };
-export type WavePoint = { sampleMs: number; value: number | boolean | null };
+export type WavePoint = {
+  sampleMs: number;
+  value: number | boolean | null;
+  readonly gapBefore?: true;
+  readonly gapKind?: WaveformGapKind;
+};
 export type WaveEntry = {
   key: string;
   trace: WaveSelection | null;
@@ -28,11 +23,10 @@ export type WaveMessage =
       instance: string;
       session: string;
       histories: [string, WavePoint[]][];
-      breaks?: [string, number[]][];
     };
 
 export type WaveDomain = { start: number; end: number };
-export type WaveDot = { readonly x: number; readonly y: number };
+export type WaveDot = { readonly x: number; readonly y: number; readonly d: string };
 export type WaveTrack = {
   trace: WaveSelection;
   path: string;
@@ -50,6 +44,13 @@ export const WAVE_STORAGE_HEAD = `${WAVE_STORAGE}:last-instance`;
 export const PIN_STORAGE = 'vehicle-sil-workbench-pins';
 export const WAVE_HEAD_LOCK = 'vehicle-sil-workbench-wave-head';
 export const WAVE_HISTORY_LIMIT = 600;
+
+const VALID_GAP_KINDS = new Set<WaveformGapKind>([
+  'peer-change',
+  'peer-disconnected',
+  'resync',
+  'unavailable',
+]);
 
 export const refKey = ({ peer, name }: VariableRef) => JSON.stringify([peer, name]);
 
@@ -157,6 +158,87 @@ export function mergeWaveEntriesMap(
   return { changed, revision, traces };
 }
 
+function sanitizeWavePoint(raw: unknown): WavePoint | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = raw as Record<string, unknown>;
+  const sampleMs = candidate['sampleMs'];
+  if (typeof sampleMs !== 'number' || !Number.isFinite(sampleMs)) return null;
+  const rawVal = candidate['value'];
+  const value: number | boolean | null =
+    rawVal === null ||
+    typeof rawVal === 'boolean' ||
+    (typeof rawVal === 'number' && Number.isFinite(rawVal))
+      ? rawVal
+      : null;
+  if (candidate['gapBefore'] === true) {
+    const rawKind = candidate['gapKind'];
+    if (typeof rawKind === 'string' && VALID_GAP_KINDS.has(rawKind as WaveformGapKind)) {
+      return { sampleMs, value, gapBefore: true, gapKind: rawKind as WaveformGapKind };
+    }
+    return { sampleMs, value, gapBefore: true };
+  }
+  return { sampleMs, value };
+}
+
+function mergeSingleWaveHistory(
+  newest: readonly WavePoint[],
+  previous: readonly WavePoint[],
+): WavePoint[] {
+  if (newest.length === 0) return previous.slice(-WAVE_HISTORY_LIMIT);
+  if (previous.length === 0) return newest.slice(-WAVE_HISTORY_LIMIT);
+
+  const firstNewMs = newest[0].sampleMs;
+  if (typeof firstNewMs !== 'number' || !Number.isFinite(firstNewMs)) {
+    return [...previous, ...newest].slice(-WAVE_HISTORY_LIMIT);
+  }
+
+  const prefix: WavePoint[] = [];
+  let sawExactMatch = false;
+  let checkedFirstAfter = false;
+  let inheritedGap: WavePoint | undefined;
+
+  for (const point of previous) {
+    if (point.sampleMs < firstNewMs) {
+      prefix.push(point);
+      continue;
+    }
+    if (point.sampleMs === firstNewMs) {
+      sawExactMatch = true;
+      if (point.gapBefore && !inheritedGap) {
+        inheritedGap = point;
+      }
+      continue;
+    }
+    if (!sawExactMatch && !checkedFirstAfter) {
+      checkedFirstAfter = true;
+      if (
+        !inheritedGap &&
+        prefix.length > 0 &&
+        point.gapBefore &&
+        !newest.some(
+          (n, i) =>
+            n.gapBefore &&
+            (i === 0 ||
+              (typeof newest[i - 1]?.sampleMs === 'number' &&
+                newest[i - 1]!.sampleMs < point.sampleMs)),
+        )
+      ) {
+        inheritedGap = point;
+      }
+    }
+  }
+
+  let mergedNewest: readonly WavePoint[] = newest;
+  if (inheritedGap && !newest[0].gapBefore) {
+    const first: WavePoint = inheritedGap.gapKind
+      ? { ...newest[0], gapBefore: true, gapKind: inheritedGap.gapKind }
+      : { ...newest[0], gapBefore: true };
+    mergedNewest = [first, ...newest.slice(1)];
+  }
+
+  return [...prefix, ...mergedNewest].slice(-WAVE_HISTORY_LIMIT);
+}
+
 export function mergeWaveHistories(
   traces: readonly WaveSelection[],
   live: ReadonlyMap<string, readonly WavePoint[]>,
@@ -166,44 +248,34 @@ export function mergeWaveHistories(
     const key = refKey(trace);
     const newest = live.get(key) ?? [];
     const previous = inherited.get(key) ?? [];
-    return [
-      ...previous.filter((point) => !newest.length || point.sampleMs < newest[0].sampleMs),
-      ...newest,
-    ].slice(-WAVE_HISTORY_LIMIT);
+    return mergeSingleWaveHistory(newest, previous);
   });
 }
 
 export function mergeInheritedHistories(
   current: ReadonlyMap<string, WavePoint[]>,
-  incoming: readonly [string, WavePoint[]][],
-): Map<string, WavePoint[]> {
-  const result = new Map(current);
-  for (const [key, points] of incoming) {
-    if (points.length > (result.get(key)?.length ?? 0))
-      result.set(key, points.slice(-WAVE_HISTORY_LIMIT));
-  }
-  return result;
-}
-
-export function mergeInheritedBreaks(
-  current: ReadonlyMap<string, number[]>,
   incoming: unknown,
-): Map<string, number[]> {
+): Map<string, WavePoint[]> {
   const result = new Map(current);
   if (!Array.isArray(incoming) || incoming.length === 0) return result;
   for (const entry of incoming) {
     if (!Array.isArray(entry) || entry.length < 2) continue;
-    const [key, breaks] = entry as [unknown, unknown];
-    if (typeof key !== 'string' || !Array.isArray(breaks) || breaks.length === 0) continue;
-    const merged = new Set<number>(result.get(key) ?? []);
-    for (const b of breaks) {
-      if (typeof b === 'number' && Number.isFinite(b)) merged.add(b);
+    const [key, rawPoints] = entry as [unknown, unknown];
+    if (typeof key !== 'string' || !Array.isArray(rawPoints)) continue;
+    const points: WavePoint[] = [];
+    for (const rawPoint of rawPoints) {
+      const point = sanitizeWavePoint(rawPoint);
+      if (point) points.push(point);
     }
-    if (merged.size > 0) {
-      result.set(
-        key,
-        [...merged].sort((a, b) => a - b),
-      );
+    const existing = result.get(key);
+    if (
+      points.length > (existing?.length ?? 0) ||
+      (existing !== undefined &&
+        points.length === existing.length &&
+        points.some((p) => p.gapBefore) &&
+        !existing.some((p) => p.gapBefore))
+    ) {
+      result.set(key, points.slice(-WAVE_HISTORY_LIMIT));
     }
   }
   return result;
@@ -212,48 +284,37 @@ export function mergeInheritedBreaks(
 export interface ScopedInheritedWaves {
   readonly ownerKey: string | null;
   readonly histories: ReadonlyMap<string, WavePoint[]>;
-  readonly breaks: ReadonlyMap<string, number[]>;
 }
 
 const EMPTY_WAVE_HISTORIES: ReadonlyMap<string, WavePoint[]> = new Map();
-const EMPTY_WAVE_BREAKS: ReadonlyMap<string, number[]> = new Map();
 
 export function emptyInheritedWaves(): ScopedInheritedWaves {
   return {
     ownerKey: null,
     histories: EMPTY_WAVE_HISTORIES,
-    breaks: EMPTY_WAVE_BREAKS,
   };
 }
 
 export function readScopedInheritedWaves(
   state: ScopedInheritedWaves,
   ownerKey: string | null,
-): {
-  readonly histories: ReadonlyMap<string, WavePoint[]>;
-  readonly breaks: ReadonlyMap<string, number[]>;
-} {
+): ReadonlyMap<string, WavePoint[]> {
   if (ownerKey !== null && state.ownerKey === ownerKey) {
-    return { histories: state.histories, breaks: state.breaks };
+    return state.histories;
   }
-  return { histories: EMPTY_WAVE_HISTORIES, breaks: EMPTY_WAVE_BREAKS };
+  return EMPTY_WAVE_HISTORIES;
 }
 
 export function mergeScopedInheritedWaves(
   current: ScopedInheritedWaves,
   ownerKey: string | null,
-  histories: readonly [string, WavePoint[]][],
-  breaks: unknown,
+  histories: unknown,
 ): ScopedInheritedWaves {
   if (ownerKey === null) return emptyInheritedWaves();
   const base = readScopedInheritedWaves(current, ownerKey);
   return {
     ownerKey,
-    histories: mergeInheritedHistories(base.histories, histories),
-    breaks:
-      Array.isArray(breaks) && breaks.length > 0
-        ? mergeInheritedBreaks(base.breaks, breaks)
-        : base.breaks,
+    histories: mergeInheritedHistories(base, histories),
   };
 }
 
@@ -285,15 +346,14 @@ export function buildWaveTracks(
   traces: readonly WaveSelection[],
   histories: readonly (readonly WavePoint[])[],
   domain: WaveDomain,
-  breakAfterByKey?: ReadonlyMap<string, ReadonlySet<number>>,
 ): WaveTrack[] {
   return traces.map((trace, index) => {
     const id = refKey(trace);
-    const segments = splitHistorySegments(histories[index] ?? [], breakAfterByKey?.get(id));
+    const segments = toWaveformSegments(histories[index] ?? []);
     let min = Infinity;
     let max = -Infinity;
     for (const segment of segments) {
-      for (const point of segment) {
+      for (const point of segment.points) {
         if (point.value < min) min = point.value;
         if (point.value > max) max = point.value;
       }
@@ -311,16 +371,16 @@ export function buildWaveTracks(
     const commands: string[] = [];
     const dots: WaveDot[] = [];
     for (const segment of segments) {
-      const first = segment[0];
+      const first = segment.points[0];
       const x0 = computeWaveX(first.sampleMs, domain);
       const y0 = toY(first.value);
       commands.push(`M ${x0} ${y0}`);
-      if (segment.length === 1) {
-        dots.push({ x: x0, y: y0 });
+      if (segment.points.length === 1) {
+        dots.push({ x: x0, y: y0, d: `M ${x0} ${y0} h 0` });
         continue;
       }
-      for (let i = 1; i < segment.length; i += 1) {
-        const pt = segment[i];
+      for (let i = 1; i < segment.points.length; i += 1) {
+        const pt = segment.points[i];
         const x = computeWaveX(pt.sampleMs, domain);
         const y = toY(pt.value);
         commands.push(stepped ? `H ${x} V ${y}` : `L ${x} ${y}`);
@@ -337,155 +397,6 @@ export function buildWaveTracks(
       id,
     };
   });
-}
-
-export interface WorkbenchGapObservation {
-  readonly runKey: string;
-  readonly online: boolean;
-  readonly runState: string;
-  readonly connectionEpoch: number | null;
-  readonly variablesStatus: string;
-  readonly peers: readonly VariablePeer[];
-  readonly readings: WatchValues;
-  readonly traces: readonly WaveSelection[];
-  readonly histories: readonly (readonly WavePoint[])[];
-  readonly inheritedBreaks?: ReadonlyMap<string, readonly number[]>;
-}
-
-function conditionForWorkbench(
-  online: boolean,
-  runState: string,
-  variablesStatus: string,
-  peer: VariablePeer | null,
-  reading: VariableReading | undefined,
-): ValueCondition {
-  if (runState === 'ended' || runState === 'crashed') {
-    return reading ? { kind: 'ended', reading } : { kind: 'waiting' };
-  }
-  if (!online) {
-    return reading
-      ? { kind: 'stale', reading, why: 'connection' }
-      : { kind: 'unavailable', status: 'connecting' };
-  }
-  if (variablesStatus !== 'ready') {
-    return reading
-      ? { kind: 'stale', reading, why: 'reconnecting' }
-      : { kind: 'unavailable', status: 'connecting' };
-  }
-  if (peer?.connected === false) {
-    return reading ? { kind: 'stale', reading, why: 'peer' } : { kind: 'waiting' };
-  }
-  if (!reading) return { kind: 'waiting' };
-  return reading.paused ? { kind: 'paused', reading } : { kind: 'live', reading };
-}
-
-/** Tracks per-trace virtual-time gap boundaries for the Workbench Waveforms view. */
-export class WorkbenchWaveGapTracker {
-  private readonly trackers = new Map<string, WaveformGapTracker>();
-  private lastRunKey = '';
-
-  observe(obs: WorkbenchGapObservation): Map<string, ReadonlySet<number>> {
-    if (obs.runKey !== this.lastRunKey) {
-      this.lastRunKey = obs.runKey;
-      this.trackers.clear();
-    }
-
-    const activeIds = new Set<string>();
-    const peerByName = new Map<string, VariablePeer>();
-    for (const peer of obs.peers) {
-      peerByName.set(peer.name, peer);
-    }
-
-    const result = new Map<string, ReadonlySet<number>>();
-    for (let i = 0; i < obs.traces.length; i += 1) {
-      const trace = obs.traces[i];
-      const id = refKey(trace);
-      activeIds.add(id);
-      let tracker = this.trackers.get(id);
-      if (!tracker) {
-        tracker = new WaveformGapTracker();
-        this.trackers.set(id, tracker);
-      }
-
-      const history = obs.histories[i] ?? [];
-      const { oldestMs, latestMs } = historyTimeBounds(history);
-      const inherited = obs.inheritedBreaks?.get(id);
-      if (inherited && inherited.length > 0) {
-        tracker.mergeBreaks(inherited, oldestMs);
-      }
-
-      const peer = peerByName.get(trace.peer) ?? null;
-      const peerReadings = Object.hasOwn(obs.readings, trace.peer)
-        ? obs.readings[trace.peer]
-        : undefined;
-      const reading =
-        peerReadings && Object.hasOwn(peerReadings, trace.name)
-          ? peerReadings[trace.name]
-          : undefined;
-      const condition = conditionForWorkbench(
-        obs.online,
-        obs.runState,
-        obs.variablesStatus,
-        peer,
-        reading,
-      );
-
-      const breaks = tracker.observe({
-        resetKey: `${obs.runKey}\0${id}`,
-        oldestHistoryMs: oldestMs,
-        latestHistoryMs: latestMs,
-        online: obs.online,
-        runState: obs.runState,
-        connectionEpoch: obs.connectionEpoch,
-        peer: peer
-          ? {
-              connected: peer.connected,
-              connectionId: peer.connection_id ?? null,
-              incarnation: peer.incarnation ?? null,
-            }
-          : null,
-        condition,
-        reading,
-      });
-      if (breaks.size > 0) {
-        result.set(id, new Set(breaks));
-      }
-    }
-
-    for (const key of [...this.trackers.keys()]) {
-      if (!activeIds.has(key)) {
-        this.trackers.delete(key);
-      }
-    }
-    return result;
-  }
-
-  exportBreaks(
-    traces: readonly WaveSelection[],
-    inherited?: ReadonlyMap<string, readonly number[]>,
-    expectedRunKey?: string | null,
-  ): [string, number[]][] {
-    const trackerMatches = expectedRunKey === undefined || expectedRunKey === this.lastRunKey;
-    const out: [string, number[]][] = [];
-    for (const trace of traces) {
-      const id = refKey(trace);
-      const merged = new Set<number>();
-      const tracked = trackerMatches ? this.trackers.get(id)?.breaks() : undefined;
-      if (tracked) {
-        for (const b of tracked) merged.add(b);
-      }
-      const ext = inherited?.get(id);
-      if (ext) {
-        for (const b of ext) {
-          if (typeof b === 'number' && Number.isFinite(b)) merged.add(b);
-        }
-      }
-      if (merged.size > 0) {
-        out.push([id, [...merged].sort((a, b) => a - b)]);
-      }
-    }
-    return out;
-  }
 }
 
 export interface WaveHeadPromoter {

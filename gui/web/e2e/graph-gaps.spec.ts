@@ -16,6 +16,31 @@ async function polylineXBounds(graph: Locator): Promise<[number, number][]> {
   );
 }
 
+async function expectRoundNonScalingDot(dot: Locator, expectedStroke?: string): Promise<void> {
+  await expect(dot).toHaveCount(1);
+  await expect(dot).toHaveAttribute('d', /^M\s+[\d.]+\s+[\d.]+\s+h\s+0$/);
+  await expect(dot).toHaveAttribute('vector-effect', 'non-scaling-stroke');
+  const style = await dot.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return {
+      fill: cs.fill,
+      stroke: cs.stroke,
+      strokeLinecap: cs.strokeLinecap,
+      strokeWidth: Number.parseFloat(cs.strokeWidth),
+      vectorEffect: cs.vectorEffect,
+    };
+  });
+  expect(style.fill).toBe('none');
+  expect(style.strokeLinecap).toBe('round');
+  expect(style.vectorEffect).toBe('non-scaling-stroke');
+  expect(style.strokeWidth).toBeGreaterThanOrEqual(4);
+  expect(style.stroke).not.toBe('none');
+  expect(style.stroke).not.toBe('rgb(0, 0, 0)');
+  if (expectedStroke !== undefined) {
+    expect(style.stroke).toBe(expectedStroke);
+  }
+}
+
 test.describe('standard GUI GraphWidget waveform gap segmentation', () => {
   let server: MockGuiServer;
 
@@ -64,7 +89,7 @@ test.describe('standard GUI GraphWidget waveform gap segmentation', () => {
     await expect(graph).toHaveAttribute('data-points', '1');
     await expect(graph).toHaveAttribute('data-segments', '1');
     await expect(graph).toHaveAttribute('data-gaps', '0');
-    await expect(graph.locator('circle.dot')).toHaveCount(1);
+    await expectRoundNonScalingDot(graph.locator('path.dot'));
 
     // 1. Normal continuous samples form a single polyline.
     for (const ms of [200, 300]) {
@@ -75,7 +100,11 @@ test.describe('standard GUI GraphWidget waveform gap segmentation', () => {
     await expect(graph).toHaveAttribute('data-segments', '1');
     await expect(graph).toHaveAttribute('data-gaps', '0');
     await expect(graph.locator('polyline.line')).toHaveCount(1);
-    await expect(graph.locator('circle.dot')).toHaveCount(0);
+    await expect(graph.locator('path.dot')).toHaveCount(0);
+    const lineStroke = await graph
+      .locator('polyline.line')
+      .evaluate((el) => getComputedStyle(el).stroke);
+    expect(lineStroke).not.toBe('rgb(0, 0, 0)');
 
     // 2. Pause -> Resume keeps a single continuous polyline without false gaps.
     server.runState = 'paused';
@@ -169,12 +198,12 @@ test.describe('standard GUI GraphWidget waveform gap segmentation', () => {
     server.simMs = 2100;
     server.setPeerConnected('Engine', true);
 
-    // First post-restart sample is an isolated dot; pre-stop polyline stays strictly separate.
+    // First post-restart sample is an isolated round-cap dot matching the trace color; pre-stop polyline stays separate.
     await expect(graph).toHaveAttribute('data-points', '6');
     await expect(graph).toHaveAttribute('data-segments', '2');
     await expect(graph).toHaveAttribute('data-gaps', '1');
     await expect(graph.locator('polyline.line')).toHaveCount(1);
-    await expect(graph.locator('circle.dot')).toHaveCount(1);
+    await expectRoundNonScalingDot(graph.locator('path.dot'), lineStroke);
     await expect(graph).toHaveAttribute('aria-label', /欠測 1 区間/);
 
     // Second post-restart sample (same value 1200 rpm) forms a second polyline with blank gap.
@@ -184,15 +213,16 @@ test.describe('standard GUI GraphWidget waveform gap segmentation', () => {
     await expect(graph).toHaveAttribute('data-segments', '2');
     await expect(graph).toHaveAttribute('data-gaps', '1');
     await expect(graph.locator('polyline.line')).toHaveCount(2);
-    await expect(graph.locator('circle.dot')).toHaveCount(0);
+    await expect(graph.locator('path.dot')).toHaveCount(0);
 
     const boundsAfterRestart = await polylineXBounds(graph);
     expect(boundsAfterRestart).toHaveLength(2);
     expect(boundsAfterRestart[0]![1]).toBeLessThan(boundsAfterRestart[1]![0]);
 
-    // 4. WebSocket disconnect + reconnect at same value (1200 rpm) starts a 3rd segment.
+    // 4. WebSocket disconnect while virtual time advances -> reconnect at same value (1200 rpm) starts a 3rd segment.
     const prevConnections = server.totalWsConnections;
     server.dropWebSockets();
+    server.simMs = 3500;
     await expect
       .poll(() => {
         if (server.totalWsConnections <= prevConnections) return false;
@@ -203,15 +233,13 @@ test.describe('standard GUI GraphWidget waveform gap segmentation', () => {
       })
       .toBe(true);
 
-    server.simMs = 3500;
-    server.broadcastValues();
     server.simMs = 3600;
     server.broadcastValues();
 
     await expect(graph).toHaveAttribute('data-segments', '3');
     await expect(graph).toHaveAttribute('data-gaps', '2');
     await expect(graph.locator('polyline.line')).toHaveCount(3);
-    await expect(graph.locator('circle.dot')).toHaveCount(0);
+    await expect(graph.locator('path.dot')).toHaveCount(0);
 
     const boundsAfterReconnect = await polylineXBounds(graph);
     expect(boundsAfterReconnect).toHaveLength(3);

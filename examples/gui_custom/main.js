@@ -11,6 +11,7 @@ import {
   bindNumberInput,
   createMomentary,
   createWaveforms,
+  toWaveformSegments,
 } from '/vsil/vehicle-sil-gui-ui.mjs';
 import { mountCustomScreen } from './screen.js';
 
@@ -20,6 +21,7 @@ const dispose = mountCustomScreen(front, document, {
   watch,
   ActionError,
   createWaveforms,
+  toWaveformSegments,
   createMomentary,
   bindMomentary,
   bindActionButton,

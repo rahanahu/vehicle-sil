@@ -1,8 +1,7 @@
 import { TestBed } from '@angular/core/testing';
-import type { VariablePeer } from '@vehicle-sil/gui-client';
 import { BATCH_MS } from '@vehicle-sil/gui-client/low';
+import { toWaveformSegments } from '@vehicle-sil/gui-client/ui';
 import { GraphWidget, plot } from './graph-widget';
-import { splitHistorySegments } from './graph-segments';
 import { Visibility } from './visibility';
 import { GUI_CLIENT } from '../core/session/gui-client';
 import {
@@ -16,12 +15,12 @@ import {
   variable,
 } from '../testing/widget-test-harness';
 import {
-  WorkbenchWaveGapTracker,
   buildWaveTracks,
   computeWaveDomain,
   emptyInheritedWaves,
-  mergeInheritedBreaks,
+  mergeInheritedHistories,
   mergeScopedInheritedWaves,
+  mergeWaveHistories,
   readScopedInheritedWaves,
   refKey,
   type WavePoint,
@@ -110,7 +109,7 @@ function parsePolylineXs(el: Element): number[] {
     .map((pair) => Number(pair.split(',')[0]));
 }
 
-describe('graph-segments pure helpers and plot()', () => {
+describe('plot() with upstream toWaveformSegments', () => {
   it('keeps normal continuous numeric and boolean samples in a single segment and preserves 0/false/true', () => {
     const num = plot(
       [
@@ -136,93 +135,54 @@ describe('graph-segments pure helpers and plot()', () => {
     );
     expect(bools).not.toBeNull();
     expect(bools!.gapCount).toBe(0);
-    expect(bools!.segments).toHaveLength(1);
-    expect(bools!.segments[0]).toEqual({
-      kind: 'line',
-      points: '0.0,100.0 150.0,0.0 300.0,100.0',
-      count: 3,
-    });
+    expect(bools!.segments).toEqual([
+      { kind: 'line', points: '0.0,100.0 150.0,0.0 300.0,100.0', count: 3 },
+    ]);
   });
 
-  it('renders an isolated single point as a point segment instead of an invisible polyline', () => {
+  it('renders an isolated single point as a zero-length round-cap path segment', () => {
     const single = plot([{ sampleMs: 100, value: 42 }], undefined);
     expect(single).not.toBeNull();
     expect(single!.gapCount).toBe(0);
-    expect(single!.segments).toEqual([{ kind: 'point', cx: '300.0', cy: '50.0', count: 1 }]);
+    expect(single!.segments).toEqual([
+      { kind: 'point', x: '300.0', y: '50.0', d: 'M 300.0 50.0 h 0', count: 1 },
+    ]);
   });
 
-  it('splits segments across null, NaN, Infinity, and non-monotonic sampleMs without phantom edge gaps', () => {
-    const withNull = plot(
+  it('splits segments across upstream gapBefore, null, non-finite values, and non-monotonic sampleMs', () => {
+    const withUpstreamGap = plot(
       [
-        { sampleMs: 50, value: null },
-        { sampleMs: 100, value: 10 },
-        { sampleMs: 200, value: 10 },
-        { sampleMs: 300, value: null },
-        { sampleMs: 400, value: 10 },
-        { sampleMs: 500, value: 10 },
-        { sampleMs: 600, value: Number.NaN },
+        { sampleMs: 100, value: 1200 },
+        { sampleMs: 200, value: 1200 },
+        { sampleMs: 500, value: 1200, gapBefore: true, gapKind: 'peer-disconnected' },
+        { sampleMs: 600, value: 1200 },
       ],
       undefined,
     );
-    expect(withNull).not.toBeNull();
-    expect(withNull!.gapCount).toBe(1);
-    expect(withNull!.segments).toHaveLength(2);
-    expect(withNull!.segments[0].kind).toBe('line');
-    expect(withNull!.segments[1].kind).toBe('line');
+    expect(withUpstreamGap).not.toBeNull();
+    expect(withUpstreamGap!.gapCount).toBe(1);
+    expect(withUpstreamGap!.segments).toHaveLength(2);
+    expect(withUpstreamGap!.segments.map((s) => s.kind)).toEqual(['line', 'line']);
 
-    const withInfAndIsolated = plot(
+    const withNullAndInf = plot(
       [
+        { sampleMs: 50, value: null },
         { sampleMs: 100, value: 10 },
         { sampleMs: 200, value: 20 },
         { sampleMs: 300, value: Number.POSITIVE_INFINITY },
         { sampleMs: 400, value: 15 },
+        { sampleMs: 400, value: 25 },
+        { sampleMs: 500, value: Number.NaN },
       ],
       undefined,
     );
-    expect(withInfAndIsolated!.gapCount).toBe(1);
-    expect(withInfAndIsolated!.segments.map((s) => s.kind)).toEqual(['line', 'point']);
-
-    const nonMonotonic = splitHistorySegments([
-      { sampleMs: 100, value: 1 },
-      { sampleMs: 200, value: 2 },
-      { sampleMs: 200, value: 3 },
-      { sampleMs: 300, value: 4 },
-      { sampleMs: 150, value: 5 },
-      { sampleMs: 250, value: 6 },
-    ]);
-    expect(nonMonotonic).toEqual([
-      [
-        { sampleMs: 100, value: 1 },
-        { sampleMs: 200, value: 2 },
-      ],
-      [
-        { sampleMs: 200, value: 3 },
-        { sampleMs: 300, value: 4 },
-      ],
-      [
-        { sampleMs: 150, value: 5 },
-        { sampleMs: 250, value: 6 },
-      ],
-    ]);
-  });
-
-  it('splits strictly at breakAfterMs boundaries (prev.sampleMs <= b && b < next.sampleMs)', () => {
-    const segs = splitHistorySegments(
-      [
-        { sampleMs: 100, value: 10 },
-        { sampleMs: 200, value: 10 },
-        { sampleMs: 500, value: 10 },
-        { sampleMs: 600, value: 10 },
-      ],
-      new Set([200]),
-    );
-    expect(segs).toHaveLength(2);
-    expect(segs[0].map((p) => p.sampleMs)).toEqual([100, 200]);
-    expect(segs[1].map((p) => p.sampleMs)).toEqual([500, 600]);
+    expect(withNullAndInf).not.toBeNull();
+    expect(withNullAndInf!.gapCount).toBe(2);
+    expect(withNullAndInf!.segments.map((s) => s.kind)).toEqual(['line', 'point', 'point']);
   });
 });
 
-describe('GraphWidget gap segmentation (cases 1-7 and wire races)', () => {
+describe('GraphWidget upstream waveform segmentation', () => {
   const rig = useWidgetRig();
 
   async function mountGraph(name = 'engine.speed') {
@@ -234,7 +194,7 @@ describe('GraphWidget gap segmentation (cases 1-7 and wire races)', () => {
     return fixture;
   }
 
-  it('(1) renders normal continuous samples as a single polyline with zero gaps', async () => {
+  it('renders normal continuous samples as a single polyline with zero gaps', async () => {
     const fixture = await mountGraph();
     for (const [ms, rpm] of [
       [100, 800],
@@ -247,16 +207,15 @@ describe('GraphWidget gap segmentation (cases 1-7 and wire races)', () => {
     expect(svg.dataset['segments']).toBe('1');
     expect(svg.dataset['gaps']).toBe('0');
     expect(svg.querySelectorAll('polyline.line')).toHaveLength(1);
-    expect(svg.querySelectorAll('circle.dot')).toHaveLength(0);
+    expect(svg.querySelectorAll('path.dot')).toHaveLength(0);
     expect(svg.getAttribute('aria-label')).toBe('グラフ: 最後の値 1000 rpm、3 点、0.1 から 0.3 秒');
     expect(svg.querySelector('polyline.line')?.getAttribute('points')).toBe(
       '0.0,100.0 150.0,50.0 300.0,0.0',
     );
   });
 
-  it('(2) stays a single continuous polyline across initial 0 ms holding, Pause (awaitingStopPoint -> paused), Step, and Resume', async () => {
+  it('stays a single continuous polyline across initial 0 ms holding, Pause, Step, and Resume', async () => {
     const fixture = await mountGraph();
-    // Initial 0 ms holding before first samples arrive must not arm a gap.
     await rig.deliver(fixture, {
       type: 'event',
       run_id: '1',
@@ -286,7 +245,6 @@ describe('GraphWidget gap segmentation (cases 1-7 and wire races)', () => {
     await rig.deliver(fixture, valuesMsg(100, { 'engine.speed': 1200 }, { connectionId: 1 }));
     await rig.deliver(fixture, valuesMsg(200, { 'engine.speed': 1200 }, { connectionId: 1 }));
 
-    // Pause requested: awaitingStopPoint briefly before paused frame arrives.
     await rig.deliver(fixture, {
       type: 'event',
       run_id: '1',
@@ -305,7 +263,6 @@ describe('GraphWidget gap segmentation (cases 1-7 and wire races)', () => {
       valuesMsg(250, { 'engine.speed': 1200 }, { paused: true, timeEpoch: 2, connectionId: 1 }),
     );
 
-    // Step while paused.
     await rig.deliver(fixture, {
       type: 'event',
       run_id: '1',
@@ -324,7 +281,6 @@ describe('GraphWidget gap segmentation (cases 1-7 and wire races)', () => {
       valuesMsg(300, { 'engine.speed': 1250 }, { paused: true, timeEpoch: 3, connectionId: 1 }),
     );
 
-    // Resume transition and running sample.
     await rig.deliver(fixture, {
       type: 'event',
       run_id: '1',
@@ -347,32 +303,37 @@ describe('GraphWidget gap segmentation (cases 1-7 and wire races)', () => {
     expect(svg.dataset['segments']).toBe('1');
     expect(svg.dataset['gaps']).toBe('0');
     expect(svg.querySelectorAll('polyline.line')).toHaveLength(1);
-    expect(svg.querySelectorAll('circle.dot')).toHaveLength(0);
+    expect(svg.querySelectorAll('path.dot')).toHaveLength(0);
     expect(parsePolylineXs(svg.querySelector('polyline.line')!)).toHaveLength(5);
   });
 
-  it('(3) splits across ECU stop and same-value restart, rendering isolated first point as circle then two polylines', async () => {
+  it('splits across ECU stop and same-value restart, rendering isolated first point as non-scaling round-cap path then two polylines', async () => {
     const fixture = await mountGraph();
     await rig.deliver(fixture, valuesMsg(100, { 'engine.speed': 1200 }, { connectionId: 1 }));
     await rig.deliver(fixture, valuesMsg(200, { 'engine.speed': 1200 }, { connectionId: 1 }));
     await rig.deliver(fixture, peerMsg(false, 0, 'inc-Engine'));
     await rig.deliver(fixture, peerMsg(true, 2, 'inc-Engine-2'));
 
-    // First post-restart sample (exact same value 1200 rpm): renders as visible dot without bridging.
     await rig.deliver(fixture, valuesMsg(500, { 'engine.speed': 1200 }, { connectionId: 2 }));
     const svg = rig.element<SVGElement>(fixture, 'svg');
     expect(svg.dataset['segments']).toBe('2');
     expect(svg.dataset['gaps']).toBe('1');
     expect(svg.querySelectorAll('polyline.line')).toHaveLength(1);
-    expect(svg.querySelectorAll('circle.dot')).toHaveLength(1);
-    expect(svg.querySelector('circle.dot')?.getAttribute('r')).toBe('2.5');
+    const dot = svg.querySelector('path.dot');
+    expect(dot).not.toBeNull();
+    expect(dot?.getAttribute('d')).toMatch(/^M [\d.]+ [\d.]+ h 0$/);
+    expect(dot?.getAttribute('vector-effect')).toBe('non-scaling-stroke');
+    const dotStyle = getComputedStyle(dot!);
+    expect(dotStyle.fill).toBe('none');
+    expect(dotStyle.strokeLinecap).toBe('round');
+    expect(dotStyle.stroke).not.toBe('none');
+    expect(dotStyle.stroke).not.toBe('rgb(0, 0, 0)');
     expect(svg.getAttribute('aria-label')).toContain('欠測 1 区間');
 
-    // Second post-restart sample: becomes a 2nd polyline, strictly to the right of the 1st.
     await rig.deliver(fixture, valuesMsg(600, { 'engine.speed': 1200 }, { connectionId: 2 }));
     const lines = [...svg.querySelectorAll('polyline.line')];
     expect(lines).toHaveLength(2);
-    expect(svg.querySelectorAll('circle.dot')).toHaveLength(0);
+    expect(svg.querySelectorAll('path.dot')).toHaveLength(0);
     expect(svg.dataset['segments']).toBe('2');
     expect(svg.dataset['gaps']).toBe('1');
     const leftXs = parsePolylineXs(lines[0]);
@@ -382,119 +343,83 @@ describe('GraphWidget gap segmentation (cases 1-7 and wire races)', () => {
     expect(leftXs.at(-1)!).toBeLessThan(rightXs[0]);
   });
 
-  it('(3b-trailing) extends pre-stop segment with trailing old-cid sample without spurious split or gap bridge', async () => {
-    const fixture = await mountGraph();
-    await rig.deliver(fixture, valuesMsg(2450, { 'engine.speed': 800 }, { connectionId: 1 }));
-    await rig.deliver(fixture, valuesMsg(2500, { 'engine.speed': 800 }, { connectionId: 1 }));
-
-    // Same batch delivers variables(connected=false) AND trailing pre-stop sample from cid=1.
-    await rig.deliver(
-      fixture,
-      peerMsg(false, 0, 'inc-Engine'),
-      valuesMsg(2550, { 'engine.speed': 800 }, { connectionId: 1 }),
-    );
-    const svg = rig.element<SVGElement>(fixture, 'svg');
-    expect(svg.querySelectorAll('polyline.line')).toHaveLength(1);
-    expect(parsePolylineXs(svg.querySelector('polyline.line')!)).toHaveLength(3);
-    expect(svg.dataset['gaps']).toBe('0');
-
-    // Restart with cid=2 and same value 800 rpm.
-    await rig.deliver(fixture, peerMsg(true, 2, 'inc-Engine-2'));
-    await rig.deliver(fixture, valuesMsg(4105, { 'engine.speed': 800 }, { connectionId: 2 }));
-    await rig.deliver(fixture, valuesMsg(4155, { 'engine.speed': 800 }, { connectionId: 2 }));
-
-    const lines = [...svg.querySelectorAll('polyline.line')];
-    expect(lines).toHaveLength(2);
-    expect(parsePolylineXs(lines[0])).toHaveLength(3);
-    expect(parsePolylineXs(lines[1])).toHaveLength(2);
-    expect(svg.dataset['segments']).toBe('2');
-    expect(svg.dataset['gaps']).toBe('1');
-  });
-
-  it('(3b-early-values) splits cleanly when post-restart values(cid: 3) arrive before variables(connected: true, cid: 3)', async () => {
+  it('splits cleanly when post-restart values arrive before variables and across immediate same-batch swaps', async () => {
     const fixture = await mountGraph();
     await rig.deliver(fixture, peerMsg(true, 2, 'inc-Engine-2'));
     await rig.deliver(fixture, valuesMsg(650, { 'engine.speed': 800 }, { connectionId: 2 }));
     await rig.deliver(fixture, valuesMsg(700, { 'engine.speed': 800 }, { connectionId: 2 }));
 
-    // Stop keeps connection_id: 2 while connected: false.
     await rig.deliver(fixture, peerMsg(false, 2, 'inc-Engine-2'));
-
-    // Early post-restart values(cid: 3) arrives BEFORE variables(connected: true, cid: 3).
     await rig.deliver(fixture, valuesMsg(2105, { 'engine.speed': 800 }, { connectionId: 3 }));
     const svg = rig.element<SVGElement>(fixture, 'svg');
     expect(svg.dataset['segments']).toBe('2');
     expect(svg.dataset['gaps']).toBe('1');
     expect(svg.querySelectorAll('polyline.line')).toHaveLength(1);
-    expect(svg.querySelectorAll('circle.dot')).toHaveLength(1);
+    expect(svg.querySelectorAll('path.dot')).toHaveLength(1);
 
-    // Delayed variables(connected: true, cid: 3) arrives, followed by values(2125, cid: 3):
-    // must NOT introduce a spurious split at 2105.
     await rig.deliver(fixture, peerMsg(true, 3, 'inc-Engine-3'));
     await rig.deliver(fixture, valuesMsg(2125, { 'engine.speed': 800 }, { connectionId: 3 }));
 
-    const lines = [...svg.querySelectorAll('polyline.line')];
+    let lines = [...svg.querySelectorAll('polyline.line')];
     expect(lines).toHaveLength(2);
-    expect(svg.querySelectorAll('circle.dot')).toHaveLength(0);
+    expect(svg.querySelectorAll('path.dot')).toHaveLength(0);
     expect(parsePolylineXs(lines[0])).toHaveLength(2);
     expect(parsePolylineXs(lines[1])).toHaveLength(2);
-    expect(svg.dataset['segments']).toBe('2');
-    expect(svg.dataset['gaps']).toBe('1');
-  });
 
-  it('(4) splits on immediate connection_id / generation change without an observed stop', async () => {
-    const fixture = await mountGraph();
-    await rig.deliver(fixture, valuesMsg(100, { 'engine.speed': 800 }, { connectionId: 1 }));
-    await rig.deliver(fixture, valuesMsg(200, { 'engine.speed': 800 }, { connectionId: 1 }));
-
-    // Single WS batch switches directly from cid=1 to cid=2 with no intermediate connected=false.
+    // Same-batch pre-swap sample + generation swap + post-swap samples.
     await rig.deliver(
       fixture,
-      peerMsg(true, 2, 'inc-Engine-2'),
-      valuesMsg(500, { 'engine.speed': 800 }, { connectionId: 2 }),
+      valuesMsg(2150, { 'engine.speed': 800 }, { connectionId: 3 }),
+      peerMsg(true, 4, 'inc-Engine-4'),
+      valuesMsg(2600, { 'engine.speed': 800 }, { connectionId: 4 }),
+      valuesMsg(2700, { 'engine.speed': 800 }, { connectionId: 4 }),
     );
-    const svg = rig.element<SVGElement>(fixture, 'svg');
-    expect(svg.dataset['segments']).toBe('2');
-    expect(svg.dataset['gaps']).toBe('1');
-    expect(svg.querySelectorAll('polyline.line')).toHaveLength(1);
-    expect(svg.querySelectorAll('circle.dot')).toHaveLength(1);
-
-    await rig.deliver(fixture, valuesMsg(600, { 'engine.speed': 800 }, { connectionId: 2 }));
-    expect(svg.querySelectorAll('polyline.line')).toHaveLength(2);
-    expect(svg.querySelectorAll('circle.dot')).toHaveLength(0);
-    expect(svg.dataset['segments']).toBe('2');
-    expect(svg.dataset['gaps']).toBe('1');
+    lines = [...svg.querySelectorAll('polyline.line')];
+    expect(lines).toHaveLength(3);
+    expect(svg.dataset['segments']).toBe('3');
+    expect(svg.dataset['gaps']).toBe('2');
+    expect(parsePolylineXs(lines[1])).toHaveLength(3);
+    expect(parsePolylineXs(lines[2])).toHaveLength(2);
   });
 
-  it('(4-fallback) splits on immediate generation change even when values omit sample_connection_id', async () => {
+  it('splits across variable availability inactive -> active transitions without bridging same-value readings', async () => {
     const fixture = await mountGraph();
-    await rig.deliver(fixture, valuesMsg(100, { 'engine.speed': 800 }));
-    await rig.deliver(fixture, valuesMsg(200, { 'engine.speed': 800 }));
-
-    // Immediate generation swap without connected=false and without sample_connection_id.
-    await rig.deliver(fixture, peerMsg(true, 2, 'inc-Engine-2'));
-    await rig.deliver(fixture, valuesMsg(500, { 'engine.speed': 800 }));
-    await rig.deliver(fixture, valuesMsg(600, { 'engine.speed': 800 }));
+    await rig.deliver(fixture, valuesMsg(100, { 'engine.speed': 1000 }, { connectionId: 1 }));
+    await rig.deliver(fixture, valuesMsg(200, { 'engine.speed': 1000 }, { connectionId: 1 }));
+    await rig.deliver(fixture, {
+      type: 'availability',
+      run_id: '1',
+      peers: { Engine: { 'engine.speed': 'inactive' } },
+    });
+    await rig.deliver(fixture, valuesMsg(300, { 'engine.speed': 1000 }, { connectionId: 1 }));
+    await rig.deliver(fixture, {
+      type: 'availability',
+      run_id: '1',
+      peers: { Engine: { 'engine.speed': 'active' } },
+    });
+    await rig.deliver(fixture, valuesMsg(500, { 'engine.speed': 1000 }, { connectionId: 1 }));
+    await rig.deliver(fixture, valuesMsg(600, { 'engine.speed': 1000 }, { connectionId: 1 }));
 
     const svg = rig.element<SVGElement>(fixture, 'svg');
+    const lines = [...svg.querySelectorAll('polyline.line')];
     expect(svg.dataset['segments']).toBe('2');
     expect(svg.dataset['gaps']).toBe('1');
-    expect(svg.querySelectorAll('polyline.line')).toHaveLength(2);
+    expect(lines).toHaveLength(2);
+    expect(parsePolylineXs(lines[0])).toHaveLength(2);
+    expect(parsePolylineXs(lines[1])).toHaveLength(2);
   });
 
-  it('(5-buffered-close) avoids phantom gap when pre-close values frame is buffered in Connection.pending before socket.close()', async () => {
+  it('splits at pre-disconnect boundary across WS disconnect with buffered pre-close frame and multi-frame reconnect', async () => {
     const fixture = await mountGraph();
     await rig.deliver(fixture, valuesMsg(100, { 'engine.speed': 800 }, { connectionId: 1 }));
     await rig.deliver(fixture, valuesMsg(200, { 'engine.speed': 800 }, { connectionId: 1 }));
 
-    // Queue a pre-close values(300) frame without letting BATCH_MS expire, then close the socket.
     const sock1 = rig.fake.last();
     sock1.send(valuesMsg(300, { 'engine.speed': 800 }, { connectionId: 1 }));
     sock1.close();
     await vi.advanceTimersByTimeAsync(100);
     fixture.detectChanges();
 
-    // Reconnect and deliver post-reconnect samples [600, 700].
     await vi.advanceTimersByTimeAsync(1500);
     const sock2 = rig.fake.last();
     expect(sock2).not.toBe(sock1);
@@ -519,108 +444,13 @@ describe('GraphWidget gap segmentation (cases 1-7 and wire races)', () => {
     const lines = [...svg.querySelectorAll('polyline.line')];
     expect(svg.dataset['segments']).toBe('2');
     expect(svg.dataset['gaps']).toBe('1');
-    expect(svg.querySelectorAll('circle.dot')).toHaveLength(0);
+    expect(svg.querySelectorAll('path.dot')).toHaveLength(0);
     expect(lines).toHaveLength(2);
     expect(parsePolylineXs(lines[0])).toHaveLength(3);
     expect(parsePolylineXs(lines[1])).toHaveLength(2);
   });
 
-  it('(4-same-batch) keeps pre-swap sample in pre-gap segment when values(300) and variables(swap) arrive in one batch', async () => {
-    const fixture = await mountGraph();
-    await rig.deliver(fixture, valuesMsg(100, { 'engine.speed': 800 }, { connectionId: 1 }));
-    await rig.deliver(fixture, valuesMsg(200, { 'engine.speed': 800 }, { connectionId: 1 }));
-
-    await rig.deliver(
-      fixture,
-      valuesMsg(300, { 'engine.speed': 800 }, { connectionId: 1 }),
-      peerMsg(true, 2, 'inc-Engine-2'),
-      valuesMsg(600, { 'engine.speed': 800 }, { connectionId: 2 }),
-      valuesMsg(700, { 'engine.speed': 800 }, { connectionId: 2 }),
-    );
-
-    const svg = rig.element<SVGElement>(fixture, 'svg');
-    const lines = [...svg.querySelectorAll('polyline.line')];
-    expect(svg.dataset['segments']).toBe('2');
-    expect(svg.dataset['gaps']).toBe('1');
-    expect(svg.querySelectorAll('circle.dot')).toHaveLength(0);
-    expect(lines).toHaveLength(2);
-    expect(parsePolylineXs(lines[0])).toHaveLength(3);
-    expect(parsePolylineXs(lines[1])).toHaveLength(2);
-  });
-
-  it('(3-same-batch-fallback) keeps pre-stop sample in pre-gap segment when values(300) and variables(connected=false) arrive in one batch without sample_connection_id', async () => {
-    const fixture = await mountGraph();
-    await rig.deliver(fixture, valuesMsg(100, { 'engine.speed': 800 }));
-    await rig.deliver(fixture, valuesMsg(200, { 'engine.speed': 800 }));
-
-    await rig.deliver(
-      fixture,
-      valuesMsg(300, { 'engine.speed': 800 }),
-      peerMsg(false, 0, 'inc-Engine'),
-    );
-    await rig.deliver(
-      fixture,
-      peerMsg(true, 2, 'inc-Engine-2'),
-      valuesMsg(600, { 'engine.speed': 800 }),
-      valuesMsg(700, { 'engine.speed': 800 }),
-    );
-
-    const svg = rig.element<SVGElement>(fixture, 'svg');
-    const lines = [...svg.querySelectorAll('polyline.line')];
-    expect(svg.dataset['segments']).toBe('2');
-    expect(svg.dataset['gaps']).toBe('1');
-    expect(svg.querySelectorAll('circle.dot')).toHaveLength(0);
-    expect(lines).toHaveLength(2);
-    expect(parsePolylineXs(lines[0])).toHaveLength(3);
-    expect(parsePolylineXs(lines[1])).toHaveLength(2);
-  });
-
-  it('(5) splits at pre-disconnect boundary across WS disconnect and multi-frame same-value resync burst', async () => {
-    const fixture = await mountGraph();
-    await rig.deliver(fixture, valuesMsg(1150, { 'engine.speed': 800 }, { connectionId: 1 }));
-    await rig.deliver(fixture, valuesMsg(1200, { 'engine.speed': 800 }, { connectionId: 1 }));
-
-    const svg = rig.element<SVGElement>(fixture, 'svg');
-    expect(svg.querySelectorAll('polyline.line')).toHaveLength(1);
-
-    // WebSocket drops after 1200 ms.
-    rig.fake.last().close();
-    await vi.advanceTimersByTimeAsync(100);
-    fixture.detectChanges();
-
-    // Advance reconnect backoff so socket 2 opens, then deliver hello + synced + 2 frames in one burst.
-    await vi.advanceTimersByTimeAsync(1500);
-    const sock2 = rig.fake.last();
-    expect(sock2).not.toBe(rig.fake.sockets[0]);
-    rig.resetStreamSeq();
-    sock2.open();
-
-    // Find the watch_id registered on the reconnected socket after hello + synced.
-    await rig.deliver(fixture, hello('ready', '1'), synced('1'));
-    const watchMsg = [...sock2.sent]
-      .reverse()
-      .find(
-        (m): m is { type: 'watch'; id: number } =>
-          typeof m === 'object' && m !== null && (m as { type?: unknown }).type === 'watch',
-      );
-    expect(watchMsg).toBeDefined();
-
-    await rig.deliver(
-      fixture,
-      valuesMsg(2520, { 'engine.speed': 800 }, { connectionId: 1, watchId: watchMsg!.id }),
-      valuesMsg(2570, { 'engine.speed': 800 }, { connectionId: 1, watchId: watchMsg!.id }),
-    );
-
-    const lines = [...svg.querySelectorAll('polyline.line')];
-    expect(lines).toHaveLength(2);
-    expect(svg.querySelectorAll('circle.dot')).toHaveLength(0);
-    expect(parsePolylineXs(lines[0])).toHaveLength(2);
-    expect(parsePolylineXs(lines[1])).toHaveLength(2);
-    expect(svg.dataset['segments']).toBe('2');
-    expect(svg.dataset['gaps']).toBe('1');
-  });
-
-  it('(6) preserves gaps on Run end and resets cleanly on Run switch and variable switch', async () => {
+  it('preserves gaps on Run end and resets cleanly on Run switch and variable switch', async () => {
     const fixture = await mountGraph();
     await rig.deliver(fixture, valuesMsg(100, { 'engine.speed': 1000 }, { connectionId: 1 }));
     await rig.deliver(fixture, valuesMsg(200, { 'engine.speed': 1000 }, { connectionId: 1 }));
@@ -653,7 +483,7 @@ describe('GraphWidget gap segmentation (cases 1-7 and wire races)', () => {
     expect(svg.dataset['gaps']).toBe('1');
     expect(svg.querySelectorAll('polyline.line')).toHaveLength(2);
 
-    // Run 2 starts: all previous boundaries (including b=200) must be cleared.
+    // Run 2 starts: all previous history and boundaries are cleared.
     await rig.deliver(fixture, hello('ready', '2'), synced('2'));
     const sock = rig.fake.last();
     const watch2 = [...sock.sent]
@@ -682,19 +512,7 @@ describe('GraphWidget gap segmentation (cases 1-7 and wire races)', () => {
     expect(svg.dataset['gaps']).toBe('0');
     expect(svg.querySelectorAll('polyline.line')).toHaveLength(1);
 
-    // Introduce a gap on engine.speed, then switch widget ref to engine.demand: tracker resets.
-    await rig.deliver(fixture, peerMsg(false, 0, 'inc-Engine', '2'));
-    await rig.deliver(fixture, peerMsg(true, 2, 'inc-Engine-2', '2'));
-    await rig.deliver(
-      fixture,
-      valuesMsg(
-        700,
-        { 'engine.speed': 1050 },
-        { runId: '2', connectionId: 2, watchId: watch2!.id },
-      ),
-    );
-    expect(svg.dataset['gaps']).toBe('1');
-
+    // Switch widget ref to engine.demand: draws only engine.demand history.
     fixture.componentRef.setInput('ref', ref('engine.demand'));
     fixture.detectChanges();
     await vi.advanceTimersByTimeAsync(BATCH_MS);
@@ -710,19 +528,19 @@ describe('GraphWidget gap segmentation (cases 1-7 and wire races)', () => {
       valuesMsg(
         100,
         { 'engine.demand': 20 },
-        { runId: '2', connectionId: 2, watchId: watchDemand!.id },
+        { runId: '2', connectionId: 1, watchId: watchDemand!.id },
       ),
       valuesMsg(
         500,
         { 'engine.demand': 25 },
-        { runId: '2', connectionId: 2, watchId: watchDemand!.id },
+        { runId: '2', connectionId: 1, watchId: watchDemand!.id },
       ),
     );
     expect(svg.dataset['segments']).toBe('1');
     expect(svg.dataset['gaps']).toBe('0');
   });
 
-  it('(7) splits across null samples and does not false-split on off-screen visibility toggle', async () => {
+  it('splits across null samples and does not false-split on off-screen visibility toggle', async () => {
     const fixture = await mountGraph();
     for (const [ms, val] of [
       [100, 10],
@@ -739,7 +557,7 @@ describe('GraphWidget gap segmentation (cases 1-7 and wire races)', () => {
     expect(svg.querySelectorAll('polyline.line')).toHaveLength(2);
   });
 
-  it('(7-visibility) does not false-split when toggled off-screen and back while history stays uninterrupted', async () => {
+  it('does not false-split when toggled off-screen and back while another watch keeps history uninterrupted', async () => {
     let listener: ((shown: boolean) => void) | null = null;
     vi.spyOn(TestBed.inject(Visibility), 'observe').mockImplementation(
       (_el: Element, cb: (shown: boolean) => void) => {
@@ -751,7 +569,6 @@ describe('GraphWidget gap segmentation (cases 1-7 and wire races)', () => {
       },
     );
     const fixture = await mountGraph();
-    // Keep another active watch on engine.speed so history remains uninterrupted while off-screen.
     const keepWatch = TestBed.inject(GUI_CLIENT).variables.watch([ref('engine.speed')], {
       periodMs: 100,
       history: 600,
@@ -777,7 +594,6 @@ describe('GraphWidget gap segmentation (cases 1-7 and wire races)', () => {
       await sendToAll(100, 1000);
       await sendToAll(200, 1050);
 
-      // Scroll off-screen, keep receiving uninterrupted samples, then scroll back on-screen.
       listener!(false);
       fixture.detectChanges();
       await sendToAll(300, 1100);
@@ -796,7 +612,7 @@ describe('GraphWidget gap segmentation (cases 1-7 and wire races)', () => {
   });
 });
 
-describe('workbench-waves gap segmentation and tracker', () => {
+describe('workbench-waves upstream segmentation and history inheritance', () => {
   const speedTrace: WaveSelection = {
     peer: 'Engine',
     name: 'engine.speed',
@@ -810,14 +626,13 @@ describe('workbench-waves gap segmentation and tracker', () => {
     unit: '',
   };
 
-  it('splits buildWaveTracks paths on M across null, non-finite, non-monotonic sampleMs, and breakAfterByKey', () => {
+  it('splits buildWaveTracks paths on M across null, non-finite, non-monotonic sampleMs, and upstream gapBefore', () => {
     const histories: WavePoint[][] = [
       [
-        { sampleMs: 100, value: 10 },
-        { sampleMs: 200, value: 10 },
-        { sampleMs: 300, value: null },
-        { sampleMs: 400, value: 10 },
-        { sampleMs: 500, value: 10 },
+        { sampleMs: 100, value: 1200 },
+        { sampleMs: 200, value: 1200 },
+        { sampleMs: 500, value: 1200, gapBefore: true, gapKind: 'peer-disconnected' },
+        { sampleMs: 600, value: 1200 },
       ],
       [
         { sampleMs: 100, value: false },
@@ -835,10 +650,11 @@ describe('workbench-waves gap segmentation and tracker', () => {
     expect(speedTrack.path.match(/\bM /g)).toHaveLength(2);
     expect(speedTrack.path.match(/\bL /g)).toHaveLength(2);
 
-    // Bool trace: 2-point segment + isolated 1-point segment after null (no H/V bridging!).
+    // Bool trace: 2-point segment + isolated 1-point segment rendered via zero-length round-cap dot path.
     expect(flagTrack.segments).toBe(2);
     expect(flagTrack.gaps).toBe(1);
     expect(flagTrack.dots).toHaveLength(1);
+    expect(flagTrack.dots[0]?.d).toBe(`M ${flagTrack.dots[0]!.x} ${flagTrack.dots[0]!.y} h 0`);
     expect(flagTrack.path.match(/\bM /g)).toHaveLength(2);
     expect(flagTrack.path.match(/\bH /g)).toHaveLength(1);
 
@@ -859,448 +675,250 @@ describe('workbench-waves gap segmentation and tracker', () => {
     expect(nonMonoTrack.segments).toBe(2);
     expect(nonMonoTrack.gaps).toBe(1);
     expect(nonMonoTrack.path.match(/\bM /g)).toHaveLength(2);
-
-    // Explicit breakAfterByKey splits same-value samples.
-    const sameValHist: WavePoint[][] = [
-      [
-        { sampleMs: 100, value: 1200 },
-        { sampleMs: 200, value: 1200 },
-        { sampleMs: 500, value: 1200 },
-        { sampleMs: 600, value: 1200 },
-      ],
-    ];
-    const breaks = new Map<string, ReadonlySet<number>>([[refKey(speedTrace), new Set([200])]]);
-    const [splitTrack] = buildWaveTracks(
-      [speedTrace],
-      sameValHist,
-      computeWaveDomain(sameValHist),
-      breaks,
-    );
-    expect(splitTrack.segments).toBe(2);
-    expect(splitTrack.gaps).toBe(1);
-    expect(splitTrack.path.match(/\bM /g)).toHaveLength(2);
   });
 
-  it('tracks ECU stop/restart (same value), generation change, WS disconnect, Run switch, and continuous Pause/Resume', () => {
-    const tracker = new WorkbenchWaveGapTracker();
-    const traces = [speedTrace];
-    const mkPeer = (
-      connected: boolean,
-      connectionId: number,
-      incarnation: string,
-    ): VariablePeer => ({
-      name: 'Engine',
-      connected,
-      step0_eligible: true,
-      connection_id: connectionId,
-      incarnation,
-      variables: [],
-    });
-    const mkReading = (sampleMs: number, value: number, paused: boolean, connectionId: number) => ({
-      Engine: {
-        'engine.speed': {
-          value,
-          sampleMs,
-          simMs: sampleMs,
-          paused,
-          sampleConnection: connectionId,
-        },
-      },
-    });
-
-    const hist: WavePoint[] = [
+  it('preserves inherited gapBefore/gapKind boundary in mergeWaveHistories when newest[0] overlaps post-gap sample', () => {
+    const key = refKey(speedTrace);
+    const inherited = new Map<string, readonly WavePoint[]>([
+      [
+        key,
+        [
+          { sampleMs: 100, value: 1200 },
+          { sampleMs: 200, value: 1200 },
+          { sampleMs: 500, value: 1200, gapBefore: true, gapKind: 'peer-disconnected' },
+        ],
+      ],
+    ]);
+    const live = new Map<string, readonly WavePoint[]>([
+      [
+        key,
+        [
+          { sampleMs: 500, value: 1200 },
+          { sampleMs: 600, value: 1200 },
+        ],
+      ],
+    ]);
+    const [merged] = mergeWaveHistories([speedTrace], live, inherited);
+    expect(merged).toEqual([
       { sampleMs: 100, value: 1200 },
       { sampleMs: 200, value: 1200 },
-    ];
-    let breaks = tracker.observe({
-      runKey: '1:inst:run1',
-      online: true,
-      runState: 'running',
-      connectionEpoch: 1,
-      variablesStatus: 'ready',
-      peers: [mkPeer(true, 1, 'inc-1')],
-      readings: mkReading(200, 1200, false, 1),
-      traces,
-      histories: [hist],
-    });
-    expect(breaks.size).toBe(0);
+      { sampleMs: 500, value: 1200, gapBefore: true, gapKind: 'peer-disconnected' },
+      { sampleMs: 600, value: 1200 },
+    ]);
+    const segments = toWaveformSegments(merged);
+    expect(segments).toHaveLength(2);
+    expect(segments[1]?.gapBefore).toBe('peer-disconnected');
 
-    // Pause -> Resume: must stay continuous (0 breaks).
-    hist.push({ sampleMs: 250, value: 1200 });
-    breaks = tracker.observe({
-      runKey: '1:inst:run1',
-      online: true,
-      runState: 'paused',
-      connectionEpoch: 1,
-      variablesStatus: 'ready',
-      peers: [mkPeer(true, 1, 'inc-1')],
-      readings: mkReading(250, 1200, true, 1),
-      traces,
-      histories: [hist],
-    });
-    expect(breaks.size).toBe(0);
-
-    hist.push({ sampleMs: 300, value: 1200 });
-    breaks = tracker.observe({
-      runKey: '1:inst:run1',
-      online: true,
-      runState: 'running',
-      connectionEpoch: 1,
-      variablesStatus: 'ready',
-      peers: [mkPeer(true, 1, 'inc-1')],
-      readings: mkReading(300, 1200, false, 1),
-      traces,
-      histories: [hist],
-    });
-    expect(breaks.size).toBe(0);
-
-    // ECU stop -> same-value restart (300 -> 600).
-    tracker.observe({
-      runKey: '1:inst:run1',
-      online: true,
-      runState: 'running',
-      connectionEpoch: 1,
-      variablesStatus: 'ready',
-      peers: [mkPeer(false, 0, 'inc-1')],
-      readings: mkReading(300, 1200, false, 1),
-      traces,
-      histories: [hist],
-    });
-    hist.push({ sampleMs: 600, value: 1200 }, { sampleMs: 700, value: 1200 });
-    breaks = tracker.observe({
-      runKey: '1:inst:run1',
-      online: true,
-      runState: 'running',
-      connectionEpoch: 1,
-      variablesStatus: 'ready',
-      peers: [mkPeer(true, 2, 'inc-2')],
-      readings: mkReading(700, 1200, false, 2),
-      traces,
-      histories: [hist],
-    });
-    expect([...(breaks.get(refKey(speedTrace)) ?? [])]).toEqual([300]);
-
-    // Immediate generation swap (cid 2 -> 3 without observed stop).
-    hist.push({ sampleMs: 900, value: 1200 }, { sampleMs: 1000, value: 1200 });
-    breaks = tracker.observe({
-      runKey: '1:inst:run1',
-      online: true,
-      runState: 'running',
-      connectionEpoch: 1,
-      variablesStatus: 'ready',
-      peers: [mkPeer(true, 3, 'inc-3')],
-      readings: mkReading(1000, 1200, false, 3),
-      traces,
-      histories: [hist],
-    });
-    expect([...(breaks.get(refKey(speedTrace)) ?? [])]).toEqual([300, 700]);
-
-    // WS disconnect & resync burst (epoch 1 -> 3).
-    tracker.observe({
-      runKey: '1:inst:run1',
-      online: false,
-      runState: 'running',
-      connectionEpoch: 2,
-      variablesStatus: 'connecting',
-      peers: [mkPeer(true, 3, 'inc-3')],
-      readings: mkReading(1000, 1200, false, 3),
-      traces,
-      histories: [hist],
-    });
-    hist.push({ sampleMs: 1400, value: 1200 }, { sampleMs: 1500, value: 1200 });
-    breaks = tracker.observe({
-      runKey: '1:inst:run1',
-      online: true,
-      runState: 'running',
-      connectionEpoch: 3,
-      variablesStatus: 'ready',
-      peers: [mkPeer(true, 3, 'inc-3')],
-      readings: mkReading(1500, 1200, false, 3),
-      traces,
-      histories: [hist],
-    });
-    expect([...(breaks.get(refKey(speedTrace)) ?? [])]).toEqual([300, 700, 1000]);
-
-    // Build tracks: 4 segments, 3 gaps, 4 M subpaths.
-    const [track] = buildWaveTracks(traces, [hist], computeWaveDomain([hist]), breaks);
-    expect(track.segments).toBe(4);
-    expect(track.gaps).toBe(3);
-    expect(track.path.match(/\bM /g)).toHaveLength(4);
-
-    // Export & inherit breaks cleanly for detached tabs.
-    const exported = tracker.exportBreaks(traces);
-    const merged = mergeInheritedBreaks(new Map(), exported);
-    expect(merged.get(refKey(speedTrace))).toEqual([300, 700, 1000]);
-
-    // Early post-restart values(cid: 4) before variables(connected: true, cid: 4) splits once at 1500.
-    tracker.observe({
-      runKey: '1:inst:run1',
-      online: true,
-      runState: 'running',
-      connectionEpoch: 3,
-      variablesStatus: 'ready',
-      peers: [mkPeer(false, 3, 'inc-3')],
-      readings: mkReading(1500, 1200, false, 3),
-      traces,
-      histories: [hist],
-    });
-    hist.push({ sampleMs: 1800, value: 1200 });
-    breaks = tracker.observe({
-      runKey: '1:inst:run1',
-      online: true,
-      runState: 'running',
-      connectionEpoch: 3,
-      variablesStatus: 'ready',
-      peers: [mkPeer(false, 3, 'inc-3')],
-      readings: mkReading(1800, 1200, false, 4),
-      traces,
-      histories: [hist],
-    });
-    expect([...(breaks.get(refKey(speedTrace)) ?? [])]).toEqual([300, 700, 1000, 1500]);
-    hist.push({ sampleMs: 1850, value: 1200 });
-    breaks = tracker.observe({
-      runKey: '1:inst:run1',
-      online: true,
-      runState: 'running',
-      connectionEpoch: 3,
-      variablesStatus: 'ready',
-      peers: [mkPeer(true, 4, 'inc-4')],
-      readings: mkReading(1850, 1200, false, 4),
-      traces,
-      histories: [hist],
-    });
-    expect([...(breaks.get(refKey(speedTrace)) ?? [])]).toEqual([300, 700, 1000, 1500]);
-
-    // Run end preserves breaks; Run switch resets cleanly.
-    const endedBreaks = tracker.observe({
-      runKey: '1:inst:run1',
-      online: true,
-      runState: 'ended',
-      connectionEpoch: 3,
-      variablesStatus: 'ended',
-      peers: [mkPeer(true, 4, 'inc-4')],
-      readings: mkReading(1850, 1200, false, 4),
-      traces,
-      histories: [hist],
-    });
-    expect([...(endedBreaks.get(refKey(speedTrace)) ?? [])]).toEqual([300, 700, 1000, 1500]);
-
-    const run2Hist: WavePoint[] = [
-      { sampleMs: 100, value: 1200 },
-      { sampleMs: 500, value: 1200 },
-    ];
-    const run2Breaks = tracker.observe({
-      runKey: '2:inst:run2',
-      online: true,
-      runState: 'running',
-      connectionEpoch: 3,
-      variablesStatus: 'ready',
-      peers: [mkPeer(true, 1, 'inc-run2')],
-      readings: mkReading(500, 1200, false, 1),
-      traces,
-      histories: [run2Hist],
-    });
-    expect(run2Breaks.size).toBe(0);
-    const [run2Track] = buildWaveTracks(
-      traces,
-      [run2Hist],
-      computeWaveDomain([run2Hist]),
-      run2Breaks,
-    );
-    expect(run2Track.segments).toBe(1);
-    expect(run2Track.gaps).toBe(0);
-  });
-
-  it('handles same-batch mid-flush swap without bridging pre-swap sample, validates malformed inherited breaks, and relays inherited breaks', () => {
-    const tracker = new WorkbenchWaveGapTracker();
-    const traces = [speedTrace];
-    const mkPeer = (
-      connected: boolean,
-      connectionId: number,
-      incarnation: string,
-    ): VariablePeer => ({
-      name: 'Engine',
-      connected,
-      step0_eligible: true,
-      connection_id: connectionId,
-      incarnation,
-      variables: [],
-    });
-    const mkReading = (sampleMs: number, value: number, connectionId: number) => ({
-      Engine: {
-        'engine.speed': {
-          value,
-          sampleMs,
-          simMs: sampleMs,
-          paused: false,
-          sampleConnection: connectionId,
-        },
-      },
-    });
-
-    // Initial [100, 200] on cid=1.
-    const hist: WavePoint[] = [
-      { sampleMs: 100, value: 800 },
-      { sampleMs: 200, value: 800 },
-    ];
-    tracker.observe({
-      runKey: '1:inst:run1',
-      online: true,
-      runState: 'running',
-      connectionEpoch: 1,
-      variablesStatus: 'ready',
-      peers: [mkPeer(true, 1, 'inc-1')],
-      readings: mkReading(200, 800, 1),
-      traces,
-      histories: [hist],
-    });
-
-    // Mid-batch: values(300, cid=1) updated live history, then variables(cid=2) fires before publish.
-    hist.push({ sampleMs: 300, value: 800 });
-    tracker.observe({
-      runKey: '1:inst:run1',
-      online: true,
-      runState: 'running',
-      connectionEpoch: 1,
-      variablesStatus: 'ready',
-      peers: [mkPeer(true, 2, 'inc-2')],
-      readings: mkReading(200, 800, 1),
-      traces,
-      histories: [hist],
-    });
-
-    // End of batch: post-swap values(600, 700, cid=2) published.
-    hist.push({ sampleMs: 600, value: 800 }, { sampleMs: 700, value: 800 });
-    const breaks = tracker.observe({
-      runKey: '1:inst:run1',
-      online: true,
-      runState: 'running',
-      connectionEpoch: 1,
-      variablesStatus: 'ready',
-      peers: [mkPeer(true, 2, 'inc-2')],
-      readings: mkReading(700, 800, 2),
-      traces,
-      histories: [hist],
-    });
-    expect([...(breaks.get(refKey(speedTrace)) ?? [])]).toEqual([300]);
-    const [track] = buildWaveTracks(traces, [hist], computeWaveDomain([hist]), breaks);
+    const [track] = buildWaveTracks([speedTrace], [merged], computeWaveDomain([merged]));
     expect(track.segments).toBe(2);
     expect(track.gaps).toBe(1);
-    expect(track.dots).toEqual([]);
+  });
 
-    // Malformed BroadcastChannel break payloads must never throw.
-    const existing = new Map<string, number[]>([[refKey(speedTrace), [100]]]);
+  it('inherits gapBefore across polling-phase offset without leaking unrelated later gaps', () => {
+    const key = refKey(speedTrace);
+
+    // Tab 2 opened right after the gap and received t=500 before Tab 1's first post-gap point t=520.
+    const [phaseOffset] = mergeWaveHistories(
+      [speedTrace],
+      new Map([
+        [
+          key,
+          [
+            { sampleMs: 500, value: 1200 },
+            { sampleMs: 520, value: 1200 },
+          ],
+        ],
+      ]),
+      new Map([
+        [
+          key,
+          [
+            { sampleMs: 100, value: 1200 },
+            { sampleMs: 200, value: 1200 },
+            { sampleMs: 520, value: 1200, gapBefore: true, gapKind: 'peer-change' },
+          ],
+        ],
+      ]),
+    );
+    const offsetSegments = toWaveformSegments(phaseOffset);
+    expect(offsetSegments).toHaveLength(2);
+    expect(offsetSegments[0]?.points.map((p) => p.sampleMs)).toEqual([100, 200]);
+    expect(offsetSegments[1]?.points.map((p) => p.sampleMs)).toEqual([500, 520]);
+    expect(offsetSegments[1]?.gapBefore).toBe('peer-change');
+
+    // Exact match at t=500 without gapBefore must NOT pull a later gap from t=520 onto t=500.
+    const [noFalseLeak] = mergeWaveHistories(
+      [speedTrace],
+      new Map([
+        [
+          key,
+          [
+            { sampleMs: 500, value: 1200 },
+            { sampleMs: 520, value: 1200, gapBefore: true, gapKind: 'resync' },
+          ],
+        ],
+      ]),
+      new Map([
+        [
+          key,
+          [
+            { sampleMs: 100, value: 1200 },
+            { sampleMs: 200, value: 1200 },
+            { sampleMs: 500, value: 1200 },
+            { sampleMs: 520, value: 1200, gapBefore: true, gapKind: 'resync' },
+          ],
+        ],
+      ]),
+    );
+    const noFalseLeakSegs = toWaveformSegments(noFalseLeak);
+    expect(noFalseLeakSegs).toHaveLength(2);
+    expect(noFalseLeakSegs[0]?.points.map((p) => p.sampleMs)).toEqual([100, 200, 500]);
+    expect(noFalseLeakSegs[1]?.points.map((p) => p.sampleMs)).toEqual([520]);
+    expect(noFalseLeakSegs[1]?.gapBefore).toBe('resync');
+
+    // If newest already carries its own gapBefore at <= 520, do not add a duplicate gap at 500.
+    const [alreadyMarked] = mergeWaveHistories(
+      [speedTrace],
+      new Map([
+        [
+          key,
+          [
+            { sampleMs: 500, value: 1200 },
+            { sampleMs: 520, value: 1200, gapBefore: true, gapKind: 'peer-disconnected' },
+          ],
+        ],
+      ]),
+      new Map([
+        [
+          key,
+          [
+            { sampleMs: 100, value: 1200 },
+            { sampleMs: 200, value: 1200 },
+            { sampleMs: 520, value: 1200, gapBefore: true, gapKind: 'peer-disconnected' },
+          ],
+        ],
+      ]),
+    );
+    const alreadyMarkedSegs = toWaveformSegments(alreadyMarked);
+    expect(alreadyMarkedSegs).toHaveLength(2);
+    expect(alreadyMarkedSegs[0]?.points.map((p) => p.sampleMs)).toEqual([100, 200, 500]);
+    expect(alreadyMarkedSegs[1]?.points.map((p) => p.sampleMs)).toEqual([520]);
+
+    // Phase-offset single restart where Tab 2 observes the post-gap point slightly later (530 > 520)
+    // must NOT duplicate the gap onto 500.
+    const [phaseOffsetSingleRestart] = mergeWaveHistories(
+      [speedTrace],
+      new Map([
+        [
+          key,
+          [
+            { sampleMs: 500, value: 1200 },
+            { sampleMs: 530, value: 1200, gapBefore: true, gapKind: 'peer-disconnected' },
+            { sampleMs: 550, value: 1200 },
+          ],
+        ],
+      ]),
+      new Map([
+        [
+          key,
+          [
+            { sampleMs: 100, value: 1200 },
+            { sampleMs: 200, value: 1200 },
+            { sampleMs: 480, value: 1200 },
+            { sampleMs: 520, value: 1200, gapBefore: true, gapKind: 'peer-disconnected' },
+          ],
+        ],
+      ]),
+    );
+    const singleRestartSegs = toWaveformSegments(phaseOffsetSingleRestart);
+    expect(singleRestartSegs).toHaveLength(2);
+    expect(singleRestartSegs[0]?.points.map((p) => p.sampleMs)).toEqual([100, 200, 480, 500]);
+    expect(singleRestartSegs[1]?.points.map((p) => p.sampleMs)).toEqual([530, 550]);
+    expect(singleRestartSegs[1]?.gapBefore).toBe('peer-disconnected');
+
+    // Two genuinely independent gaps (inherited gap before 520 AND a later live gap at 800 after 600)
+    // must both be preserved (3 segments, 2 gaps).
+    const [twoIndependentGaps] = mergeWaveHistories(
+      [speedTrace],
+      new Map([
+        [
+          key,
+          [
+            { sampleMs: 500, value: 1200 },
+            { sampleMs: 600, value: 1200 },
+            { sampleMs: 800, value: 1200, gapBefore: true, gapKind: 'peer-disconnected' },
+            { sampleMs: 900, value: 1200 },
+          ],
+        ],
+      ]),
+      new Map([
+        [
+          key,
+          [
+            { sampleMs: 100, value: 1200 },
+            { sampleMs: 200, value: 1200 },
+            { sampleMs: 520, value: 1200, gapBefore: true, gapKind: 'peer-disconnected' },
+          ],
+        ],
+      ]),
+    );
+    const twoGapSegs = toWaveformSegments(twoIndependentGaps);
+    expect(twoGapSegs).toHaveLength(3);
+    expect(twoGapSegs[0]?.points.map((p) => p.sampleMs)).toEqual([100, 200]);
+    expect(twoGapSegs[1]?.points.map((p) => p.sampleMs)).toEqual([500, 600]);
+    expect(twoGapSegs[1]?.gapBefore).toBe('peer-disconnected');
+    expect(twoGapSegs[2]?.points.map((p) => p.sampleMs)).toEqual([800, 900]);
+    expect(twoGapSegs[2]?.gapBefore).toBe('peer-disconnected');
+  });
+
+  it('sanitizes malformed BroadcastChannel histories and scopes inherited waves by run key', () => {
+    const key = refKey(speedTrace);
+    const existing = new Map<string, WavePoint[]>([[key, [{ sampleMs: 100, value: 1200 }]]]);
+
     for (const malformed of [
       null,
       undefined,
       {},
       'not-an-array',
       42,
-      [null, 123, ['only-key'], [123, [200]], [refKey(speedTrace), 'not-array']],
+      [null, 123, ['only-key'], [123, []], [key, 'not-array']],
     ]) {
-      expect(() =>
-        mergeInheritedBreaks(existing, malformed as unknown as [string, number[]][]),
-      ).not.toThrow();
+      expect(() => mergeInheritedHistories(existing, malformed)).not.toThrow();
     }
-    const sanitized = mergeInheritedBreaks(existing, [
-      null,
-      [123, [50]],
-      [refKey(speedTrace), [Number.NaN, Number.POSITIVE_INFINITY, 'bad', 300]],
-    ] as unknown as [string, number[]][]);
-    expect(sanitized.get(refKey(speedTrace))).toEqual([100, 300]);
 
-    // A fresh tab that has inherited breaks but hasn't observed locally still relays them.
-    const freshTab = new WorkbenchWaveGapTracker();
-    expect(freshTab.exportBreaks(traces, sanitized)).toEqual([[refKey(speedTrace), [100, 300]]]);
-
-    // Scoped inherited waves and expectedRunKey prevent Run 1 breaks/histories from leaking into Run 2.
-    const run1Key = '1:inst:1';
-    const run2Key = '2:inst:2';
-    const inheritedRun1 = mergeScopedInheritedWaves(
-      emptyInheritedWaves(),
-      run1Key,
+    const sanitized = mergeInheritedHistories(existing, [
       [
+        key,
         [
-          refKey(speedTrace),
-          [
-            { sampleMs: 100, value: 1200 },
-            { sampleMs: 200, value: 1200 },
-            { sampleMs: 500, value: 1200 },
-          ],
+          { sampleMs: Number.NaN, value: 1 },
+          { sampleMs: 100, value: 1200 },
+          { sampleMs: 200, value: 1200, gapBefore: true, gapKind: 'unknown-kind' },
+          { sampleMs: 500, value: 1200, gapBefore: true, gapKind: 'peer-disconnected' },
         ],
       ],
-      [[refKey(speedTrace), [200]]],
-    );
-    expect(readScopedInheritedWaves(inheritedRun1, run1Key).breaks.get(refKey(speedTrace))).toEqual(
-      [200],
-    );
-    const scopedForRun2 = readScopedInheritedWaves(inheritedRun1, run2Key);
-    expect(scopedForRun2.histories.size).toBe(0);
-    expect(scopedForRun2.breaks.size).toBe(0);
+    ]);
+    expect(sanitized.get(key)).toEqual([
+      { sampleMs: 100, value: 1200 },
+      { sampleMs: 200, value: 1200, gapBefore: true },
+      { sampleMs: 500, value: 1200, gapBefore: true, gapKind: 'peer-disconnected' },
+    ]);
+    expect('gapBefore' in sanitized.get(key)![0]!).toBe(false);
+    expect('gapKind' in sanitized.get(key)![1]!).toBe(false);
 
-    // Tab 2 tracker observed Run 1 with a break at 200 ms; when Run 2 starts, exportBreaks
-    // scoped to run2Key must export zero breaks even before observe() runs on Run 2.
-    const tab2Tracker = new WorkbenchWaveGapTracker();
-    tab2Tracker.observe({
-      runKey: run1Key,
-      online: true,
-      runState: 'running',
-      connectionEpoch: 1,
-      variablesStatus: 'ready',
-      peers: [mkPeer(true, 1, 'inc-1')],
-      readings: mkReading(500, 1200, 1),
-      traces,
-      histories: [
+    // Scoped inherited waves never leak Run 1 history into Run 2.
+    const run1Key = '1:inst:1';
+    const run2Key = '2:inst:2';
+    const inheritedRun1 = mergeScopedInheritedWaves(emptyInheritedWaves(), run1Key, [
+      [
+        key,
         [
           { sampleMs: 100, value: 1200 },
           { sampleMs: 200, value: 1200 },
-          { sampleMs: 500, value: 1200 },
+          { sampleMs: 500, value: 1200, gapBefore: true, gapKind: 'peer-disconnected' },
         ],
       ],
-      inheritedBreaks: readScopedInheritedWaves(inheritedRun1, run1Key).breaks,
-    });
-    expect(
-      tab2Tracker.exportBreaks(
-        traces,
-        readScopedInheritedWaves(inheritedRun1, run1Key).breaks,
-        run1Key,
-      ),
-    ).toEqual([[refKey(speedTrace), [200]]]);
-    expect(tab2Tracker.exportBreaks(traces, scopedForRun2.breaks, run2Key)).toEqual([]);
-
-    // Synchronous session-switch observe (before variables/readings switch) with scoped empty inputs
-    // resets tracker cleanly for Run 2 without leaking Run 1's 200 ms break.
-    tab2Tracker.observe({
-      runKey: run2Key,
-      online: true,
-      runState: 'running',
-      connectionEpoch: 1,
-      variablesStatus: 'unknown',
-      peers: [],
-      readings: {},
-      traces,
-      histories: [[]],
-      inheritedBreaks: scopedForRun2.breaks,
-    });
-    const run2Hist: WavePoint[] = [
-      { sampleMs: 100, value: 1200 },
-      { sampleMs: 200, value: 1200 },
-      { sampleMs: 300, value: 1200 },
-      { sampleMs: 400, value: 1200 },
-    ];
-    const run2Breaks = tab2Tracker.observe({
-      runKey: run2Key,
-      online: true,
-      runState: 'running',
-      connectionEpoch: 1,
-      variablesStatus: 'ready',
-      peers: [mkPeer(true, 1, 'inc-run2')],
-      readings: mkReading(400, 1200, 1),
-      traces,
-      histories: [run2Hist],
-      inheritedBreaks: scopedForRun2.breaks,
-    });
-    expect(run2Breaks.size).toBe(0);
-    expect(tab2Tracker.exportBreaks(traces, scopedForRun2.breaks, run2Key)).toEqual([]);
+    ]);
+    expect(readScopedInheritedWaves(inheritedRun1, run1Key).get(key)).toHaveLength(3);
+    expect(readScopedInheritedWaves(inheritedRun1, run2Key).size).toBe(0);
   });
 });
