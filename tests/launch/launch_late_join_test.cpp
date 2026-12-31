@@ -190,6 +190,10 @@ void freerun_simple_can_stop_and_same_name_restart(const fs::path& ecu, const fs
 
     auto request = recording(sub);
     request.intent.record = {"A.step_count", "B.step_count"};
+    // Pace FreeRun at 1x real time so unthrottled 10 ms stepping cannot evict the pre-restart
+    // window past TimelineLimits::points_per_series under CI load; every B sample from t = 0
+    // across A's stop and restart remains retained and verified.
+    request.intent.speed = std::optional<double>(1.0);
     const auto report = run_file_with_driver(request, "Part 1", [&](DriverContext& dctx) {
         const std::shared_ptr<control::Hub> h = dctx.hub_latch.wait();
 
@@ -401,14 +405,86 @@ void freerun_simple_can_stop_and_same_name_restart(const fs::path& ecu, const fs
     const auto& b = record.series()[1];
     require(a.gaps.size() == 1 && a.gaps.front().kind == "generation_changed" && a.gaps.front().before &&
                 a.gaps.front().after < *a.gaps.front().before, "A must have a restart gap");
+    const auto format_b_series_diagnostics =
+        [](const scenario::TimelineRecord::Series& b_series, const scenario::TimelineRecord::Series& a_series,
+           std::optional<std::size_t> mismatch_index) {
+            auto opt_ns = [](const std::optional<SimTime>& t) -> std::string {
+                return t ? std::to_string(t->time_since_epoch().count()) : "null";
+            };
+            auto fmt_val = [](const control::Value& v) -> std::string {
+                if (const auto* iv = std::get_if<std::int64_t>(&v))
+                {
+                    return std::to_string(*iv);
+                }
+                if (const auto* dv = std::get_if<double>(&v))
+                {
+                    return std::to_string(*dv);
+                }
+                if (const auto* bv = std::get_if<bool>(&v))
+                {
+                    return *bv ? "true" : "false";
+                }
+                return "<other>";
+            };
+            std::ostringstream oss;
+            oss << "b.samples.size=" << b_series.samples.size() << " b.sample_count=" << b_series.sample_count
+                << " b.dropped=" << b_series.dropped << " b.dropped_from_ns=" << opt_ns(b_series.dropped_from)
+                << " b.dropped_before_ns=" << opt_ns(b_series.dropped_before)
+                << " b.first_sample_ns=" << opt_ns(b_series.first_sample)
+                << " b.last_sample_ns=" << opt_ns(b_series.last_sample) << " b.gaps.size=" << b_series.gaps.size();
+            if (!a_series.gaps.empty())
+            {
+                oss << " a.gap0.after_ns=" << a_series.gaps.front().after.time_since_epoch().count()
+                    << " a.gap0.before_ns=" << opt_ns(a_series.gaps.front().before);
+            }
+            if (mismatch_index && *mismatch_index < b_series.samples.size())
+            {
+                const std::size_t idx = *mismatch_index;
+                const auto& s = b_series.samples[idx];
+                const auto expected_count = static_cast<std::int64_t>(idx);
+                const SimTime expected_time = SimTime{} + 10ms * expected_count;
+                oss << " mismatch{i=" << idx << " expected_time_ns=" << expected_time.time_since_epoch().count()
+                    << " actual_time_ns=" << s.first.time_since_epoch().count()
+                    << " actual_last_ns=" << s.last.time_since_epoch().count()
+                    << " expected_val=" << (expected_count + 1) << " actual_val=" << fmt_val(s.value)
+                    << " count=" << s.count << " interval_ns=" << s.interval.count() << "} neighbors=[";
+                const std::size_t lo = idx > 0 ? idx - 1 : 0;
+                const std::size_t hi = std::min(b_series.samples.size(), idx + 2);
+                for (std::size_t k = lo; k < hi; ++k)
+                {
+                    if (k > lo)
+                    {
+                        oss << ",";
+                    }
+                    const auto& nk = b_series.samples[k];
+                    oss << "[" << k << "]{first_ns=" << nk.first.time_since_epoch().count()
+                        << ",last_ns=" << nk.last.time_since_epoch().count() << ",val=" << fmt_val(nk.value)
+                        << ",count=" << nk.count << "}";
+                }
+                oss << "]";
+            }
+            return oss.str();
+        };
+
     require(b.gaps.empty() && b.first_sample == SimTime{} && b.last_sample >= a.gaps.front().before,
-            "B must continue across the entire restart gap");
+            "B must continue across the entire restart gap: " + format_b_series_diagnostics(b, a, std::nullopt));
+    require(b.dropped == 0 && !b.dropped_from.has_value() && !b.dropped_before.has_value() &&
+                b.sample_count == b.samples.size() && !b.samples.empty(),
+            "B series must retain every sample without head eviction: " +
+                format_b_series_diagnostics(b, a, std::nullopt));
+    require(b.samples.front().first <= a.gaps.front().after && b.samples.back().last >= *a.gaps.front().before,
+            "B retained samples must span before and after A restart gap: " +
+                format_b_series_diagnostics(b, a, std::nullopt));
     for (std::size_t i = 0; i < b.samples.size(); ++i)
     {
         const auto& sample = b.samples[i];
         const auto count = static_cast<std::int64_t>(i);
-        require(sample.first == SimTime{} + 10ms * count && std::get<std::int64_t>(sample.value) == count + 1,
-                "B counter must advance by one every 10 ms");
+        const auto* val = std::get_if<std::int64_t>(&sample.value);
+        if (sample.count != 1 || sample.first != SimTime{} + 10ms * count || sample.last != sample.first ||
+            val == nullptr || *val != count + 1)
+        {
+            require(false, "B counter must advance by one every 10 ms: " + format_b_series_diagnostics(b, a, i));
+        }
     }
 
     // 7. Focused sub-step on a real control::Hub distinguishing same-generation reconnect vs new-generation restart.
