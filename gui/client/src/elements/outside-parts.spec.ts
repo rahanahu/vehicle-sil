@@ -111,6 +111,37 @@ afterEach(() => {
 });
 
 describe('<vsil-connect>', () => {
+  it('shows an automatic draft check refusal without refreshing or clearing the chosen NIC', async () => {
+    const front = fakeFront();
+    front.spies.connections.mockResolvedValueOnce(LIST).mockResolvedValue([]);
+    front.spies.check.mockRejectedValue(
+      new ActionError('target-not-listed', 'list the target again', 'refused'),
+    );
+    const part = await mount('vsil-connect', front, {
+      network: 'ETH_EXT',
+      'network-kind': 'ethernet',
+    });
+    const draft = front.createLaunchDraft({
+      mode: 'fixed',
+      file: 'simulation.yaml',
+      checkMode: 'auto',
+      checkDelayMs: 10,
+    });
+    part.draft = draft;
+    await settle();
+
+    const physical = part.querySelector<HTMLSelectElement>('[data-nic=physical]')!;
+    await open(physical);
+    choose(physical, 'eth0');
+    await settleCheck();
+
+    expect(physical.value).toBe('eth0');
+    expect(draft.get().selection.connect).toEqual({ ETH_EXT: { physical: 'eth0' } });
+    expect(lines(part, 'vsil-findings')).toEqual(['list the target again']);
+    expect(front.spies.connections).toHaveBeenCalledTimes(1);
+    draft.dispose();
+  });
+
   it('keeps choices for a network named __proto__ when listing SocketCAN targets again', async () => {
     const front = fakeFront();
     const network = '__proto__';

@@ -570,6 +570,13 @@ export class VsilConnectElement extends DraftPart {
         renderFindingsFromCheck(snap.check.result, target.intent);
         return;
       }
+      if (snap.checkMode === 'auto') {
+        // The draft owns the check and reports stale listings without changing a NIC selection.
+        checks++;
+        stopAsking();
+        if (snap.check.error !== null) say(findings, [snap.check.error.message]);
+        return;
+      }
       if (targetKey === checked) return;
       stopAsking();
       timer = setTimeout(check, CHECK_DELAY_MS);
