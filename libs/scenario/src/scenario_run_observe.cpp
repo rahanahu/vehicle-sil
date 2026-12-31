@@ -1684,13 +1684,14 @@ void ScenarioEngine::observe_started_peer_before_p(std::string_view name, SimTim
         {
             continue;
         }
-        std::vector<std::size_t> affected_dps;
+        std::vector<std::size_t> affected_derived_vars;
+        std::vector<DerivedBeforePUpdate> affected_derived_peers;
         const bool is_derived_source =
             derived_evaluator_ != nullptr &&
             std::find(derived_source_participants_.begin(), derived_source_participants_.end(), participant) !=
                 derived_source_participants_.end();
-        const std::vector<bool>* protect_healthy =
-            (before_p_derived_valid_ && before_p_derived_boundary_ == p) ? &before_p_derived_healthy_ : nullptr;
+        const std::vector<bool>* protect_healthy_vars =
+            (before_p_derived_valid_ && before_p_derived_boundary_ == p) ? &before_p_derived_var_healthy_ : nullptr;
         if (participant >= participants_read_.size() || !participants_read_[participant])
         {
             while (participant < availabilities_.size() && !availabilities_[participant].empty() &&
@@ -1780,7 +1781,8 @@ void ScenarioEngine::observe_started_peer_before_p(std::string_view name, SimTim
                 if (is_derived_source && derived_event_at_t && phase_ == Phase::Running)
                 {
                     evaluate_derived_for_started_peer(participant, t, p, /*use_before_p_for_others=*/true,
-                                                      protect_healthy, &affected_dps);
+                                                      protect_healthy_vars, &affected_derived_vars,
+                                                      &affected_derived_peers);
                     if (phase_ != Phase::Running)
                     {
                         return;
@@ -1792,9 +1794,56 @@ void ScenarioEngine::observe_started_peer_before_p(std::string_view name, SimTim
         if (scenario_.has_conditional_steps && before_p_valid_ && before_p_boundary_ == p)
         {
             snapshot_before_p_participant(participant);
-            for (const std::size_t dp : affected_dps)
+            for (const std::size_t v : affected_derived_vars)
             {
-                snapshot_before_p_participant(dp);
+                snapshot_before_p_variable(v);
+            }
+            for (const DerivedBeforePUpdate& upd : affected_derived_peers)
+            {
+                if (upd.participant >= before_p_peers_.size() || upd.participant >= scenario_.participants.size())
+                {
+                    continue;
+                }
+                BeforePParticipant& bp = before_p_peers_[upd.participant];
+                bp.generation = upd.participant < peer_generation_.size() ? peer_generation_[upd.participant] : 0;
+                if (upd.stepped)
+                {
+                    bp.disconnected_at.reset();
+                    if (!bp.observed_first_step || upd.at < *bp.observed_first_step)
+                    {
+                        bp.observed_first_step = upd.at;
+                    }
+                    if (!bp.last_sample_time || upd.at > *bp.last_sample_time)
+                    {
+                        bp.last_sample_time = upd.at;
+                    }
+                    const std::int64_t period_ns = scenario_.participants[upd.participant].step.count();
+                    const std::int64_t t_ns = to_ns(upd.at);
+                    if (bp.observed_first_step && period_ns > 0 &&
+                        detail::is_on_step_grid_ns(t_ns, to_ns(*bp.observed_first_step), period_ns) &&
+                        (!bp.last_grid_sample_time || upd.at > *bp.last_grid_sample_time))
+                    {
+                        bp.last_grid_sample_time = upd.at;
+                    }
+                }
+                else
+                {
+                    bool any_valid_before_p_var = false;
+                    for (std::size_t v = 0; v < before_p_vars_.size() && v < scenario_.variables.size(); ++v)
+                    {
+                        if (scenario_.variables[v].participant == upd.participant && before_p_vars_[v].value.has_value())
+                        {
+                            any_valid_before_p_var = true;
+                            break;
+                        }
+                    }
+                    if (!any_valid_before_p_var)
+                    {
+                        bp.observed_first_step.reset();
+                        bp.last_sample_time.reset();
+                        bp.last_grid_sample_time.reset();
+                    }
+                }
             }
         }
 
@@ -1829,7 +1878,8 @@ void ScenarioEngine::observe_started_peer_before_p(std::string_view name, SimTim
                     // Another source peer became unhealthy at t == p while settling; reconcile live
                     // dependent derived plugins at t == p without modifying before_p_*.
                     evaluate_derived_for_started_peer(participant, p, p, /*use_before_p_for_others=*/false,
-                                                      protect_healthy, /*affected_dps=*/nullptr);
+                                                      protect_healthy_vars, /*affected_vars=*/nullptr,
+                                                      /*affected_peers=*/nullptr);
                     if (phase_ != Phase::Running)
                     {
                         return;

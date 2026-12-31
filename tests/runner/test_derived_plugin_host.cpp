@@ -563,6 +563,78 @@ void test_source_scoping_and_monotonic_trigger()
     CHECK(outs[3].participant == "DerivedB");
     CHECK(outs[3].state == DerivedOutputState::Held);
     CHECK(outs[4].state == DerivedOutputState::Held);
+
+    // Generation regression: advance Dashboard to gen=2 @ 40 ms (seq=1), then feed stale gen=1 @ 35 ms (seq=8).
+    // MUST stay Held (never re-trigger or regress last_trigger_key back to gen=1).
+    res = host.evaluate(40'000'000, 45'000'000,
+                        {make_in("Engine.v", 9.0, 40'000'000, 2, 2, true, false),
+                         make_in("Dashboard.v", 10.0, 40'000'000, 1, 2, true, false),
+                         make_in("Dashboard.w", 10.0, 40'000'000, 1, 2, true, false)},
+                        outs);
+    CHECK(res.status == DerivedEvalStatus::Ok);
+    CHECK(outs[3].state == DerivedOutputState::NewSample);
+
+    res = host.evaluate(35'000'000, 45'000'000,
+                        {make_in("Engine.v", 9.0, 40'000'000, 2, 2, true, false),
+                         make_in("Dashboard.v", 10.0, 35'000'000, 8, 1, true, false),
+                         make_in("Dashboard.w", 10.0, 35'000'000, 8, 1, true, false)},
+                        outs);
+    CHECK(res.status == DerivedEvalStatus::Ok);
+    CHECK(outs[3].participant == "DerivedB");
+    CHECK(outs[3].state == DerivedOutputState::Held);
+
+    // Same-timestamp sequence regression: advance to (gen=2, 40 ms, seq=2), then feed (gen=2, 40 ms, seq=1).
+    // MUST stay Held and MUST NOT regress last_trigger_key (repeating seq=2 afterwards also stays Held).
+    res = host.evaluate(40'000'000, 45'000'000,
+                        {make_in("Engine.v", 9.0, 40'000'000, 2, 2, true, false),
+                         make_in("Dashboard.v", 10.0, 40'000'000, 2, 2, true, false),
+                         make_in("Dashboard.w", 10.0, 40'000'000, 2, 2, true, false)},
+                        outs);
+    CHECK(res.status == DerivedEvalStatus::Ok);
+    CHECK(outs[3].state == DerivedOutputState::NewSample);
+
+    res = host.evaluate(40'000'000, 45'000'000,
+                        {make_in("Engine.v", 9.0, 40'000'000, 2, 2, true, false),
+                         make_in("Dashboard.v", 10.0, 40'000'000, 1, 2, true, false),
+                         make_in("Dashboard.w", 10.0, 40'000'000, 1, 2, true, false)},
+                        outs);
+    CHECK(res.status == DerivedEvalStatus::Ok);
+    CHECK(outs[3].state == DerivedOutputState::Held);
+
+    res = host.evaluate(40'000'000, 45'000'000,
+                        {make_in("Engine.v", 9.0, 40'000'000, 2, 2, true, false),
+                         make_in("Dashboard.v", 10.0, 40'000'000, 2, 2, true, false),
+                         make_in("Dashboard.w", 10.0, 40'000'000, 2, 2, true, false)},
+                        outs);
+    CHECK(res.status == DerivedEvalStatus::Ok);
+    CHECK(outs[3].state == DerivedOutputState::Held);
+
+    // Unhealthy watermark regression: while DerivedA is unhealthy (Dashboard stopped) with Engine trigger at
+    // (gen=2, 40 ms, seq=2), an older (gen=1, 35 ms, seq=8) unhealthy call MUST NOT regress the watermark.
+    res = host.evaluate(40'000'000, 45'000'000,
+                        {make_in("Engine.v", 9.0, 40'000'000, 2, 2, true, false),
+                         make_in("Dashboard.v", std::nullopt, std::nullopt, 0, 2, false, true),
+                         make_in("Dashboard.w", std::nullopt, std::nullopt, 0, 2, false, true)},
+                        outs);
+    CHECK(res.status == DerivedEvalStatus::Ok);
+    CHECK(outs[0].state == DerivedOutputState::Invalid);
+
+    res = host.evaluate(35'000'000, 45'000'000,
+                        {make_in("Engine.v", 9.0, 35'000'000, 8, 1, true, false),
+                         make_in("Dashboard.v", std::nullopt, std::nullopt, 0, 2, false, true),
+                         make_in("Dashboard.w", std::nullopt, std::nullopt, 0, 2, false, true)},
+                        outs);
+    CHECK(res.status == DerivedEvalStatus::Ok);
+    CHECK(outs[0].state == DerivedOutputState::Invalid);
+
+    // Recovering Dashboard with Engine still at (gen=2, 40 ms, seq=2) MUST stay Invalid (no retroactive fire!).
+    res = host.evaluate(45'000'000, 45'000'000,
+                        {make_in("Engine.v", 9.0, 40'000'000, 2, 2, true, false),
+                         make_in("Dashboard.v", 10.0, 45'000'000, 1, 3, true, false),
+                         make_in("Dashboard.w", 10.0, 45'000'000, 1, 3, true, false)},
+                        outs);
+    CHECK(res.status == DerivedEvalStatus::Ok);
+    CHECK(outs[0].state == DerivedOutputState::Invalid);
 }
 
 } // namespace

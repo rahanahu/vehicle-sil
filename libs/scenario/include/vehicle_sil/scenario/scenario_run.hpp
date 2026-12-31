@@ -667,6 +667,7 @@ private:
     }
     void snapshot_before_p(SimTime p);
     void snapshot_before_p_participant(std::size_t participant);
+    void snapshot_before_p_variable(std::size_t variable);
     void snapshot_before_p_derived(SimTime p);
     struct ConditionEvalOutcome
     {
@@ -900,20 +901,29 @@ private:
     std::vector<std::size_t> derived_source_participants_{};
     std::vector<InternalInputVar> internal_inputs_{};
     std::vector<std::tuple<std::uint64_t, std::uint64_t, std::int64_t, std::uint8_t>> derived_last_var_keys_{};
+    struct DerivedBeforePUpdate
+    {
+        std::size_t participant = 0;
+        SimTime at{};
+        bool stepped = false;
+    };
     [[nodiscard]] bool is_derived_participant(std::size_t p) const noexcept;
     void resolve_internal_inputs_for_peer(std::size_t p);
     [[nodiscard]] DerivedInputSample build_derived_input_sample(std::string_view full) const;
     void apply_derived_outputs(SimTime t, const std::vector<DerivedOutputValue>& outs,
-                               const std::vector<bool>* allowed_dp, std::vector<std::size_t>* affected_dps);
+                               const std::vector<bool>* allowed_dp, const std::vector<bool>* protect_healthy_vars,
+                               std::vector<std::size_t>* affected_vars,
+                               std::vector<DerivedBeforePUpdate>* affected_peers);
     void evaluate_derived(SimTime t, SimTime p);
     void evaluate_derived_for_started_peer(std::size_t started_participant, SimTime t, SimTime p,
                                            bool use_before_p_for_others,
-                                           const std::vector<bool>* protect_healthy_before_p,
-                                           std::vector<std::size_t>* affected_dps);
+                                           const std::vector<bool>* protect_healthy_vars,
+                                           std::vector<std::size_t>* affected_vars,
+                                           std::vector<DerivedBeforePUpdate>* affected_peers);
     bool before_p_derived_valid_ = false;
     SimTime before_p_derived_boundary_{};
     std::vector<DerivedInputSample> before_p_derived_inputs_{};
-    std::vector<bool> before_p_derived_healthy_{};
+    std::vector<bool> before_p_derived_var_healthy_{};
     std::vector<std::optional<SimTime>> peer_first_step_; ///< per participant: observed first step (nullopt if unobserved)
     std::vector<ParticipantSampling> sampling_;           ///< per participant: accepted sample/sequence tracking
     bool before_p_valid_ = false;

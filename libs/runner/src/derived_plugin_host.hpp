@@ -94,7 +94,7 @@ private:
         // Consumed trigger watermark is strictly separated from post-reset gating so a
         // non-trigger dependency outage + restart can never re-consume an older slow trigger.
         bool has_consumed_trigger = false;
-        std::tuple<std::uint64_t, std::uint64_t, std::int64_t> last_trigger_key{0, 0, -1};
+        std::tuple<std::uint64_t, std::int64_t, std::uint64_t> last_trigger_key{0, -1, 0}; // (gen, sample_ns, seq)
         bool need_new_trigger_after_reset = false;
         bool was_healthy = false;
     };

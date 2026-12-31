@@ -548,12 +548,9 @@ scenario::DerivedEvalResult DerivedPluginHost::evaluate_impl(
                                         trig_unhealthy.value.has_value() && trig_unhealthy.sample_ns.has_value();
                 if (trig_valid)
                 {
-                    const auto un_key = std::tuple<std::uint64_t, std::uint64_t, std::int64_t>{
-                        trig_unhealthy.gen, trig_unhealthy.seq, *trig_unhealthy.sample_ns};
-                    const bool same_gen =
-                        inst.has_consumed_trigger && (std::get<0>(un_key) == std::get<0>(inst.last_trigger_key));
-                    if (!inst.has_consumed_trigger || !same_gen ||
-                        std::get<2>(un_key) >= std::get<2>(inst.last_trigger_key))
+                    const auto un_key = std::tuple<std::uint64_t, std::int64_t, std::uint64_t>{
+                        trig_unhealthy.gen, *trig_unhealthy.sample_ns, trig_unhealthy.seq};
+                    if (!inst.has_consumed_trigger || un_key >= inst.last_trigger_key)
                     {
                         inst.has_consumed_trigger = true;
                         inst.last_trigger_key = un_key;
@@ -569,15 +566,9 @@ scenario::DerivedEvalResult DerivedPluginHost::evaluate_impl(
         }
 
         const scenario::DerivedInputSample& trig = inputs[inst.input_indices[inst.trigger_input_slot]];
-        const auto trig_key = std::tuple<std::uint64_t, std::uint64_t, std::int64_t>{
-            trig.gen, trig.seq, trig.sample_ns.value_or(-1)};
-        const bool same_gen =
-            inst.has_consumed_trigger && (std::get<0>(trig_key) == std::get<0>(inst.last_trigger_key));
-        const bool is_new_trigger =
-            !inst.has_consumed_trigger || !same_gen ||
-            (std::get<2>(trig_key) > std::get<2>(inst.last_trigger_key)) ||
-            (std::get<2>(trig_key) == std::get<2>(inst.last_trigger_key) &&
-             std::get<1>(trig_key) != std::get<1>(inst.last_trigger_key));
+        const auto trig_key = std::tuple<std::uint64_t, std::int64_t, std::uint64_t>{
+            trig.gen, trig.sample_ns.value_or(-1), trig.seq};
+        const bool is_new_trigger = !inst.has_consumed_trigger || trig_key > inst.last_trigger_key;
         if (!is_new_trigger)
         {
             const scenario::DerivedOutputState hold_or_invalid =

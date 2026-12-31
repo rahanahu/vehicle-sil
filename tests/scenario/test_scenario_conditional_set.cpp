@@ -1975,4 +1975,198 @@ TEST_CASE(scenario_if_after_start_unrelated_derived_before_p_survives_peer_disco
     }
 }
 
+TEST_CASE(scenario_if_after_start_shared_derived_participant_updates_started_output_and_preserves_sibling_before_p)
+{
+    using control::Causality;
+    using control::ValueType;
+
+    ScenarioCatalog cat = restart_conditional_catalog();
+    // Use 10 ms step on Dashboard to match shared Derived step_ms=10 cleanly on grid.
+    cat[1].step = 10ms;
+
+    control::VariableInfo engRatio;
+    engRatio.name = "eng_ratio";
+    engRatio.type = ValueType::Real;
+    engRatio.causality = Causality::Output;
+
+    control::VariableInfo dashRatio;
+    dashRatio.name = "dash_ratio";
+    dashRatio.type = ValueType::Real;
+    dashRatio.causality = Causality::Output;
+
+    cat.push_back(CatalogParticipant{"Derived", "", 10ms, {engRatio, dashRatio}});
+
+    const auto engineSchema = cat[0].variables;
+    const auto dashSchema = cat[1].variables;
+    const auto derivedSchema = cat[2].variables;
+
+    const DerivedManifestRead mr = read_derived_manifest(
+        R"({
+          "vehicle_sil_derived": 1,
+          "plugins": [
+            {
+              "id": "p_eng",
+              "plugin": "pass_eng",
+              "participant": "Derived",
+              "step_ms": 10,
+              "trigger": "Engine.engine.speed",
+              "inputs": ["Engine.engine.speed"],
+              "outputs": ["eng_ratio"]
+            },
+            {
+              "id": "p_dash",
+              "plugin": "pass_dash",
+              "participant": "Derived",
+              "step_ms": 10,
+              "trigger": "Dashboard.dash.mode",
+              "inputs": ["Dashboard.dash.mode"],
+              "outputs": ["dash_ratio"]
+            }
+          ]
+        })",
+        "shared_derived.json");
+    CHECK(mr.findings.empty());
+    CHECK(mr.manifest.has_value());
+    ScenarioContext ctx;
+    ctx.derived_manifest = &*mr.manifest;
+
+    const ScenarioRead sr = read_scenario(
+        "vehicle_sil_scenario: 2\n"
+        "inputs:\n"
+        "  Dashboard.dash.cmd: { dither: { triangle: { amplitude: 1, period_ms: 20 } } }\n"
+        "steps:\n"
+        "  - at_ms: 0\n"
+        "    set: { Dashboard.dash.cmd: 5 }\n"
+        "  - at_ms: 10\n"
+        "    stop: Engine\n"
+        "  - after_ms: 25\n"
+        "    expect: { Dashboard.dash.mode: 99 }\n"
+        "  - after_ms: 0\n"
+        "    start: Engine\n"
+        "  - after_ms: 0\n"
+        "    if:\n"
+        "      Derived.eng_ratio: 100\n"
+        "      Derived.dash_ratio: 10\n"
+        "    set: { Dashboard.dash.cmd: 77 }\n"
+        "  - after_ms: 5\n"
+        "    if:\n"
+        "      Derived.eng_ratio: 200\n"
+        "      Derived.dash_ratio: 99\n"
+        "    set: { Dashboard.dash.cmd: 88 }\n",
+        cat, ctx);
+    CHECK(sr.scenario.has_value());
+    const Scenario& s = *sr.scenario;
+
+    const std::size_t engIdx = participant_index(s, "Engine");
+    const std::size_t dashIdx = participant_index(s, "Dashboard");
+    const std::size_t derIdx = participant_index(s, "Derived");
+
+    std::vector<EnginePeer> initPeers(s.participants.size());
+    initPeers[engIdx] = EnginePeer{true, engineSchema, SimTime{0ms}};
+    initPeers[dashIdx] = EnginePeer{true, dashSchema, SimTime{0ms}};
+    initPeers[derIdx] = EnginePeer{true, derivedSchema, SimTime{0ms}};
+
+    StatefulTestDerivedEvaluator eval;
+    eval.derived_names = {"Derived"};
+    eval.source_parts = {"Engine", "Dashboard"};
+    eval.source_vars = {"Engine.engine.speed", "Dashboard.dash.mode"};
+    eval.plugins.push_back(StatefulTestDerivedEvaluator::PluginSpec{
+        "Derived",
+        "eng_ratio",
+        "Engine.engine.speed",
+        {"Engine.engine.speed"},
+        [](const std::vector<double>& xs) { return xs[0]; },
+    });
+    eval.plugins.push_back(StatefulTestDerivedEvaluator::PluginSpec{
+        "Derived",
+        "dash_ratio",
+        "Dashboard.dash.mode",
+        {"Dashboard.dash.mode"},
+        [](const std::vector<double>& xs) { return xs[0]; },
+    });
+
+    RestartConditionalPort port;
+    port.applied_at_for = [](const std::string& peer, SimTime at) -> SimTime {
+        if (peer == "Dashboard")
+        {
+            const std::int64_t ns = to_ns(at);
+            const std::int64_t step_ns = 10'000'000;
+            const std::int64_t rem = ns % step_ns;
+            return rem == 0 ? at : SimTime{SimDuration{ns + (step_ns - rem)}};
+        }
+        return at;
+    };
+    ScenarioEngine engine(s, 5ms, port);
+    engine.set_derived_evaluator(&eval);
+
+    port.on_peer_action = [&](const ScenarioStep& step, bool) -> PeerActionResult {
+        if (step.kind == StepKind::Stop)
+        {
+            return PeerActionResult::success();
+        }
+        engine.peer_started("Engine", EnginePeer{true, engineSchema, SimTime{30ms}});
+        engine.sample(engIdx, make_engine_snap(SimTime{30ms}, 100.0, 0, 1));
+        engine.sample(engIdx, make_engine_snap(SimTime{40ms}, 200.0, 0, 2));
+        return PeerActionResult::success();
+    };
+
+    engine.begin(initPeers);
+    engine.sample(engIdx, make_engine_snap(SimTime{0ms}, 50.0, 0, 1));
+    std::uint64_t dashSeq = 0;
+    bool settledAt40 = false;
+    for (int ms = 0; ms <= 60 && !engine.over(); ms += 5)
+    {
+        const SimTime p{std::chrono::milliseconds(ms)};
+        if (ms % 10 == 0 && ms < 40)
+        {
+            engine.sample(dashIdx, make_dash_snap(p, 10, 5, ++dashSeq));
+        }
+        else if (ms % 10 == 0 && ms > 40)
+        {
+            engine.sample(dashIdx, make_dash_snap(p, 99, 77, ++dashSeq));
+        }
+        const auto req = engine.tick_begin(p);
+        if (req)
+        {
+            if (ms == 40)
+            {
+                settledAt40 = true;
+                // Dashboard settles 99 @ 40 ms BEFORE start: Engine runs inside tick_after_settle(40 ms),
+                // advancing sibling Derived.dash_ratio to 99 @ 40 ms and sampling_[Derived] to 40 ms.
+                engine.sample(dashIdx, make_dash_snap(SimTime{40ms}, 99, 5, ++dashSeq));
+            }
+            (void)engine.tick_after_settle(p);
+        }
+    }
+
+    CHECK(settledAt40);
+    const ScenarioRun& run = engine.run();
+    CHECK(run.status == ScenarioStatus::Passed);
+    // Step 4 (P = 40 ms): Derived.eng_ratio reads gen 2 Engine (100 @ 30 ms) while sibling
+    // Derived.dash_ratio preserves strictly < 40 ms value (10 @ 30 ms), never leaking 99 @ 40 ms.
+    CHECK(run.steps[4].status == StepStatus::Passed);
+    CHECK(run.steps[4].issued);
+    CHECK(run.steps[4].condition != nullptr);
+    CHECK(run.steps[4].condition->matched);
+    CHECK(run.steps[4].condition->evaluated_at == SimTime{40ms});
+    CHECK_EQ(run.steps[4].condition->samples.size(), std::size_t{2});
+    CHECK(run.steps[4].condition->samples[0].variable == "Derived.eng_ratio");
+    CHECK(run.steps[4].condition->samples[0].sample == SimTime{30ms});
+    CHECK(run.steps[4].condition->samples[0].value == std::optional<control::Value>(100.0));
+    CHECK(run.steps[4].condition->samples[1].variable == "Derived.dash_ratio");
+    CHECK(run.steps[4].condition->samples[1].sample == SimTime{30ms});
+    CHECK(run.steps[4].condition->samples[1].value == std::optional<control::Value>(10.0));
+    // Step 5 (P' = 45 ms): live sampling_[Derived] must NOT have regressed from 40 ms, and both
+    // outputs at 40 ms (eng_ratio = 200, dash_ratio = 99) are cleanly visible strictly < 45 ms.
+    CHECK(run.steps[5].status == StepStatus::Passed);
+    CHECK(run.steps[5].issued);
+    CHECK(run.steps[5].condition != nullptr);
+    CHECK(run.steps[5].condition->matched);
+    CHECK(run.steps[5].condition->evaluated_at == SimTime{45ms});
+    CHECK(run.steps[5].condition->samples[0].sample == SimTime{40ms});
+    CHECK(run.steps[5].condition->samples[0].value == std::optional<control::Value>(200.0));
+    CHECK(run.steps[5].condition->samples[1].sample == SimTime{40ms});
+    CHECK(run.steps[5].condition->samples[1].value == std::optional<control::Value>(99.0));
+}
+
 
