@@ -70,30 +70,57 @@ struct SimulationController::Gate
     detail::TimeGate model;
     bool quit = false;
     std::thread thread; ///< completes held steps (run_gate())
-    std::mutex observer_mutex;
+    std::uint64_t wake_epoch = 0; ///< monotonic observer-wake epoch, guarded by `mutex`
+    std::mutex observer_mutex;    ///< serializes set_gate_observer() and observer() invocation
     std::function<void()> observer;
+    std::mutex notified_mutex;           ///< leaf lock (never held across callbacks) for notified_epoch
+    std::condition_variable observer_cv; ///< notified when `notified_epoch` advances
+    std::uint64_t notified_epoch = 0;    ///< highest observer-wake epoch delivered, guarded by `notified_mutex`
+
+    /// Schedules an observer wake while `mutex` is held; caller MUST pass the returned epoch to
+    /// `wake()` immediately after unlocking `mutex`.
+    [[nodiscard]] std::uint64_t schedule_observer_wake_locked() noexcept { return ++wake_epoch; }
 
     /// After a change of `model` (made under `mutex`, called without it).
-    void wake(bool notify_observer = true) noexcept
+    /// When `target_epoch` is set, invokes `observer` unless a newer gate transition has already
+    /// notified observers (`notified_epoch >= *target_epoch`), then publishes `notified_epoch`.
+    void wake(std::optional<std::uint64_t> target_epoch = std::nullopt) noexcept
     {
         cv.notify_all();
         waiter.notify();
-        if (!notify_observer)
+        if (!target_epoch)
         {
             return;
         }
-        const std::lock_guard lock(observer_mutex);
-        if (observer)
         {
-            try
+            const std::lock_guard lock(observer_mutex);
             {
-                observer();
+                const std::lock_guard nlock(notified_mutex);
+                if (notified_epoch >= *target_epoch)
+                {
+                    return;
+                }
             }
-            catch (...)
+            if (observer)
             {
-                // An observer must not disturb gate state transitions.
+                try
+                {
+                    observer();
+                }
+                catch (...)
+                {
+                    // An observer must not disturb gate state transitions.
+                }
+            }
+            {
+                const std::lock_guard nlock(notified_mutex);
+                if (*target_epoch > notified_epoch)
+                {
+                    notified_epoch = *target_epoch;
+                }
             }
         }
+        observer_cv.notify_all();
     }
 };
 
@@ -214,11 +241,13 @@ SimulationController::SimulationController(SimulationControllerOptions options) 
                     }
                     if (gate_)
                     {
+                        std::uint64_t wake_target = 0;
                         {
                             const std::lock_guard lock(gate_->mutex);
                             gate_->model.begin_last_step(now, Gate::Wall::now());
+                            wake_target = gate_->schedule_observer_wake_locked();
                         }
-                        gate_->wake();
+                        gate_->wake(wake_target);
                     }
                 }
                 return;
@@ -273,11 +302,13 @@ SimulationController::~SimulationController()
     end_window();
     if (gate_)
     {
+        std::uint64_t wake_target = 0;
         {
             const std::lock_guard lock(gate_->mutex);
             gate_->quit = true;
+            wake_target = gate_->schedule_observer_wake_locked();
         }
-        gate_->wake();
+        gate_->wake(wake_target);
         gate_->thread.join();
     }
 }
@@ -323,7 +354,7 @@ bool SimulationController::hold_step(SimTime now, SimDuration step)
     const bool failed_hold = options_.autonomous_participants && failed_participant().has_value();
     auto& g = *gate_;
     bool hold = false;
-    bool notify_observer = false;
+    std::optional<std::uint64_t> wake_target;
     {
         const std::lock_guard lock(g.mutex);
         hold = g.model.begin_step(now, step, Gate::Wall::now());
@@ -335,11 +366,14 @@ bool SimulationController::hold_step(SimTime now, SimDuration step)
         }
         // Defer observer wakeup on a scenario-guarded step (now > 0) until the guard owner
         // finishes ticking/flushing the step and advances guard_from().
-        notify_observer = !failed_hold && g.model.settled_paused();
+        if (hold && !failed_hold && g.model.settled_paused())
+        {
+            wake_target = g.schedule_observer_wake_locked();
+        }
     }
     if (hold)
     {
-        g.wake(notify_observer);
+        g.wake(wake_target);
     }
     return hold;
 }
@@ -424,52 +458,62 @@ void SimulationController::end_gate() noexcept
     notify_before_stop();
     if (gate_)
     {
+        std::uint64_t wake_target = 0;
         {
             const std::lock_guard lock(gate_->mutex);
             gate_->model.end(Gate::Wall::now());
+            wake_target = gate_->schedule_observer_wake_locked();
         }
-        gate_->wake();
+        gate_->wake(wake_target);
     }
 }
 
 void SimulationController::pause()
 {
     auto& g = gate();
+    std::uint64_t wake_target = 0;
     {
         const std::lock_guard lock(g.mutex);
         g.model.pause(Gate::Wall::now());
+        wake_target = g.schedule_observer_wake_locked();
     }
-    g.wake();
+    g.wake(wake_target);
 }
 
 void SimulationController::pause_at(SimTime t)
 {
     auto& g = gate();
+    std::uint64_t wake_target = 0;
     {
         const std::lock_guard lock(g.mutex);
         g.model.pause_at(t, Gate::Wall::now());
+        wake_target = g.schedule_observer_wake_locked();
     }
-    g.wake();
+    g.wake(wake_target);
 }
 
 void SimulationController::resume()
 {
     auto& g = gate();
+    std::uint64_t wake_target = 0;
     {
         const std::lock_guard lock(g.mutex);
         g.model.resume(Gate::Wall::now());
+        wake_target = g.schedule_observer_wake_locked();
     }
-    g.wake();
+    g.wake(wake_target);
 }
 
 void SimulationController::run_until(SimTime t)
 {
     auto& g = gate();
+    std::uint64_t wake_target = 0;
     {
         const std::lock_guard lock(g.mutex);
         g.model.run_until(t, Gate::Wall::now());
+        wake_target = g.schedule_observer_wake_locked();
     }
-    g.wake();
+    g.wake(wake_target);
 }
 
 void SimulationController::step(SimDuration d)
@@ -479,6 +523,7 @@ void SimulationController::step(SimDuration d)
         throw std::invalid_argument("SimulationController::step() needs d > 0");
     }
     auto& g = gate();
+    std::uint64_t wake_target = 0;
     {
         const std::lock_guard lock(g.mutex);
         if (runtime_->stop_requested() || (runtime_->started() && has_finished(PeerStatus{runtime_->state()})))
@@ -486,19 +531,22 @@ void SimulationController::step(SimDuration d)
             throw std::logic_error("SimulationController::step() requires a running, paused simulation");
         }
         g.model.step(d, Gate::Wall::now());
+        wake_target = g.schedule_observer_wake_locked();
     }
-    g.wake();
+    g.wake(wake_target);
 }
 
 void SimulationController::set_speed(std::optional<double> speed)
 {
     check_speed(speed);
     auto& g = gate();
+    std::uint64_t wake_target = 0;
     {
         const std::lock_guard lock(g.mutex);
         g.model.set_speed(speed, Gate::Wall::now());
+        wake_target = g.schedule_observer_wake_locked();
     }
-    g.wake();
+    g.wake(wake_target);
 }
 
 TimeState SimulationController::time_state() const
@@ -556,18 +604,20 @@ std::optional<SimTime> SimulationController::wait_until_paused(std::chrono::mill
 void SimulationController::guard_from(std::optional<SimTime> t)
 {
     auto& g = gate();
-    bool notify_observer = false;
+    std::optional<std::uint64_t> wake_target;
     {
         const std::lock_guard lock(g.mutex);
         const bool was_step_guarded = g.model.step_guarded();
         g.model.guard_from(t, Gate::Wall::now());
         // Wake observers only when releasing the guard on an already-paused step > 0 (whose
         // hold_step wakeup was deferred until the guard owner finished ticking/flushing).
-        // Unpaused per-step guard advances keep notify_observer == false (zero wake storm).
-        notify_observer =
-            was_step_guarded && !g.model.step_guarded() && g.model.paused() && g.model.now() > SimTime{};
+        // Unpaused per-step guard advances keep wake_target empty (zero wake storm).
+        if (was_step_guarded && !g.model.step_guarded() && g.model.paused() && g.model.now() > SimTime{})
+        {
+            wake_target = g.schedule_observer_wake_locked();
+        }
     }
-    g.wake(notify_observer);
+    g.wake(wake_target);
 }
 
 void SimulationController::release_startup_guard()
@@ -577,7 +627,7 @@ void SimulationController::release_startup_guard()
         const std::lock_guard lock(g.mutex);
         g.model.release_startup_guard(Gate::Wall::now());
     }
-    g.wake(false);
+    g.wake(std::nullopt);
 }
 
 bool SimulationController::pause_for_handover()
@@ -592,18 +642,21 @@ bool SimulationController::pause_for_handover()
     }
     auto& g = *gate_;
     bool paused = false;
-    bool notify_observer = false;
+    std::optional<std::uint64_t> wake_target;
     {
         const std::lock_guard lock(g.mutex);
         if (!runtime_->stop_requested() && runtime_->state() == orch::ParticipantState::Running && !g.model.ended())
         {
             paused = g.model.pause_for_handover(Gate::Wall::now());
-            notify_observer = paused && g.model.settled_paused();
+            if (paused && g.model.settled_paused())
+            {
+                wake_target = g.schedule_observer_wake_locked();
+            }
         }
     }
     if (paused)
     {
-        g.wake(notify_observer);
+        g.wake(wake_target);
     }
     return paused;
 }
@@ -650,6 +703,23 @@ void SimulationController::set_gate_observer(std::function<void()> observer)
     auto& g = gate();
     const std::lock_guard lock(g.observer_mutex);
     g.observer = std::move(observer);
+}
+
+bool SimulationController::wait_gate_observer_settled(std::chrono::milliseconds timeout) const
+{
+    if (!gate_)
+    {
+        return true;
+    }
+    auto& g = *gate_;
+    std::uint64_t target = 0;
+    {
+        const std::lock_guard lock(g.mutex);
+        target = g.wake_epoch;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    std::unique_lock lock(g.notified_mutex);
+    return g.observer_cv.wait_until(lock, deadline, [&] { return g.notified_epoch >= target; });
 }
 
 void SimulationController::set_before_stop(std::function<void()> hook)

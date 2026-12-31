@@ -79,6 +79,10 @@ struct TimeCommandsAccess
     static void end_dynamic_scenario(TimeCommands& commands, const std::function<void()>& on_result);
     /// Monotonic sequence incremented on every gate/pause WaitSignal notification (lock-free acquire).
     [[nodiscard]] static std::uint64_t gate_wake_seq(const TimeCommands& commands) noexcept;
+    /// Waits until every gate observer notification scheduled on the attached controller at or
+    /// before this call has finished updating `gate_wake_seq` (returns true when detached).
+    [[nodiscard]] static bool wait_gate_observer_settled(const TimeCommands& commands,
+                                                         std::chrono::milliseconds timeout);
     /// True while a dynamic scenario is executing under TimeCommands' state (lock-free acquire).
     [[nodiscard]] static bool dynamic_scenario_running(const TimeCommands& commands) noexcept;
     /// Atomically detaches `commands` under TimeCommands' mutex when `!detached`, no dynamic

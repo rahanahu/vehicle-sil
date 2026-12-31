@@ -785,6 +785,18 @@ std::uint64_t detail::TimeCommandsAccess::gate_wake_seq(const TimeCommands& comm
     return commands.state_->wait_signal->gate_wake_seq.load(std::memory_order_acquire);
 }
 
+bool detail::TimeCommandsAccess::wait_gate_observer_settled(const TimeCommands& commands,
+                                                            std::chrono::milliseconds timeout)
+{
+    const TimeCommands::State& s = *commands.state_;
+    const std::lock_guard lock(s.mutex);
+    if (s.detached || s.controller == nullptr)
+    {
+        return true;
+    }
+    return s.controller->wait_gate_observer_settled(timeout);
+}
+
 bool detail::TimeCommandsAccess::stop_requested(const TimeCommands& commands) noexcept
 {
     return commands.state_->stop_requested.load(std::memory_order_acquire);

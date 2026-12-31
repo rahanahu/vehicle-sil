@@ -473,6 +473,9 @@ private:
         return runtime_->shutdown_at_ && *runtime_->shutdown_at_ <= deadline;
     }
     [[nodiscard]] Gate& gate() const;
+    /// Waits until every gate observer wake scheduled at or before this call has finished running
+    /// (or been superseded by a newer gate transition that notified observers). Thread safe.
+    [[nodiscard]] bool wait_gate_observer_settled(std::chrono::milliseconds timeout) const;
     /// The thread of the start window: waits for the window, runs the function, completes.
     void run_window(std::chrono::steady_clock::time_point deadline);
     /// Tells the window's function to give up and waits for it (not for the thread).
