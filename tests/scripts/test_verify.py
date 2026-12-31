@@ -14,6 +14,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+import unittest
 from pathlib import Path
 from unittest import mock
 
@@ -398,10 +401,759 @@ def test_run_step_sanitizes_python_env_only() -> None:
         check(seen_env.get(kept) == polluted[kept], f"verify.run_step keeps {kept} ({seen_env.get(kept)!r})")
 
 
+def _write_atomic(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+    os.replace(tmp, path)
+
+
+class _RecordingStream:
+    """Thread-safe stderr double that signals an event whenever a line is written."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._chunks: list[str] = []
+        self._updated = threading.Condition(self._lock)
+
+    def write(self, text: str) -> int:
+        with self._updated:
+            self._chunks.append(text)
+            self._updated.notify_all()
+        return len(text)
+
+    def flush(self) -> None:
+        pass
+
+    def text(self) -> str:
+        with self._lock:
+            return "".join(self._chunks)
+
+    def lines(self) -> list[str]:
+        return self.text().splitlines()
+
+    def wait_for(self, predicate, timeout: float = 15.0) -> bool:
+        deadline = time.monotonic() + timeout
+        with self._updated:
+            while True:
+                if predicate("".join(self._chunks)):
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._updated.wait(timeout=remaining)
+
+
+class CiLiveProgressTest(unittest.TestCase):
+    def test_live_in_flight_fake_subprocess_reports_unconfirmed_before_release(self) -> None:
+        child_src = (
+            "import pathlib, sys, time\n"
+            "gate = pathlib.Path(sys.argv[1])\n"
+            "print('Test project /work/build/fake', flush=True)\n"
+            "print('    Start 1: slow.still_running', flush=True)\n"
+            "print('    Start 2: fast.done_already', flush=True)\n"
+            "print('1/2 Test #2: fast.done_already .................   Passed    0.01 sec', flush=True)\n"
+            "deadline = time.monotonic() + 30.0\n"
+            "while not gate.exists():\n"
+            "    if time.monotonic() >= deadline:\n"
+            "        sys.exit(99)\n"
+            "    time.sleep(0.01)\n"
+            "print('2/2 Test #1: slow.still_running ................   Passed    0.20 sec', flush=True)\n"
+            "print('100% tests passed, 0 tests failed out of 2', flush=True)\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            script = tmp / "fake_ctest.py"
+            gate = tmp / "release.gate"
+            log = tmp / "verify-linux-gcc-debug-test.log"
+            script.write_text(child_src, encoding="utf-8")
+
+            stream = _RecordingStream()
+            outcome: dict[str, object] = {}
+
+            def worker() -> None:
+                try:
+                    outcome["result"] = verify.run_step(
+                        [sys.executable, str(script), str(gate)],
+                        log,
+                        preset="linux-gcc-debug",
+                        stage="test",
+                        progress_interval=0.05,
+                    )
+                except BaseException as exc:
+                    outcome["exc"] = exc
+
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}, clear=False),
+                contextlib.redirect_stderr(stream),
+            ):
+                t = threading.Thread(target=worker)
+                t.start()
+                try:
+                    got_heartbeat = stream.wait_for(
+                        lambda s: "unconfirmed in log:" in s and "slow.still_running (~" in s,
+                        timeout=15.0,
+                    )
+                    self.assertTrue(got_heartbeat, f"missing in-flight heartbeat; stderr={stream.text()!r}")
+                    # Verify assertions BEFORE releasing the child process.
+                    self.assertTrue(t.is_alive(), "child should still be blocked on release gate")
+                    before_release = stream.text()
+                    self.assertIn("verify: linux-gcc-debug [test] started", before_release)
+                    self.assertIn("unconfirmed in log: slow.still_running (~", before_release)
+                    self.assertNotIn("fast.done_already", before_release)
+                    self.assertNotIn("finished", before_release)
+                    self.assertNotIn(str(script), before_release)
+                    self.assertNotIn("Test project /work/build/fake", before_release)
+
+                    _write_atomic(gate, "go\n")
+                    t.join(timeout=15.0)
+                    self.assertFalse(t.is_alive(), "run_step did not finish after gate release")
+                finally:
+                    if not gate.exists():
+                        _write_atomic(gate, "go\n")
+                    t.join(timeout=15.0)
+
+            self.assertNotIn("exc", outcome, str(outcome.get("exc")))
+            code, elapsed = outcome["result"]  # type: ignore[misc]
+            self.assertEqual(code, 0)
+            self.assertGreaterEqual(elapsed, 0.0)
+            after_lines = stream.lines()
+            self.assertTrue(
+                after_lines[-1].startswith("verify: linux-gcc-debug [test] finished (exit 0,"),
+                after_lines,
+            )
+            log_text = log.read_text(encoding="utf-8")
+            self.assertTrue(log_text.startswith("$ "))
+            parsed = verify.Result(name="fake", kind="log")
+            self.assertTrue(verify.parse_ctest(log_text, parsed))
+            self.assertEqual(parsed.total, 2)
+            self.assertEqual(parsed.failed_tests, [])
+
+    def test_tracker_out_of_order_parallel_completions_and_top_n_cap(self) -> None:
+        tracker = verify._CTestLogTracker()
+        self.assertEqual(tracker.format_active(now=10.0), "unknown")
+
+        tracker.feed("    Start 1: suite.oldest\n", now=10.0)
+        tracker.feed("    Start 2: suite.fast\n", now=15.0)
+        # Mismatched (num, name) must NOT deregister Test #1.
+        tracker.feed("1/2 Test #1: suite.wrong_name ................   Passed    0.10 sec\n", now=16.0)
+        self.assertEqual(tracker.format_active(now=25.0), "suite.oldest (~15s), suite.fast (~10s)")
+
+        # Out-of-order completion: Test #2 finishes before Test #1.
+        tracker.feed("1/2 Test #2: suite.fast ......................   Passed    0.20 sec\n", now=20.0)
+        self.assertEqual(tracker.format_active(now=30.0), "suite.oldest (~20s)")
+
+        # Test #1 finishes last -> back to unknown.
+        tracker.feed("2/2 Test #1: suite.oldest ....................   Passed   20.00 sec\n", now=31.0)
+        self.assertEqual(tracker.format_active(now=32.0), "unknown")
+
+        # More than CI_PROGRESS_MAX_TESTS active: oldest-first + (+M more).
+        for i in range(1, 8):
+            tracker.feed(f"    Start {i}: t.{i}\n", now=100.0 + i * 2.0)
+        summary = tracker.format_active(now=120.0, limit=5)
+        self.assertEqual(
+            summary,
+            "t.1 (~18s), t.2 (~16s), t.3 (~14s), t.4 (~12s), t.5 (~10s) (+2 more)",
+        )
+
+    def test_tracker_repeat_restart_and_all_completion_statuses(self) -> None:
+        tracker = verify._CTestLogTracker()
+        # --repeat: Start #5, non-denominated completion, Start #5 again resets timestamp.
+        tracker.feed("    Start 5: repeat.case\n", now=10.0)
+        self.assertEqual(tracker.format_active(now=40.0), "repeat.case (~30s)")
+        tracker.feed("    Test #5: repeat.case .....................   Passed    0.12 sec\n", now=41.0)
+        self.assertEqual(tracker.format_active(now=42.0), "unknown")
+        tracker.feed("    Start 5: repeat.case\n", now=50.0)
+        self.assertEqual(tracker.format_active(now=55.0), "repeat.case (~5s)")
+        # Re-Start of same num without completion updates name and timestamp cleanly.
+        tracker.feed("    Start 5: repeat.renamed\n", now=60.0)
+        self.assertEqual(tracker.format_active(now=62.0), "repeat.renamed (~2s)")
+        tracker.feed("1/1 Test #5: repeat.renamed ..................   Passed    0.05 sec\n", now=63.0)
+        self.assertEqual(tracker.format_active(now=64.0), "unknown")
+
+        # Cover every CTest completion outcome (denominated, non-denominated, ANSI-colored).
+        cases = [
+            (10, "case.failed", "1/6 Test #10: case.failed ...................***Failed    1.20 sec"),
+            (11, "case.timeout", "2/6 Test #11: case.timeout ..................***Timeout 120.01 sec"),
+            (12, "case.not_run", "3/6 Test #12: case.not_run ..................***Not Run (Disabled)   0.00 sec"),
+            (13, "case.not_run_plain", "4/6 Test #13: case.not_run_plain ............***Not Run"),
+            (14, "case.aborted", "5/6 Test #14: case.aborted ....Subprocess aborted***Exception:   1.21 sec"),
+            (15, "case.segfault", "6/6 Test #15: case.segfault .................***Exception: SegFault  0.42 sec"),
+            (16, "case.skipped", "    Test #16: case.skipped ..................***Skipped   0.00 sec"),
+            (17, "case.ansi", "    Test #17: case.ansi ..................\x1b[32m   Passed\x1b[0m    0.05 sec"),
+        ]
+        for num, name, done_line in cases:
+            tracker.feed(f"    Start {num}: {name}\n", now=100.0)
+            self.assertIn(name, tracker.format_active(now=101.0), done_line)
+            tracker.feed(done_line + "\n", now=102.0)
+            self.assertEqual(tracker.format_active(now=103.0), "unknown", done_line)
+
+    def test_tracker_partial_line_chunks_and_crlf_splits(self) -> None:
+        tracker = verify._CTestLogTracker()
+        # Partial Start line without '\n' must NOT be registered.
+        tracker.feed("Start 7: par", now=10.0)
+        self.assertEqual(tracker.format_active(now=20.0), "unknown")
+        # Arriving newline completes the line and registers with arrival timestamp.
+        tracker.feed("tial_test\n", now=25.0)
+        self.assertEqual(tracker.format_active(now=30.0), "partial_test (~5s)")
+
+        # Partial completion line without '\n' must NOT deregister yet.
+        tracker.feed("1/2 Test #7: partial_test ...........   Pass", now=31.0)
+        self.assertEqual(tracker.format_active(now=32.0), "partial_test (~7s)")
+        tracker.feed("ed    0.10 sec\n", now=33.0)
+        self.assertEqual(tracker.format_active(now=34.0), "unknown")
+
+        # CRLF split across chunks must NOT fire on '\r' alone.
+        tracker.feed("    Start 8: crlf.case\r", now=40.0)
+        self.assertEqual(tracker.format_active(now=41.0), "unknown")
+        tracker.feed("\n", now=42.0)
+        self.assertEqual(tracker.format_active(now=45.0), "crlf.case (~3s)")
+
+        # Oversized single line without '\n' is dropped safely; next line still parses.
+        tracker.feed("x" * (verify._PROGRESS_MAX_PENDING_CHARS + 100), now=50.0)
+        tracker.feed("more_noise\n    Start 9: after.huge\n", now=51.0)
+        self.assertEqual(tracker.format_active(now=55.0), "crlf.case (~13s), after.huge (~4s)")
+
+    def test_no_trailing_output_after_normal_nonzero_and_interrupt(self) -> None:
+        for mode in ("ok", "nonzero", "interrupt"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
+                log = Path(d) / f"{mode}.log"
+                stream = _RecordingStream()
+                monitors: list[verify._StepProgressMonitor] = []
+                orig_cls = verify._StepProgressMonitor
+
+                def make_monitor(*args, **kwargs):
+                    m = orig_cls(*args, **kwargs)
+                    monitors.append(m)
+                    return m
+
+                def fake_run(cmd, cwd=None, env=None, stdout=None, stderr=None, stdin=None):
+                    stdout.write("    Start 1: active.case\n")
+                    stdout.flush()
+                    got_hb = stream.wait_for(lambda s: "active.case (~" in s, timeout=10.0)
+                    self.assertTrue(got_hb, f"mode={mode} never saw heartbeat: {stream.text()!r}")
+                    if mode == "interrupt":
+                        raise KeyboardInterrupt
+                    return subprocess.CompletedProcess(cmd, 0 if mode == "ok" else 1)
+
+                with (
+                    mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}, clear=False),
+                    mock.patch.object(verify, "_StepProgressMonitor", side_effect=make_monitor),
+                    mock.patch.object(verify.subprocess, "run", side_effect=fake_run),
+                    contextlib.redirect_stderr(stream),
+                ):
+                    if mode == "interrupt":
+                        with self.assertRaises(KeyboardInterrupt):
+                            verify.run_step(["ctest"], log, preset="p", stage="test", progress_interval=0.02)
+                    else:
+                        code, _ = verify.run_step(["ctest"], log, preset="p", stage="test", progress_interval=0.02)
+                        self.assertEqual(code, 0 if mode == "ok" else 1)
+
+                self.assertEqual(len(monitors), 1)
+                thread = monitors[0]._thread
+                self.assertIsNotNone(thread)
+                self.assertFalse(thread.is_alive(), f"mode={mode}: monitor thread still alive after return")
+
+                lines_right_after = stream.lines()
+                if mode == "interrupt":
+                    self.assertFalse(any("finished" in ln for ln in lines_right_after), lines_right_after)
+                else:
+                    expected_exit = 0 if mode == "ok" else 1
+                    self.assertTrue(
+                        lines_right_after[-1].startswith(f"verify: p [test] finished (exit {expected_exit},"),
+                        lines_right_after,
+                    )
+
+                # Negative check: no trailing lines emitted after return/interruption.
+                time.sleep(0.15)
+                self.assertEqual(stream.lines(), lines_right_after)
+
+        # Non-test stages (configure without log tail; build with Ninja progress tracking).
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "configure.log"
+            stream = _RecordingStream()
+
+            def fake_cfg(cmd, cwd=None, env=None, stdout=None, stderr=None, stdin=None):
+                self.assertTrue(stream.wait_for(lambda s: "verify: p [configure] running (" in s, timeout=10.0))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}, clear=False),
+                mock.patch.object(verify.subprocess, "run", side_effect=fake_cfg),
+                contextlib.redirect_stderr(stream),
+            ):
+                code, _ = verify.run_step(["cmake", "--preset", "p"], log, preset="p", stage="configure", progress_interval=0.02)
+            self.assertEqual(code, 0)
+            text = stream.text()
+            self.assertIn("verify: p [configure] started", text)
+            self.assertIn("verify: p [configure] running (", text)
+            self.assertNotIn("unconfirmed in log:", text)
+            self.assertNotIn("ninja:", text)
+            self.assertIn("verify: p [configure] finished (exit 0,", text)
+
+    def test_immediate_sanitized_failure_alerts_while_child_running(self) -> None:
+        """CTest Failed/Timeout/Exception/Not Run completions emit immediate sanitized stderr alerts
+        BEFORE the step exits, never leak raw failure bodies or workflow commands, ignore ***Skipped,
+        and preserve the full raw log intact."""
+        child_src = (
+            "import pathlib, sys, time\n"
+            "gate = pathlib.Path(sys.argv[1])\n"
+            "print('Test project /work/build/fake', flush=True)\n"
+            "print('    Start 1: suite.bad::error::inject\\x07name', flush=True)\n"
+            "print('1/4 Test #1: suite.bad::error::inject\\x07name .....***Failed    1.25 sec', flush=True)\n"
+            "print('::error::SECRET_RAW_FAILURE_BODY should never reach stderr', flush=True)\n"
+            "print('    Start 2: suite.timed_out', flush=True)\n"
+            "print('2/4 Test #2: suite.timed_out .................***Timeout  90.00 sec', flush=True)\n"
+            "print('    Start 3: suite.skip_me', flush=True)\n"
+            "print('3/4 Test #3: suite.skip_me ...................***Skipped   0.00 sec', flush=True)\n"
+            "print('    Start 4: suite.still_running', flush=True)\n"
+            "deadline = time.monotonic() + 30.0\n"
+            "while not gate.exists():\n"
+            "    if time.monotonic() >= deadline:\n"
+            "        sys.exit(99)\n"
+            "    time.sleep(0.01)\n"
+            "print('4/4 Test #4: suite.still_running .............   Passed    0.10 sec', flush=True)\n"
+            "print('50% tests passed, 2 tests failed out of 4', flush=True)\n"
+            "sys.exit(0)\n"  # deliberately exit 0 to prove alert never overrides exit code
+        )
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            script = tmp / "fake_fail_ctest.py"
+            gate = tmp / "release.gate"
+            log = tmp / "verify-fail-test.log"
+            script.write_text(child_src, encoding="utf-8")
+
+            stream = _RecordingStream()
+            outcome: dict[str, object] = {}
+
+            def worker() -> None:
+                try:
+                    outcome["result"] = verify.run_step(
+                        [sys.executable, str(script), str(gate)],
+                        log,
+                        preset="linux-gcc-release",
+                        stage="test",
+                        progress_interval=5.0,  # long heartbeat; alerts must arrive on short poll!
+                    )
+                except BaseException as exc:
+                    outcome["exc"] = exc
+
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}, clear=False),
+                contextlib.redirect_stderr(stream),
+            ):
+                t = threading.Thread(target=worker)
+                t.start()
+                try:
+                    # Wait for BOTH failure alerts while the 4th test is still blocked on gate.
+                    got_alerts = stream.wait_for(
+                        lambda s: (
+                            "failure: #1 suite.bad__error__inject_name (Failed, 1.25s)" in s
+                            and "failure: #2 suite.timed_out (Timeout, 90.00s)" in s
+                        ),
+                        timeout=10.0,
+                    )
+                    self.assertTrue(got_alerts, f"missing immediate alerts; stderr={stream.text()!r}")
+                    self.assertTrue(t.is_alive(), "child should still be alive waiting on gate")
+                    before = stream.text()
+                    self.assertNotIn("SECRET_RAW_FAILURE_BODY", before)
+                    self.assertNotIn("::error::", before)
+                    self.assertNotIn("\x07", before)
+                    self.assertNotIn("suite.skip_me", before)
+                    self.assertNotIn("finished", before)
+                    self.assertNotIn("running (", before)
+
+                    _write_atomic(gate, "go\n")
+                    t.join(timeout=15.0)
+                    self.assertFalse(t.is_alive())
+                finally:
+                    if not gate.exists():
+                        _write_atomic(gate, "go\n")
+                    t.join(timeout=15.0)
+
+            self.assertNotIn("exc", outcome, str(outcome.get("exc")))
+            code, _ = outcome["result"]  # type: ignore[misc]
+            self.assertEqual(code, 0, "immediate failure alerts must not alter run_step exit code")
+            raw_log = log.read_text(encoding="utf-8")
+            self.assertIn("::error::SECRET_RAW_FAILURE_BODY should never reach stderr", raw_log)
+            self.assertIn("50% tests passed, 2 tests failed out of 4", raw_log)
+
+    def test_failure_burst_and_total_aggregation(self) -> None:
+        stream = _RecordingStream()
+        mon = verify._StepProgressMonitor(
+            preset="p",
+            stage="test",
+            log=Path("unused.log"),
+            start_time=0.0,
+            interval=60.0,
+            stream=stream,
+        )
+        # Single burst of 8 failures -> emit first 3 + "+5 more in batch (total 8)".
+        burst = [(i, f"t.{i}", "Failed", "0.10") for i in range(1, 9)]
+        mon._emit_failures(burst)
+        lines = stream.lines()
+        self.assertEqual(len(lines), 4, lines)
+        self.assertIn("#1 t.1 (Failed, 0.10s)", lines[0])
+        self.assertIn("#3 t.3 (Failed, 0.10s)", lines[2])
+        self.assertIn("+5 more in batch (total 8)", lines[3])
+
+        # Drain through the total cap (20 individual lines) and verify storm aggregation.
+        for batch_idx in range(10):
+            base = 100 + batch_idx * 3
+            mon._emit_failures([(base + j, f"s.{base + j}", "Timeout", "10.00") for j in range(3)])
+        all_lines = stream.lines()
+        individual = [ln for ln in all_lines if "failure: #" in ln]
+        self.assertEqual(len(individual), verify.CI_FAILURE_TOTAL_MAX)
+        self.assertEqual(sum("further failures aggregated" in ln for ln in all_lines), 1)
+        self.assertGreater(mon._suppressed_since_heartbeat, 0)
+
+        # Verify Not Run (without seconds) and Exception categories as well.
+        tracker = verify._CTestLogTracker()
+        tracker.feed(
+            "1/3 Test #5: a.notrun ............***Not Run\n"
+            "2/3 Test #6: a.abort ...Subprocess aborted***Exception:   0.50 sec\n"
+            "3/3 Test #7: a.skip ..............***Skipped   0.00 sec\n",
+            now=10.0,
+        )
+        self.assertEqual(
+            tracker.drain_failures(),
+            [(5, "a.notrun", "Not Run", None), (6, "a.abort", "Exception", "0.50")],
+        )
+
+    def test_build_stage_ninja_live_progress_and_fallback(self) -> None:
+        # 1. Live Ninja progress visible BEFORE fake build exits, without leaking compiler lines.
+        child_src = (
+            "import pathlib, sys, time\n"
+            "gate = pathlib.Path(sys.argv[1])\n"
+            "print('[0/2] Re-checking globbed directories...', flush=True)\n"
+            "print('[1/10] Building CXX object SECRET_PATH/a.cpp.o', flush=True)\n"
+            "print('[4/10] Building CXX object SECRET_PATH/d.cpp.o', flush=True)\n"
+            "deadline = time.monotonic() + 30.0\n"
+            "while not gate.exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.01)\n"
+            "print('[10/10] Linking CXX executable app', flush=True)\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            script = tmp / "fake_build.py"
+            gate = tmp / "build.gate"
+            log = tmp / "verify-p-build.log"
+            script.write_text(child_src, encoding="utf-8")
+
+            stream = _RecordingStream()
+            outcome: dict[str, object] = {}
+
+            def worker() -> None:
+                outcome["result"] = verify.run_step(
+                    [sys.executable, str(script), str(gate)],
+                    log,
+                    preset="linux-gcc-release",
+                    stage="build",
+                    progress_interval=0.05,
+                )
+
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}, clear=False),
+                contextlib.redirect_stderr(stream),
+            ):
+                t = threading.Thread(target=worker)
+                t.start()
+                try:
+                    got_hb = stream.wait_for(
+                        lambda s: "ninja: 4/10 (last update " in s,
+                        timeout=10.0,
+                    )
+                    self.assertTrue(got_hb, f"missing ninja progress; stderr={stream.text()!r}")
+                    self.assertTrue(t.is_alive(), "fake build should still be waiting on gate")
+                    before = stream.text()
+                    self.assertIn("verify: linux-gcc-release [build] started", before)
+                    self.assertNotIn("SECRET_PATH", before)
+                    self.assertNotIn("Building CXX", before)
+                    self.assertNotIn("unconfirmed in log:", before)
+                    _write_atomic(gate, "go\n")
+                    t.join(timeout=15.0)
+                    self.assertFalse(t.is_alive())
+                finally:
+                    if not gate.exists():
+                        _write_atomic(gate, "go\n")
+                    t.join(timeout=15.0)
+
+            code, _ = outcome["result"]  # type: ignore[misc]
+            self.assertEqual(code, 0)
+            self.assertIn("verify: linux-gcc-release [build] finished (exit 0,", stream.text())
+
+        # 2. Non-Ninja / empty build output degrades to ninja: unknown cleanly.
+        tracker = verify._BuildLogTracker()
+        self.assertEqual(tracker.format_progress(now=10.0), "unknown")
+        tracker.feed("plain make output without ninja brackets\n", now=12.0)
+        self.assertEqual(tracker.format_progress(now=15.0), "unknown")
+        tracker.feed("[3/20] Compiling foo.cpp\n", now=20.0)
+        self.assertEqual(tracker.format_progress(now=27.0), "3/20 (last update 7s ago)")
+        # Duplicate [3/20] must NOT reset last_update.
+        tracker.feed("[3/20] Repeated status\n", now=26.0)
+        self.assertEqual(tracker.format_progress(now=27.0), "3/20 (last update 7s ago)")
+        tracker.mark_unreadable()
+        self.assertEqual(tracker.format_progress(now=30.0), "unknown")
+
+    def test_challenger_regressions_redos_multiline_regex_and_start_interrupt(self) -> None:
+        # 1. Linear-time matching on adversarial 65,000-space lines (no catastrophic backtracking)
+        #    and bounded digit fields (>4300-digit numbers do not raise ValueError / degrade state).
+        tracker = verify._CTestLogTracker()
+        t0 = time.monotonic()
+        tracker.feed("Test #1: foo" + " " * 65000 + "bar\n", now=1.0)
+        tracker.feed("Test #1: foo" + " " * 65000 + "1.00 sec\n", now=1.0)
+        tracker.feed("Test #1: foo .... x" + " " * 65000 + "bar sec\n", now=1.0)
+        # Split across two 65k chunks exceeds _PROGRESS_MAX_PENDING_CHARS and is dropped safely.
+        tracker.feed("Test #1: foo .... x" + " " * 65000, now=1.0)
+        tracker.feed(" " * 65000 + "bar sec\n", now=1.0)
+        tracker.feed("Test #" + "9" * 5000 + ": huge.num ............***Failed 1.00 sec\n", now=1.0)
+        self.assertLess(time.monotonic() - t0, 0.25, "CTest line parsing took too long on adversarial input")
+        tracker.feed("    Start 2: still.healthy\n", now=2.0)
+        self.assertEqual(tracker.format_active(now=5.0), "still.healthy (~3s)")
+
+        # 1b. Right-aligned CTest test numbers (Test   #1:, Test  #15: in >=100-test suites)
+        #     deregister cleanly and emit failure alerts for every number width.
+        tracker_pad = verify._CTestLogTracker()
+        for idx, pad in ((1, "   "), (15, "  "), (105, " ")):
+            tracker_pad.feed(f"        Start{pad}{idx}: t{idx:03d}_fail\n", now=10.0)
+            tracker_pad.feed(
+                f"{idx:3d}/105 Test{pad}#{idx}: t{idx:03d}_fail ........................***Failed    0.01 sec\n",
+                now=11.0,
+            )
+        tracker_pad.feed("        Start   2: t002_pass\n", now=10.0)
+        tracker_pad.feed("  2/105 Test   #2: t002_pass ........................   Passed    0.01 sec\n", now=11.0)
+        self.assertEqual(tracker_pad.format_active(now=12.0), "unknown")
+        self.assertEqual(
+            tracker_pad.drain_failures(),
+            [
+                (1, "t001_fail", "Failed", "0.01"),
+                (15, "t015_fail", "Failed", "0.01"),
+                (105, "t105_fail", "Failed", "0.01"),
+            ],
+        )
+
+        # 2. Real CTest two-line PASS_REGULAR_EXPRESSION failure (no same-line 'sec') and
+        #    PASS/FAIL_REGULAR_EXPRESSION mentioning '***Skipped' or '***Timeout' both classify as Failed.
+        tracker2 = verify._CTestLogTracker()
+        tracker2.feed("    Start 1: config.boundary_check\n", now=10.0)
+        tracker2.feed(
+            "  1/100 Test   #1: config.boundary_check ............***Failed  Required regular expression not found. Regex=[***Skipped\n"
+            "]  0.02 sec\n",
+            now=11.0,
+        )
+        self.assertEqual(tracker2.format_active(now=12.0), "unknown")
+        self.assertEqual(tracker2.drain_failures(), [(1, "config.boundary_check", "Failed", None)])
+
+        tracker2.feed("    Start 2: suite.fail_regex_skipword\n", now=13.0)
+        tracker2.feed(
+            "  2/100 Test   #2: suite.fail_regex_skipword ........***Failed  Error regular expression found in output. Regex=[***Timeout]  0.01 sec\n",
+            now=14.0,
+        )
+        self.assertEqual(tracker2.format_active(now=15.0), "unknown")
+        self.assertEqual(tracker2.drain_failures(), [(2, "suite.fail_regex_skipword", "Failed", "0.01")])
+
+        # 3. KeyboardInterrupt raised right after Thread.start() launches the OS thread still joins it.
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "start_interrupt.log"
+            stream = _RecordingStream()
+            started_threads: list[threading.Thread] = []
+            orig_start = threading.Thread.start
+
+            def interrupting_start(self_thread: threading.Thread) -> None:
+                orig_start(self_thread)
+                if self_thread.name.startswith("verify-progress-"):
+                    started_threads.append(self_thread)
+                    raise KeyboardInterrupt
+
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}, clear=False),
+                mock.patch.object(threading.Thread, "start", interrupting_start),
+                contextlib.redirect_stderr(stream),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    verify.run_step(["ctest"], log, preset="p", stage="test", progress_interval=0.05)
+
+            self.assertEqual(len(started_threads), 1)
+            self.assertFalse(started_threads[0].is_alive(), "monitor thread leaked after KeyboardInterrupt in start()")
+
+    def test_non_ci_and_json_invariance(self) -> None:
+        preset = "windows-mingw-debug" if os.name == "nt" else "linux-gcc-debug"
+        base_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("GITHUB_ACTIONS", job_summary.SUMMARY_ENV, job_summary.NESTED_ENV, job_summary.ARTIFACT_ENV)
+        }
+        payloads: dict[str, dict] = {}
+        logs_by_mode: dict[str, str] = {}
+
+        for mode, env_extra in (("unset", {}), ("false", {"GITHUB_ACTIONS": "false"}), ("ci", {"GITHUB_ACTIONS": "true"})):
+            with tempfile.TemporaryDirectory() as d:
+                tmp = Path(d)
+                bin_dir = tmp / "bin"
+                _make_fake_cmake_ctest(bin_dir, tmp / "cmake.txt", tmp / "ctest.txt")
+                env = {**base_env, **env_extra, "PATH": str(bin_dir) + os.pathsep + base_env.get("PATH", "")}
+                tag = f"test-ci-inv-{mode}"
+                run = subprocess.run(
+                    [sys.executable, str(VERIFY), preset, "--tag", tag, "--no-build", "--json"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    stdin=subprocess.DEVNULL, env=env,
+                )
+                self.assertEqual(run.returncode, 0, f"mode={mode}: stdout={run.stdout!r} stderr={run.stderr!r}")
+                if mode in ("unset", "false"):
+                    self.assertEqual(run.stderr, "", f"mode={mode} emitted unexpected stderr: {run.stderr!r}")
+                else:
+                    self.assertIn(f"verify: {preset} [test] started", run.stderr)
+                    self.assertIn(f"verify: {preset} [test] finished (exit 0,", run.stderr)
+
+                data = json.loads(run.stdout)
+                self.assertEqual(data["vehicle_sil_verify"], 1)
+                self.assertTrue(data["ok"])
+                # Normalize tag-dependent log paths and wall-clock seconds for exact structural equality.
+                res = data["results"][0]
+                test_log = ROOT / res["logs"]["test"]
+                logs_by_mode[mode] = test_log.read_text(encoding="utf-8").splitlines()[1:]  # skip "$ <tmp-ctest-path>"
+                res["logs"] = {}
+                res["seconds"] = {}
+                payloads[mode] = data
+
+        self.assertEqual(payloads["unset"], payloads["false"])
+        self.assertEqual(payloads["unset"], payloads["ci"])
+        self.assertEqual(logs_by_mode["unset"], logs_by_mode["false"])
+        self.assertEqual(logs_by_mode["unset"], logs_by_mode["ci"])
+
+    def test_fault_tolerance_unreadable_decode_error_and_stderr_error(self) -> None:
+        # 1. Unreadable log on open("r") does not alter exit code and reports unknown.
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "unreadable.log"
+            stream = _RecordingStream()
+            real_open = open
+
+            def flaky_open(file, mode="r", *args, **kwargs):
+                if Path(file) == log and "r" in mode:
+                    raise PermissionError("simulated unreadable log")
+                return real_open(file, mode, *args, **kwargs)
+
+            def fake_run(cmd, cwd=None, env=None, stdout=None, stderr=None, stdin=None):
+                self.assertTrue(stream.wait_for(lambda s: "unconfirmed in log: unknown" in s, timeout=10.0))
+                return subprocess.CompletedProcess(cmd, 7)
+
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}, clear=False),
+                mock.patch("builtins.open", side_effect=flaky_open),
+                mock.patch.object(verify.subprocess, "run", side_effect=fake_run),
+                contextlib.redirect_stderr(stream),
+            ):
+                code, _ = verify.run_step(["ctest"], log, preset="p", stage="test", progress_interval=0.02)
+            self.assertEqual(code, 7)
+            self.assertIn("unconfirmed in log: unknown", stream.text())
+
+        # 2. Mid-run decode/read failure resets active state to unknown and preserves exit code.
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "decode_glitch.log"
+            stream = _RecordingStream()
+            real_open = open
+
+            class GlitchReader:
+                def __init__(self) -> None:
+                    self._calls = 0
+
+                def read(self, _n: int = -1) -> str:
+                    self._calls += 1
+                    if self._calls == 1:
+                        return "    Start 1: stale.before_glitch\n"
+                    raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "simulated glitch")
+
+                def close(self) -> None:
+                    pass
+
+            def glitch_open(file, mode="r", *args, **kwargs):
+                if Path(file) == log and "r" in mode:
+                    return GlitchReader()
+                return real_open(file, mode, *args, **kwargs)
+
+            def fake_run(cmd, cwd=None, env=None, stdout=None, stderr=None, stdin=None):
+                self.assertTrue(stream.wait_for(lambda s: "unconfirmed in log: unknown" in s, timeout=10.0))
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}, clear=False),
+                mock.patch("builtins.open", side_effect=glitch_open),
+                mock.patch.object(verify.subprocess, "run", side_effect=fake_run),
+                contextlib.redirect_stderr(stream),
+            ):
+                code, _ = verify.run_step(["ctest"], log, preset="p", stage="test", progress_interval=0.02)
+            self.assertEqual(code, 0)
+            self.assertIn("unconfirmed in log: unknown", stream.text())
+
+        # 3. Real invalid UTF-8 bytes in log do not break monitor or exit code.
+        child_bad_utf8 = (
+            "import pathlib, sys, time\n"
+            "gate = pathlib.Path(sys.argv[1])\n"
+            "sys.stdout.buffer.write(b'\\xff\\xfe\\x80\\n    Start 3: valid.after_bytes\\n')\n"
+            "sys.stdout.buffer.flush()\n"
+            "deadline = time.monotonic() + 30.0\n"
+            "while not gate.exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.01)\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            script = tmp / "bad_utf8.py"
+            gate = tmp / "gate"
+            log = tmp / "bad_utf8.log"
+            script.write_text(child_bad_utf8, encoding="utf-8")
+            stream = _RecordingStream()
+            result_box: dict[str, int] = {}
+
+            def worker() -> None:
+                code, _ = verify.run_step(
+                    [sys.executable, str(script), str(gate)],
+                    log,
+                    preset="p",
+                    stage="test",
+                    progress_interval=0.03,
+                )
+                result_box["code"] = code
+
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}, clear=False),
+                contextlib.redirect_stderr(stream),
+            ):
+                t = threading.Thread(target=worker)
+                t.start()
+                try:
+                    self.assertTrue(stream.wait_for(lambda s: "valid.after_bytes (~" in s, timeout=15.0))
+                finally:
+                    _write_atomic(gate, "done\n")
+                    t.join(timeout=15.0)
+            self.assertEqual(result_box.get("code"), 0)
+
+        # 4. Broken stderr stream does not fail run_step.
+        class BrokenStderr:
+            def write(self, _text: str) -> int:
+                raise OSError("broken pipe")
+
+            def flush(self) -> None:
+                raise OSError("broken pipe")
+
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "broken_stderr.log"
+            with (
+                mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}, clear=False),
+                mock.patch.object(verify.subprocess, "run", return_value=subprocess.CompletedProcess(["ctest"], 0)),
+                contextlib.redirect_stderr(BrokenStderr()),
+            ):
+                code, _ = verify.run_step(["ctest"], log, preset="p", stage="test", progress_interval=0.02)
+            self.assertEqual(code, 0)
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_") and callable(test):
             test()
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(CiLiveProgressTest)
+    runner_res = unittest.TextTestRunner(verbosity=1).run(suite)
+    if not runner_res.wasSuccessful():
+        failures.append(f"CiLiveProgressTest ({len(runner_res.failures)} failed, {len(runner_res.errors)} errors)")
     if failures:
         print(f"test_verify: {len(failures)} failed")
         sys.exit(1)
