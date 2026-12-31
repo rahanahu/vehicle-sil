@@ -221,7 +221,11 @@ Both the **Standard** dashboard view (`dashboard-spec.ts` / `dashboard-view.ts`)
 
 - **Atomic per-bus mode switching and bus-kind badges**: each bus row resolves its `<network>` against the active configuration's network kinds to display an explicit **`CAN` / `LIN` / `ETH`** bus-kind badge (omitted when unknown), renders 4 mutually exclusive mode buttons (**Connect**, **Cut RX only**, **Cut TX only**, **Disconnect both**), a status badge (**Connected**, **RX cut (TX active)**, **TX cut**, **TX and RX cut**, or **ECU disconnected**), and effective `TX`/`RX` indicators. Selecting a mode dispatches one atomic batched `POST /api/write` (`client.variables.enqueue`) for `connected`, `tx`, and `rx` together so transitions have no intermediate 1-step glitches.
 - **RX-only TX-buffer protection**: when testing receive timeouts, choose **Cut RX only** (`connected: true, tx: true, rx: false`) so `TX` stays active and sender `TxConfirmation` mailboxes do not stall.
-- **Parent `ecu.connected = false` override**: when the ECU-wide `ecu.connected` switch is `false`, all per-bus gates are overridden (effective TX and RX are both cut), and the row explicitly shows **ECU disconnected** with an override warning rather than a misleading "Connected" status. Pending and displayed write states reset cleanly on run stop, `run_id` change, or disconnect.
+- **Three status categories (do not confuse UI labels with `BusGateMode`)**:
+  1. **Normal 4 modes (`BusGateMode`)**: `'connected'`, `'rx-cut'`, `'tx-cut'`, and `'disconnected'` (plus `'unknown'` before readings arrive).
+  2. **Parent `ecu.connected = false` override (`state.overriddenByEcu === true`)**: when the ECU-wide `ecu.connected` switch is `false`, all per-bus gates are overridden (effective TX and RX are both cut), and the standard Angular GUI shows status label **`ecu-disconnected`** (**ECU disconnected**) with an override warning rather than a misleading "Connected" status. The underlying per-bus `state.mode` setting is preserved (`'ecu-disconnected'` is a UI status label, not a `BusGateMode` value).
+  3. **ECU Control disconnect (`block === 'peer-disconnected'`)**: when the ECU is disconnected from the Control Server, the row shows status **`peer-disconnected`** and disables writes—distinct from `state.overriddenByEcu`.
+- Pending and displayed write states reset cleanly on run stop, `run_id` change, or disconnect.
 
 ### Widget kinds
 

@@ -224,7 +224,10 @@ ECU が宣言したのではない変数は、**標準** 表示では ECU ごと
   - **RXのみ遮断** (`connected=true`, `tx=true`, `rx=false`): ECU の受信（RX）のみを止め、送信（TX）経路は維持します。送信側がバス上の自身のフレームに対する `TxConfirmation` 通知（自己エコー／ACK）を必要とする環境では、全体切断や TX 遮断の代わりにこれを使うことで、送信メールボックスが詰まらず ECU が正常送信を続けられます。
   - **TXのみ遮断** (`connected=true`, `tx=false`, `rx=true`): ECU の送信のみを止め、他のノードからの受信は続けます。
   - **両方遮断** (`connected=false`, `tx=true`, `rx=true`): 当該バスについて送受信の両方を遮断します。
-- **親ゲート `ecu.connected = false` による上書き**: peer 全体の `ecu.connected` が `false` の間は、画面上は「**ECU全体断中**」と表示され、個々のバス側で保存されている `rx`／`tx`／`connected` 設定値に関わらず実効の TX・RX は両方遮断扱いとなります。`ecu.connected` が再び `true` に戻ると、各バスは保持していたモードへそのまま復帰します。
+- **3 区分（表示名と SDK `BusGateMode` を混同しない）**:
+  1. **通常 4 モード（`BusGateMode`）**: `'connected'`、`'rx-cut'`、`'tx-cut'`、`'disconnected'`（値到着前は `'unknown'`）。
+  2. **親ゲート `ecu.connected = false` による全体遮断（`state.overriddenByEcu === true`）**: peer 全体の `ecu.connected` が `false` の間は、画面上のステータス表示名が **`ecu-disconnected`**（「**ECU全体断中**」）となり、実効の TX・RX は両方遮断扱いとなります。個々のバス側の設定値（`state.mode`）は保持され、`ecu.connected` が再び `true` に戻ると保持していたモードへ復帰します（`'ecu-disconnected'` は UI 表示名であり、`BusGateMode` の値ではありません）。
+  3. **ECU 切断（`block === 'peer-disconnected'`）**: ECU が Control Server と切断されているときは、ステータス表示が **`peer-disconnected`** となり操作が無効化されます（`state.overriddenByEcu` とは別区分）。
 - **検索・グループ表示と実行境界でのリセット**: 変数一覧では `ecu.bus.<network>.`（または `connected` / `tx` / `rx` / `bus`）の検索で該当ゲートカードも絞り込まれます。新しい実行を開始または再起動すると、ゲート状態は初期値へ戻ります。
 
 ### コンポーネントの種類

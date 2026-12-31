@@ -1170,6 +1170,7 @@ print(report.execution.written_frames, report.source_gaps.may_have_gaps, report.
 
 `--server`（既定は `VEHICLE_SIL_CONTROL_SERVER`、未設定時は `127.0.0.1:8510`）に、ランチャーのイベント `control_server` の `address`（人向けの出力では `control server at` の行）を渡します。`--token`（既定は `VEHICLE_SIL_CONTROL_TOKEN`）、`--root-cert`（既定は `VEHICLE_SIL_CONTROL_ROOT_CERT`）、`--run <ID>`（既定は `VEHICLE_SIL_CONTROL_RUN`）で、認証、TLS、コマンドの宛先の実行を指定します（[宛先の実行](#宛先の実行)）。`--run` 指定時は `PingReply.run == <ID>` を検証し、未指定時は同じチャネル上の初回 1 回の `Ping` で得た非空の `PingReply.run` を固定して送るため、未束縛のまま変更したり途中で別の実行へ切り替わったりしません（別起動の CLI は前回の実行を引き継がないため、復旧時の `operation <seq>` には `--run <ID>` を明示してください）。実行中シミュレーション向けのコマンドと gRPC の呼び出しの対応は、[呼び出しの一覧](#呼び出しの一覧)にあります。
 
+- `--version`（`vehicle-sil-control --version` / `python -S -m vehicle_sil_control --version`）は `vehicle-sil-control <version>` を出力して終了コード 0 で終わります（標準ライブラリのみ、`python -S` 安全、gRPC 読み込みなし）。
 - `--json` はサブコマンドの前後どちらでも指定でき、厳密な JSON（`watch` は 1 行 1 オブジェクトの NDJSON）を出力します。トップレベルの構造に注意してください: `peers --json` は各要素が `"participant"` キーを持つ JSON 配列を返し、`time --json` と `show --json` には `"run"` キーは含まれません（`set --json` と `operation --json` には含まれます）。
 - `stop` は `--control-credentials` が有効なとき `admin` ロールのトークンが必要です（`operator` は一時停止・ステップ・書き込み・個別 peer の起動／停止を行えますが、全体の `stop` は `PERMISSION_DENIED` `"the role operator may not stop"` で拒否されます。なお、`vehicle-sil-reason: admin-required` は時間ロック実行で最後の仮想 ECU を個別 `StopPeer` で止めようとしたときの拒否理由です。[認証](#認証)）。
 - `show <peer>` は `--no-builtin` と繰り返し指定可能な `--var <name>` を取り、サンプル時刻も表示します。
@@ -1202,6 +1203,7 @@ python -m vehicle_sil_control j1939 --detail 3 --codec CAN1=wide20.dbc --json
 python -m vehicle_sil_control stop
 
 # Offline timeline analysis (zero gRPC, python -S safe; binary .canlog loads vehicle_sil_can_log_c):
+python -S -m vehicle_sil_control --version
 python -S -m vehicle_sil_control timeline summary run.timeline.json
 python -S -m vehicle_sil_control timeline window run.timeline.json --var Engine.engine.speed --around-failure --limit 50 --json
 python -S -m vehicle_sil_control timeline stats run.timeline.json --participant Engine

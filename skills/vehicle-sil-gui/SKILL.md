@@ -135,8 +135,36 @@ Key input-path distinctions and `ManualInputs` rules:
 - **Prefer `@vehicle-sil/gui-client/ui` custom-screen binders over hand-rolled DOM wiring**:
   - `bindActionButton(front, button, { scope, peer?, isValid?, onCommit, onError? })`: gesture-pinned Run-targeted buttons (`scope: 'same-run'` for Stop/Force Stop across reconnect, `'run'` for Pause/peer ops, `'point'` for paused Step/Resume; requires active `pin.target !== null`, not idle Start Run; set `type="button"` inside `<form>`).
   - `bindNumberInput(front, ref, { input, form?, submit?, manual?, onInvalid?, onError? })`: shares `<vsil-number>`'s draft preservation, full-width normalization, range/integer validation, single-submit `<form>` commit, pause-epoch/run-boundary invalidation, and `ManualInputs` staging (prefer `<input type="text" inputmode="decimal">`).
-  - `createPeerControlView(front, { tracker?, filterPeer? })` + `createPeerOpTracker(front)`: read-only reactive per-peer Start/Stop operability (`state` + `launchEpoch`), press-to-release pinning (`captureAction(peer)` / `isActionCurrent(pin)`), and single-slot operation tracking over `front.run.startPeer` / `stopPeer` (server-only dynamic refusals still surface on `PeerOpTracker` / `row.op.problem` / `ActionError`).
-  - `createBusGates(front, { peer?, network?, gates?, periodMs?, visible?, onWriteQueued?, onWriteResult? })`: shared DOM-free per-bus directional gate controller (`state`, `setVisible()`, `setGates()`, `captureTarget()`, `isTargetCurrent()`, `selectMode()`, `close()`) reusing `bus-gates.ts` and `WriteBlock` with press-time run/peer-generation pinning, atomic 3-variable batch writes (`connected`/`tx`/`rx`), and passive settlement without wall-clock timeouts while paused.
+  - `createPeerControlView(front, { tracker?, filterPeer? })` + `createPeerOpTracker(front)`: read-only reactive per-peer Start/Stop operability (`state` + `launchEpoch`), press-to-release pinning (`captureAction(peer)` / `isActionCurrent(pin)`), and single-slot operation tracking over `front.run.startPeer` / `stopPeer` (server-only dynamic refusals still surface on `PeerOpTracker` / `row.op.problem` / `ActionError` — never read a nonexistent `row.problem`). Minimal press-to-release wiring and cleanup:
+
+```js
+import { createPeerControlView, createPeerOpTracker } from '@vehicle-sil/gui-client/ui';
+
+const tracker = createPeerOpTracker(front);
+const peerView = createPeerControlView(front, { tracker });
+let pressedPin = null;
+
+peerBtn.addEventListener('pointerdown', () => {
+  pressedPin = peerView.captureAction('Engine');
+});
+peerBtn.addEventListener('click', () => {
+  const pin = pressedPin;
+  pressedPin = null;
+  if (!pin || !peerView.isActionCurrent(pin)) return;
+  if (pin.action === 'stop') {
+    // tracker records errors in row.op.problem and rethrows; catch to prevent unhandledrejection
+    void tracker.stop(pin.peer, pin.target, pin.stopTarget).catch(() => {});
+  } else {
+    void tracker.start(pin.peer, pin.target).catch(() => {});
+  }
+});
+
+// On teardown (always dispose both in reverse order):
+peerView.close();
+tracker.close();
+```
+
+  - `createBusGates(front, { peer?, network?, gates?, periodMs?, visible?, onWriteQueued?, onWriteResult? })`: shared DOM-free per-bus directional gate controller (`state`, `setVisible()`, `setGates()`, `captureTarget()`, `isTargetCurrent()`, `selectMode()`, `close()`) reusing `bus-gates.ts` and `WriteBlock` with press-time run/peer-generation pinning, atomic 3-variable batch writes (`connected`/`tx`/`rx`), and passive settlement without wall-clock timeouts while paused. Keep the **3 per-bus gate categories** distinct (do not confuse UI display labels with `BusGateMode`): (1) normal 4 modes (`BusGateMode`: `'connected' | 'rx-cut' | 'tx-cut' | 'disconnected'`, plus `'unknown'` before readings arrive), (2) parent ECU-wide override (`row.state.overriddenByEcu === true` when `ecu.connected === false` — standard Angular GUI shows `'ecu-disconnected'`, effective TX/RX are `false`, and `row.state.mode` keeps the underlying per-bus setting intact; `'ecu-disconnected'` is **not** a `BusGateMode`), and (3) ECU Control disconnect (`row.block === 'peer-disconnected'`, distinct from `state.overriddenByEcu`).
   - `createDirectDiagnostics(front, { open?, signal? })`: on-demand standalone Direct Vector XL diagnostics controller (`setOpen()`, `load()`, `refresh()`, `prepare()`, `cancel()`, `start()`, `stopAll({ includeRun?, plan? })`, `close()`) over `front.direct`, refreshing only on open, action completion, manual refresh, and reconnect while open (zero polling timers, one-shot preparation consumption, stale-response discarding, and separate `request`/`release` outcomes).
 - For programmatic paused writes outside a manual UI panel, use `const q = await variable.enqueue(value, { atMs })` -> `await run.time.step(ms)` (or `runUntil`) -> `await q.applied()`, or `run.stepAndRead(...)`. `applied()` (and `write()`) rejects with `'run-paused'` while stationary paused unless `{ allowPausedWait: true }` is passed (bounded by real-time `timeoutMs` and disconnect; use `{ allowPausedWait: true }` only when another actor will advance time).
 
@@ -188,6 +216,8 @@ const stopVar = watch(front.variable('Engine.engine.speed'), (view) => {
 - **Disconnect controls and allowed Stop**: When `status.link !== 'online'`, disable ordinary action/write controls and clear stale live charts/alarms, while keeping allowed **Stop** operable via `bindActionButton(..., { scope: 'same-run' })` when `controls.stop.ok && status.target !== null`. On run end (`ended` / `crashed`), reset/clear active indicators together so stale state from a previous run never lingers.
 - **`view.problem` is `Reason | null` (no `.outcome`)**: `view.problem` only has `{ code, message }`—never read a nonexistent `view.problem.outcome`. Check `view.write_phase` (`'idle' | 'sending' | 'queued' | 'applied' | 'not-applied' | 'unknown'`) for badge/status text and `view.write_status` (`{ kind, seq?, value?, at_ms?, code?, message? }`) for details (converting `view.write_status` directly to a string produces `[object Object]`). Separate **receipt** (`queued`), **application** (`applied`), and **interrupted/uncertain wait** (`unknown` / `manual.queuedFailure`); when `manual.queuedFailure` is set, read `manual.queuedFailure.timeOutcome` (`'refused' | 'unknown'`) for the outcome of that screen's time command separately from the confirmed batch write receipt (`error.outcome` stays `'unknown'` because queued writes may apply on a later advance). Never claim success from `inputs.write() === true`, HTTP 200, or a matching measured value.
 - **Recent live waveforms (`createWaveforms` + `toWaveformSegments`) vs recorded timelines**: Use `createWaveforms(front, { history: 600, periodMs: 50 })` and `toWaveformSegments(points, { fromMs?, toMs?, booleanAsNumber? }?)` from `@vehicle-sil/gui-client/ui` (zero-build: `/vsil/vehicle-sil-gui-ui.mjs`) for recent live plots; plot against virtual time `point.sampleMs` (never `Date.now()` / `performance.now()`), rely on upstream `HistoryPoint.gapBefore` / `gapKind` via `toWaveformSegments()` instead of custom gap trackers, render isolated 1-point segments as dots, and call `waves.close()` on teardown. Remember `createWaveforms` is a live display ring buffer reset on run switch—for full recorded virtual-time series, start with `record: [...]` and fetch `front.timeline()`.
+- **Live CAN requires explicit `front.can.watch()`**: Subscribing to `front.can` alone receives **0 frames** silently. Call `const stopCanWatch = front.can.watch()` explicitly (check `front.can.state().watching`), and call `stopCanWatch()` on teardown.
+- **Avoid `innerHTML = ''` inside high-frequency `render()` loops**: Rebuilding a container's DOM on every 20–50 ms tick drops in-flight clicks, focus, and pointer gestures. Create interactive rows/buttons once and update text/attributes/disabled state in place.
 - **Passing live CAN frames to external code**: `front.can.get().frames` holds lazy objects whose computed fields (`network`, `idHex`, `extended`, `rtr`, `fd`, `dataSpaced`, `j1939`) are prototype getters. Explicitly copy the 13 public `CanFrame` fields (`seq`, `atMs`, `deltaMs`, `network`, `id`, `idHex`, `extended`, `rtr`, `fd`, `dlc`, `dataHex`, `dataSpaced`, `j1939`) before passing frames to `JSON.stringify`, `structuredClone`, `postMessage`, or `{ ...frame }`.
 - **Syncing custom input controls**: Use `view.display_value` (`pending -> sending -> queued -> confirmed value`) instead of `view.value` so controls do not briefly snap back to the old value while an in-run write is in flight. If you track a local "currently typing" flag, reset it when virtual time advances or the run changes so unsubmitted digits do not linger across steps.
 - **Exact stop-point assertions in scripts/tests**: Do not assume `watch()` DOM callbacks have fired on the microtask when `step()` resolves. For deterministic reads at a stop point (with optional atomic writes), use `run.stepAndRead`:
