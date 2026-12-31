@@ -623,7 +623,9 @@ std::optional<MacSideTable::Side> EthernetBridge::destination_side(std::span<con
     {
         return std::nullopt;
     }
-    return table_->side_of(destination);
+    const auto side = table_->side_of(destination);
+    // A conflicted MAC has no learned destination port. Source conflicts are still blocked.
+    return side == MacSideTable::Side::Both ? std::nullopt : side;
 }
 
 bool EthernetBridge::is_listed_silkit_address(const eth_link::MacAddress& source) const noexcept
