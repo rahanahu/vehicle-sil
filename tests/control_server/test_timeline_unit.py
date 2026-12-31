@@ -1120,6 +1120,42 @@ class TimelineCliSubprocessTest(unittest.TestCase):
         proc = subprocess.run([sys.executable, "-S", "-c", code], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_python_s_version_flag(self) -> None:
+        from vehicle_sil_control import __version__
+
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(_PYTHON_DIR)
+        expected = f"vehicle-sil-control {__version__}\n"
+        for argv in (("--version",), ("--json", "--version"), ("--version", "--json")):
+            proc = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", *argv],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, (argv, proc.stdout, proc.stderr))
+            self.assertEqual(proc.stdout, expected, argv)
+            self.assertEqual(proc.stderr, "", argv)
+
+        # Confirm zero gRPC / PyYAML / client / native imports when handling --version.
+        code = (
+            "import contextlib, io, sys\n"
+            "import vehicle_sil_control.__main__ as m\n"
+            "for argv in (['--version'], ['--json', '--version']):\n"
+            "    out, err = io.StringIO(), io.StringIO()\n"
+            "    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):\n"
+            "        try:\n"
+            "            rc = m.main(argv)\n"
+            "        except SystemExit as e:\n"
+            "            rc = e.code if isinstance(e.code, int) else 1\n"
+            f"    assert rc == 0 and out.getvalue() == {expected!r} and err.getvalue() == '', (argv, rc, out.getvalue(), err.getvalue())\n"
+            "for mod in ('grpc', 'yaml', 'vehicle_sil_control.client', 'vehicle_sil_control._native_can_log'):\n"
+            "    assert mod not in sys.modules, mod\n"
+        )
+        proc = subprocess.run([sys.executable, "-S", "-c", code], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
     def test_timeline_subcommands_text_and_json_under_python_s(self) -> None:
         fails_wait = str(_LAUNCH_FIXTURES_DIR / "fails_wait.timeline.json")
         can_file = str(_GUI_FIXTURES_DIR / "can_frames.timeline.json")

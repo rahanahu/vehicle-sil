@@ -5,9 +5,9 @@
     python -m vehicle_sil_control timeline <summary|window|stats|events|can|j1939|export|diff> ...
     python -m vehicle_sil_control migrate-check [--json] [--no-follow] <paths...>
 
-Times are milliseconds of simulation time. The ``timeline`` subcommands and ``--help``
-use only the Python standard library (safe under ``python -S``); gRPC and PyYAML are
-imported lazily only when running a command that needs them.
+Times are milliseconds of simulation time. The ``timeline`` subcommands, ``--help``,
+and ``--version`` use only the Python standard library (safe under ``python -S``);
+gRPC and PyYAML are imported lazily only when running a command that needs them.
 """
 from __future__ import annotations
 
@@ -1413,6 +1413,8 @@ class _CompatArgumentParser(argparse.ArgumentParser):
 
 
 def _build_parser() -> argparse.ArgumentParser:
+    from . import __version__
+
     parser = _CompatArgumentParser(
         prog="python -m vehicle_sil_control",
         description="vehicle-sil Control API and timeline command line",
@@ -1435,6 +1437,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "(default: $VEHICLE_SIL_CONTROL_RUN; when omitted, pinned to the server's run from the initial Ping)",
     )
     _add_json_flag(parser)
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"vehicle-sil-control {__version__}",
+    )
 
     sub = parser.add_subparsers(dest="command", required=True)
 
