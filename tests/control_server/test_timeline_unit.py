@@ -5518,6 +5518,144 @@ class TimelineFormat4GapsAndGenerationsTest(unittest.TestCase):
             )
             self.assertEqual(proc_import.returncode, 0, proc_import.stderr)
 
+    def test_derived_invalid_gap_stdlib_roundtrip_window_and_diff(self) -> None:
+        raw_with_gaps = _minimal_timeline(
+            vehicle_sil_timeline=4,
+            recorded_to_ms=120.0,
+            variables=[
+                {"name": "Derived.out.delta", "participant": "Derived", "type": "real", "watched": True},
+                {"name": "Derived.out.trailing", "participant": "Derived", "type": "real", "watched": True},
+            ],
+            series=[
+                {
+                    "variable": "Derived.out.delta",
+                    "source": "sampled",
+                    "encoding": "changes",
+                    "columns": ["at_ms", "value"],
+                    "samples": 10,
+                    "first_ms": 0.0,
+                    "last_ms": 120.0,
+                    "not_applied_from": None,
+                    # Same-value recovery (0.0 -> Invalid -> 0.0): explicit post-gap point at 60.0 ms.
+                    "points": [[0.0, 0.0], [60.0, 0.0]],
+                    "gaps": [
+                        {
+                            "after_ms": 20.0,
+                            "before_ms": 60.0,
+                            "kind": "derived_invalid",
+                            "from_generation": 1,
+                            "to_generation": 1,
+                        }
+                    ],
+                },
+                {
+                    "variable": "Derived.out.trailing",
+                    "source": "sampled",
+                    "encoding": "changes",
+                    "columns": ["at_ms", "value"],
+                    "samples": 5,
+                    "first_ms": 0.0,
+                    "last_ms": 20.0,
+                    "not_applied_from": None,
+                    "points": [[0.0, 1.0]],
+                    "gaps": [
+                        {
+                            "after_ms": 20.0,
+                            "before_ms": None,
+                            "kind": "derived_invalid",
+                            "from_generation": 1,
+                            "to_generation": None,
+                        }
+                    ],
+                },
+            ],
+        )
+        tl = Timeline.from_dict(raw_with_gaps)
+
+        # Closed derived_invalid gap with same-value recovery (0.0 -> Invalid -> 0.0).
+        self.assertEqual(tl.value_at("Derived.out.delta", 0.0), 0.0)
+        self.assertEqual(tl.value_at("Derived.out.delta", 20.0), 0.0)
+        self.assertIsNone(tl.value_at("Derived.out.delta", 20.001))
+        self.assertIsNone(tl.value_at("Derived.out.delta", 40.0))
+        self.assertIsNone(tl.value_at("Derived.out.delta", 59.999))
+        self.assertEqual(tl.value_at("Derived.out.delta", 60.0), 0.0)
+        self.assertEqual(tl.value_at("Derived.out.delta", 120.0), 0.0)
+
+        # Trailing open derived_invalid gap (before_ms is None).
+        self.assertEqual(tl.value_at("Derived.out.trailing", 20.0), 1.0)
+        self.assertIsNone(tl.value_at("Derived.out.trailing", 20.001))
+        self.assertIsNone(tl.value_at("Derived.out.trailing", 120.0))
+
+        # Round-trip through to_dict() and diff_timelines().
+        dumped = tl.to_dict()
+        self.assertEqual(dumped["series"][0]["gaps"], tl.series_gaps("Derived.out.delta"))
+        self.assertEqual(dumped["series"][1]["gaps"], tl.series_gaps("Derived.out.trailing"))
+        tl_rt = Timeline.from_dict(dumped)
+        self.assertTrue(diff_timelines(tl, tl_rt)["identical"])
+
+        # diff_timelines() detects missing derived_invalid gap even when pre/post values are equal.
+        raw_no_gap = copy.deepcopy(raw_with_gaps)
+        del raw_no_gap["series"][0]["gaps"]
+        diff_res = diff_timelines(tl, Timeline.from_dict(raw_no_gap))
+        self.assertFalse(diff_res["identical"])
+
+        # Verify CLI `python -S -m vehicle_sil_control timeline window` (text & JSON) shows derived_invalid.
+        with tempfile.TemporaryDirectory() as td:
+            tl_path = pathlib.Path(td) / "derived_invalid.timeline.json"
+            tl_path.write_text(json.dumps(raw_with_gaps), encoding="utf-8")
+            env = {
+                **os.environ,
+                "PYTHONPATH": str(_REPO_ROOT / "python"),
+            }
+            proc_txt = subprocess.run(
+                [
+                    sys.executable,
+                    "-S",
+                    "-m",
+                    "vehicle_sil_control",
+                    "timeline",
+                    "window",
+                    str(tl_path),
+                    "--from-ms",
+                    "0",
+                    "--to-ms",
+                    "120",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_txt.returncode, 0, proc_txt.stderr)
+            self.assertIn("[gaps=20 ms..60 ms derived_invalid (gen 1->1)]", proc_txt.stdout)
+            self.assertIn("[gaps=20 ms..end derived_invalid (gen 1->none)]", proc_txt.stdout)
+
+            proc_json = subprocess.run(
+                [
+                    sys.executable,
+                    "-S",
+                    "-m",
+                    "vehicle_sil_control",
+                    "timeline",
+                    "window",
+                    str(tl_path),
+                    "--from-ms",
+                    "0",
+                    "--to-ms",
+                    "120",
+                    "--json",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_json.returncode, 0, proc_json.stderr)
+            parsed_win = json.loads(proc_json.stdout)
+            self.assertEqual(parsed_win["series"][0]["gaps"][0]["kind"], "derived_invalid")
+            self.assertEqual(parsed_win["series"][1]["gaps"][0]["kind"], "derived_invalid")
+            self.assertIsNone(parsed_win["series"][1]["gaps"][0]["before_ms"])
+
 
 if __name__ == "__main__":
     unittest.main()

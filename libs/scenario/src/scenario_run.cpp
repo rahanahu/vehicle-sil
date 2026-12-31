@@ -2412,10 +2412,21 @@ void ScenarioEngine::apply_derived_outputs(SimTime t, const std::vector<DerivedO
                     variables_[v].value.reset();
                     variables_[v].value_time.reset();
                     variables_[v].disconnected_at = t;
+                    if (record_ != nullptr)
+                    {
+                        record_->derived_invalidated(v);
+                    }
                     if (affected_vars != nullptr)
                     {
                         add_unique(*affected_vars, v);
                     }
+                }
+            }
+            for (const ExtraVariable& ev : extra_variables_)
+            {
+                if (ev.scenario_participant == dp && ev.name == dv.name && record_ != nullptr)
+                {
+                    record_->derived_invalidated(ev.timeline_index);
                 }
             }
         }

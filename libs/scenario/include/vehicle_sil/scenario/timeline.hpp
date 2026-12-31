@@ -191,8 +191,9 @@ public:
         bool sampled = false;
         std::vector<Written> written{};
         std::vector<Sampled> samples{};
-        /// Authoritative unobserved intervals (`ecu_stopped` on sampled/written, or disconnect /
-        /// generation restart / schema incompatibility on sampled). Separate from capacity-eviction `dropped`.
+        /// Authoritative unobserved intervals (`ecu_stopped` on sampled/written, `derived_invalid`
+        /// on derived sampled series, or disconnect / generation restart / schema incompatibility
+        /// on sampled). Separate from capacity-eviction `dropped`.
         std::vector<SeriesGap> gaps{};
         /// Active 1-based participant generation for lifecycle gap tracking (0 when unset).
         std::uint64_t generation = 0;
@@ -328,6 +329,10 @@ public:
     /// submission time `requested`: clears pending dither, explicitly clears effective availability,
     /// and opens `ecu_stopped` gaps on sampled (from last real sample) and written (from stop submission) series.
     void ecu_stopped(std::size_t variable, SimTime at, SimTime requested);
+    /// Opens an authoritative `derived_invalid` unobserved gap on the sampled series of `variable`
+    /// starting at its last real sample (no-op if closed, unrecorded, before the first valid sample,
+    /// or while an unobserved gap is already open).
+    void derived_invalidated(std::size_t variable);
     /// Registers or updates an observed participant generation record.
     void peer_generation(PeerGeneration gen);
     /// Latches the authoritative `first_step` on an existing `(participant, generation)` record.

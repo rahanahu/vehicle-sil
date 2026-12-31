@@ -2032,3 +2032,116 @@ if (res.timeline) {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('derived_invalid gaps split step-hold cleanly for same-value recovery and trailing open gaps', async () => {
+  const doc = makeDynamicTimeline({
+    vehicle_sil_timeline: 4,
+    scenario: null,
+    recorded_to_ms: 120,
+    variables: [
+      makeVariable('Derived.out.delta', { unit: '', min: 0, max: 10, recorded: true }),
+      makeVariable('Derived.out.trailing', { unit: '', min: 0, max: 10, recorded: true }),
+    ],
+    steps: [],
+    series: [
+      makeSeries(
+        'Derived.out.delta',
+        'sampled',
+        [
+          [0, 0],
+          [60, 0],
+        ],
+        {
+          last_ms: 120,
+          gaps: [
+            {
+              after_ms: 20,
+              before_ms: 60,
+              kind: 'derived_invalid',
+              from_generation: 1,
+              to_generation: 1,
+            },
+          ],
+        },
+      ),
+      makeSeries('Derived.out.trailing', 'sampled', [[0, 1]], {
+        last_ms: 20,
+        gaps: [
+          {
+            after_ms: 20,
+            before_ms: null,
+            kind: 'derived_invalid',
+            from_generation: 1,
+            to_generation: null,
+          },
+        ],
+      }),
+    ],
+  });
+
+  const parsed = readTimeline(doc);
+  assert.equal(parsed.error, undefined);
+  const model = buildModel(parsed.timeline);
+
+  // 1. Same-value recovery (0 -> Invalid -> 0) splits holdSegments cleanly without bridging.
+  const delta = model.byName.get('Derived.out.delta')?.sampled;
+  assert.ok(delta);
+  assert.deepEqual(valueAt(delta, 20, model.recordedTo), { value: 0 });
+  assert.equal(valueAt(delta, 20.001, model.recordedTo), null);
+  assert.equal(valueAt(delta, 40, model.recordedTo), null);
+  assert.equal(valueAt(delta, 59.999, model.recordedTo), null);
+  assert.deepEqual(valueAt(delta, 60, model.recordedTo), { value: 0 });
+  const deltaSegs = holdSegments(delta, model.recordedTo, null);
+  assert.deepEqual(
+    deltaSegs.map((s) => [s.from, s.to, s.v, s.state]),
+    [
+      [0, 20, 0, 'seen'],
+      [60, 120, 0, 'seen'],
+    ],
+  );
+  assert.deepEqual(
+    mergeEqual(deltaSegs).map((s) => [s.from, s.to, s.v]),
+    [
+      [0, 20, 0],
+      [60, 120, 0],
+    ],
+  );
+
+  // 2. Trailing open derived_invalid gap stops holding at after_ms (20 ms).
+  const trailing = model.byName.get('Derived.out.trailing')?.sampled;
+  assert.ok(trailing);
+  assert.deepEqual(valueAt(trailing, 20, model.recordedTo), { value: 1 });
+  assert.equal(valueAt(trailing, 20.001, model.recordedTo), null);
+  assert.equal(valueAt(trailing, 120, model.recordedTo), null);
+  assert.deepEqual(
+    holdSegments(trailing, model.recordedTo, null).map((s) => [s.from, s.to, s.v]),
+    [[0, 20, 1]],
+  );
+
+  // 3. diffTimelines detects absence of derived_invalid gap even with equal endpoint values.
+  const withoutGap = JSON.parse(JSON.stringify(doc));
+  delete withoutGap.series[0].gaps;
+  assert.equal(diffTimelines(doc, doc).identical, true);
+  assert.equal(diffTimelines(doc, withoutGap).identical, false);
+
+  // 4. Rendered SVG breaks Derived.out.delta into 2 disjoint subpaths with a visible gap.
+  await withMockDom(async ({ Element }) => {
+    const el = await mount(Element, doc);
+    await flush();
+    const seenPaths = findNodes(
+      el._shadow.getElementById('chart'),
+      (n) => n.tagName === 'path' && (n.attrs.class || '').includes('series seen'),
+    );
+    assert.ok(seenPaths.length >= 1);
+    const d = seenPaths[0].attrs.d;
+    const moves = [...d.matchAll(/M([0-9.eE+-]+) ([0-9.eE+-]+)L([0-9.eE+-]+) ([0-9.eE+-]+)/g)];
+    assert.equal(
+      moves.length,
+      2,
+      `expected 2 disjoint subpaths for derived_invalid gap, got d=${d}`,
+    );
+    const [, , , x1a] = moves[0].map(Number);
+    const [, x0b] = moves[1].map(Number);
+    assert.ok(x1a < x0b - 10, `expected visible gap between ${x1a} and ${x0b}`);
+  });
+});
