@@ -533,7 +533,10 @@ When a run or test fails, switch to the `vehicle-sil-debug` workflow to inspect 
   - expect: { Engine.engine.throttle: 20, Engine.engine.speed: 1200 }
     within_ms: 1400
   - set: { Engine.engine.throttle: 80 }                         # new stimulus after restart
-  - wait_until: { Engine.engine.speed: { ge: 2350, le: 2450 } } # both lower and upper bounds
+  - wait_until:                                                 # wait for both ECU output and CAN receiver recovery
+      Engine.engine.speed: { ge: 2350, le: 2450 }
+      Dashboard.dashboard.engine_speed: { ge: 2350, le: 2450 }
+      Dashboard.dashboard.engine_lost: false
     timeout_ms: 1000
   - expect:
       Engine.engine.speed: { ge: 2350, le: 2450 }

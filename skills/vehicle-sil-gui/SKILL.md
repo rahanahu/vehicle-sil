@@ -144,17 +144,18 @@ const tracker = createPeerOpTracker(front);
 const peerView = createPeerControlView(front, { tracker });
 let pressedPin = null;
 
-stopBtn.addEventListener('pointerdown', () => {
+peerBtn.addEventListener('pointerdown', () => {
   pressedPin = peerView.captureAction('Engine');
 });
-stopBtn.addEventListener('click', () => {
+peerBtn.addEventListener('click', () => {
   const pin = pressedPin;
   pressedPin = null;
   if (!pin || !peerView.isActionCurrent(pin)) return;
   if (pin.action === 'stop') {
-    void tracker.stop(pin.peer, pin.target, pin.stopTarget);
+    // tracker records errors in row.op.problem and rethrows; catch to prevent unhandledrejection
+    void tracker.stop(pin.peer, pin.target, pin.stopTarget).catch(() => {});
   } else {
-    void tracker.start(pin.peer, pin.target);
+    void tracker.start(pin.peer, pin.target).catch(() => {});
   }
 });
 
