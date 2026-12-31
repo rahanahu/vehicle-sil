@@ -2054,7 +2054,10 @@ test('workbench selects variant (calling prepare with variant), case, and typed 
 test('two-tab workbench preserves gap boundaries on detached wave handoff and never leaks them across a Run switch', async ({
   page,
 }) => {
-  test.skip(test.info().project.name !== 'static', 'requires the built workbench');
+  test.skip(
+    process.env['VEHICLE_SIL_VERIFY_WORKBENCH'] !== '1' || test.info().project.name !== 'static',
+    'run with verify-web.py --workbench',
+  );
   const dist = join(REPOSITORY, 'build', 'gui-workbench', 'browser');
   const mimeTypes: Record<string, string> = {
     '.css': 'text/css',
