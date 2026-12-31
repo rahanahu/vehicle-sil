@@ -459,12 +459,13 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
         varsState.status === 'ready'
           ? (peerConnectedByName.get(gate.peer) ?? false)
           : (peerConnectedByName.get(gate.peer) ?? gate.peerConnected);
+      const peerValues = livePeerConnected ? values : null;
       const ecuConnected = gate.hasEcuConnected
-        ? readBoolValue(values, gate.peer, ECU_CONNECTED_VARIABLE)
+        ? readBoolValue(peerValues, gate.peer, ECU_CONNECTED_VARIABLE)
         : true;
-      const busConnected = readBoolValue(values, gate.peer, gate.connected);
-      const busTx = readBoolValue(values, gate.peer, gate.tx);
-      const busRx = readBoolValue(values, gate.peer, gate.rx);
+      const busConnected = readBoolValue(peerValues, gate.peer, gate.connected);
+      const busTx = readBoolValue(peerValues, gate.peer, gate.tx);
+      const busRx = readBoolValue(peerValues, gate.peer, gate.rx);
       const state = computeBusGateState(ecuConnected, busConnected, busTx, busRx);
 
       const evaluated = evaluateBlock(

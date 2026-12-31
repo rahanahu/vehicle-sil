@@ -868,4 +868,110 @@ describe('createBusGates (@vehicle-sil/gui-client/ui)', () => {
       front.close();
     }
   });
+
+  it('drops stale bus-gate readings to unknown while a peer is disconnected and recovers after restart', async () => {
+    vi.useFakeTimers();
+    const rig = makeRig();
+    const gates = createBusGates(rig.front);
+
+    const sock = rig.sockets.sockets[0]!;
+    sock.open();
+    await rig.startOnline(sock, {
+      peers: [
+        peerSchema('Engine', { incarnation: 'inc-Engine-1', connection_id: 1, connected: true }),
+        peerSchema('Body', { incarnation: 'inc-Body-1', connection_id: 1, connected: true }),
+      ],
+    });
+
+    const watchId = rig.watchMessages(sock)[0]!.id;
+    await rig.sendValues(sock, watchId, 'r1', 'Engine', {
+      'ecu.connected': true,
+      'ecu.bus.CAN1.connected': true,
+      'ecu.bus.CAN1.tx': true,
+      'ecu.bus.CAN1.rx': true,
+    });
+    await rig.sendValues(sock, watchId, 'r1', 'Body', {
+      'ecu.connected': true,
+      'ecu.bus.CAN1.connected': true,
+      'ecu.bus.CAN1.tx': true,
+      'ecu.bus.CAN1.rx': true,
+    });
+
+    expect(gates.state.get().rows[0]!.state).toEqual({
+      mode: 'connected',
+      effectiveTx: true,
+      effectiveRx: true,
+      overriddenByEcu: false,
+    });
+    expect(gates.state.get().rows[0]!.pressedMode).toBe('connected');
+
+    // Engine disconnects while the run continues: stale values must not stay shown as connected.
+    sock.send({
+      type: 'variables',
+      run_id: 'r1',
+      stream_seq: rig.nextSeq(),
+      variables: rig.makeVars([
+        peerSchema('Engine', { incarnation: 'inc-Engine-1', connection_id: 1, connected: false }),
+        peerSchema('Body', { incarnation: 'inc-Body-1', connection_id: 1, connected: true }),
+      ]),
+    });
+    await rig.flush();
+
+    const engineStopped = gates.state.get().rows[0]!;
+    expect(engineStopped.block).toBe('peer-disconnected');
+    expect(engineStopped.state).toEqual({
+      mode: 'unknown',
+      effectiveTx: null,
+      effectiveRx: null,
+      overriddenByEcu: false,
+    });
+    expect(engineStopped.pressedMode).toBe('unknown');
+    expect(engineStopped.canWrite).toBe(false);
+    expect(engineStopped.disabled).toBe(true);
+
+    // Other connected peers stay live and unaffected.
+    const bodyWhileEngineStopped = gates.state.get().rows[1]!;
+    expect(bodyWhileEngineStopped.block).toBeNull();
+    expect(bodyWhileEngineStopped.state).toEqual({
+      mode: 'connected',
+      effectiveTx: true,
+      effectiveRx: true,
+      overriddenByEcu: false,
+    });
+
+    // Engine restarts with a new generation and reports live values -> recovers cleanly.
+    sock.send({
+      type: 'variables',
+      run_id: 'r1',
+      stream_seq: rig.nextSeq(),
+      variables: rig.makeVars([
+        peerSchema('Engine', { incarnation: 'inc-Engine-2', connection_id: 2, connected: true }),
+        peerSchema('Body', { incarnation: 'inc-Body-1', connection_id: 1, connected: true }),
+      ]),
+    });
+    await rig.flush();
+    expect(gates.state.get().rows[0]!.block).toBeNull();
+    expect(gates.state.get().rows[0]!.state.mode).toBe('unknown');
+
+    await rig.sendValues(sock, watchId, 'r1', 'Engine', {
+      'ecu.connected': true,
+      'ecu.bus.CAN1.connected': true,
+      'ecu.bus.CAN1.tx': true,
+      'ecu.bus.CAN1.rx': true,
+    });
+    const engineRecovered = gates.state.get().rows[0]!;
+    expect(engineRecovered.block).toBeNull();
+    expect(engineRecovered.state).toEqual({
+      mode: 'connected',
+      effectiveTx: true,
+      effectiveRx: true,
+      overriddenByEcu: false,
+    });
+    expect(engineRecovered.pressedMode).toBe('connected');
+    expect(engineRecovered.canWrite).toBe(true);
+    expect(engineRecovered.disabled).toBe(false);
+
+    gates.close();
+    rig.front.close();
+  });
 });

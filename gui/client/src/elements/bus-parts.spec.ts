@@ -1429,4 +1429,39 @@ describe('<vsil-bus-gates>', () => {
     });
     expect(msgRejectedZero).toBe('the write (operation 76) did not apply: rejected');
   });
+
+  it('shows unknown mode, neutral TX/RX, and unpressed disabled buttons when peer.connected is false', async () => {
+    const front = fakeFront();
+    const engine = { ...busPeer('Engine', ['CAN1']), incarnation: 'inc-1', connection_id: 1 };
+    startRunning(front, [engine], {
+      Engine: {
+        'ecu.connected': reading(true),
+        'ecu.bus.CAN1.connected': reading(true),
+        'ecu.bus.CAN1.tx': reading(true),
+        'ecu.bus.CAN1.rx': reading(true),
+      },
+    });
+
+    const part = await mount(front);
+    const row = part.querySelector<HTMLLIElement>('li.vsil-bus-row')!;
+    expect(row.dataset['mode']).toBe('connected');
+    expect(row.querySelector('.vsil-bus-effective')!.textContent).toBe('TX on, RX on');
+
+    // Peer disconnects while cached watch values remain present.
+    front.cells.variablesState.patch({ peers: [{ ...engine, connected: false }] });
+    await settle();
+
+    expect(row.dataset['mode']).toBe('unknown');
+    expect(row.dataset['effectiveTx']).toBe('unknown');
+    expect(row.dataset['effectiveRx']).toBe('unknown');
+    expect(row.dataset['ecuDisconnected']).toBe('false');
+    expect(row.dataset['reason']).toBe('peer-disconnected');
+    expect(row.querySelector('.vsil-bus-effective')!.textContent).toBe('TX -, RX -');
+    const buttons = [...row.querySelectorAll<HTMLButtonElement>('button[data-mode]')];
+    expect(buttons).toHaveLength(4);
+    expect(buttons.every((b) => b.getAttribute('aria-pressed') === 'false')).toBe(true);
+    expect(buttons.every((b) => b.getAttribute('aria-disabled') === 'true')).toBe(true);
+
+    part.remove();
+  });
 });
