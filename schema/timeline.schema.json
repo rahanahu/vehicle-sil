@@ -1324,7 +1324,7 @@
                 "kind": {
                   "type": "string",
                   "minLength": 1,
-                  "description": "Factual reason for the gap (open enum). \"ecu_stopped\" denotes a confirmed intentional stop; other reasons include \"disconnected\", \"generation_changed\", and \"schema_incompatible\"."
+                  "description": "Factual reason for the gap (open enum). \"ecu_stopped\" denotes a confirmed intentional stop; \"derived_invalid\" denotes a derived variable invalidation interval; other reasons include \"disconnected\", \"generation_changed\", and \"schema_incompatible\"."
                 },
                 "from_generation": {
                   "type": "integer",

@@ -556,6 +556,27 @@ class TimelineSchema(unittest.TestCase):
                     ]
                 ),
             ),
+            "derived_invalid closed and trailing gaps on sampled series": lambda d: (
+                d.update(vehicle_sil_timeline=4),
+                d["series"][0].update(
+                    gaps=[
+                        {
+                            "after_ms": 20.0,
+                            "before_ms": 60.0,
+                            "kind": "derived_invalid",
+                            "from_generation": 1,
+                            "to_generation": 1,
+                        },
+                        {
+                            "after_ms": 80.0,
+                            "before_ms": None,
+                            "kind": "derived_invalid",
+                            "from_generation": 1,
+                            "to_generation": None,
+                        },
+                    ]
+                ),
+            ),
             "format version 3 with events omitting generation": lambda d: d.update(
                 vehicle_sil_timeline=3,
                 events=[{"at_ms": 10.0, "participant": "Body", "level": "info", "text": "legacy event"}],

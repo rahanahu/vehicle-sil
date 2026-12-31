@@ -774,6 +774,807 @@ steps:
     }
 }
 
+void test_derived_invalid_timeline_gaps()
+{
+    const std::string manifest_text = R"({
+      "vehicle_sil_derived": 1,
+      "plugins": [
+        {
+          "id": "pair_monitor",
+          "plugin": "pair_diff",
+          "participant": "Derived",
+          "step_ms": 5,
+          "trigger": "Engine.rpm",
+          "inputs": ["Engine.rpm", "Dashboard.rpm"],
+          "outputs": ["out.delta", "out.extra_only"]
+        },
+        {
+          "id": "dash_only",
+          "plugin": "dash_pass",
+          "participant": "Derived",
+          "step_ms": 5,
+          "trigger": "Dashboard.rpm",
+          "inputs": ["Dashboard.rpm"],
+          "outputs": ["out.dash_healthy"]
+        }
+      ]
+    })";
+    const DerivedManifestRead mr = read_derived_manifest(manifest_text, "derived_gaps.json");
+    CHECK(mr.findings.empty());
+    CHECK(mr.manifest.has_value());
+
+    ScenarioCatalog catalog;
+    {
+        CatalogParticipant eng;
+        eng.name = "Engine";
+        eng.step = 5ms;
+        eng.variables.push_back(make_real_var("cmd", control::Causality::Input));
+        eng.variables.push_back(make_real_var("rpm", control::Causality::Output));
+        catalog.push_back(std::move(eng));
+
+        CatalogParticipant dash;
+        dash.name = "Dashboard";
+        dash.step = 5ms;
+        dash.variables.push_back(make_real_var("cmd", control::Causality::Input));
+        dash.variables.push_back(make_real_var("rpm", control::Causality::Output));
+        catalog.push_back(std::move(dash));
+
+        CatalogParticipant drv;
+        drv.name = "Derived";
+        drv.step = 5ms;
+        drv.variables.push_back(make_real_var("out.delta", control::Causality::Output));
+        drv.variables.push_back(make_real_var("out.extra_only", control::Causality::Output));
+        drv.variables.push_back(make_real_var("out.dash_healthy", control::Causality::Output));
+        catalog.push_back(std::move(drv));
+    }
+    ScenarioContext ctx;
+    ctx.derived_manifest = &*mr.manifest;
+
+    const auto make_peers = [](const Scenario& sc) {
+        std::vector<EnginePeer> peers(sc.participants.size());
+        for (std::size_t i = 0; i < sc.participants.size(); ++i)
+        {
+            peers[i].connected = true;
+            peers[i].first_step = SimTime{0ns};
+            if (sc.participants[i].name == "Derived")
+            {
+                peers[i].schema = {
+                    make_real_var("out.delta", control::Causality::Output),
+                    make_real_var("out.extra_only", control::Causality::Output),
+                    make_real_var("out.dash_healthy", control::Causality::Output),
+                };
+            }
+            else
+            {
+                peers[i].schema = {
+                    make_real_var("cmd", control::Causality::Input),
+                    make_real_var("rpm", control::Causality::Output),
+                };
+            }
+        }
+        return peers;
+    };
+    const auto find_part = [](const Scenario& sc, std::string_view name) -> std::size_t {
+        for (std::size_t i = 0; i < sc.participants.size(); ++i)
+        {
+            if (sc.participants[i].name == name)
+            {
+                return i;
+            }
+        }
+        return sc.participants.size();
+    };
+    const auto find_var = [](const Scenario& sc, std::string_view text) -> std::size_t {
+        for (std::size_t i = 0; i < sc.variables.size(); ++i)
+        {
+            if (sc.variables[i].text == text)
+            {
+                return i;
+            }
+        }
+        return sc.variables.size();
+    };
+    const auto find_sampled_series = [](const TimelineRecord& rec, std::size_t var_idx) -> const TimelineRecord::Series* {
+        for (const TimelineRecord::Series& s : rec.series())
+        {
+            if (s.sampled && s.variable == var_idx)
+            {
+                return &s;
+            }
+        }
+        return nullptr;
+    };
+    const auto make_snap = [](std::int64_t ms, std::uint64_t seq, double rpm) {
+        auto snap = std::make_shared<control::Snapshot>();
+        snap->time = SimTime{std::chrono::milliseconds(ms)};
+        snap->sequence = seq;
+        snap->values = {0.0, rpm};
+        return snap;
+    };
+
+    struct TwoPluginDerivedEval final : DerivedEvaluator
+    {
+        std::vector<std::string> dnames{"Derived"};
+        std::vector<std::string> sparts{"Engine", "Dashboard"};
+        std::vector<std::string> svars{"Engine.rpm", "Dashboard.rpm"};
+
+        struct PluginState
+        {
+            bool has_trig = false;
+            std::tuple<std::uint64_t, std::int64_t, std::uint64_t> last_trig{};
+            bool need_new_trigger = true;
+        };
+        PluginState pair_state{};
+        PluginState dash_state{};
+
+        const std::vector<std::string>& derived_participant_names() const override { return dnames; }
+        const std::vector<std::string>& watched_participants() const override { return sparts; }
+        const std::vector<std::string>& watched_variables() const override { return svars; }
+        std::vector<std::string> derived_participants_for_source(std::string_view) const override { return dnames; }
+
+        static bool is_healthy(const DerivedInputSample& s)
+        {
+            return (s.flags & 1u) != 0 && (s.flags & 2u) == 0 && (s.flags & 4u) != 0 && s.value.has_value() &&
+                   s.sample_ns.has_value();
+        }
+
+        DerivedEvalResult evaluate_impl(const std::vector<DerivedInputSample>& inputs,
+                                        std::vector<DerivedOutputValue>& outputs,
+                                        std::optional<std::string_view> source_filter)
+        {
+            outputs.clear();
+            const DerivedInputSample& eng = inputs[0];
+            const DerivedInputSample& dash = inputs[1];
+
+            // Plugin 1: pair_monitor (depends on Engine & Dashboard, trigger = Engine.rpm)
+            if (!source_filter || *source_filter == "Engine" || *source_filter == "Dashboard")
+            {
+                if (!is_healthy(eng) || !is_healthy(dash))
+                {
+                    pair_state.need_new_trigger = true;
+                    if (is_healthy(eng))
+                    {
+                        const auto k = std::tuple{eng.gen, *eng.sample_ns, eng.seq};
+                        if (!pair_state.has_trig || k >= pair_state.last_trig)
+                        {
+                            pair_state.has_trig = true;
+                            pair_state.last_trig = k;
+                        }
+                    }
+                    outputs.push_back({"Derived", "out.delta", DerivedOutputState::Invalid, std::nullopt});
+                    outputs.push_back({"Derived", "out.extra_only", DerivedOutputState::Invalid, std::nullopt});
+                }
+                else
+                {
+                    const auto k = std::tuple{eng.gen, *eng.sample_ns, eng.seq};
+                    if (!pair_state.has_trig || k > pair_state.last_trig)
+                    {
+                        pair_state.has_trig = true;
+                        pair_state.last_trig = k;
+                        pair_state.need_new_trigger = false;
+                        const double delta = *eng.value - *dash.value;
+                        outputs.push_back({"Derived", "out.delta", DerivedOutputState::NewSample, delta});
+                        outputs.push_back({"Derived", "out.extra_only", DerivedOutputState::NewSample, delta});
+                    }
+                    else
+                    {
+                        const auto st =
+                            pair_state.need_new_trigger ? DerivedOutputState::Invalid : DerivedOutputState::Held;
+                        outputs.push_back({"Derived", "out.delta", st, std::nullopt});
+                        outputs.push_back({"Derived", "out.extra_only", st, std::nullopt});
+                    }
+                }
+            }
+
+            // Plugin 2: dash_only (depends ONLY on Dashboard, trigger = Dashboard.rpm)
+            if (!source_filter || *source_filter == "Dashboard")
+            {
+                if (!is_healthy(dash))
+                {
+                    dash_state.need_new_trigger = true;
+                    outputs.push_back({"Derived", "out.dash_healthy", DerivedOutputState::Invalid, std::nullopt});
+                }
+                else
+                {
+                    const auto k = std::tuple{dash.gen, *dash.sample_ns, dash.seq};
+                    if (!dash_state.has_trig || k > dash_state.last_trig)
+                    {
+                        dash_state.has_trig = true;
+                        dash_state.last_trig = k;
+                        dash_state.need_new_trigger = false;
+                        outputs.push_back({"Derived", "out.dash_healthy", DerivedOutputState::NewSample, *dash.value});
+                    }
+                    else
+                    {
+                        const auto st =
+                            dash_state.need_new_trigger ? DerivedOutputState::Invalid : DerivedOutputState::Held;
+                        outputs.push_back({"Derived", "out.dash_healthy", st, std::nullopt});
+                    }
+                }
+            }
+            return {};
+        }
+
+        DerivedEvalResult evaluate(std::int64_t, std::int64_t, const std::vector<DerivedInputSample>& inputs,
+                                   std::vector<DerivedOutputValue>& outputs) override
+        {
+            return evaluate_impl(inputs, outputs, std::nullopt);
+        }
+
+        DerivedEvalResult evaluate_for_source(std::string_view source_participant, std::int64_t, std::int64_t,
+                                              const std::vector<DerivedInputSample>& inputs,
+                                              std::vector<DerivedOutputValue>& outputs) override
+        {
+            return evaluate_impl(inputs, outputs, source_participant);
+        }
+    };
+
+    struct LifecyclePort final : ScenarioPort
+    {
+        std::uint64_t next_ticket = 1;
+        std::vector<control::OperationResult> results;
+        std::function<void(const ScenarioStep&)> on_peer_action;
+
+        PeerActionResult peer_action(const ScenarioStep& step, bool) override
+        {
+            if (on_peer_action)
+            {
+                on_peer_action(step);
+            }
+            return PeerActionResult::success();
+        }
+        std::uint64_t write(std::vector<control::PeerWrite> writes, SimTime at) override
+        {
+            const std::uint64_t ticket = next_ticket++;
+            control::OperationResult res;
+            res.seq = ticket;
+            res.request.at = at;
+            res.request.writes = std::move(writes);
+            for (const auto& w : res.request.writes)
+            {
+                control::TargetResult tr;
+                tr.peer = w.peer;
+                tr.status = control::TargetStatus::Applied;
+                tr.applied_at = at;
+                tr.applied_writes = 1;
+                res.targets.push_back(std::move(tr));
+            }
+            results.push_back(std::move(res));
+            return ticket;
+        }
+        void settle() override {}
+        std::optional<control::OperationResult> result(std::uint64_t ticket) override
+        {
+            for (const auto& r : results)
+            {
+                if (r.seq == ticket)
+                {
+                    return r;
+                }
+            }
+            return std::nullopt;
+        }
+        std::optional<control::OperationResult> wait_done(std::uint64_t ticket) override { return result(ticket); }
+    };
+
+    const auto make_ecu_schema = []() {
+        return std::vector<control::VariableInfo>{
+            make_real_var("cmd", control::Causality::Input),
+            make_real_var("rpm", control::Causality::Output),
+        };
+    };
+
+    // Case 1: Trigger ECU stop & restart + shared derived participant sibling isolation + --record extra-only variable.
+    // Engine stops at 15ms (last derived sample at 10ms) and restarts at 30ms (first recovered sample at 35ms).
+    // Derived.out.delta & --record Derived.out.extra_only MUST record one closed derived_invalid gap [10ms, 35ms]
+    // with same-value recovery (0 -> Invalid -> 0) NOT RLE-collapsed, while healthy sibling Derived.out.dash_healthy
+    // on the SAME "Derived" participant MUST have 0 gaps.
+    {
+        const std::string sc_text = R"(
+vehicle_sil_scenario: 2
+steps:
+  - at_ms: 10
+    expect:
+      Derived.out.delta: { eq: 0 }
+      Derived.out.dash_healthy: { eq: 100 }
+  - at_ms: 15
+    stop: Engine
+  - after_ms: 15
+    start: Engine
+  - after_ms: 10
+    expect:
+      Derived.out.delta: { eq: 0 }
+      Derived.out.dash_healthy: { eq: 100 }
+)";
+        const ScenarioRead sr = read_scenario(sc_text, catalog, ctx);
+        CHECK(sr.findings.empty());
+        CHECK(sr.scenario.has_value());
+
+        const std::vector<RecordedVariable> extras{
+            RecordedVariable{"Derived", "out.extra_only", "Derived.out.extra_only", control::ValueType::Real, {}},
+        };
+        TimelineRecord rec(*sr.scenario, {}, extras);
+        LifecyclePort port;
+        TwoPluginDerivedEval eval;
+        ScenarioEngine eng(*sr.scenario, 5ms, port, {}, &rec);
+        eng.set_derived_evaluator(&eval);
+        port.on_peer_action = [&](const ScenarioStep& step) {
+            if (step.kind == StepKind::Start)
+            {
+                eng.peer_started(step.ecu, EnginePeer{true, make_ecu_schema(), SimTime{35ms}});
+            }
+        };
+        eng.begin(make_peers(*sr.scenario));
+
+        const std::size_t eng_idx = find_part(*sr.scenario, "Engine");
+        const std::size_t dash_idx = find_part(*sr.scenario, "Dashboard");
+        std::uint64_t eng_seq = 0;
+        std::uint64_t dash_seq = 0;
+        for (std::int64_t ms = 0; ms <= 80 && !eng.over(); ms += 5)
+        {
+            eng.sample(dash_idx, make_snap(ms, ++dash_seq, 100.0));
+            if (ms <= 10)
+            {
+                eng.sample(eng_idx, make_snap(ms, ++eng_seq, 100.0));
+            }
+            else if (ms >= 35)
+            {
+                if (ms == 35)
+                {
+                    eng_seq = 0;
+                }
+                eng.sample(eng_idx, make_snap(ms, ++eng_seq, 100.0));
+            }
+            (void)eng.tick(SimTime{std::chrono::milliseconds(ms + 5)});
+        }
+        CHECK(eng.over());
+        CHECK(eng.run().status == ScenarioStatus::Passed);
+
+        const std::size_t delta_v = find_var(*sr.scenario, "Derived.out.delta");
+        const std::size_t healthy_v = find_var(*sr.scenario, "Derived.out.dash_healthy");
+        const std::size_t extra_v = sr.scenario->variables.size();
+        const auto* delta_s = find_sampled_series(rec, delta_v);
+        const auto* healthy_s = find_sampled_series(rec, healthy_v);
+        const auto* extra_s = find_sampled_series(rec, extra_v);
+        CHECK(delta_s != nullptr);
+        CHECK(healthy_s != nullptr);
+        CHECK(extra_s != nullptr);
+
+        // Derived.out.delta: 1 closed derived_invalid gap [10ms, 35ms], same-value recovery NOT RLE-collapsed.
+        CHECK_EQ(delta_s->gaps.size(), std::size_t{1});
+        CHECK(delta_s->gaps[0].kind == "derived_invalid");
+        CHECK(delta_s->gaps[0].after == SimTime{10ms});
+        CHECK(delta_s->gaps[0].before == std::optional<SimTime>(SimTime{35ms}));
+        CHECK_EQ(delta_s->gaps[0].from_generation, std::uint64_t{1});
+        CHECK(delta_s->gaps[0].to_generation == std::optional<std::uint64_t>(1));
+        // Samples: [0..10ms (val=0)] and [35..40ms (val=0, repeats=false)] -> 2 distinct runs!
+        CHECK_EQ(delta_s->samples.size(), std::size_t{2});
+        CHECK(delta_s->samples[0].first == SimTime{0ms});
+        CHECK(delta_s->samples[0].last == SimTime{10ms});
+        CHECK(delta_s->samples[1].first == SimTime{35ms});
+        CHECK(!delta_s->samples[1].repeats);
+
+        // Healthy sibling on shared "Derived" participant: 0 gaps!
+        CHECK(healthy_s->gaps.empty());
+
+        // --record extra-only derived variable: identical closed derived_invalid gap + break_hold!
+        CHECK_EQ(extra_s->gaps.size(), std::size_t{1});
+        CHECK(extra_s->gaps[0].kind == "derived_invalid");
+        CHECK(extra_s->gaps[0].after == SimTime{10ms});
+        CHECK(extra_s->gaps[0].before == std::optional<SimTime>(SimTime{35ms}));
+        CHECK_EQ(extra_s->gaps[0].from_generation, std::uint64_t{1});
+        CHECK(extra_s->gaps[0].to_generation == std::optional<std::uint64_t>(1));
+        CHECK_EQ(extra_s->samples.size(), std::size_t{2});
+        CHECK(extra_s->samples[1].first == SimTime{35ms});
+        CHECK(!extra_s->samples[1].repeats);
+    }
+
+    // Case 2: Non-trigger dependency (Dashboard) stop & restart with same-value recovery (0 -> Invalid -> 0).
+    // Trigger Engine keeps running every 5ms during Dashboard outage (consecutive Invalid ticks must merge into 1 gap).
+    {
+        const std::string sc_text = R"(
+vehicle_sil_scenario: 2
+steps:
+  - at_ms: 10
+    expect: { Derived.out.delta: { eq: 0 } }
+  - at_ms: 15
+    stop: Dashboard
+  - after_ms: 15
+    start: Dashboard
+  - after_ms: 10
+    expect: { Derived.out.delta: { eq: 0 } }
+)";
+        const ScenarioRead sr = read_scenario(sc_text, catalog, ctx);
+        CHECK(sr.scenario.has_value());
+        TimelineRecord rec(*sr.scenario);
+        LifecyclePort port;
+        TwoPluginDerivedEval eval;
+        ScenarioEngine eng(*sr.scenario, 5ms, port, {}, &rec);
+        eng.set_derived_evaluator(&eval);
+        port.on_peer_action = [&](const ScenarioStep& step) {
+            if (step.kind == StepKind::Start)
+            {
+                eng.peer_started(step.ecu, EnginePeer{true, make_ecu_schema(), SimTime{35ms}});
+            }
+        };
+        eng.begin(make_peers(*sr.scenario));
+
+        const std::size_t eng_idx = find_part(*sr.scenario, "Engine");
+        const std::size_t dash_idx = find_part(*sr.scenario, "Dashboard");
+        std::uint64_t eng_seq = 0;
+        std::uint64_t dash_seq = 0;
+        for (std::int64_t ms = 0; ms <= 80 && !eng.over(); ms += 5)
+        {
+            // Trigger Engine runs continuously throughout the Dashboard outage!
+            eng.sample(eng_idx, make_snap(ms, ++eng_seq, 250.0));
+            if (ms <= 10)
+            {
+                eng.sample(dash_idx, make_snap(ms, ++dash_seq, 250.0));
+            }
+            else if (ms >= 35)
+            {
+                if (ms == 35)
+                {
+                    dash_seq = 0;
+                }
+                eng.sample(dash_idx, make_snap(ms, ++dash_seq, 250.0));
+            }
+            (void)eng.tick(SimTime{std::chrono::milliseconds(ms + 5)});
+        }
+        CHECK(eng.over());
+        CHECK(eng.run().status == ScenarioStatus::Passed);
+
+        const auto* delta_s = find_sampled_series(rec, find_var(*sr.scenario, "Derived.out.delta"));
+        CHECK(delta_s != nullptr);
+        CHECK_EQ(delta_s->gaps.size(), std::size_t{1});
+        CHECK(delta_s->gaps[0].kind == "derived_invalid");
+        CHECK(delta_s->gaps[0].after == SimTime{10ms});
+        CHECK(delta_s->gaps[0].before == std::optional<SimTime>(SimTime{35ms}));
+        CHECK_EQ(delta_s->gaps[0].from_generation, std::uint64_t{1});
+        CHECK(delta_s->gaps[0].to_generation == std::optional<std::uint64_t>(1));
+        CHECK_EQ(delta_s->samples.size(), std::size_t{2});
+        CHECK(delta_s->samples[0].last == SimTime{10ms});
+        CHECK(delta_s->samples[1].first == SimTime{35ms});
+        CHECK(!delta_s->samples[1].repeats);
+    }
+
+    // Case 3: Multiple dependencies consecutive stop (stop Engine -> stop Dashboard -> start Engine -> start Dashboard)
+    // MUST merge into a single continuous derived_invalid gap.
+    {
+        const std::string sc_text = R"(
+vehicle_sil_scenario: 2
+steps:
+  - at_ms: 10
+    expect: { Derived.out.delta: { eq: 50 } }
+  - at_ms: 15
+    stop: Engine
+  - after_ms: 10
+    stop: Dashboard
+  - after_ms: 10
+    start: Engine
+  - after_ms: 10
+    start: Dashboard
+  - after_ms: 10
+    expect: { Derived.out.delta: { eq: 50 } }
+)";
+        const ScenarioRead sr = read_scenario(sc_text, catalog, ctx);
+        CHECK(sr.scenario.has_value());
+        TimelineRecord rec(*sr.scenario);
+        LifecyclePort port;
+        TwoPluginDerivedEval eval;
+        ScenarioEngine eng(*sr.scenario, 5ms, port, {}, &rec);
+        eng.set_derived_evaluator(&eval);
+        port.on_peer_action = [&](const ScenarioStep& step) {
+            if (step.kind == StepKind::Start)
+            {
+                const SimTime first = step.ecu == "Engine" ? SimTime{50ms} : SimTime{65ms};
+                eng.peer_started(step.ecu, EnginePeer{true, make_ecu_schema(), first});
+            }
+        };
+        eng.begin(make_peers(*sr.scenario));
+
+        const std::size_t eng_idx = find_part(*sr.scenario, "Engine");
+        const std::size_t dash_idx = find_part(*sr.scenario, "Dashboard");
+        std::uint64_t eng_seq = 0;
+        std::uint64_t dash_seq = 0;
+        for (std::int64_t ms = 0; ms <= 90 && !eng.over(); ms += 5)
+        {
+            if (ms <= 10 || ms >= 50)
+            {
+                if (ms == 50)
+                {
+                    eng_seq = 0;
+                }
+                eng.sample(eng_idx, make_snap(ms, ++eng_seq, 150.0));
+            }
+            if (ms <= 25 || ms >= 65)
+            {
+                if (ms == 65)
+                {
+                    dash_seq = 0;
+                }
+                eng.sample(dash_idx, make_snap(ms, ++dash_seq, 100.0));
+            }
+            (void)eng.tick(SimTime{std::chrono::milliseconds(ms + 5)});
+        }
+        CHECK(eng.over());
+        CHECK(eng.run().status == ScenarioStatus::Passed);
+
+        const auto* delta_s = find_sampled_series(rec, find_var(*sr.scenario, "Derived.out.delta"));
+        CHECK(delta_s != nullptr);
+        CHECK_EQ(delta_s->gaps.size(), std::size_t{1});
+        CHECK(delta_s->gaps[0].kind == "derived_invalid");
+        CHECK(delta_s->gaps[0].after == SimTime{10ms});
+        CHECK(delta_s->gaps[0].before == std::optional<SimTime>(SimTime{65ms}));
+        CHECK_EQ(delta_s->samples.size(), std::size_t{2});
+        CHECK(delta_s->samples[1].first == SimTime{65ms});
+        CHECK(!delta_s->samples[1].repeats);
+    }
+
+    // Case 4: Initial unobserved (startup Invalid ticks before first valid sample) + Held continuous ticks -> 0 gaps!
+    {
+        const std::string sc_text = R"(
+vehicle_sil_scenario: 2
+steps:
+  - at_ms: 25
+    expect: { Derived.out.delta: { eq: 20 } }
+)";
+        const ScenarioRead sr = read_scenario(sc_text, catalog, ctx);
+        CHECK(sr.scenario.has_value());
+        TimelineRecord rec(*sr.scenario);
+        NoOpPort port;
+        TwoPluginDerivedEval eval;
+        ScenarioEngine eng(*sr.scenario, 5ms, port, {}, &rec);
+        eng.set_derived_evaluator(&eval);
+        eng.begin(make_peers(*sr.scenario));
+
+        const std::size_t eng_idx = find_part(*sr.scenario, "Engine");
+        const std::size_t dash_idx = find_part(*sr.scenario, "Dashboard");
+        std::uint64_t eng_seq = 0;
+        std::uint64_t dash_seq = 0;
+        for (std::int64_t ms = 0; ms <= 30 && !eng.over(); ms += 5)
+        {
+            // Startup Invalid: Engine emits at 0, 5ms while Dashboard has not emitted yet.
+            // At 10ms Dashboard emits -> first valid sample!
+            // At 15, 20ms only Dashboard emits (Engine does not emit) -> pair_monitor emits Held!
+            // At 25ms Engine emits -> NewSample.
+            if (ms == 0 || ms == 5 || ms == 10 || ms == 25)
+            {
+                eng.sample(eng_idx, make_snap(ms, ++eng_seq, 120.0));
+            }
+            if (ms >= 10)
+            {
+                eng.sample(dash_idx, make_snap(ms, ++dash_seq, 100.0));
+            }
+            (void)eng.tick(SimTime{std::chrono::milliseconds(ms + 5)});
+        }
+        CHECK(eng.over());
+        CHECK(eng.run().status == ScenarioStatus::Passed);
+
+        const auto* delta_s = find_sampled_series(rec, find_var(*sr.scenario, "Derived.out.delta"));
+        CHECK(delta_s != nullptr);
+        CHECK(delta_s->gaps.empty());
+        CHECK(delta_s->first_sample == std::optional<SimTime>(SimTime{10ms}));
+    }
+
+    // Case 5: Fail-closed expect failure during outage -> fails closed AND preserves trailing open gap
+    // (before == null, to_generation == null).
+    {
+        const std::string sc_text = R"(
+vehicle_sil_scenario: 2
+steps:
+  - at_ms: 10
+    expect: { Derived.out.delta: { eq: 0 } }
+  - at_ms: 15
+    stop: Dashboard
+  - after_ms: 10
+    expect: { Derived.out.delta: { eq: 0 } }
+)";
+        const ScenarioRead sr = read_scenario(sc_text, catalog, ctx);
+        CHECK(sr.scenario.has_value());
+        TimelineRecord rec(*sr.scenario);
+        LifecyclePort port;
+        TwoPluginDerivedEval eval;
+        ScenarioEngine eng(*sr.scenario, 5ms, port, {}, &rec);
+        eng.set_derived_evaluator(&eval);
+        eng.begin(make_peers(*sr.scenario));
+
+        const std::size_t eng_idx = find_part(*sr.scenario, "Engine");
+        const std::size_t dash_idx = find_part(*sr.scenario, "Dashboard");
+        std::uint64_t eng_seq = 0;
+        std::uint64_t dash_seq = 0;
+        for (std::int64_t ms = 0; ms <= 30 && !eng.over(); ms += 5)
+        {
+            eng.sample(eng_idx, make_snap(ms, ++eng_seq, 100.0));
+            if (ms <= 10)
+            {
+                eng.sample(dash_idx, make_snap(ms, ++dash_seq, 100.0));
+            }
+            (void)eng.tick(SimTime{std::chrono::milliseconds(ms + 5)});
+        }
+        CHECK(eng.over());
+        CHECK(eng.run().status == ScenarioStatus::Failed);
+        CHECK(eng.run().steps[0].status == StepStatus::Passed);
+        CHECK(eng.run().steps[1].status == StepStatus::Passed);
+        CHECK(eng.run().steps[2].status == StepStatus::Failed);
+
+        const auto* delta_s = find_sampled_series(rec, find_var(*sr.scenario, "Derived.out.delta"));
+        CHECK(delta_s != nullptr);
+        CHECK_EQ(delta_s->gaps.size(), std::size_t{1});
+        CHECK(delta_s->gaps[0].kind == "derived_invalid");
+        CHECK(delta_s->gaps[0].after == SimTime{10ms});
+        CHECK(!delta_s->gaps[0].before.has_value());
+        CHECK_EQ(delta_s->gaps[0].from_generation, std::uint64_t{1});
+        CHECK(!delta_s->gaps[0].to_generation.has_value());
+    }
+
+    // Case 6: Interaction with start + after_ms 0 conditional set (observe_started_peer_before_p):
+    // Engine stops at 15ms, restarts at 30ms with a pre-boundary sample at 25ms (< 30ms), followed
+    // immediately by `after_ms: 0` conditional set on Derived.out.delta.
+    // The derived_invalid gap closes monotonically at 25ms while healthy sibling Derived.out.dash_healthy keeps 0 gaps.
+    {
+        const std::string sc_text = R"(
+vehicle_sil_scenario: 2
+steps:
+  - at_ms: 10
+    expect:
+      Derived.out.delta: { eq: 0 }
+      Derived.out.dash_healthy: { eq: 100 }
+  - at_ms: 15
+    stop: Engine
+  - after_ms: 15
+    start: Engine
+  - after_ms: 0
+    if: { Derived.out.delta: { eq: 0 } }
+    set: { Engine.cmd: 1 }
+  - after_ms: 10
+    expect:
+      Derived.out.delta: { eq: 0 }
+      Derived.out.dash_healthy: { eq: 100 }
+)";
+        const ScenarioRead sr = read_scenario(sc_text, catalog, ctx);
+        CHECK(sr.findings.empty());
+        CHECK(sr.scenario.has_value());
+        TimelineRecord rec(*sr.scenario);
+        LifecyclePort port;
+        TwoPluginDerivedEval eval;
+        ScenarioEngine eng(*sr.scenario, 5ms, port, {}, &rec);
+        eng.set_derived_evaluator(&eval);
+        const std::size_t eng_idx = find_part(*sr.scenario, "Engine");
+        const std::size_t dash_idx = find_part(*sr.scenario, "Dashboard");
+        std::uint64_t eng_seq = 0;
+        std::uint64_t dash_seq = 0;
+        port.on_peer_action = [&](const ScenarioStep& step) {
+            if (step.kind == StepKind::Start)
+            {
+                eng.peer_started("Engine", EnginePeer{true, make_ecu_schema(), SimTime{30ms}});
+                eng_seq = 0;
+                eng.sample(eng_idx, make_snap(30, ++eng_seq, 100.0));
+            }
+        };
+        eng.begin(make_peers(*sr.scenario));
+
+        for (std::int64_t ms = 0; ms <= 80 && !eng.over(); ms += 5)
+        {
+            eng.sample(dash_idx, make_snap(ms, ++dash_seq, 100.0));
+            if (ms <= 10 || ms >= 35)
+            {
+                eng.sample(eng_idx, make_snap(ms, ++eng_seq, 100.0));
+            }
+            (void)eng.tick(SimTime{std::chrono::milliseconds(ms + 5)});
+        }
+        CHECK(eng.over());
+        CHECK(eng.run().status == ScenarioStatus::Passed);
+        CHECK(eng.run().steps[3].status == StepStatus::Passed);
+        CHECK(eng.run().steps[3].condition != nullptr);
+        CHECK(eng.run().steps[3].condition->matched);
+
+        const auto* delta_s = find_sampled_series(rec, find_var(*sr.scenario, "Derived.out.delta"));
+        const auto* healthy_s = find_sampled_series(rec, find_var(*sr.scenario, "Derived.out.dash_healthy"));
+        CHECK(delta_s != nullptr);
+        CHECK(healthy_s != nullptr);
+        CHECK_EQ(delta_s->gaps.size(), std::size_t{1});
+        CHECK(delta_s->gaps[0].kind == "derived_invalid");
+        CHECK(delta_s->gaps[0].after == SimTime{10ms});
+        CHECK(delta_s->gaps[0].before == std::optional<SimTime>(SimTime{30ms}));
+        CHECK(healthy_s->gaps.empty());
+    }
+}
+
+void test_timeline_record_derived_invalidated_edge_cases()
+{
+    const std::vector<RecordedVariable> rec_vars{
+        RecordedVariable{"Derived", "out.a", "Derived.out.a", control::ValueType::Real, {}},
+    };
+
+    // 1. Initial unobserved guard, duplicate-open suppression, same-value recovery break_hold,
+    //    zero-width close (at == last_sample), and post-close no-op.
+    {
+        TimelineRecord rec(rec_vars);
+        // Before first valid sample -> no-op (no leading gap).
+        rec.derived_invalidated(0);
+        CHECK(rec.series()[0].gaps.empty());
+
+        rec.sampled(0, SimTime{10ms}, control::Value{0.0});
+        // Consecutive invalidations -> single open gap at 10ms.
+        rec.derived_invalidated(0);
+        rec.derived_invalidated(0);
+        CHECK_EQ(rec.series()[0].gaps.size(), std::size_t{1});
+        CHECK(rec.series()[0].gaps[0].kind == "derived_invalid");
+        CHECK(rec.series()[0].gaps[0].after == SimTime{10ms});
+        CHECK(!rec.series()[0].gaps[0].before.has_value());
+        CHECK_EQ(rec.series()[0].gaps[0].from_generation, std::uint64_t{1});
+        CHECK(!rec.series()[0].gaps[0].to_generation.has_value());
+
+        // Same-value recovery closes the gap with break_hold = true (not RLE-collapsed).
+        rec.sampled(0, SimTime{30ms}, control::Value{0.0});
+        CHECK_EQ(rec.series()[0].gaps.size(), std::size_t{1});
+        CHECK(rec.series()[0].gaps[0].before == std::optional<SimTime>(SimTime{30ms}));
+        CHECK(rec.series()[0].gaps[0].to_generation == std::optional<std::uint64_t>(1));
+        CHECK_EQ(rec.series()[0].samples.size(), std::size_t{2});
+        CHECK(!rec.series()[0].samples[1].repeats);
+
+        // Zero-width recovery at exact same timestamp as last_sample (30ms -> 30ms).
+        rec.derived_invalidated(0);
+        CHECK_EQ(rec.series()[0].gaps.size(), std::size_t{2});
+        rec.sampled(0, SimTime{30ms}, control::Value{0.0});
+        CHECK(rec.series()[0].gaps[1].after == SimTime{30ms});
+        CHECK(rec.series()[0].gaps[1].before == std::optional<SimTime>(SimTime{30ms}));
+        CHECK(rec.series()[0].gaps[1].to_generation == std::optional<std::uint64_t>(1));
+        CHECK_EQ(rec.series()[0].samples.size(), std::size_t{3});
+        CHECK(!rec.series()[0].samples[2].repeats);
+
+        // Out-of-bounds variable index -> safe no-op.
+        rec.derived_invalidated(99);
+        rec.close(SimTime{40ms});
+        // Post-close invalidation -> no-op.
+        rec.derived_invalidated(0);
+        CHECK_EQ(rec.series()[0].gaps.size(), std::size_t{2});
+    }
+
+    // 2. close(limit) clips before > limit into an open trailing gap and erases gaps with after > limit.
+    {
+        TimelineRecord rec(rec_vars);
+        rec.sampled(0, SimTime{10ms}, control::Value{1.0});
+        rec.derived_invalidated(0);
+        rec.sampled(0, SimTime{40ms}, control::Value{2.0});
+        rec.derived_invalidated(0);
+        rec.sampled(0, SimTime{60ms}, control::Value{3.0});
+        rec.close(SimTime{25ms});
+
+        CHECK_EQ(rec.series()[0].gaps.size(), std::size_t{1});
+        CHECK(rec.series()[0].gaps[0].kind == "derived_invalid");
+        CHECK(rec.series()[0].gaps[0].after == SimTime{10ms});
+        CHECK(!rec.series()[0].gaps[0].before.has_value());
+        CHECK_EQ(rec.series()[0].gaps[0].from_generation, std::uint64_t{1});
+        CHECK(!rec.series()[0].gaps[0].to_generation.has_value());
+    }
+
+    // 3. Capacity eviction (drop_oldest) prunes evicted closed derived_invalid gaps while keeping active ones.
+    {
+        TimelineLimits lim{};
+        lim.points_per_series = 2;
+        lim.points_total = 4;
+        TimelineRecord rec(rec_vars, lim);
+        rec.sampled(0, SimTime{10ms}, control::Value{1.0});
+        rec.derived_invalidated(0);
+        rec.sampled(0, SimTime{20ms}, control::Value{2.0}); // gap 0: [10ms, 20ms]
+        rec.sampled(0, SimTime{30ms}, control::Value{3.0});
+        rec.sampled(0, SimTime{40ms}, control::Value{4.0});
+        rec.derived_invalidated(0);
+        rec.sampled(0, SimTime{50ms}, control::Value{5.0}); // gap 1: [40ms, 50ms]
+        rec.close(SimTime{50ms});
+
+        // Oldest kept sample is 40ms -> gap 0 ([10, 20]) evicted, gap 1 ([40, 50]) preserved.
+        CHECK_EQ(rec.series()[0].samples.size(), std::size_t{2});
+        CHECK(rec.series()[0].samples.front().first == SimTime{40ms});
+        CHECK_EQ(rec.series()[0].gaps.size(), std::size_t{1});
+        CHECK(rec.series()[0].gaps[0].kind == "derived_invalid");
+        CHECK(rec.series()[0].gaps[0].after == SimTime{40ms});
+        CHECK(rec.series()[0].gaps[0].before == std::optional<SimTime>(SimTime{50ms}));
+    }
+}
+
 } // namespace
 
 TEST_CASE(derived_manifest_valid_and_rejections) { test_manifest_valid_and_rejections(); }
@@ -783,3 +1584,5 @@ TEST_CASE(derived_read_scenario_readonly_and_source_subscription)
 }
 TEST_CASE(derived_engine_evaluation_and_error_handling) { test_engine_derived_evaluation_and_error_handling(); }
 TEST_CASE(derived_engine_lifecycle_regressions) { test_engine_lifecycle_regressions(); }
+TEST_CASE(derived_invalid_timeline_gaps) { test_derived_invalid_timeline_gaps(); }
+TEST_CASE(timeline_record_derived_invalidated_edge_cases) { test_timeline_record_derived_invalidated_edge_cases(); }

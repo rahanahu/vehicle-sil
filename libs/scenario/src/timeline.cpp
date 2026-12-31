@@ -276,12 +276,21 @@ void TimelineRecord::sampled(std::size_t variable, SimTime at, const control::Va
         return;
     }
     Series& series = series_[*sampled_[variable]];
-    if (series.generation != 0 && !series.gaps.empty() && !series.gaps.back().before &&
-        series.gaps.back().kind == "ecu_stopped")
+    if (!series.gaps.empty() && !series.gaps.back().before)
     {
-        series.gaps.back().before = at;
-        series.gaps.back().to_generation = series.generation;
-        break_hold = true;
+        if (series.generation != 0 && series.gaps.back().kind == "ecu_stopped")
+        {
+            series.gaps.back().before = at;
+            series.gaps.back().to_generation = series.generation;
+            break_hold = true;
+        }
+        else if (series.gaps.back().kind == "derived_invalid")
+        {
+            series.gaps.back().before = at;
+            series.gaps.back().to_generation =
+                series.generation != 0 ? series.generation : series.gaps.back().from_generation;
+            break_hold = true;
+        }
     }
     ++series.sample_count;
     if (!series.first_sample)
@@ -361,6 +370,25 @@ void TimelineRecord::ecu_stopped(std::size_t variable, SimTime at, SimTime reque
             series.gaps.push_back(SeriesGap{after, std::nullopt, "ecu_stopped", series.generation, std::nullopt});
         }
     }
+}
+
+void TimelineRecord::derived_invalidated(std::size_t variable)
+{
+    if (closed_ || variable >= sampled_.size() || !sampled_[variable])
+    {
+        return;
+    }
+    Series& series = series_[*sampled_[variable]];
+    if (!series.last_sample.has_value())
+    {
+        return;
+    }
+    if (!series.gaps.empty() && !series.gaps.back().before.has_value())
+    {
+        return;
+    }
+    const std::uint64_t from_gen = series.generation != 0 ? series.generation : 1;
+    series.gaps.push_back(SeriesGap{*series.last_sample, std::nullopt, "derived_invalid", from_gen, std::nullopt});
 }
 
 void TimelineRecord::peer_generation(PeerGeneration gen)
