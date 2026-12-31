@@ -138,8 +138,8 @@ class HostFakeLibrary final : public PcapLibrary
     };
 
 public:
-    explicit HostFakeLibrary(std::shared_ptr<PcapLibrary> backing) :
-      PcapLibrary(PcapFlavor::Npcap, backing->path()), backing_(std::move(backing))
+    explicit HostFakeLibrary(std::shared_ptr<PcapLibrary> backing, MacAddress mac = *parse_mac_address(kHost)) :
+      PcapLibrary(PcapFlavor::Npcap, backing->path()), backing_(std::move(backing)), mac_(mac)
     {
 #ifdef _WIN32
         bind(PcapWaitKind::Event);
@@ -160,7 +160,7 @@ public:
         {
             return {};
         }
-        return {{"{a}", "Fake Windows adapter", parse_mac_address(kHost), {{192, 0, 2, *ipv4_octet_}}}};
+        return {{"{a}", "Fake Windows adapter", mac_, {{192, 0, 2, *ipv4_octet_}}}};
     }
     [[nodiscard]] std::unique_ptr<PcapAddressWatch> make_address_watch() const override
     {
@@ -172,6 +172,12 @@ public:
         ipv4_octet_ = last_octet;
         ++generation_;
     }
+    unsigned restore_without_notification(std::uint8_t last_octet)
+    {
+        const std::lock_guard lock(address_mutex_);
+        ipv4_octet_ = last_octet;
+        return queries_.load();
+    }
     [[nodiscard]] unsigned address_queries() const noexcept { return queries_.load(); }
     [[nodiscard]] unsigned active_watches() const noexcept { return watches_.load(); }
     [[nodiscard]] void* symbol(const char* name) const noexcept override { return backing_->symbol(name); }
@@ -179,6 +185,7 @@ public:
 
 private:
     std::shared_ptr<PcapLibrary> backing_;
+    MacAddress mac_;
     mutable std::mutex address_mutex_;
     std::optional<std::uint8_t> ipv4_octet_{10};
     std::atomic<std::uint64_t> generation_{0};
@@ -652,6 +659,15 @@ TEST_CASE(pcap_requires_windows_adapter_identity_for_host_delivery)
     CHECK_EQ(library->active_watches(), 0u);
     CHECK_EQ(fake.get(kHostDevice, "open"), 0L);
 
+    for (const auto* address : {"00:00:00:00:00:00", "01:00:00:00:00:01"})
+    {
+        auto invalid = std::make_shared<HostFakeLibrary>(fake.library, *parse_mac_address(address));
+        const auto link = make_pcap_link(invalid, {kHostDevice, Promiscuous::Off, kFake, PcapHostMode::HostOnly});
+        error_of([&] { link->start(recorder.handler()); }, LinkErrorKind::Other);
+        CHECK_EQ(invalid->active_watches(), 0u);
+        CHECK_EQ(fake.get(kHostDevice, "open"), 0L);
+    }
+
     library->set_address(10);
     host_only->start(recorder.handler());
     library->set_address(std::nullopt);
@@ -679,7 +695,8 @@ TEST_CASE(pcap_combined_mode_explicitly_restores_wire_delivery_after_host_identi
     CHECK_EQ(fake.get(kHostDevice, "sent"), wire + 1);
     CHECK(eventually([&] { return recorder.warning_count() == 1; }, 10000ms));
 
-    library->set_address(11);
+    const auto failed_queries = library->restore_without_notification(11);
+    CHECK(eventually([&] { return library->address_queries() > failed_queries; }, 10000ms));
     CHECK(link->transmit(arp_request(11)) == TransmitResult::Ok);
     CHECK_EQ(fake.get(kHostDevice, "host_receives"), host + 2);
     CHECK_EQ(fake.get(kHostDevice, "sent"), wire + 1);

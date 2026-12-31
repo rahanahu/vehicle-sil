@@ -657,6 +657,12 @@ void PcapLink::look_at_host_identity()
         {
             return;
         }
+        // Enumeration can fail transiently without another address notification.
+        // Retry only at the existing interface check, never once per frame.
+        if (!host_identity_->connection)
+        {
+            host_identity_->generation.reset();
+        }
         refresh_host_identity(*library_, *host_identity_);
         missing = !host_identity_->connection;
     }
