@@ -4,6 +4,48 @@ Changes of vehicle-sil by version, in the format of [Keep a Changelog 1.1.0](htt
 
 The version comes from `project(vehicle_sil VERSION ...)` and `VEHICLE_SIL_VERSION_PRERELEASE` (`""` for a release) in the root `CMakeLists.txt` (`vehicle_sil_launch version` and `vehicle_sil` in the `--describe` output of an ECU print it). When the version is raised, write the same number in `gui/server/pyproject.toml`, `python/pyproject.toml`, `__version__` in `python/vehicle_sil_control/__init__.py` and in `gui/server/src/vehicle_sil_gui/__init__.py`, `VERSION` in `template/get_tools.py`, `GIT_TAG` in `template/CMakeLists.txt`, `VEHICLE_SIL_GIT_TAG` in `examples/fetchcontent_consumer/CMakeLists.txt`, the version written in `template/README.md` and `template/README.ja.md`, and the heading in this file, `## [<version>] - Unreleased` until the release (`scripts/package.py version --sync` updates the derived files and `uv.lock` from `CMakeLists.txt`). The commit that is tagged `v<version>` replaces `Unreleased` with the release date (`YYYY-MM-DD`). `scripts/package.py version` finds mismatches; with `--expect v<version>`, which the release workflow runs for the tag, it also refuses a heading without the date. The release notes are this version's section.
 
+## [0.16.0] - 2027-01-01
+
+The 0.16.0 release expands [YAML scenarios](docs/scenario.md) with individual ECU `start`/`stop` lifecycle steps, `repeat` loops, conditional `set` (`if`), edge/change transitions (`changed`, `rising`, `falling`), single-layer `any` conditions, and native [derived variable plugins](docs/derived-plugins.md), alongside shared custom-screen helpers for bus gates, direct Vector XL diagnostics, and gap-aware live waveforms. This summary covers all changes since 0.15.0, including the 0.16.0-rc.1 through 0.16.0-rc.3 pre-releases and post-rc.3 fixes.
+
+### Upgrading from 0.15.0
+
+- Update the tools, template, GUI server, and Python SDK together and rebuild your ECUs with the matching libraries (if upgrading from `0.16.0-rc.1`, `0.16.0-rc.2`, or `0.16.0-rc.3`, update all components together as well). For custom screens, install `npm install --save-exact @vehicle-sil/gui-client@0.16.0`.
+- The new YAML scenario syntax (`start`/`stop`, `repeat`, `if`, `transition`, `any`) and `--derived` plugin support require an updated launcher (`vehicle_sil_launch`).
+- Use the updated [Timeline viewer](docs/timeline.md) for recordings with ECU stops or derived variable invalidations. The format stays at `vehicle_sil_timeline: 4`, but older viewers may display stale values during `ecu_stopped` or `derived_invalid` gaps.
+
+### Added
+
+- **YAML scenario lifecycle and control flow**:
+  - Use `start` and `stop` in [YAML scenarios](docs/scenario.md) for managed virtual-time ECUs. Each restart begins a new generation, and timelines mark where observations stop and resume (#1030, #1031, #1032, #1033).
+  - Repeat a sequence of relative steps with `repeat` and guard a single `set` with `if` (#1045, #1051).
+  - Detect sample-to-sample changes with `changed`, `rising`, and `falling` (`transition`), and use a single layer of `any` in `expect` or `wait_until` to accept alternative conditions (#1053, #1054).
+- **Native derived variable plugins and SDK packaging**:
+  - Compute derived variables with a [native plugin](docs/derived-plugins.md) configured via `--derived` and explicitly authorized with `--allow-derived-plugin`. Only load libraries you trust (#1049).
+  - Bundle `include/vehicle_sil/scenario/derived_plugin_v1.h` in the Linux and Windows tools archives and `schema/derived.schema.json` in both the tools and template archives so derived variable plugins can be built without checking out the repository (#1072).
+- **GUI client helpers and waveform continuity**:
+  - Export `createBusGates` to control ECU bus communication and `createDirectDiagnostics` for standalone Vector XL diagnostics from [the GUI client UI module](docs/gui-client-low-level.md) (#1036, #1039).
+  - Record waveform continuity boundaries (`gapBefore` / `gapKind`) on `HistoryPoint` and export `toWaveformSegments()` from `@vehicle-sil/gui-client/ui` so custom screens and the built-in GUI share the same non-interpolated gap rendering across ECU restarts, link drops, and invalid samples (#1076, #1077).
+- **CLI, documentation, and bundled skills**:
+  - Add a stdlib-only `--version` flag to `vehicle-sil-control` (`python -S -m vehicle_sil_control --version`) matching the Linux and Windows CLI wrappers ([Control API](docs/control-api.md)) (#1068).
+  - Expand English and Japanese guides, [scenario walkthrough](docs/howto/scenario-tests.md), [custom screen documentation](docs/gui-custom-screen.md) and `examples/gui_custom` READMEs, and bundled authoring skills (`vehicle-sil-gui`, `vehicle-sil-scenarios`) to reflect v0.16.0 APIs, `derived_invalid` timeline gaps, bus-gate states, and false-pass checks (#1052, #1056, #1075, #1080).
+
+### Fixed
+
+- Report derived variable invalidation (`VSIL_OUTPUT_INVALID`) separately from real participant disconnects in failed `expect`, RHS variable comparison, `any:`, and `if:` diagnostics instead of emitting participant-disconnect wording, and keep `samples: every_step` watch coverage symmetric across derived invalidation and reactivation (#1081).
+- Record `derived_invalid` timeline gaps when derived variables become invalid due to stopped dependencies or plugin invalidation and preserve same-value recovery points on save and reload (#1073).
+- Observe newly started peer `< P` samples before evaluating a conditional `set` (`if:`) at `after_ms: 0` immediately after `start:` (#1070).
+- Segment live waveforms across ECU stop/restart, generation changes, WebSocket reconnects, Run switches, and invalid samples in the standard GUI and Workbench while keeping Pause/Resume continuous (#1071, #1077).
+- Flush pending GUI server `availability` and variable schema updates before `values` frames so clients observe availability transitions in causal order (#1074).
+- Separate `peer-disconnected` from `ecu-disconnected` and active bus-gate states in `createBusGates` and the standard GUI Bus Gates widget (#1069).
+- Prevent GUI watches from reconnecting after shutdown or delivering stale end-of-run callbacks (#1048).
+- Preserve an earlier coordinated failure in the runner when a stop request arrives during shutdown (#1037), and fix a missed wake-up when the runner observes gate changes (#1055).
+- Fix `examples/derived_plugin/efficiency_plugin.c` `config_json_len` handling and add positive and fault-injection example tests (#1075).
+
+### Known Limitations
+
+- The standard Angular GUI keeps live waveform history only in browser memory on the **Variables** tab (the GUI server does not store waveform history). Navigating away from the **Variables** tab resets its in-memory waveform history. As a workaround, keep the **Variables** tab open in a separate browser tab while using other tabs, or record and inspect a [Timeline](docs/timeline.md) for persistent history.
+
 ## [0.16.0-rc.3] - 2027-01-01
 
 This release candidate fixes packaging, scenario, timeline, and GUI issues found during `0.16.0-rc.2` testing and adds shared waveform continuity helpers to `@vehicle-sil/gui-client`. Update the tools, template, GUI server, and Python SDK together and rebuild your ECUs. For custom screens, run `npm install --save-exact @vehicle-sil/gui-client@0.16.0-rc.3`.
