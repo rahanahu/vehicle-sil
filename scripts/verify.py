@@ -18,6 +18,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -658,8 +659,11 @@ class _StepProgressMonitor:
             except RuntimeError:
                 pass
 
-    def emit_finished(self, code: int, elapsed: float) -> None:
-        self._emit(f"verify: {self._label} finished (exit {code}, {max(0, int(elapsed))}s)")
+    def emit_finished(self, code: int, elapsed: float, *, timed_out: bool = False) -> None:
+        if timed_out:
+            self._emit(f"verify: {self._label} finished (stage timeout, exit {code}, {max(0, int(elapsed))}s)")
+        else:
+            self._emit(f"verify: {self._label} finished (exit {code}, {max(0, int(elapsed))}s)")
 
     def _emit_failures(self, batch: list[tuple[int, str, str, str | None]]) -> None:
         if not batch or self._stop.is_set():
@@ -763,17 +767,67 @@ class _StepProgressMonitor:
                     pass
 
 
-def run_step(
+@dataclass(frozen=True)
+class _StepOutcome:
+    code: int
+    elapsed: float
+    timed_out: bool = False
+
+
+def _reap_stopped_process(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.wait(timeout=15.0)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _force_kill_group(proc: subprocess.Popen) -> None:
+    if os.name != "nt":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _stop_and_reap(proc: subprocess.Popen) -> None:
+    try:
+        try:
+            verify_common.stop_group(proc)
+        except OSError:
+            _force_kill_group(proc)
+    except BaseException:
+        _force_kill_group(proc)
+        raise
+    finally:
+        _reap_stopped_process(proc)
+
+
+def _run_step_detailed(
     cmd: list[str],
     log: Path,
     *,
     preset: str | None = None,
     stage: str | None = None,
     progress_interval: float | None = None,
-) -> tuple[int, float]:
+    stage_timeout: float | None = None,
+) -> _StepOutcome:
     start = time.monotonic()
     monitor: _StepProgressMonitor | None = None
     code: int | None = None
+    timed_out = False
     with open(log, "w", encoding="utf-8", errors="replace") as f:
         f.write("$ " + " ".join(cmd) + "\n")
         f.flush()
@@ -783,15 +837,67 @@ def run_step(
         try:
             if monitor is not None:
                 monitor.start()
-            code = subprocess.run(cmd, cwd=ROOT, env=verify_common.sanitized_python_env(), stdout=f,
-                                  stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
+            if stage_timeout is None:
+                code = subprocess.run(
+                    cmd, cwd=ROOT, env=verify_common.sanitized_python_env(),
+                    stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                ).returncode
+            else:
+                deadline = start + stage_timeout
+                proc = subprocess.Popen(
+                    cmd, cwd=ROOT, env=verify_common.sanitized_python_env(),
+                    stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                    **verify_common.process_group_kwargs(),
+                )
+                try:
+                    code = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    elapsed_so_far = max(0.0, time.monotonic() - start)
+                    safe_preset = _sanitize_ci_token(preset) if preset else None
+                    safe_stage = _sanitize_ci_token(stage or "step")
+                    label = f"{safe_preset} [{safe_stage}]" if safe_preset else f"[{safe_stage}]"
+                    try:
+                        sys.stderr.write(
+                            f"verify: {label} stage timeout after {elapsed_so_far:.1f}s "
+                            f"(limit {stage_timeout:g}s); stopping process group\n"
+                        )
+                        sys.stderr.flush()
+                    except (OSError, ValueError):
+                        pass
+                    _stop_and_reap(proc)
+                    rc = proc.poll()
+                    code = rc if rc not in (None, 0) else 124
+                except KeyboardInterrupt:
+                    _stop_and_reap(proc)
+                    raise
         finally:
             if monitor is not None:
                 monitor.stop()
     elapsed = time.monotonic() - start
     if monitor is not None and code is not None:
-        monitor.emit_finished(code, elapsed)
-    return code, elapsed
+        monitor.emit_finished(code, elapsed, timed_out=timed_out)
+    return _StepOutcome(code=0 if code is None else code, elapsed=elapsed, timed_out=timed_out)
+
+
+def run_step(
+    cmd: list[str],
+    log: Path,
+    *,
+    preset: str | None = None,
+    stage: str | None = None,
+    progress_interval: float | None = None,
+    stage_timeout: float | None = None,
+) -> tuple[int, float]:
+    outcome = _run_step_detailed(
+        cmd,
+        log,
+        preset=preset,
+        stage=stage,
+        progress_interval=progress_interval,
+        stage_timeout=stage_timeout,
+    )
+    return outcome.code, outcome.elapsed
 
 
 def rel(path: Path) -> str:
@@ -857,12 +963,30 @@ def run_preset(preset: str, args: argparse.Namespace, test_jobs: int | None,
         cmd += ["--repeat", f"until-fail:{args.repeat}"]
     if args.timeout is not None:
         cmd += ["--timeout", str(args.timeout)]
-    code, result.seconds["test"] = run_step(cmd, logs["test"], preset=preset, stage="test")
+    stage_timeout = getattr(args, "test_stage_timeout", None)
+    step = _run_step_detailed(cmd, logs["test"], preset=preset, stage="test", stage_timeout=stage_timeout)
+    code, result.seconds["test"] = step.code, step.elapsed
     result.logs["test"] = rel(logs["test"])
     if junit.exists():
         result.logs["junit"] = rel(junit)
     text = read_text(logs["test"])
-    if not parse_ctest(text, result):
+    has_summary = parse_ctest(text, result)
+    if step.timed_out:
+        result.ok, result.stage = False, "test"
+        result.note = (
+            f"test stage timed out after {result.seconds['test']:.1f} s "
+            f"(limit {stage_timeout:g} s); process group stopped"
+        )
+        if result.failed_tests:
+            names = [n for n, _ in result.failed_tests[:MAX_FAILED_OUTPUTS]]
+            outputs = outputs_from_junit(junit, names) if junit.exists() else {}
+            if any(not outputs.get(n) for n in names):
+                outputs = {**outputs_from_log(text, names), **{n: v for n, v in outputs.items() if v}}
+            result.outputs = outputs
+        if not has_summary:
+            result.errors = [_trim([ln[:LINE_CHARS] for ln in text.splitlines()[-8:]])]
+        return result
+    if not has_summary:
         result.ok, result.stage = False, "test"
         result.note = f"ctest exited with {code} without its summary"
         result.errors = [_trim([ln[:LINE_CHARS] for ln in text.splitlines()[-8:]])]
@@ -925,6 +1049,7 @@ def print_result(r: Result, *, slowest: int = MAX_SLOWEST_TESTS) -> None:
 
 def main() -> int:
     verify_common.reconfigure_stdio()
+    verify_common.install_sigterm_handler()
     help_known = load_presets(strict=False)
     help_defaults = default_linux_presets(help_known)
     help_all = all_linux_presets(help_known)
@@ -956,6 +1081,8 @@ def main() -> int:
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4, metavar="N", help="build jobs (default: the number of CPUs)")
     parser.add_argument("--test-jobs", type=int, metavar="N", help="ctest -j (default: the test preset's, 8, but no more than the number of CPUs)")
     parser.add_argument("--timeout", type=int, metavar="SEC", help="ctest --timeout (default: none, as the test preset)")
+    parser.add_argument("--test-stage-timeout", type=int, metavar="SEC",
+                        help="wall-clock limit in seconds for the entire ctest stage (default: none)")
     parser.add_argument("--no-werror", action="store_true",
                         help="do not pass -DVEHICLE_SIL_WARNINGS_AS_ERRORS=ON (the CMake cache keeps its earlier value)")
     parser.add_argument("--no-configure", action="store_true", help="skip the configure step")
@@ -990,6 +1117,8 @@ def main() -> int:
             die_usage("--no-build cannot be combined with --targets or --cmake-arg")
         if args.repeat < 1 or args.jobs < 1 or (args.test_jobs is not None and args.test_jobs < 1):
             die_usage("--repeat, --jobs and --test-jobs must be 1 or more")
+        if args.test_stage_timeout is not None and args.test_stage_timeout < 1:
+            die_usage("--test-stage-timeout must be 1 or more")
         verify_common.validate_tag("verify", args.tag)
         known = load_presets()
         presets = list(dict.fromkeys(

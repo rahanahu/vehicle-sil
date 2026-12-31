@@ -7,6 +7,7 @@ ctest filter forwarding, --no-build, and CMakePresets.json parsing/cycle guards.
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import io
 import json
@@ -977,6 +978,7 @@ class CiLiveProgressTest(unittest.TestCase):
             self.assertEqual(len(started_threads), 1)
             self.assertFalse(started_threads[0].is_alive(), "monitor thread leaked after KeyboardInterrupt in start()")
 
+
     def test_non_ci_and_json_invariance(self) -> None:
         preset = "windows-mingw-debug" if os.name == "nt" else "linux-gcc-debug"
         base_env = {
@@ -1146,14 +1148,348 @@ class CiLiveProgressTest(unittest.TestCase):
             self.assertEqual(code, 0)
 
 
+
+class TestStageTimeoutTest(unittest.TestCase):
+    def test_silent_child_within_limit_succeeds(self) -> None:
+        """Silence alone must never trigger a stage timeout when the child finishes in time."""
+        child_src = (
+            "import sys, time\n"
+            "time.sleep(0.08)\n"
+            "print('1/1 Test #1: silent.ok ....................   Passed    0.08 sec', flush=True)\n"
+            "print('100% tests passed, 0 tests failed out of 1', flush=True)\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            script = tmp / "silent_ok.py"
+            log = tmp / "silent.log"
+            script.write_text(child_src, encoding="utf-8")
+            out = verify._run_step_detailed(
+                [sys.executable, str(script)],
+                log,
+                preset="linux-gcc-release",
+                stage="test",
+                stage_timeout=10.0,
+            )
+            self.assertEqual(out.code, 0)
+            self.assertFalse(out.timed_out)
+
+    def test_stage_timeout_stops_grandchild_and_preserves_alerts_log_and_partial_junit(self) -> None:
+        """Exceeding --test-stage-timeout stops the child and its grandchild, preserves live failure
+        alerts emitted before cutoff, preserves the raw log and partial JUnit XML, and reports the
+        stage timeout reason without overwriting it with a missing-summary note."""
+        if os.name == "nt":
+            self.skipTest("POSIX process-group grandchild verification")
+        child_src = (
+            "import os, pathlib, subprocess, sys, time\n"
+            "pid_file = pathlib.Path(sys.argv[1])\n"
+            "junit_file = pathlib.Path(sys.argv[2])\n"
+            "grand = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "pid_file.write_text(str(grand.pid), encoding='utf-8')\n"
+            "junit_file.write_text('<testsuite tests=\"2\"><testcase name=\"seq.t1\"/></testsuite>\\n', encoding='utf-8')\n"
+            "print('Test project /work/build/fake', flush=True)\n"
+            "print('    Start 1: seq.timeout_one', flush=True)\n"
+            "print('1/3 Test #1: seq.timeout_one ..............***Timeout 180.00 sec', flush=True)\n"
+            "print('    Start 2: seq.timeout_two', flush=True)\n"
+            "print('2/3 Test #2: seq.timeout_two ..............***Timeout 180.00 sec', flush=True)\n"
+            "print('    Start 3: seq.stuck_three', flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            script = tmp / "fake_ctest_timeout.py"
+            pid_file = tmp / "grand.pid"
+            script.write_text(child_src, encoding="utf-8")
+            tag = "test-stage-cap-reap"
+            preset = "linux-gcc-release"
+            base = verify.LOG_DIR / f"{tag}-{preset}"
+            test_log = Path(f"{base}-test.log")
+            junit_file = Path(f"{base}.junit.xml")
+
+            fake_ctest = tmp / "fake_ctest.sh"
+            fake_ctest.write_text(
+                f"#!/bin/sh\nexec {sys.executable!r} {str(script)!r} {str(pid_file)!r} {str(junit_file)!r}\n",
+                encoding="utf-8",
+            )
+            fake_ctest.chmod(0o755)
+
+            args = argparse.Namespace(
+                no_build=True,
+                no_configure=True,
+                no_werror=False,
+                cmake_arg=None,
+                jobs=1,
+                targets=None,
+                tag=tag,
+                tests=None,
+                exclude=None,
+                labels=None,
+                exclude_labels=None,
+                repeat=1,
+                timeout=None,
+                test_stage_timeout=0.45,
+            )
+            stream = _RecordingStream()
+            verify.LOG_DIR.mkdir(parents=True, exist_ok=True)
+            try:
+                with (
+                    mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}, clear=False),
+                    mock.patch.object(verify, "CI_PROGRESS_POLL_S", 0.02),
+                    contextlib.redirect_stderr(stream),
+                ):
+                    res = verify.run_preset(preset, args, test_jobs=1, ctest=str(fake_ctest))
+
+                self.assertFalse(res.ok)
+                self.assertEqual(res.stage, "test")
+                self.assertIsNotNone(res.note)
+                assert res.note is not None
+                self.assertIn("test stage timed out after", res.note)
+                self.assertIn("limit 0.45 s", res.note)
+                self.assertNotIn("without its summary", res.note)
+                self.assertIn("test", res.logs)
+                self.assertIn("junit", res.logs)
+                self.assertTrue(test_log.exists())
+                self.assertTrue(junit_file.exists())
+                raw = test_log.read_text(encoding="utf-8")
+                self.assertIn("seq.timeout_one", raw)
+                self.assertIn("seq.stuck_three", raw)
+
+                err_text = stream.text()
+                self.assertIn("failure: #1 seq.timeout_one (Timeout, 180.00s)", err_text)
+                self.assertIn("failure: #2 seq.timeout_two (Timeout, 180.00s)", err_text)
+                self.assertIn("stage timeout after", err_text)
+                self.assertIn("finished (stage timeout, exit", err_text)
+
+                # Verify grandchild process was terminated by process-group stop.
+                self.assertTrue(pid_file.exists(), "grandchild pid was never written")
+                grand_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                deadline = time.monotonic() + 5.0
+                alive = True
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(grand_pid, 0)
+                    except ProcessLookupError:
+                        alive = False
+                        break
+                    time.sleep(0.05)
+                self.assertFalse(alive, f"grandchild pid {grand_pid} survived stage timeout")
+            finally:
+                for p in (test_log, junit_file):
+                    p.unlink(missing_ok=True)
+
+    def test_stage_timeout_forces_failure_even_when_child_exits_zero_and_reaps_on_windows_path(self) -> None:
+        """If the child exits 0 in response to stop_group (or on Windows taskkill path), stage timeout
+        still marks the step failed and reaps the direct child."""
+        child_src = (
+            "import signal, sys, time\n"
+            "signal.signal(signal.SIGINT, lambda *_: sys.exit(0))\n"
+            "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+            "print('Test project /work/build/fake', flush=True)\n"
+            "print('    Start 1: traps.exit_zero', flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            script = tmp / "exit_zero_on_stop.py"
+            log = tmp / "exit_zero.log"
+            script.write_text(child_src, encoding="utf-8")
+            stream = _RecordingStream()
+            with contextlib.redirect_stderr(stream):
+                out = verify._run_step_detailed(
+                    [sys.executable, str(script)],
+                    log,
+                    preset="p",
+                    stage="test",
+                    stage_timeout=0.15,
+                )
+            self.assertTrue(out.timed_out)
+            self.assertNotEqual(out.code, 0, "stage timeout must never report exit code 0")
+
+        # Simulate Windows path where stop_group calls taskkill /T /F /PID and returns without waiting;
+        # verify _run_step_detailed reaps the direct child via proc.wait() and still forces non-zero code.
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "win_sim.log"
+            wait_calls: list[object] = []
+
+            class FakeWinProc:
+                pid = 42424
+                returncode: int | None = None
+
+                def wait(self, timeout=None):
+                    wait_calls.append(timeout)
+                    if len(wait_calls) == 1:
+                        raise subprocess.TimeoutExpired(["ctest"], timeout)
+                    self.returncode = 0  # child returned 0 on stop; must still fail!
+                    return 0
+
+                def poll(self):
+                    return self.returncode
+
+                def kill(self):
+                    self.returncode = 1
+
+            stop_calls: list[object] = []
+            with (
+                mock.patch.object(verify.subprocess, "Popen", return_value=FakeWinProc()),
+                mock.patch.object(verify.verify_common, "stop_group", side_effect=stop_calls.append),
+                contextlib.redirect_stderr(_RecordingStream()),
+            ):
+                out = verify._run_step_detailed(["ctest"], log, preset="windows-mingw-release", stage="test", stage_timeout=0.05)
+            self.assertEqual(len(stop_calls), 1)
+            self.assertGreaterEqual(len(wait_calls), 2, "direct child must be reaped after stop_group")
+            self.assertTrue(out.timed_out)
+            self.assertNotEqual(out.code, 0)
+
+    def test_stage_timeout_distinguished_from_keyboard_interrupt_and_cli_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "ki.log"
+            stopped: list[object] = []
+
+            class FakeProc:
+                pid = 99999
+                returncode: int | None = None
+
+                def wait(self, timeout=None):
+                    if not stopped:
+                        raise KeyboardInterrupt
+                    self.returncode = -2
+                    return -2
+
+                def poll(self):
+                    return self.returncode
+
+            with (
+                mock.patch.object(verify.subprocess, "Popen", return_value=FakeProc()),
+                mock.patch.object(verify.verify_common, "stop_group", side_effect=stopped.append),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    verify._run_step_detailed(["ctest"], log, preset="p", stage="test", stage_timeout=10.0)
+            self.assertEqual(len(stopped), 1)
+
+        # CLI validation: --test-stage-timeout < 1 must exit 2.
+        preset = "windows-mingw-debug" if os.name == "nt" else "linux-gcc-debug"
+        run = subprocess.run(
+            [sys.executable, str(VERIFY), preset, "--no-build", "--test-stage-timeout", "0"],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL,
+        )
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("--test-stage-timeout must be 1 or more", run.stderr)
+
+    def test_stop_group_oserror_mid_teardown_interrupt_and_sigterm_no_orphans(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX process-group teardown signal verification")
+        import signal as sig
+
+        # 1. stop_group raising OSError falls back to SIGKILL + reap and still returns timed_out=True, code=124.
+        child_src = (
+            "import os, pathlib, signal, sys, time\n"
+            "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')\n"
+            "time.sleep(60)\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            script = tmp / "ign_child.py"
+            pid_file = tmp / "child.pid"
+            log = tmp / "oserr.log"
+            script.write_text(child_src, encoding="utf-8")
+            with (
+                mock.patch.object(verify.verify_common, "stop_group", side_effect=OSError("simulated stop failure")),
+                contextlib.redirect_stderr(_RecordingStream()),
+            ):
+                out = verify._run_step_detailed(
+                    [sys.executable, str(script), str(pid_file)],
+                    log, preset="p", stage="test", stage_timeout=0.15,
+                )
+            self.assertTrue(out.timed_out)
+            self.assertNotEqual(out.code, 0)
+            if pid_file.exists():
+                cpid = int(pid_file.read_text(encoding="utf-8").strip())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(cpid, 0)
+
+        # 2. KeyboardInterrupt arriving inside stop_group escalates to SIGKILL + reap and re-raises.
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            script = tmp / "ign_child2.py"
+            pid_file = tmp / "child2.pid"
+            log = tmp / "ki_stop.log"
+            script.write_text(child_src, encoding="utf-8")
+            with (
+                mock.patch.object(verify.verify_common, "stop_group", side_effect=KeyboardInterrupt),
+                contextlib.redirect_stderr(_RecordingStream()),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    verify._run_step_detailed(
+                        [sys.executable, str(script), str(pid_file)],
+                        log, preset="p", stage="test", stage_timeout=0.15,
+                    )
+            if pid_file.exists():
+                cpid = int(pid_file.read_text(encoding="utf-8").strip())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(cpid, 0)
+
+        # 3. SIGTERM to verify.py with --test-stage-timeout stops the detached session (no orphaned child).
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            pid_file = tmp / "ctest.pid"
+            fake_ctest = bin_dir / "ctest"
+            fake_ctest.write_text(
+                f"#!/bin/sh\necho $$ > {str(pid_file)!r}\nexec {sys.executable!r} -c 'import time; time.sleep(60)'\n",
+                encoding="utf-8",
+            )
+            fake_ctest.chmod(0o755)
+            env = {
+                **os.environ,
+                "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", ""),
+            }
+            tag = "test-sigterm-reap"
+            proc = subprocess.Popen(
+                [sys.executable, str(VERIFY), "linux-gcc-debug", "--no-build", "--tag", tag, "--test-stage-timeout", "30"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL, env=env,
+            )
+            try:
+                deadline = time.monotonic() + 10.0
+                while not pid_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(pid_file.exists(), "fake ctest did not start in time")
+                cpid = int(pid_file.read_text(encoding="utf-8").strip())
+                proc.send_signal(sig.SIGTERM)
+                rc = proc.wait(timeout=15.0)
+                self.assertEqual(rc, 130)
+                wait_dead = time.monotonic() + 5.0
+                alive = True
+                while time.monotonic() < wait_dead:
+                    try:
+                        os.kill(cpid, 0)
+                    except ProcessLookupError:
+                        alive = False
+                        break
+                    time.sleep(0.05)
+                self.assertFalse(alive, f"child pid {cpid} orphaned after SIGTERM to verify.py")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+                for p in (
+                    verify.LOG_DIR / f"{tag}-linux-gcc-debug-test.log",
+                    verify.LOG_DIR / f"{tag}-linux-gcc-debug.junit.xml",
+                ):
+                    p.unlink(missing_ok=True)
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_") and callable(test):
             test()
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(CiLiveProgressTest)
+    suite = unittest.TestSuite([
+        unittest.defaultTestLoader.loadTestsFromTestCase(CiLiveProgressTest),
+        unittest.defaultTestLoader.loadTestsFromTestCase(TestStageTimeoutTest),
+    ])
     runner_res = unittest.TextTestRunner(verbosity=1).run(suite)
     if not runner_res.wasSuccessful():
-        failures.append(f"CiLiveProgressTest ({len(runner_res.failures)} failed, {len(runner_res.errors)} errors)")
+        failures.append(f"verify unit tests ({len(runner_res.failures)} failed, {len(runner_res.errors)} errors)")
     if failures:
         print(f"test_verify: {len(failures)} failed")
         sys.exit(1)
