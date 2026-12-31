@@ -20,7 +20,12 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SCALE = max(1.0, float(os.environ.get("VEHICLE_SIL_TEST_TIMEOUT_SCALE", "1") or "1"))
+_SCALE_RAW = (
+    os.environ.get("VEHICLE_SIL_TEST_TIMEOUT_SCALE")
+    or os.environ.get("VEHICLE_SIL_TEST_CTEST_TIMEOUT_FACTOR")
+    or "1"
+)
+SCALE = max(1.0, float(_SCALE_RAW))
 
 EXAMPLE_SCENARIOS = (
     "scenarios/throttle_step.yaml",
@@ -197,6 +202,28 @@ class DocumentedScenarioExamplesTest(unittest.TestCase):
             self.work,
         )
         _assert_scenario_failed(self, run, "post_restart_bus_disconnect", expected_codes=("scenario-failed",))
+
+    def test_guide_negative_self_check_snippets_are_valid_and_fail(self) -> None:
+        markers = (
+            ("en", "docs/howto/scenario-tests.md", "# Negative check: inject Engine.ecu.connected: false at t = 0"),
+            ("ja", "docs/ja/howto/scenario-tests.md", "# 負例チェック: t = 0 で Engine.ecu.connected: false を注入"),
+        )
+        for lang, rel, marker in markers:
+            with self.subTest(doc=rel):
+                text = (ROOT / rel).read_text(encoding="utf-8")
+                idx = text.find(marker)
+                self.assertNotEqual(idx, -1, f"missing snippet marker in {rel}")
+                end = text.find("```", idx)
+                self.assertNotEqual(end, -1, f"unclosed YAML fence in {rel}")
+                snippet = self.work / f"guide_neg_{lang}.yaml"
+                snippet.write_text(text[idx:end], encoding="utf-8")
+                chk = _run_launch(["check", "simulation.yaml", "--strict", "--scenario", snippet.name], self.work)
+                self.assertEqual(chk.returncode, 0, f"{rel}:\n{chk.stdout}\n{chk.stderr}")
+                run = _run_launch(
+                    ["run", "simulation.yaml", "--speed", "max", "--scenario", snippet.name, "--json"],
+                    self.work,
+                )
+                _assert_scenario_failed(self, run, f"guide_neg:{rel}", expected_codes=("scenario-failed",))
 
 
 def main() -> int:

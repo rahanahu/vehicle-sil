@@ -761,6 +761,7 @@ A cross-ECU scenario can pass vacuously if it checks only sender-side variables 
 
 ```yaml
 # Negative check: inject Engine.ecu.connected: false at t = 0; MUST fail (exit 1)
+vehicle_sil_scenario: 2
 steps:
   - at_ms: 0
     set: { Engine.engine.throttle: 50, Engine.ecu.connected: false }

@@ -761,6 +761,7 @@ line  step                                                             result  a
 
 ```yaml
 # 負例チェック: t = 0 で Engine.ecu.connected: false を注入（必ず exit 1 で FAIL すべき）
+vehicle_sil_scenario: 2
 steps:
   - at_ms: 0
     set: { Engine.engine.throttle: 50, Engine.ecu.connected: false }
