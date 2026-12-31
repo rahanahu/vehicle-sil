@@ -28,7 +28,7 @@ foreach(file simulation.yaml simulation.dashboard.yaml vehicle-sil.yaml
   configure_file(${PROJECT_SOURCE_DIR}/template/${file} ${project_dir}/${file} COPYONLY)
 endforeach()
 
-_vehicle_sil_scaled_ctest_timeout(_template_timeout 300)
+_vehicle_sil_scaled_ctest_timeout(_template_timeout 120)
 add_test(NAME template.check_and_run
          COMMAND ${CMAKE_COMMAND} -DLAUNCH=$<TARGET_FILE:vehicle_sil_launch> -DDIR=${project_dir}
                  -DDOC=${VEHICLE_SIL_TESTED_DOCS}/howto/first-ecu.md

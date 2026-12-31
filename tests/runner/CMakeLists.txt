@@ -155,7 +155,7 @@ target_link_libraries(vehicle_sil_runner_link_only PRIVATE vehicle_sil::runner)
 vehicle_sil_target_defaults(vehicle_sil_runner_link_only)
 add_test(NAME runner.links_without_the_launcher
          COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target vehicle_sil_runner_link_only)
-_vehicle_sil_scaled_ctest_timeout(_runner_link_timeout 600)
+_vehicle_sil_scaled_ctest_timeout(_runner_link_timeout 120)
 set_tests_properties(runner.links_without_the_launcher PROPERTIES LABELS "unit;runner" TIMEOUT ${_runner_link_timeout})
 
 # The files of the runner that hold the plain data and rules of a run (no SIL Kit, process, run,
