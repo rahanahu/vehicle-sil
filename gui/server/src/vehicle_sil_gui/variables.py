@@ -266,6 +266,19 @@ class Variables:
         if self._schema_timer is not None and not self._closed:
             self._tell_schema()
 
+    def _capture_pre_end_schema(self) -> None:
+        """Captures an unsent pre-end `variables` summary before transitioning into ENDED.
+
+        Emitted lazily by `flush_pending_availability()` only if a watch actually flushes final `values`.
+        """
+        if (
+            self._pending_pre_end_schema is None
+            and self.was_ready
+            and self.state in (READY, CONNECTING)
+            and (self._schema_pending or self._batch_schema_now)
+        ):
+            self._pending_pre_end_schema = self.message()
+
     def flush_pending_availability(self) -> bool:
         """Immediately sends any debounced schema or availability update before a `values` frame is sent.
 
@@ -786,6 +799,8 @@ class Variables:
             if self.state in (READY, ENDED):
                 self._schema_pending = True
                 self._batch_schema_soon = True
+            elif self.state == CONNECTING and self.was_ready and (peers or removed):
+                self._schema_pending = True
 
     def _take_schema(self, peer: _Peer, variables: list[dict]) -> None:
         room = self.limits.variables - sum(len(p.variables) for p in self.peers.values() if p is not peer)
@@ -951,6 +966,8 @@ class Variables:
             if self.state in (READY, ENDED):
                 self._availability_changed.add(name)
                 self._batch_avail_soon = True
+            elif self.state == CONNECTING and self.was_ready:
+                self._availability_changed.add(name)
 
     def on_samples(self, samples: dict[str, Sample]) -> None:
         """Samples the source tells by itself (the control server is not asked to). They are the peers' latest
@@ -2006,8 +2023,7 @@ class Variables:
         self._fail_initial("ended", None, self._lost or self._fatal_reason or "the run has ended")
         if self.was_ready:
             if self._batch_depth > 0:
-                if self._schema_pending and self.state == READY and self._pending_pre_end_schema is None:
-                    self._pending_pre_end_schema = self.message()
+                self._capture_pre_end_schema()
                 for peer in self.peers.values():
                     peer.connected = False
                 self._set_state(ENDED, None, tell=False)
@@ -2018,6 +2034,7 @@ class Variables:
                     self._tell_schema()
                 elif self._availability_timer is not None:
                     self._tell_availability()
+                self._capture_pre_end_schema()
                 for peer in self.peers.values():
                     peer.connected = False
                 self._set_state(ENDED, None, tell=False)
@@ -2039,8 +2056,8 @@ class Variables:
             self._cancel_reconcile_rpc()
             self._since_lost = set()
             ending = (self.time is not None and self.time.ended) or self._ending() or self._closing
-            if ending and self.was_ready and self.state == READY and self._schema_pending and self._pending_pre_end_schema is None:
-                self._pending_pre_end_schema = self.message()
+            if ending:
+                self._capture_pre_end_schema()
             for peer in self.peers.values():
                 peer.connected = False
             if ending:
@@ -2195,8 +2212,7 @@ class Variables:
             self._epoch += 1
             self.state_version += 1
         before = self.summary()
-        if self._schema_pending and self.state == READY and self._pending_pre_end_schema is None:
-            self._pending_pre_end_schema = self.message()
+        self._capture_pre_end_schema()
         for peer in self.peers.values():
             peer.connected = False
         self._fail_initial("ended", None, end_reason or self.reason or self._fatal_reason or "the run has ended")
