@@ -304,13 +304,12 @@ describe('variables', () => {
     // Two watches on the same variable make one subscription (additions and removals are sent once, together)
     expect(sent()).toEqual([{ type: 'watch', id: 1, variables: [ENGINE, SPEED], period_ms: 500 }]);
     // When a watch with a shorter interval arrives, the variable moves to the shorter subscription (requested intervals
-    // are rounded to the tiers) and the modified bucket rotates its watch id so in-flight frames cannot mis-settle it
+    // are rounded to the tiers) and the slower bucket shrinks in place on the same watch id without dropping in-flight frames
     const c = client.variables.watch([ENGINE], { periodMs: 60 });
     await vi.advanceTimersByTimeAsync(0);
     expect(sent().slice(1)).toEqual([
       { type: 'watch', id: 2, variables: [ENGINE], period_ms: 50 },
-      { type: 'unwatch', id: 1 },
-      { type: 'watch', id: 3, variables: [SPEED], period_ms: 500 },
+      { type: 'watch', id: 1, variables: [SPEED], period_ms: 500 },
     ]);
     // Values reach every watch that observes the variable
     await deliver(values(2, 120, false, engine(110, 40)));
@@ -332,21 +331,22 @@ describe('variables', () => {
       });
     }
     expect(a.value(SPEED)).toBeUndefined();
-    // After a stop, the subscriptions follow the remaining watches. Stopping the last one drops the subscription
+    // After a stop, the subscriptions follow the remaining watches (expanding the 500 ms bucket rotates its watch id).
+    // Stopping the last one drops the subscription
     c.close();
     c.close();
     await vi.advanceTimersByTimeAsync(0);
-    expect(sent().slice(4)).toEqual([
+    expect(sent().slice(3)).toEqual([
       { type: 'unwatch', id: 2 },
-      { type: 'unwatch', id: 3 },
-      { type: 'watch', id: 4, variables: [ENGINE, SPEED], period_ms: 500 },
+      { type: 'unwatch', id: 1 },
+      { type: 'watch', id: 3, variables: [ENGINE, SPEED], period_ms: 500 },
     ]);
     a.close();
     b.close();
     await vi.advanceTimersByTimeAsync(0);
-    expect(sent().slice(7)).toEqual([{ type: 'unwatch', id: 4 }]);
+    expect(sent().slice(6)).toEqual([{ type: 'unwatch', id: 3 }]);
     // A stopped watch receives nothing more
-    await deliver(values(4, 300, false, engine(290, 50)));
+    await deliver(values(3, 300, false, engine(290, 50)));
     expect(a.values.get()['Engine']?.['engine.demand']?.value).toBe(40);
     expect(a.value(ENGINE)).toBeUndefined();
   });
@@ -500,7 +500,7 @@ describe('variables', () => {
     expect(short.history(ENGINE)).toEqual([]);
     const again = client.variables.watch([ENGINE], { history: HISTORY_MAX * 10 });
     expect(again.history(ENGINE)).toEqual([]);
-    for (let n = 1; n <= 3; n++) await deliver(values(2, n, false, engine(n, n), 2));
+    for (let n = 1; n <= 3; n++) await deliver(values(1, n, false, engine(n, n), 2));
     expect(again.history(ENGINE).length).toBe(3);
   });
 
@@ -2864,5 +2864,377 @@ describe('four-stage write contract and virtual-time watchdog', () => {
       ).rejects.toMatchObject({ kind: 'refused', code: 'invalid-argument' });
       http.expectNone('api/write');
     });
+  });
+});
+
+describe('WatchRegistry reset unwatch and pure-shrink watch_id preservation', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  const TEMP = { peer: 'Engine', name: 'engine.temp' };
+  const readyThreeVars = () =>
+    makeVariablesSummary([
+      {
+        name: 'Engine',
+        connected: true,
+        variables: [
+          makeVarDef('engine.demand', { unit: '%', min: 0, max: 100 }),
+          makeVarDef('engine.speed'),
+          makeVarDef('engine.temp'),
+        ],
+      },
+    ]);
+
+  function createServerWatchTracker(maxWatches = 16) {
+    const watches = new Map<number, unknown>();
+    let processed = 0;
+    const applyFrom = (
+      messages: readonly unknown[],
+      onReject?: (error: { type: 'error'; run_id: null; code: string; message: string }) => void,
+    ) => {
+      for (; processed < messages.length; processed++) {
+        const msg = messages[processed] as { type?: string; id?: number };
+        if (msg.type === 'watch' && typeof msg.id === 'number') {
+          if (!watches.has(msg.id) && watches.size >= maxWatches) {
+            onReject?.({
+              type: 'error',
+              run_id: null,
+              code: 'too-many-watches',
+              message: `a connection has at most ${maxWatches} watches`,
+            });
+            continue;
+          }
+          watches.set(msg.id, msg);
+        } else if (msg.type === 'unwatch' && typeof msg.id === 'number') {
+          watches.delete(msg.id);
+        }
+      }
+    };
+    return { watches, applyFrom };
+  }
+
+  it('unwatches deleted buckets across 17 consecutive same-socket hello(null) reset cycles without leaking server watch slots', async () => {
+    const { client, sent, deliver } = setup();
+    const server = createServerWatchTracker(16);
+    let activeWatch: ReturnType<typeof client.variables.watch> | null = null;
+    const stopSessionSub = client.session.session.subscribe((sess) => {
+      if (sess === null && activeWatch !== null) {
+        activeWatch.close();
+        activeWatch = null;
+      }
+    });
+
+    const drainServer = async () => {
+      const errors: { type: 'error'; run_id: null; code: string; message: string }[] = [];
+      server.applyFrom(sent(), (err) => errors.push(err));
+      if (errors.length > 0) {
+        await deliver(...errors);
+      }
+    };
+
+    for (let cycle = 1; cycle <= 17; cycle++) {
+      await deliver(hello(cycle, ready()), {
+        type: 'synced',
+        run_id: String(cycle),
+        last_seq: null,
+      });
+      activeWatch = client.variables.watch([ENGINE], { history: 10 });
+      await vi.advanceTimersByTimeAsync(0);
+      await drainServer();
+
+      expect(client.variables.watchProblem.get()).toBeNull();
+      expect(server.watches.size).toBe(1);
+      const [watchId] = [...server.watches.keys()];
+      await deliver(values(watchId!, cycle * 100, false, engine(cycle * 100, cycle), cycle));
+      expect(activeWatch.value(ENGINE)?.value).toBe(cycle);
+
+      // Same-socket reset: session subscriber synchronously closes activeWatch right before
+      // VariablesFeed invalidates asked buckets in the same turn.
+      await deliver(hello(null), { type: 'synced', run_id: null, last_seq: null });
+      await vi.advanceTimersByTimeAsync(0);
+      await drainServer();
+
+      expect(activeWatch).toBeNull();
+      expect(server.watches.size).toBe(0);
+      expect(client.variables.watchProblem.get()).toBeNull();
+    }
+
+    stopSessionSub();
+    client.close();
+  });
+
+  it('leaves no orphaned watch id on the server when a watch remains open across same-socket hello(null) or closes before resync', async () => {
+    const { client, sent, deliver } = setup();
+    const server = createServerWatchTracker(16);
+
+    await deliver(hello(1, ready()), { type: 'synced', run_id: '1', last_seq: null });
+    const watch = client.variables.watch([ENGINE], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect([...server.watches.keys()]).toEqual([1]);
+
+    // Same-socket hello(null) while watch stays open, then Run 2 starts: re-registers in place on id 1.
+    await deliver(hello(null), { type: 'synced', run_id: null, last_seq: null });
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect(server.watches.size).toBe(1);
+
+    await deliver(
+      { type: 'session', session: summary(2) },
+      { type: 'variables', run_id: '2', variables: ready() },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect(server.watches.size).toBe(1);
+    const [activeId] = [...server.watches.keys()];
+    await deliver(values(activeId!, 50, false, engine(50, 77), 2));
+    expect(watch.value(ENGINE)?.value).toBe(77);
+
+    // Same-socket hello(null) followed by closing the watch and receiving resync before microtask sync:
+    // resyncWatches must still unwatch the live server watch id.
+    await deliver(hello(null), { type: 'synced', run_id: null, last_seq: null });
+    watch.close();
+    await deliver({ type: 'resync', message: 'slow-client' });
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect(server.watches.size).toBe(0);
+
+    client.close();
+  });
+
+  it('never sends spurious unwatch on a new socket after WebSocket disconnect and reconnect', async () => {
+    const { client, sockets, socket, sent, deliver } = setup();
+    await deliver(hello(1, ready()), { type: 'synced', run_id: '1', last_seq: null });
+
+    // Case 1: close watch while disconnected, flush microtask, then reconnect on a brand-new socket.
+    const w1 = client.variables.watch([ENGINE], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent()).toEqual([{ type: 'watch', id: 1, variables: [ENGINE], period_ms: 100 }]);
+
+    socket().fail();
+    w1.close();
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(sockets.sockets.length).toBe(2);
+    const sock2 = socket();
+    sock2.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent(sock2)).toEqual([]);
+
+    // Case 2: close watch right before the new socket opens (while sync is still queued in a microtask).
+    deliver.reset();
+    await deliver(hello(2, ready()), { type: 'synced', run_id: '2', last_seq: null });
+    const w2 = client.variables.watch([ENGINE], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent(sock2)).toEqual([{ type: 'watch', id: 2, variables: [ENGINE], period_ms: 100 }]);
+
+    sock2.fail();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(sockets.sockets.length).toBe(3);
+    const sock3 = socket();
+    w2.close();
+    sock3.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent(sock3)).toEqual([]);
+
+    // Case 3: watch survives reconnect via resume(), then closes synchronously on same-socket hello(null)
+    // on the new socket -> MUST send unwatch for the resumed watch id on that new socket.
+    deliver.reset();
+    await deliver(hello(3, ready()), { type: 'synced', run_id: '3', last_seq: null });
+    let w3: ReturnType<typeof client.variables.watch> | null = client.variables.watch([ENGINE], {
+      periodMs: 100,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    sock3.fail();
+    await vi.advanceTimersByTimeAsync(500);
+    const sock4 = socket();
+    sock4.open();
+    deliver.reset();
+    expect(sent(sock4)).toEqual([{ type: 'watch', id: 3, variables: [ENGINE], period_ms: 100 }]);
+
+    const stopSub = client.session.session.subscribe((sess) => {
+      if (sess === null && w3 !== null) {
+        w3.close();
+        w3 = null;
+      }
+    });
+    await deliver(hello(3, ready()), { type: 'synced', run_id: '3', last_seq: null });
+    await deliver(hello(null), { type: 'synced', run_id: null, last_seq: null });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent(sock4)).toEqual([
+      { type: 'watch', id: 3, variables: [ENGINE], period_ms: 100 },
+      { type: 'unwatch', id: 3 },
+    ]);
+
+    stopSub();
+    client.close();
+  });
+
+  it('keeps watch_id on pure shrink and delivers in-flight 100 ms and 20 ms burst frames with zero drops or false gaps', async () => {
+    const { client, sent, deliver } = setup();
+    await deliver(hello(1, readyThreeVars()), { type: 'synced', run_id: '1', last_seq: null });
+
+    // Part A: 100 ms bucket shrinks from 3 variables -> 1 variable, single in-flight frame in 1 RTT window.
+    const keepSlow = client.variables.watch([ENGINE], { periodMs: 100, history: 20 });
+    const extraSlow = client.variables.watch([SPEED, TEMP], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent()).toEqual([
+      { type: 'watch', id: 1, variables: [ENGINE, SPEED, TEMP], period_ms: 100 },
+    ]);
+
+    const threeVarsFrame = (watchId: number, ms: number, demand: number) =>
+      values(watchId, ms, false, {
+        Engine: {
+          sample_ms: ms,
+          values: { 'engine.demand': demand, 'engine.speed': demand * 10, 'engine.temp': 70 },
+        },
+      });
+
+    await deliver(threeVarsFrame(1, 100, 10), threeVarsFrame(1, 200, 20));
+    const beforeShrinkSent = sent().length;
+
+    extraSlow.close();
+    await vi.advanceTimersByTimeAsync(0);
+    // In-place replacement on id 1 (no unwatch, no id rotation).
+    expect(sent().slice(beforeShrinkSent)).toEqual([
+      { type: 'watch', id: 1, variables: [ENGINE], period_ms: 100 },
+    ]);
+
+    // In-flight frame carrying all 3 pre-shrink variables arrives during 1 RTT, followed by post-shrink frame.
+    await deliver(threeVarsFrame(1, 300, 30), values(1, 400, false, engine(400, 40)));
+    expect(keepSlow.history(ENGINE)).toEqual([
+      { sampleMs: 100, value: 10 },
+      { sampleMs: 200, value: 20 },
+      { sampleMs: 300, value: 30 },
+      { sampleMs: 400, value: 40 },
+    ]);
+    expect(keepSlow.history(ENGINE).every((p) => p.gapBefore === undefined)).toBe(true);
+    keepSlow.close();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Part B: 20 ms bucket shrinks from 3 variables -> 1 variable during a 5-frame burst in a 100 ms RTT window.
+    const beforeFastSent = sent().length;
+    const keepFast = client.variables.watch([ENGINE], { periodMs: 20, history: 20 });
+    const extraFast = client.variables.watch([SPEED, TEMP], { periodMs: 20 });
+    await vi.advanceTimersByTimeAsync(0);
+    const fastWatch = sent()[beforeFastSent] as { type: string; id: number; period_ms: number };
+    expect(fastWatch).toEqual({
+      type: 'watch',
+      id: 2,
+      variables: [ENGINE, SPEED, TEMP],
+      period_ms: 20,
+    });
+
+    await deliver(threeVarsFrame(2, 20, 1), threeVarsFrame(2, 40, 2));
+    const beforeFastShrink = sent().length;
+    extraFast.close();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent().slice(beforeFastShrink)).toEqual([
+      { type: 'watch', id: 2, variables: [ENGINE], period_ms: 20 },
+    ]);
+
+    // 5 consecutive in-flight frames arrive during the 100 ms RTT window, plus 1 post-shrink frame.
+    await deliver(
+      threeVarsFrame(2, 60, 3),
+      threeVarsFrame(2, 80, 4),
+      threeVarsFrame(2, 100, 5),
+      threeVarsFrame(2, 120, 6),
+      threeVarsFrame(2, 140, 7),
+      values(2, 160, false, engine(160, 8)),
+    );
+    expect(keepFast.history(ENGINE)).toEqual([
+      { sampleMs: 20, value: 1 },
+      { sampleMs: 40, value: 2 },
+      { sampleMs: 60, value: 3 },
+      { sampleMs: 80, value: 4 },
+      { sampleMs: 100, value: 5 },
+      { sampleMs: 120, value: 6 },
+      { sampleMs: 140, value: 7 },
+      { sampleMs: 160, value: 8 },
+    ]);
+    expect(keepFast.history(ENGINE).every((p) => p.gapBefore === undefined)).toBe(true);
+    keepFast.close();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Part C: pure shrink from 'all' to a named subset also preserves watch_id without dropping in-flight frames.
+    const keepNamed = client.variables.watch([ENGINE], { periodMs: 100, history: 10 });
+    const allWatch = client.variables.watch('all', { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    const allId = (sent().at(-1) as { id: number }).id;
+    const beforeAllShrink = sent().length;
+    allWatch.close();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent().slice(beforeAllShrink)).toEqual([
+      { type: 'watch', id: allId, variables: [ENGINE], period_ms: 100 },
+    ]);
+    await deliver(values(allId, 500, false, engine(500, 55, 999)));
+    expect(keepNamed.value(ENGINE)?.value).toBe(55);
+
+    keepNamed.close();
+    client.close();
+  });
+
+  it('still rotates watch_id and rejects stale frames on expansion, key replacement, and close-reopen renew', async () => {
+    const { client, sent, deliver } = setup();
+    await deliver(hello(1, readyThreeVars()), { type: 'synced', run_id: '1', last_seq: null });
+
+    // 1. Expansion ([ENGINE] -> [ENGINE, SPEED]) rotates watch_id and guards paused settlement.
+    const wEngine = client.variables.watch([ENGINE], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    await deliver(values(1, 100, true, engine(100, 10)));
+    expect(pausedSettlementFor(client.variables, ENGINE)?.simMs).toBe(100);
+
+    const beforeExpand = sent().length;
+    const wSpeed = client.variables.watch([SPEED], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent().slice(beforeExpand)).toEqual([
+      { type: 'unwatch', id: 1 },
+      { type: 'watch', id: 2, variables: [ENGINE, SPEED], period_ms: 100 },
+    ]);
+    // Stale in-flight paused frame on old id 1 must not satisfy paused settlement for newly added SPEED.
+    await deliver(values(1, 100, true, engine(100, 99)));
+    expect(pausedSettlementFor(client.variables, SPEED)).toBeNull();
+    expect(wEngine.value(ENGINE)?.value).toBe(10);
+    await deliver(values(2, 100, true, engine(100, 12, 500)));
+    expect(pausedSettlementFor(client.variables, SPEED)?.simMs).toBe(100);
+
+    // 2. Replacement ([ENGINE, SPEED] -> [ENGINE, TEMP]) rotates watch_id.
+    const beforeReplace = sent().length;
+    wSpeed.close();
+    const wTemp = client.variables.watch([TEMP], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent().slice(beforeReplace)).toEqual([
+      { type: 'unwatch', id: 2 },
+      { type: 'watch', id: 3, variables: [ENGINE, TEMP], period_ms: 100 },
+    ]);
+    await deliver(values(2, 200, true, engine(200, 88)));
+    expect(pausedSettlementFor(client.variables, TEMP)).toBeNull();
+    await deliver(
+      values(3, 200, true, {
+        Engine: { sample_ms: 200, values: { 'engine.demand': 15, 'engine.temp': 65 } },
+      }),
+    );
+    expect(pausedSettlementFor(client.variables, TEMP)?.simMs).toBe(200);
+
+    // 3. Renew (close and reopen the same variable before sync) rotates watch_id even with same keys.
+    const beforeRenew = sent().length;
+    wTemp.close();
+    const wTempAgain = client.variables.watch([TEMP], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent().slice(beforeRenew)).toEqual([
+      { type: 'unwatch', id: 3 },
+      { type: 'watch', id: 4, variables: [ENGINE, TEMP], period_ms: 100 },
+    ]);
+    await deliver(
+      values(3, 200, true, {
+        Engine: { sample_ms: 200, values: { 'engine.demand': 99, 'engine.temp': 99 } },
+      }),
+    );
+    expect(wTempAgain.value(TEMP)).toBeUndefined();
+    expect(pausedSettlementFor(client.variables, TEMP)).toBeNull();
+
+    wEngine.close();
+    wTempAgain.close();
+    client.close();
   });
 });

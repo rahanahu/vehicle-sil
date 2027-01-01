@@ -79,6 +79,22 @@ function maxKey(counts: Map<number, number>): number {
   return max;
 }
 
+/**
+ * Whether `next` is a pure subset of the previously asked keys for the same bucket.
+ * Returns false without an active baseline (`asked === null`) or when expanding to `'all'`.
+ */
+function isPureShrinkKeys(
+  asked: ReadonlySet<string> | 'all' | null,
+  next: ReadonlySet<string> | 'all',
+): boolean {
+  if (asked === null || next === 'all') return false;
+  if (asked === 'all') return true;
+  for (const key of next) {
+    if (!asked.has(key)) return false;
+  }
+  return true;
+}
+
 /** The inside of one watch (what the user holds). */
 interface Handle {
   /** The variables watched (null: all). */
@@ -107,6 +123,14 @@ interface Bucket {
   periodMs: number;
   /** Canonical serialized target variables for this bucket (independent of `id`). null: nothing requested. */
   askedKey: string | null;
+  /** Snapshot of the previously asked key set (or `'all'`), or null before first send / after invalidation. */
+  askedKeys: ReadonlySet<string> | 'all' | null;
+  /**
+   * Watch id currently registered on the server over the current live WebSocket connection, or null
+   * if nothing has been sent (or it has been unwatched) on this connection. Preserved across
+   * same-connection `invalidateAskedBuckets()` / `resyncWatches()` and reset by new-socket `resume()`.
+   */
+  serverId: number | null;
 }
 
 /** Latest paused `values` frame observed for a watch bucket. */
@@ -191,8 +215,14 @@ export class WatchRegistry {
     const messages: unknown[] = [];
     for (const [periodMs, keys] of wanted) {
       const bucket = this.bucket(periodMs);
-      const { message, variablesKey } = this.watchPayload(bucket.id, bucket.periodMs, keys);
+      const { message, variablesKey, askedKeys } = this.watchPayload(
+        bucket.id,
+        bucket.periodMs,
+        keys,
+      );
       bucket.askedKey = variablesKey;
+      bucket.askedKeys = askedKeys;
+      bucket.serverId = bucket.id;
       this.activeBucketsById.set(bucket.id, bucket);
       messages.push(message);
     }
@@ -216,6 +246,7 @@ export class WatchRegistry {
     this.activeBucketsById.clear();
     for (const bucket of this.buckets.values()) {
       bucket.askedKey = null;
+      bucket.askedKeys = null;
     }
     this.unregisteredBuckets = this.buckets.size > 0 || this.handles.size > 0;
   }
@@ -519,9 +550,14 @@ export class WatchRegistry {
     for (const [periodMs, bucket] of [...this.buckets]) {
       if (!wanted.has(periodMs)) {
         this.buckets.delete(periodMs);
-        if (bucket.askedKey !== null) this.host.send({ type: 'unwatch', id: bucket.id });
+        if (bucket.serverId !== null) {
+          const oldId = bucket.serverId;
+          bucket.serverId = null;
+          this.host.send({ type: 'unwatch', id: oldId });
+        }
       } else {
         bucket.askedKey = null;
+        bucket.askedKeys = null;
       }
     }
     this.sync();
@@ -738,7 +774,7 @@ export class WatchRegistry {
   private bucket(periodMs: number): Bucket {
     let bucket = this.buckets.get(periodMs);
     if (!bucket) {
-      bucket = { id: this.nextId++, periodMs, askedKey: null };
+      bucket = { id: this.nextId++, periodMs, askedKey: null, askedKeys: null, serverId: null };
       this.buckets.set(periodMs, bucket);
     }
     return bucket;
@@ -756,6 +792,7 @@ export class WatchRegistry {
       period_ms: number;
     };
     variablesKey: string;
+    askedKeys: ReadonlySet<string> | 'all';
   } {
     const make = (variables: 'all' | { peer: string; name: string }[]) => ({
       type: 'watch' as const,
@@ -763,16 +800,16 @@ export class WatchRegistry {
       variables,
       period_ms: periodMs,
     });
-    if (wanted === null) return { message: make('all'), variablesKey: '"all"' };
+    if (wanted === null) return { message: make('all'), variablesKey: '"all"', askedKeys: 'all' };
     const list = [...wanted].sort().map((key) => {
       const cut = key.indexOf('\u0000');
       return { peer: key.slice(0, cut), name: key.slice(cut + 1) };
     });
     const named = make(list);
     if (utf8Length(JSON.stringify(named)) > WATCH_MESSAGE_BYTES) {
-      return { message: make('all'), variablesKey: '"all"' };
+      return { message: make('all'), variablesKey: '"all"', askedKeys: 'all' };
     }
-    return { message: named, variablesKey: JSON.stringify(list) };
+    return { message: named, variablesKey: JSON.stringify(list), askedKeys: new Set(wanted) };
   }
 
   /** After watches were added or removed, brings the server subscriptions in line, once for all changes. */
@@ -801,10 +838,16 @@ export class WatchRegistry {
       this.buckets.delete(periodMs);
       this.activeBucketsById.delete(bucket.id);
       this.pausedByWatchId.delete(bucket.id);
-      if (bucket.askedKey !== null) this.host.send({ type: 'unwatch', id: bucket.id });
+      if (bucket.serverId !== null) {
+        const oldId = bucket.serverId;
+        bucket.serverId = null;
+        this.activeBucketsById.delete(oldId);
+        this.pausedByWatchId.delete(oldId);
+        this.host.send({ type: 'unwatch', id: oldId });
+      }
     }
     let anyUnsent = false;
-    // Register newly created period buckets before rotating existing buckets (preserves deterministic
+    // Register newly created period buckets before updating existing buckets (preserves deterministic
     // bucket id allocation when a key moves from an existing bucket to a newly added shorter tier).
     const orderedWanted = [...wanted.entries()].sort(([pA], [pB]) => {
       const aExisting = this.buckets.get(pA)?.askedKey != null ? 1 : 0;
@@ -813,23 +856,32 @@ export class WatchRegistry {
     });
     for (const [periodMs, keys] of orderedWanted) {
       const bucket = this.bucket(periodMs);
-      const { message, variablesKey } = this.watchPayload(bucket.id, bucket.periodMs, keys);
+      const { message, variablesKey, askedKeys } = this.watchPayload(
+        bucket.id,
+        bucket.periodMs,
+        keys,
+      );
       if (variablesKey === bucket.askedKey && !renew.has(periodMs)) continue;
-      if (bucket.askedKey !== null) {
+      const isPureShrink = !renew.has(periodMs) && isPureShrinkKeys(bucket.askedKeys, askedKeys);
+      if (bucket.askedKey !== null && !isPureShrink) {
         // Rotate bucket id so in-flight `values` frames from the previous variable set cannot
         // falsely satisfy paused settlement for newly added variables.
         const oldId = bucket.id;
         this.activeBucketsById.delete(oldId);
         this.pausedByWatchId.delete(oldId);
         this.host.send({ type: 'unwatch', id: oldId });
+        bucket.serverId = null;
         bucket.id = this.nextId++;
         bucket.askedKey = null;
+        bucket.askedKeys = null;
         message.id = bucket.id;
       }
       this.host.clearProblem(); // Requested again: the earlier refusal no longer applies
       const sent = this.host.send(message);
       if (sent !== false) {
         bucket.askedKey = variablesKey;
+        bucket.askedKeys = askedKeys;
+        bucket.serverId = bucket.id;
         this.activeBucketsById.set(bucket.id, bucket);
       } else {
         anyUnsent = true;
