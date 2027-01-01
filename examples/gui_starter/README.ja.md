@@ -110,7 +110,7 @@ uv run vehicle-sil-gui --launcher build/<preset>/tools/launch/vehicle_sil_launch
 
 ### ネットワークを外につなぐ
 
-構成ファイルの `can` か `ethernet` のネットワークを実機のバスにつなぐには、`<vsil-connect network="<network>">`（次の実行でつなぐ先。最初は SIL Kit だけで、GUI サーバーの PC の先の一覧は開いたときにだけ取ります）と `<vsil-outside>`（実行中、つないだネットワーク）を足します。ネットワークの名前は構成ファイルのものなので、スターターにはどちらも置いていません。外につないだ実行は実時間を保ちます。つないだ先が実時間でないメッセージを受けても困らないときは、スクリプトから `document.querySelector('vsil-session').draft.update({ time_policy: 'free' })` で外せます。試験台の要求ファイルを次の実行に読み込む方法と、保存する方法は、[ガイド](../../docs/ja/howto/gui-screen.md#ネットワークを外につなぐ任意) の「ネットワークを外につなぐ（任意）」にあります。
+構成ファイルの `can` か `ethernet` のネットワークを実機のバスにつなぐには、`<vsil-connect network="<network>">`（次の実行でつなぐ先。最初は SIL Kit だけで、GUI サーバーの PC の先の一覧は開いたときにだけ取ります）と `<vsil-outside>`（実行中、つないだネットワーク）を足します。ネットワークの名前は構成ファイルのものなので、スターターにはどちらも置いていません。GUI では速さを省略すると速さ 1 になります。`document.querySelector('vsil-session').speedPreference.setPreferred(2)` で開始時の速さを指定できます。外部機器は実時間で動き続けるため、選んだタイミングと通信量に対応できるか確認してください。一時停止やステップ送りも使うには、ドラフトの `time_policy` を `'free'` にします。試験台の要求ファイルを次の実行に読み込む方法と、保存する方法は、[ガイド](../../docs/ja/howto/gui-screen.md#ネットワークを外につなぐ任意) の「ネットワークを外につなぐ（任意）」にあります。
 
 ### フレームワークのプロジェクト
 

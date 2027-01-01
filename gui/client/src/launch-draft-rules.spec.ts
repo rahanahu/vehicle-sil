@@ -575,7 +575,29 @@ describe('launch-draft-rules (pure core)', () => {
     ).toEqual({ scenario: 's.yaml', status: 'confirmed' });
   });
 
-  it('omits speed when time_lock or connect forces real-time and validates speed limits otherwise', () => {
+  it('keeps virtual-only Ethernet connected when selecting a launch speed', () => {
+    const target = { virtual: 'tap:host0' };
+    const state = reduceLaunchDraft(createInitialLaunchDraftState(undefined, 'sim-a.yaml'), {
+      type: 'set-connect',
+      network: 'ETH1',
+      target,
+    }).state;
+    for (const time_policy of ['realtime', 'free'] as const) {
+      const draft = reduceLaunchDraft(state, { type: 'update', patch: { time_policy } }).state;
+      for (const speed of [2, 10, 'max', 0.5] as const) {
+        const built = buildCanonicalLaunchRequest(draft, baseCtx({ preferredSpeed: speed }));
+        expect(built.effectiveTimeLock).toEqual({
+          locked: time_policy === 'realtime',
+          because: ['ETH1'],
+        });
+        const intent = { connect: { ETH1: target }, speed };
+        expect(built.checkRequest?.intent).toMatchObject(intent);
+        expect(built.startRequest?.intent).toMatchObject(intent);
+      }
+    }
+  });
+
+  it('keeps explicit speed with external connections and validates it against ordinary limits', () => {
     let state = createInitialLaunchDraftState(undefined, 'sim-a.yaml');
     state = reduceLaunchDraft(state, {
       type: 'set-connect',
@@ -583,14 +605,22 @@ describe('launch-draft-rules (pure core)', () => {
       target: 'vcan0',
     }).state;
 
-    // Connect forces real-time -> omits speed, preserves preferredSpeed without error
+    // The realtime policy retains explicit speeds, including max.
     const connected = buildCanonicalLaunchRequest(state, baseCtx({ preferredSpeed: 4 }));
     expect(connected.effectiveTimeLock).toEqual({ locked: true, because: ['CAN1'] });
-    expect(connected.checkRequest?.intent.speed).toBeUndefined();
-    expect(connected.startRequest?.intent.speed).toBeUndefined();
+    expect(connected.checkRequest?.intent.speed).toBe(4);
+    expect(connected.startRequest?.intent.speed).toBe(4);
+    expect(
+      buildCanonicalLaunchRequest(state, baseCtx({ preferredSpeed: 'max' })).startRequest?.intent
+        .speed,
+    ).toBe('max');
+    expect(
+      buildCanonicalLaunchRequest(state, baseCtx({ preferredSpeed: null })).startRequest?.intent
+        .speed,
+    ).toBeUndefined();
     expect(connected.startRefusal).toBeNull();
 
-    // time_policy: 'free' lifts real-time lock -> includes preferredSpeed
+    // The free policy also retains the requested speed.
     const freePolicyState = reduceLaunchDraft(state, {
       type: 'update',
       patch: { time_policy: 'free' },
@@ -622,7 +652,7 @@ describe('launch-draft-rules (pure core)', () => {
       baseCtx({ preferredSpeed: 2, checkResult: bridgeCheck }),
     );
     expect(bridgeBuilt.effectiveTimeLock).toEqual({ locked: true, because: ['CanBridge'] });
-    expect(bridgeBuilt.startRequest?.intent.speed).toBeUndefined();
+    expect(bridgeBuilt.startRequest?.intent.speed).toBe(2);
 
     // Speed outside limits refuses start with invalid-speed
     expect(isSpeedWithinLimits('max', { min: 1, max: 1, fastest: false })).toBe(false);
@@ -688,8 +718,8 @@ describe('launch-draft-rules (pure core)', () => {
       baseCtx({ preferredSpeed: 4, checkResult: freeBridgeCheck }),
     );
     expect(built.effectiveTimeLock).toEqual({ locked: true, because: ['CanBridge'] });
-    expect(built.checkRequest?.intent.speed).toBeUndefined();
-    expect(built.startRequest?.intent.speed).toBeUndefined();
+    expect(built.checkRequest?.intent.speed).toBe(4);
+    expect(built.startRequest?.intent.speed).toBe(4);
   });
 
   it('refuses start_paused and staged parameters on config static check.scenario, ignores stale cross-scenario check, and cleans time_policy free connect causes', () => {

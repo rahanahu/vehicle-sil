@@ -303,8 +303,7 @@ struct RunLent
 /// participants end when it ends (process::Process).
 ///
 /// Of `request` the run reads what the check reads, and of the rest: RunIntent::speed (the inner
-/// empty: "max"; with the time lock the run goes at speed 1 and its check refuses another speed
-/// unless it is a default), RunIntent::start_paused
+/// empty: "max"; the default with the time lock is speed 1), RunIntent::start_paused
 /// (the simulation stands still at 0 until a resume or step command; with the time lock the check
 /// refuses it), RunHost::log_dir (created if needed), RunHost::timeline (with a scenario: the
 /// timeline file of the run, timeline.hpp; its directory is created if needed; the file is opened

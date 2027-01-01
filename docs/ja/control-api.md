@@ -146,15 +146,15 @@ gRPC のチャネルは、そのアドレスで待ち受けているサーバー
 
 ### 外につながる実行
 
-シミュレーションの外につながる実行（`--connect`、または有効な `role: bridge` の participant）は、`--time-policy free` で始めなければ、実時間を保ちます（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。
+外部接続（`--connect` または有効な `role: bridge`）があると、既定の `realtime` 方針では一時停止とステップ送りが制限されます。[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)
 
-| 呼び出し | 実時間を保つ実行 |
+| 呼び出し | 外部接続がある `realtime` の実行 |
 |---|---|
-| `Pause`、`Step`、`RunUntil`、1 以外の速度の `SetSpeed` | `FAILED_PRECONDITION` で拒否します。trailing metadata の `vehicle-sil-reason` は `outside-real-time` です。引数の誤り（0 のステップ、範囲外の速度）も、`INVALID_ARGUMENT` でなく、この答えになります。 |
-| `Resume`、速度 1 の `SetSpeed`、`Stop` | いつもどおりです。 |
+| `Pause`、`Step`、`RunUntil` | `FAILED_PRECONDITION` で拒否します。trailing metadata の `vehicle-sil-reason` は `outside-real-time` です。これらのコマンドでは引数が無効でも同じ理由になります。 |
+| `SetSpeed`、`Resume`、`Stop` | 通常の受付条件が適用されます。`SetSpeed` では通常の速度範囲と最速を指定できます。 |
 | 読む・待つ・書く呼び出し | いつもどおりです（この規則は時刻だけのものです）。 |
 
-`--time-policy free` では、どの呼び出しもいつもどおりです。止める、ステップで進める、速度を変える最初の呼び出しの後、実行は注記 `outside-time-changed` を付けて終わります。
+`--time-policy free` では Pause、Step、RunUntil に通常の条件が適用されます。どちらの方針でも、最初に一時停止、ステップ送り、または速さ 1 以外を設定したコマンドを、実行終了時に `outside-time-changed` で報告します。
 
 ### 始まる前に書く（`--start-paused`）
 
@@ -1248,7 +1248,7 @@ python -S -m vehicle_sil_control timeline diff before.timeline.json after.timeli
 | 状態コード | 返るとき |
 |---|---|
 | `INVALID_ARGUMENT` | 引数のエラーです（範囲の外の速度、0 以下のステップ、`snapshot()` の名前が 1024 個を超える、または `QueryCanFrames` / `GetCanBuckets` / `GetCanLatest` / `QueryCanJ1939Messages` / `GetCanJ1939MessageDetail` の不正なフィルター・カーソル・`max_keys`・`first_seq` 引数）。 |
-| `FAILED_PRECONDITION` | 今はできない呼び出しです（一時停止していないときの `step`、終わった後の `Stop`、引き継ぎ前のシナリオの実行中の書き込み、外につながっていて実時間を保つ実行での一時停止や速度の変更）か、サーバーと別の実行宛ての呼び出し（`run-changed`）や、実行が必須のサーバーへの実行を名乗らない呼び出し（`run-required`）です。Python のクライアントは、別の vehicle-sil のリリースのサーバーにも出します。 |
+| `FAILED_PRECONDITION` | 今はできない呼び出しです（一時停止していないときの `step`、終わった後の `Stop`、引き継ぎ前のシナリオの実行中の書き込み、外部接続がある `realtime` の実行での一時停止）か、サーバーと別の実行宛ての呼び出し（`run-changed`）や、実行が必須のサーバーへの実行を名乗らない呼び出し（`run-required`）です。Python のクライアントは、別の vehicle-sil のリリースのサーバーにも出します。 |
 | `UNAUTHENTICATED` / `PERMISSION_DENIED` | `--control-credentials` が有効なときに、Bearer トークンが欠落・不正（`UNAUTHENTICATED`）またはロールが不足（`PERMISSION_DENIED`）しています。 |
 | `CANCELLED` | 待っている間に、サーバーが閉じました（`WaitPaused`。シミュレーションが終わったときは、ふつう `FAILED_PRECONDITION` と `not-running` で断られます）。 |
 | `DEADLINE_EXCEEDED` | 呼び出しの実時間期限が切れました（`Control.watch(..., timeout=...)` や応答遅延など）。 |

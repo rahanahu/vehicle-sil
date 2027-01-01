@@ -98,7 +98,7 @@ if(TARGET vehicle_sil_launch AND TARGET vehicle_sil_engine_ecu AND TARGET vehicl
                test_launcher.LauncherTest.test_a_scenario_gives_the_same_result_when_a_client_moves_the_time
                test_launcher.LauncherTest.test_during_a_scenario_a_client_moves_the_time_and_does_not_write
                test_launcher.LauncherTest.test_the_scenario_writes_as_the_client_scenario_which_a_watch_can_leave_out
-               test_launcher.LauncherTest.test_a_run_that_is_connected_outside_refuses_what_moves_its_time_away_from_real_time
+               test_launcher.LauncherTest.test_connected_realtime_run_accepts_speed_and_refuses_pause_and_step
                test_launcher.LauncherTest.test_with_the_time_policy_free_a_run_that_is_connected_outside_takes_the_time_commands
                test_launcher.LauncherTest.test_version_lists_scenario_control_and_scenario_time
                test_launcher.LauncherTest.test_usage

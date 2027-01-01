@@ -473,7 +473,7 @@ describe('RunPage', () => {
     expect(disabled(button(fixture, 'start'))).toBe(false);
   });
 
-  it('checks the speed and the paused start with the rest, omits speed when real-time locked, and refuses on failed check', async () => {
+  it('checks the selected speed with external connections and blocks a refused paused start', async () => {
     const fixture = await openWithFiles();
     const commands = TestBed.inject(RunCommands);
     await passCheck();
@@ -484,23 +484,24 @@ describe('RunPage', () => {
     element.querySelector<HTMLInputElement>('[data-testid="start-paused"] input')?.click();
     TestBed.tick();
     const checked = await checkRequest();
-    // Outside connect locks real-time -> canonical intent omits speed while preserving preferredSpeed=2
     expect(checked.request.body).toEqual({
       file: 'bad-lines.yaml',
       disable: [],
+      speed: 2,
       start_paused: true,
       connect: { ETH_EXT: 'fake0' },
     });
     expect(commands.speedView().preferred).toBe(2);
+    expect(commands.speedView().effective).toBe(2);
     expect(commands.speedView().realTimeLock?.locked).toBe(true);
     expect(text(fixture, 'header-realtime-lock')).toContain('ETH_EXT');
 
-    // 実時間を保つ実行は、止めて始めるを照合で断る: 始める前に所見が出て、開始は止まる
+    // The launcher still refuses a paused start under the realtime policy.
     const refused = structuredClone(response('check-failed')) as {
       check: { findings: { code: string; message: string }[] };
     };
     refused.check.findings[0]!.code = 'outside-real-time';
-    refused.check.findings[0]!.message = 'the run keeps real time: leave start_paused out.';
+    refused.check.findings[0]!.message = 'start_paused is refused under the realtime policy.';
     checked.flush(refused);
     await settle();
     expect(text(fixture, 'check-card')).toContain('outside-real-time');

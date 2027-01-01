@@ -479,7 +479,7 @@ export interface Outside {
   from_outside: number | null;
   /** Present and `'bridge'` for a `role: bridge` participant surfaced from `check.raw.time_lock.because`. */
   role?: 'bridge';
-  /** Present on `role: 'bridge'` rows: whether the run is locked to real time (`time_lock.locked`). */
+  /** Present on `role: 'bridge'` rows: whether the external time policy restricts pausing and stepping. */
   time_locked?: boolean;
 }
 

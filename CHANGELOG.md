@@ -12,6 +12,10 @@ The version comes from `project(vehicle_sil VERSION ...)` and `VEHICLE_SIL_VERSI
   - Learn destination MAC locations and deliver local Windows host traffic through Npcap in [the Ethernet bridge](docs/ethernet-bridge.md) (#1079).
   - Configure physical and virtual Ethernet interfaces independently per network via `--connect` / `--connect-virtual`, request files (`{ physical, virtual }`), Python `Launch`/`Serve`, and the GUI Run screen / `<vsil-connect>` ([simulation-connect.md](docs/simulation-connect.md), [gui-screens.md](docs/gui-screens.md)) (#1079).
 
+### Changed
+
+- External connections accept explicit simulation speeds, including `max`, at launch and during a run. The default external `realtime` policy uses 1x when speed is omitted and continues to restrict pausing and stepping. See [external time policy](docs/simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy).
+
 ## [0.16.0] - 2027-01-01
 
 The 0.16.0 release expands [YAML scenarios](docs/scenario.md) with individual ECU `start`/`stop` lifecycle steps, `repeat` loops, conditional `set` (`if`), edge/change transitions (`changed`, `rising`, `falling`), single-layer `any` conditions, and native [derived variable plugins](docs/derived-plugins.md), alongside shared custom-screen helpers for bus gates, direct Vector XL diagnostics, and gap-aware live waveforms. This summary covers all changes since 0.15.0, including the 0.16.0-rc.1 through 0.16.0-rc.3 pre-releases and post-rc.3 fixes.

@@ -357,8 +357,8 @@ TEST_CASE(a_run_gives_its_check_the_speed_and_start_paused_of_its_request)
     check_text(codes_of(checked(request), "outside-"), "outside-speed-set N\n");
     request.intent.speed = 2.0;
     const Checked fast = checked(request);
-    check_text(codes_of(fast, "outside-"), "outside-real-time E\n");
-    CHECK(format_text(fast).find("--speed 2 is refused") != std::string::npos);
+    check_text(codes_of(fast, "outside-"), "outside-not-real-time N\n");
+    CHECK(format_text(fast).find("--speed 2 runs the simulation at that speed") != std::string::npos);
     request.intent.speed.reset();
     request.intent.start_paused = true;
     const Checked paused = checked(request);
@@ -370,10 +370,10 @@ TEST_CASE(a_run_gives_its_check_the_speed_and_start_paused_of_its_request)
     only.file_only = true;
     CHECK(checked(RunRequest{}, only).participants.size() == checked(RunRequest{}).participants.size());
     CHECK(!checked(RunRequest{}, only).participants.empty());
-    // A test's speed (as fast as possible) is its default: a note, not a refused --speed max.
+    // An explicit max is honored. C++ batch callers can also supply it as a fallback.
     request = RunRequest{};
     request.intent.speed.emplace(std::optional<double>{});
-    check_text(codes_of(checked(request), "outside-"), "outside-real-time E\n");
+    check_text(codes_of(checked(request), "outside-"), "outside-not-real-time N\n");
     CheckOptions test_options;
     test_options.fastest_by_default = true;
     const Checked test = checked(request, test_options);
@@ -408,8 +408,7 @@ TEST_CASE(a_test_says_once_that_the_time_lock_set_its_runs_to_speed_1)
 {
     const std::string why = "participant 'Gateway' is a bridge (role: bridge) to something outside the simulation, which does not "
                             "wait for the virtual time: the run goes at speed 1 (real time), not as fast as possible. To go at "
-                            "another speed, run with --disable Gateway, or pass --time-policy free if what is connected there "
-                            "can take messages that do not come in real time (the bridge still carries frames both ways)";
+                            "another speed, set it explicitly";
     RunReport locked;
     locked.check.time_lock = TimeLock{true, {}, {"Gateway"}};
     locked.check.findings = time_lock_findings(locked.check.time_lock, {}, std::nullopt, false, RequestOrigin{});

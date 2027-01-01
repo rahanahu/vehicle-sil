@@ -99,8 +99,9 @@ TEST_CASE(the_plan_has_the_speed_the_run_starts_at_and_the_step_that_goes_with_i
     CHECK(timed(check, at_speed(Speed(1.0))) == (Timed{1, 1.0}));
     CHECK(timed(check, at_speed(Speed(2.0))) == (Timed{1, 2.0}));
     check.report.time_lock.locked = true;
-    CHECK(timed(check, at_speed(max)) == (Timed{1, 1.0}));
-    CHECK(timed(check, at_speed(Speed(4.0))) == (Timed{1, 1.0}));
+    CHECK(timed(check, RunChoices{}) == (Timed{1, 1.0}));
+    CHECK(timed(check, at_speed(max)) == (Timed{1, max}));
+    CHECK(timed(check, at_speed(Speed(4.0))) == (Timed{1, 4.0}));
 }
 
 TEST_CASE(with_a_scenario_the_planned_step_is_the_same_at_every_speed)
@@ -180,7 +181,22 @@ TEST_CASE(a_plan_refuses_invalid_or_stale_timing)
     choices.stop_at_ms = 1000;
     choices.speed = Speed(2.0);
     CHECK(refused(choices));
+    check.report.time_lock = TimeLock{true, {"CAN1"}, {}};
+    check.report.checked_speed = choices.speed;
+    check.report.run_timing->speed = 1.0;
+    CHECK(refused(choices));
+    choices.speed_is_default = true;
+    CHECK(!refused(choices));
+    check.report.time_lock.locked = false;
+    CHECK(refused(choices));
+    check.report.run_timing->speed = 2.0;
+    CHECK(!refused(choices));
+
+    choices.speed_is_default = false;
     choices.speed.reset();
+    check.report.checked_speed.reset();
+    check.report.run_timing->speed.reset();
+    CHECK(!refused(choices));
     choices.late_tolerance_ms = 1;
     CHECK(refused(choices));
     choices.late_tolerance_ms = kDefaultLateToleranceMs;

@@ -33,21 +33,16 @@
 //                               (--start-paused with --control; skipped without the control
 //                               server): connect-failed, the simulation does not start, and not
 //                               the finding timeout (the hold saw the bridge end).
-//   connect_speed               --speed 2 over the file's speed 1, and --start-paused: the error
-//                               outside-real-time, and nothing starts; with --time-policy free the
-//                               note outside-not-real-time, and it runs (with --strict too). A
-//                               file with another speed: the run goes at speed 1 (outside-speed-set).
+//   connect_speed               explicit speeds under either policy, the 1x default under
+//                               realtime, and refusal of --start-paused.
 //   connect_request             the targets from a request file (run --request): the bridges run as
 //                               with --connect; the file's network that the configuration lacks is
 //                               a note; --connect <network>=none takes the file's target away; the
 //                               file's speed and time_policy are named with the file.
-//   connect_time_locked         the time commands of a run that keeps real time: a pause and a
-//                               speed written at once (before the configuration is read) and
-//                               again while it runs are refused with outside-real-time, in their
-//                               order, and so are a step and a run_until of standard input; a speed
-//                               of 1 and a resume are taken; the state says the same;
-//                               no finding. A file that cannot be read: what was written at once
-//                               is refused with not-running.
+//   connect_time_locked         accepts speed commands and refuses pause, step and run_until,
+//                              including commands arriving before the configuration is read.
+//                              State shows the speed range and caution. A file that cannot be
+//                              read refuses early commands with not-running.
 //   connect_time_changed        with --time-policy free: paused while it runs, then a speed, a
 //                               resume and a stop: one note outside-time-changed, about the
 //                               pause, and the state's caution; with --strict, a speed command
@@ -553,19 +548,24 @@ void connect_speed(const Options& base)
                     events_with(lines, {"\"event\":\"participant\"", "\"state\":\"started\""}).empty(),
                 "the error outside-real-time is about " + what + ", and nothing was started:\n" + out_of(lines));
     };
-    // --speed 2 over the file's speed 1: the run keeps real time, so it is an error.
-    refused(launch(o, run_with({"--speed", "2"}), dir), "speed 2 in intent");
-    refused(launch(o, run_with({"--time-policy", "realtime", "--speed", "max"}), dir), "speed max in intent");
-    // --time-policy free: a note, so it runs with --strict too.
-    const Captured free = launch(o, run_with({"--strict", "--time-policy", "free", "--speed", "2"}), dir);
-    const std::vector<std::string> freeLines = check_events(free.standard_output);
-    expect_code(free, 0, "run --strict --time-policy free --connect --speed 2 (a note)");
-    require(contains(finding_in(freeLines, "outside-not-real-time"), "speed 2 in intent runs the simulation at that speed") &&
-                contains(freeLines.back(), "\"severity\":\"note\",\"code\":\"outside-not-real-time\"") &&
-                contains(finding_in(freeLines, "outside-not-real-time"), "the bridge still carries frames both ways") &&
-                !events_with(freeLines, {"\"event\":\"state\"", "\"speed\":2,"}).empty() &&
-                contains(freeLines.back(), "\"simulation\":\"reached_stop_at\""),
-            "the note is about --speed, and the run went at speed 2:\n" + out_of(freeLines));
+    // Explicit speeds are honored by either policy, including in strict mode.
+    for (const std::string policy : {"realtime", "free"})
+    {
+        for (const std::string speed : {"2", "10", "max", "0.5"})
+        {
+            const Captured run = launch(o, run_with({"--strict", "--time-policy", policy, "--speed", speed}), dir);
+            const auto lines = check_events(run.standard_output);
+            const std::string target = speed == "max" ? "\"max\"" : speed;
+            expect_code(run, 0, "run --strict --time-policy " + policy + " --connect --speed " + speed);
+            require(contains(finding_in(lines, "outside-not-real-time"), "speed " + speed + " in intent runs the simulation") &&
+                        contains(finding_in(lines, "outside-not-real-time"), "the bridge still carries frames both ways") &&
+                        !events_with(lines, {"\"event\":\"state\"", "\"speed\":" + target + ","}).empty() &&
+                        contains(lines.back(), "\"timing\":{\"speed\":" + target + ",") &&
+                        contains(lines.back(), "\"simulation\":\"reached_stop_at\""),
+                    "the run honors the requested speed and reports the external timing note:\n" + out_of(lines));
+        }
+    }
+    refused(launch(o, run_with({"--start-paused"}), dir), "start_paused in intent");
     // No requested speed: the connected run goes at speed 1, and a note says so.
     {
         const fs::path other = dir_of("speed_set");
@@ -694,7 +694,7 @@ void connect_request(const Options& base)
         require(!contains(alone.standard_output, "\"name\": \"bridge.") && contains(alone.standard_output, unused),
                 "no bridge ran:\n" + alone.standard_output);
     }
-    // The file's speed is refused as --speed is, and named with the file; --speed 1 wins over it.
+    // The file's speed is honored and named in the note. --speed 1 overrides it.
     {
         std::string text = read_text(dir / "sim.yaml");
         const std::string speed = "# run-option --speed 1\n";
@@ -705,29 +705,28 @@ void connect_request(const Options& base)
     {
         const Captured run = launch(o, {"run", "--json", "--request", "bench.json", "sim.yaml"}, dir);
         const std::string out = lf(run.standard_output);
-        expect_code(run, 1, "run --request with speed 2 and connect");
-        require(contains(out, "\"code\": \"outside-real-time\"") &&
-                    contains(out, "speed 2 in bench.json is refused. Take speed out of bench.json, or pass --speed 1") &&
-                    contains(out, "\"result\": \"check_failed\"") &&
-                    contains(out, "\"participants\": []"),
-                "the file's speed is refused, and nothing was started:\n" + out);
+        expect_code(run, 0, "run --request with speed 2 and connect");
+        require(contains(out, "\"code\": \"outside-not-real-time\"") &&
+                    contains(out, "speed 2 in bench.json runs the simulation at that speed") &&
+                    contains(out, "\"timing\": {\n    \"speed\": 2,"),
+                "the run used the request-file speed:\n" + out);
         const Captured one = launch(o, {"run", "--json", "--request", "bench.json", "--speed", "1", "sim.yaml"}, dir);
         expect_code(one, 0, "run --request with speed 2, --speed 1");
     }
-    // The file's time_policy free: the note names the file; --time-policy realtime wins over it.
+    // Overriding the file's free policy changes the time lock and retains its explicit speed.
     bench(", \"speed\": 2, \"time_policy\": \"free\"");
     {
         const Captured run = launch(o, {"run", "--json", "--strict", "--request", "bench.json", "sim.yaml"}, dir);
         const std::string out = lf(run.standard_output);
         expect_code(run, 0, "run --request with time_policy free");
-        require(contains(out, "with time_policy free in bench.json speed 2 in bench.json runs the simulation at that speed") &&
-                    contains(out, "leave time_policy free in bench.json and speed in bench.json out") &&
-                    contains(out, "\"speed\": 2,"),
-                "the note names the file:\n" + out);
+        require(contains(out, "speed 2 in bench.json runs the simulation at that speed") &&
+                    contains(out, "\"locked\": false") && contains(out, "\"timing\": {\n    \"speed\": 2,"),
+                "the note names the file and free policy leaves pause available:\n" + out);
         const Captured locked = launch(o, {"run", "--json", "--time-policy", "realtime", "--request", "bench.json", "sim.yaml"}, dir);
-        expect_code(locked, 1, "run --request with time_policy free, --time-policy realtime");
-        require(contains(locked.standard_output, "speed 2 in bench.json is refused"),
-                "--time-policy realtime wins over the file:\n" + locked.standard_output);
+        expect_code(locked, 0, "run --request with time_policy free, --time-policy realtime");
+        require(contains(locked.standard_output, "\"locked\": true") &&
+                    contains(locked.standard_output, "\"timing\": {\n    \"speed\": 2,"),
+                "--time-policy realtime overrides the policy in the file:\n" + locked.standard_output);
     }
 }
 
@@ -755,27 +754,28 @@ void connect_time_locked(const Options& base)
         live.write("{\"command\":\"pause\",\"id\":1}\n{\"command\":\"speed\",\"value\":5,\"id\":2}\n"
                    "{\"command\":\"speed\",\"value\":1,\"id\":3}\n{\"command\":\"resume\",\"id\":4}\n");
         live.wait_for({"\"event\":\"phase\"", "\"phase\":\"running\""});
-        // While it runs: the same answers.
+        // Wait for max to become effective before testing return to 1x.
         live.write("{\"command\":\"pause\",\"id\":5}\n{\"command\":\"speed\",\"value\":\"max\",\"id\":6}\n"
-                   "{\"command\":\"step\",\"ms\":10,\"id\":7}\n{\"command\":\"run_until\",\"at_ms\":60000,\"id\":8}\n"
-                   "{\"command\":\"speed\",\"value\":1,\"id\":9}\n");
-        live.wait_for({"\"event\":\"command\"", "\"id\":9"});
+                   "{\"command\":\"step\",\"ms\":10,\"id\":7}\n{\"command\":\"run_until\",\"at_ms\":60000,\"id\":8}\n");
+        live.wait_for({"\"event\":\"state\"", "\"speed\":\"max\""});
+        live.write("{\"command\":\"speed\",\"value\":1000001,\"id\":9}\n"
+                   "{\"command\":\"speed\",\"value\":1,\"id\":10}\n");
+        live.wait_for({"\"event\":\"command\"", "\"id\":10"});
         live.write("{\"command\":\"stop\"}\n");
         const auto [status, lines] = live.finish();
         require(status && status->code == 0, "stopped by a command: 0, not exit code " + code_text(status) + "\n" + out_of(lines));
-        const std::vector<std::string> expected{"pause 1 outside-real-time", "speed 2 outside-real-time", "speed 3 accepted",
-                                                "resume 4 accepted",         "pause 5 outside-real-time", "speed 6 outside-real-time",
+        const std::vector<std::string> expected{"pause 1 outside-real-time", "speed 2 accepted", "speed 3 accepted",
+                                                "resume 4 accepted",         "pause 5 outside-real-time", "speed 6 accepted",
                                                 "step 7 outside-real-time",  "run_until 8 outside-real-time",
-                                                "speed 9 accepted",          "stop null accepted"};
+                                                "speed 9 invalid-argument", "speed 10 accepted", "stop null accepted"};
         require(answers(lines) == expected, "each command has its answer, in the order they were written:\n" + out_of(lines));
         const std::string pause = events_with(lines, {"\"event\":\"command\"", "\"id\":1,"}).front();
         require(contains(pause, "\"accepted\":false,") && contains(pause, "\"reason\":\"outside-real-time\"") &&
-                    contains(pause, "pause is refused, because what is connected does not wait"),
+                    contains(pause, "pause is refused because external devices continue"),
                 "the refusal says why:\n" + pause);
-        // Nothing of it reached the simulation: it never stood still and went at speed 1.
+        // The simulation kept running, applied max speed, and returned to 1x.
         require(events_with(lines, {"\"event\":\"state\"", "\"paused\":true"}).empty() &&
-                    events_with(lines, {"\"event\":\"state\"", "\"speed\":5,"}).empty() &&
-                    events_with(lines, {"\"event\":\"state\"", "\"speed\":\"max\","}).empty() &&
+                    !events_with(lines, {"\"event\":\"state\"", "\"speed\":\"max\","}).empty() &&
                     contains(lines.back(), "\"timing\":{\"speed\":1,"),
                 "the simulation went on at speed 1:\n" + out_of(lines));
         // The state says what the commands were told: from the first one after the configuration.
@@ -786,8 +786,9 @@ void connect_time_locked(const Options& base)
                     contains(state, "\"step\":{\"ok\":false,\"reason\":\"outside-real-time\"") &&
                     contains(state, "\"run_until\":{\"ok\":false,\"reason\":\"outside-real-time\"") &&
                     contains(state, "\"resume\":{\"ok\":true,") && contains(state, "\"stop\":{\"ok\":true,") &&
-                    contains(state, "\"speed\":{\"ok\":true,\"reason\":null,\"message\":null,\"caution\":null,\"min\":1,\"max\":1}"),
-                "the state refuses a pause, a step and a run_until, and takes the speed 1 only:\n" + state);
+                    contains(state, "\"speed\":{\"ok\":true,\"reason\":null,\"message\":null,\"caution\":{\"code\":\"outside-not-real-time\"") &&
+                    contains(state, "\"min\":1e-06,\"max\":1e+06}"),
+                "the state refuses a pause, a step and a run_until, and advertises the full speed range:\n" + state);
         for (const std::string& line : events_with(lines, {"\"event\":\"state\""}))
         {
             // The first state of a run comes with its first phase, before the configuration is
@@ -795,8 +796,9 @@ void connect_time_locked(const Options& base)
             require(contains(line, "\"phase\":\"checking\"") || contains(line, "\"pause\":{\"ok\":false,"),
                     "no state after the check takes a pause:\n" + line);
         }
-        require(finding_in(lines, "outside-time-changed").empty() && contains(lines.back(), "\"errors\":0,\"warnings\":0,"),
-                "nothing changed the time, so no finding says so:\n" + lines.back());
+        require(contains(finding_in(lines, "outside-time-changed"), "the time command 'speed 5' from stdin") &&
+                    contains(lines.back(), "\"errors\":0,"),
+                "the first accepted speed change is reported:\n" + lines.back());
     }
     {
         // Without --events: the answers of the commands that were refused are lines on stderr,
@@ -808,7 +810,7 @@ void connect_time_locked(const Options& base)
         require(status && status->code == 0, "exit code " + code_text(status) + "\n" + out_of(lines));
         const std::string err = lf(live.err());
         const std::string line = "vehicle_sil_launch: a line of the standard input was ignored: this run is connected outside "
-                                 "the simulation and keeps to real time: pause is refused";
+                                 "the simulation and uses --time-policy realtime: pause is refused";
         require(contains(err, line) && err.find(line) == err.rfind(line), "one line on stderr about the pause:\n" + err);
     }
     {
@@ -858,7 +860,7 @@ void connect_time_changed(const Options& base)
         require(found.size() == 1 && contains(found[0], "\"severity\":\"note\""), "one note outside-time-changed:\n" + out_of(lines));
         std::smatch match;
         const bool named = std::regex_search(found[0], match,
-                                             std::regex("with --time-policy free the run took the time command 'pause' from "
+                                             std::regex("the run took the time command 'pause' from "
                                                         "stdin at ([0-9]+) ms: the simulation stood still while what is "
                                                         "connected there went on in real time"));
         require(named && std::stoll(match[1].str()) <= std::stoll(value_of(paused, "sim_ms")),

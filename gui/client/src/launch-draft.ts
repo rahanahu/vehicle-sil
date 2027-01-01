@@ -29,7 +29,6 @@ import {
   createInitialLaunchDraftState,
   launchSpeedRefusal,
   reduceLaunchDraft,
-  resolveEffectiveTimeLock,
   resolveDefaultFileSelection,
   type CanonicalCheckRequest,
   type CanonicalLaunchBuildContext,
@@ -796,7 +795,6 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
           checkError = null;
           checkErrorKey = null;
           commit();
-          // If newly discovered time_lock omitted `speed`, re-schedule auto-check once to converge cleanly.
           maybeScheduleAutoCheck();
           resolve(result);
         },
@@ -1810,18 +1808,11 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         return reason ? new ActionError(reason.code, reason.message, 'refused') : null;
       };
 
-      const makeIntent = (checked: CheckResult | null): Intent => {
-        const intent: Intent = { ...session.intent };
-        const lock = resolveEffectiveTimeLock(
-          { connect: intent.connect ?? {}, time_policy: intent.time_policy ?? null },
-          checked,
-        );
-        delete intent.speed;
-        if (!lock?.locked && preferred !== null) intent.speed = preferred;
-        if (startPaused) intent.start_paused = true;
-        else delete intent.start_paused;
-        return intent;
-      };
+      const intent: Intent = { ...session.intent };
+      if (preferred !== null) intent.speed = preferred;
+      else delete intent.speed;
+      if (startPaused) intent.start_paused = true;
+      else delete intent.start_paused;
 
       const ac = new AbortController();
       let stopped = false;
@@ -1884,16 +1875,9 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         signal?.addEventListener('abort', onAbort, { once: true });
         refreshStartAvailability();
         requireValid();
-        let intent = makeIntent(session.check);
         const checkOptions = { file: session.file, fresh: true, signal: ac.signal };
-        let checked = await front.check(intent, checkOptions);
+        const checked = await front.check(intent, checkOptions);
         requireValid();
-        const checkedIntent = makeIntent(checked);
-        if (checkedIntent.speed !== intent.speed) {
-          intent = checkedIntent;
-          checked = await front.check(intent, checkOptions);
-          requireValid();
-        }
         if (startPaused && (intent.scenario || checked.scenario !== null)) {
           throw resetError('start-paused-with-scenario', 'a scenario run cannot start paused');
         }

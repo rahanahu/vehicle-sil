@@ -163,11 +163,11 @@ TimeLock time_lock(const SimulationConfig& config, std::span<const ConnectReques
 std::optional<double> planned_speed(const TimeLock& lock, const std::optional<std::optional<double>>& asked,
                                     const std::optional<double>& otherwise)
 {
-    if (lock.locked)
+    if (asked)
     {
-        return 1.0;
+        return *asked;
     }
-    return asked ? *asked : otherwise;
+    return lock.locked ? std::optional<double>{1.0} : otherwise;
 }
 
 std::string detail::connected_outside(const TimeLock& lock, const RequestOrigin& origin)
@@ -278,35 +278,37 @@ std::vector<Finding> time_lock_findings(const TimeLock& lock, const std::optiona
     const std::string freely = (origin.file.empty() ? "pass --time-policy free" : "set time_policy free in " + origin.file) +
                                " if what is connected there can take messages that do not come in real time (" +
                                std::string(kFreeCarries) + ")";
-    const std::optional<double> unlocked = asked ? *asked : otherwise;
-    const bool realTime = unlocked == std::optional<double>(1.0);
+    const std::optional<double> effective = planned_speed(lock, asked, otherwise);
     // As the user wrote them: an option, or a key of the request file.
-    const std::string speed = origin.named("speed", "--speed", "speed");
     const std::string paused = origin.named("start_paused", "--start-paused", "start_paused");
     const std::string afterPaused = origin.named("after_scenario", "--after-scenario pause", "after_scenario \"pause\"");
     const std::string policy = origin.named("time_policy", "--time-policy free", "time_policy free");
+    if (lock.locked && !asked && otherwise != 1.0)
+    {
+        out.push_back(Finding{Severity::Note, "outside-speed-set",
+                              what + ", which does not wait for the virtual time: the run goes at speed 1 (real time), not " +
+                                  (otherwise ? "at the default speed " + speed_text(otherwise)
+                                             : std::string("as fast as possible")) +
+                                  ". To go at another speed, set it explicitly",
+                              0, "", ""});
+    }
+    if (effective != 1.0)
+    {
+        const std::string value = speed_text(effective);
+        const std::string runs = asked
+            ? origin.named("speed", "--speed " + value, "speed " + value) +
+                  (effective ? " runs the simulation at that speed" : " runs the simulation as fast as possible")
+            : effective ? "the simulation runs at the default speed " + value
+                        : std::string("the simulation runs as fast as possible");
+        out.push_back(Finding{Severity::Note, "outside-not-real-time",
+                              what + ", which does not wait for the virtual time, and " + runs +
+                                  ". External devices stay on wall-clock time and " + kFreeCarries +
+                                  ". Check that the external devices can handle the timing and frame rate. "
+                                  "Set speed to 1 to pace the simulation in real time",
+                              0, "", ""});
+    }
     if (lock.locked)
     {
-        if (asked && !realTime)
-        {
-            out.push_back(Finding{Severity::Error, "outside-real-time",
-                                  what + ", which does not wait for the virtual time, so the run goes at speed 1: " +
-                                      origin.named("speed", "--speed " + speed_text(*asked), "speed " + speed_text(*asked)) +
-                                      " is refused. " +
-                                      (origin.has("speed") ? "Take speed out of " + origin.file + ", or pass --speed 1"
-                                                           : std::string("Leave --speed out")) +
-                                      "; to go at another speed, " + run_not_connected(lock, origin) + ", or " + freely,
-                                  0, "", ""});
-        }
-        if (!asked && !realTime)
-        {
-            out.push_back(Finding{Severity::Note, "outside-speed-set",
-                                  what + ", which does not wait for the virtual time: the run goes at speed 1 (real time), not " +
-                                      (otherwise ? "at the default speed " + speed_text(otherwise)
-                                                 : std::string("as fast as possible")) +
-                                      ". To go at another speed, " + run_not_connected(lock, origin) + ", or " + freely,
-                                  0, "", ""});
-        }
         if (start_paused)
         {
             out.push_back(Finding{Severity::Error, "outside-real-time",
@@ -324,26 +326,6 @@ std::vector<Finding> time_lock_findings(const TimeLock& lock, const std::optiona
                                   0, "", ""});
         }
         return out;
-    }
-    if (!realTime)
-    {
-        std::string runs;
-        if (asked)
-        {
-            runs = unlocked ? origin.named("speed", "--speed " + speed_text(unlocked), "speed " + speed_text(unlocked)) +
-                                  " runs the simulation at that speed"
-                            : origin.named("speed", "--speed max", "speed max") + " runs the simulation as fast as possible";
-        }
-        else
-        {
-            runs = unlocked ? "the simulation runs at the default speed " + speed_text(unlocked)
-                            : std::string("the simulation runs as fast as possible");
-        }
-        out.push_back(Finding{Severity::Note, "outside-not-real-time",
-                              what + ", which does not wait for the virtual time, and with " + policy + " " + runs +
-                                  ": what is connected there gets the messages at the wrong times, and " + kFreeCarries +
-                                  ". To run in real time, leave " + policy + (asked ? " and " + speed : "") + " out",
-                              0, "", ""});
     }
     if (start_paused)
     {

@@ -619,7 +619,7 @@ Each entry in `front.controls` (`start`, `stop`, `force_stop`, `pause`, `resume`
 | `paused` | Client | `pause` | The simulation is already paused (pressing Pause would change nothing). |
 | `not-paused` | Client / Launcher | `resume`, `step`, `run_until` | On `resume` (Client): simulation is not paused. On `step` (Launcher): stepping requires a paused simulation. On `run_until` (Client / Launcher): simulation is running or the paused stop point (`paused_at_ns`) is undetermined (high-level `controls.run_until`; the low-level API keeps its existing contract). |
 | `not-set-up` | Launcher | `step`, `run_until` | Participants have not finished setting up yet (`step` and `run_until` unlock once setup completes). |
-| `outside-real-time` | Launcher | `pause`, `step`, `run_until` | Run is connected outside the simulation (`--connect` or enabled `role: bridge`) under `--time-policy realtime` (default). `controls.speed` remains `ok: true` with `min: 1, max: 1, fastest: false` (sending a speed other than `1` is refused by the launcher with `outside-real-time`). Only `resume`, `speed: 1`, and `stop` are accepted. |
+| `outside-real-time` | Launcher | `pause`, `step`, `run_until` | A run connected outside uses the default `realtime` policy. Speed remains available within the advertised range. |
 | `unsupported` | Client | `pause`, `resume`, `step`, `run_until`, `speed` (and variable `write`) | The launcher has not yet sent a `state` event for this run, its `state.allowed` has no entry for the operation, or (for high-level `run_until`) `time_epoch` is missing or invalid (the low-level API keeps its existing contract). |
 | `refused` | Client (fallback) | Any | Fallback code if a server or launcher `allowed` entry returned `ok: false` without a `reason` code. |
 
@@ -629,14 +629,14 @@ On variable writes (`front.variable(ref).get().why.code` / `state.allowed.write`
 
 | Code | Owner | Controls | Meaning |
 |---|---|---|---|
-| `outside-not-real-time` | Launcher | `pause`, `step`, `run_until`, `speed` | Run is connected outside the simulation with `time_policy: 'free'`: the operation is accepted, but external devices do not pause for virtual time and bridge frames continue both ways (the run ends with the note `outside-time-changed` after the first such command). |
+| `outside-not-real-time` | Launcher | `speed`, and with `free` also `pause`, `step`, `run_until` | The launcher accepts the operation. External devices stay on wall-clock time and the bridge continues forwarding frames. |
 | `command-changes-allowed` | GUI server | `save` | The GUI server was started with `--allow-command-changes`: saving can modify executable commands and create new files, so anyone with the token (or any local process under `--no-auth`) can run commands as this user. |
 
 **`--time-policy` precedence and `free` default speed (`max`):**
 
 - **Precedence**: on the CLI, an explicit `--time-policy` (including `--time-policy realtime`) overrides `time_policy` in a `--request` file. When omitted in both (or omitted in GUI `Intent.time_policy`), the default is `realtime`.
-- **Under `realtime` (default)**: when connected outside (`connect` or an enabled `role: bridge` participant), speed is locked to `1` (real time). Omitting speed runs at `1` with note `outside-speed-set`; requesting any speed other than `1`, `start_paused: true`, or `after_scenario: 'pause'` fails check with error `outside-real-time`.
-- **Under `free`**: the time lock is lifted, so speed falls back to the normal non-locked default — explicit `speed` / `--speed`, otherwise the entry point's default (`1` real time from the GUI server; `max` as fast as possible from the CLI or Python). On the CLI or Python, set both `time_policy: 'free'` and `speed: 1` if you want real-time pacing with pause/step; from the GUI, pass `speed: 'max'` if you want fastest.
+- **Under `realtime` (default)** with external connections, speed defaults to 1x. An explicit `speed` or `--speed` applies normally. `start_paused: true` and `after_scenario: "pause"` fail check with `outside-real-time`.
+- **Under `free`**, pause and step can be used under the ordinary rules. With speed omitted, the GUI defaults to 1x and CLI and Python runs default to `max`. Set `speed: 1` explicitly on the CLI or from Python to pace a `free` run in real time.
 
 
 ## See also

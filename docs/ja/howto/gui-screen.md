@@ -322,7 +322,7 @@ rm token.header
 | `<vsil-connect network="...">` | 次の実行でネットワークをつなぐ先。Ethernet では `network-kind="ethernet"` を付けると、初期値が **None** の **Physical NIC** と **Virtual NIC** が表示されます。CAN では 1 つの選択欄を使い、初期値は **SIL Kit only (not connected)** です。先の一覧は、開いたときにだけ取ります。一覧は GUI サーバーが動いている PC のもので、ブラウザーの PC のものではありません。選ぶと、その選択について check が言うことを、ランチャーの文のまま出します（たとえば、実行が実時間を保つこと）。`<vsil-run-controls>` の「Start」は、この選択で開始します。 |
 | `<vsil-outside>` | 実行中、つないだネットワークごとに 1 行: リンクかバス、状態、フレームの数。なければ何も出しません。 |
 
-外につないだ実行は実時間を保つので、一時停止とステップは使えません。それでも使うときは、つないだ先が実時間でないメッセージを受けても困らないときだけ、自分のスクリプトで時間の方針を決めます: `owner.draft.update({ time_policy: 'free' })`。
+外部接続があっても、`owner.speedPreference.setPreferred(2)` で開始時の速さを指定できます。既定の `realtime` では一時停止とステップ送りが制限されます。外部機器がそのタイミングに対応できる場合は、`owner.draft.update({ time_policy: 'free' })` で使えるようになります。
 
 試験台は、選択を[要求ファイル](../simulation-run.md#要求ファイル--request)に持てます。スクリプトで、要求ファイルを次の実行の選択に読み込み、選択を要求ファイルとして保存できます。GUI サーバーはファイルを書きません。
 

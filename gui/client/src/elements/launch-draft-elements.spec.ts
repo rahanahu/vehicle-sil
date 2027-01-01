@@ -836,16 +836,15 @@ describe('D7: running-edit deferred check & SpeedPreference isolation/locking', 
       expect(speedPref.get().preferred).toBe(0.5);
       expect(speedSel.value).toBe('0.5');
 
-      // An idle real-time lock shows the effective launch speed and the cause.
+      // External connections preserve the displayed speed and leave its control available.
       autoDraft.setConnect('ETH_EXT', 'eth0');
       expect(speedPref.get().preferred).toBe(0.5);
-      expect(speedPref.get().effective).toBe(1);
-      expect(speedSel.value).toBe('1');
-      expect(speedSel.dataset['preferred']).toBe('0.5');
-      expect(speedSel.dataset['reason']).toBe('outside-real-time');
+      expect(speedPref.get().effective).toBe(0.5);
+      expect(speedSel.value).toBe('0.5');
+      expect(speedSel.disabled).toBe(false);
+      expect(speedSel.dataset['reason']).toBeUndefined();
       const speedWhy = document.getElementById(speedSel.getAttribute('aria-describedby')!)!;
-      expect(speedWhy.hidden).toBe(false);
-      expect(speedWhy.textContent).toContain('ETH_EXT');
+      expect(speedWhy.hidden).toBe(true);
 
       // Removing the connection before another run uses the last confirmed target.
       autoDraft.setConnect('ETH_EXT', 'none');

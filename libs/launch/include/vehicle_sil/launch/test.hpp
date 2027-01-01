@@ -163,7 +163,7 @@ struct TestOptions
     /// For every run: the waits that only tests shorten.
     runner::RunLimits limits{};
     /// CheckOptions::fastest_by_default of every run: RunIntent::speed of `request` is the test's
-    /// default, not a speed the user asked for.
+    /// fallback. With false, a supplied RunIntent::speed is an explicit selection.
     bool fastest_by_default = false;
     /// --variant: only these variants (each must be one of the file's); empty: all of them.
     std::vector<std::string> variants{};

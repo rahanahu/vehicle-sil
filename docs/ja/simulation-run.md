@@ -227,7 +227,7 @@ ECU と `vehicle_sil_launch` の間に認証はありません。registry に参
 
 合わせるために待つだけなので、いちばん遅い participant より速くはなりません。最速（`max`）では合わせず、遅れも数えません。
 
-シミュレーションの外につながる実行（`--connect`、または有効な `role: bridge` の participant）は、ここで指定した速さが何であっても、速さ 1 で動きます。`--time-policy free` を付ければ別です（[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)）。
+外部接続（`--connect` または有効な `role: bridge`）がある `realtime` の実行では、速さを省略すると速さ 1 になります。明示した速さはどちらの方針でも適用されます。[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)
 
 実時間で動く機器は、シミュレーションを待ちません。シミュレーションが実時間に遅れると、機器から見た結果が変わります。そのため、遅れを次の定義で数えて報告します。
 
@@ -343,14 +343,14 @@ participant が多いと、ほかの ECU を待つ間に CPU が省電力の状�
 
 シナリオつきの実行（`--scenario`）でも、これらのコマンドと呼び出しを受け付けます。シナリオは仮想時間だけで書き込み、判定するので、シナリオの結果は変わりません（[scenario.md](scenario.md) の「実行中に変数を見る」）。`--start-paused` は `--scenario` と一緒に使えません。
 
-`--connect` があると、実機のバスの機器はシミュレーションと一緒に止まらず、速さも変わりません。`--time-policy free` を付けなければ、`--start-paused` と 1 以外の `--speed` は断られます。実行中に止める、ステップで進める、速さを変えるコマンドも同じです（[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)）。
+`--connect` があっても、外部機器は実時間で動き続けます。既定の `realtime` では、`--start-paused`、`--after-scenario pause`、実行中の一時停止、ステップ送り、指定時刻までの実行を断ります。開始時も実行中も速さは指定できます。[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)
 
 ## バスを外につなぐ（`--connect`）
 
 `--connect`、`--time-policy`、ブリッジの起動と停止、フレーム数（`outside[]`）、リンクとバスの状態、共有デバイス、`vehicle_sil_launch connections`（`connections --json`）の詳細は [simulation-connect.md](simulation-connect.md) に移動しました。
 
 - ECU より先に `bridge.<network>` として起動し、`connect-failed` / `connect-lost` で中断する仕組み → [simulation-connect.md](simulation-connect.md)
-- 実時間の維持（`realtime`）と仮想時間の解放（`--time-policy free`） → [外につながる実行の時間（`--time-policy`）](simulation-connect.md#外につながる実行の時間--time-policy)
+- 外部接続時の一時停止・ステップ送りの制限と既定速度 → [外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)
 - この PC でつなげる先を調べる（`vehicle_sil_launch connections`） → [つなげる先の一覧（`vehicle_sil_launch connections`）](simulation-connect.md#つなげる先の一覧vehicle_sil_launch-connections)
 - フレーム数、リンク・バス状態の指摘、共有デバイスの扱い → [外のバスとやりとりしたフレームの数](simulation-connect.md#外のバスとやりとりしたフレームの数)、[リンクとバスの状態](simulation-connect.md#リンクとバスの状態)、[別の実行も使っているデバイス](simulation-connect.md#別の実行も使っているデバイス)
 
@@ -442,7 +442,7 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 
 `disable`、`enable`、`manual` の participant が設定ファイルにないときは、引数のときと同じく、ファイルから来ても使い方の誤りです。文はキーとファイル名を書きます（`manual Engine in bench.json: …`）。
 
-ファイルから来た値についての文は、引数の名前ではなく、キーとファイル名を書きます（`speed 5 in bench.json is refused`）。ファイルがつなぐネットワークを外して走らせる方法は、ファイルの `connect` から外すか `--connect <network>=none` を渡す、と書きます。ファイルに `"time_policy": "free"` があるときは、注記 `outside-not-real-time` にもファイル名が出ます。そのファイルを使う全員の時間のロックを外すためです（[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)）。
+ファイルから来た値についての文は、引数の名前ではなく、キーとファイル名を書きます（`start_paused in bench.json is refused`）。ファイルがつなぐネットワークを外して走らせる方法は、ファイルの `connect` から外すか `--connect <network>=none` を渡す、と書きます。ファイルに `"time_policy": "free"` があるときは、注記 `outside-not-real-time` にもファイル名が出ます。そのファイルを使う全員の時間のロックを外すためです（[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)）。
 
 ## CAN 選択通信障害注入
 
@@ -814,7 +814,7 @@ passed: 0 errors, 1 warning, 1 note
 | `participant-failed` | エラー | 実行中に必須の participant が失敗してシミュレーションを中断した、または純 SIL の自律一括起動経路で終了コード `0` の回収後に SIL Kit の `Shutdown` を確認できなかった |
 | `connect-failed` | エラー | シミュレーションが始まる前に、`--connect` のブリッジが動き出せなかったので、シミュレーションを始めなかった。ファイルの participant を起動する前の失敗なら、それらも起動しなかった（[バスを外につなぐ](simulation-connect.md)） |
 | `connect-lost` | エラー | 実行中に `--connect` のブリッジが終わったので、シミュレーションを中断した。または、シミュレーションが終わったときに、もう終わっていた。または、リンクやバスが 30 秒落ちていた（[リンクとバスの状態](simulation-connect.md#リンクとバスの状態)） |
-| `outside-time-changed` | 注記 | 外につながる実行を `--time-policy free` で動かし、コマンドがシミュレーションを止めたかステップで進めたか、1 以外の速さにした。その間も、つながっている相手は動いていた（実行に 1 つ。最初のそういうコマンドについて。[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)） |
+| `outside-time-changed` | 注記 | 外につながる実行で、シミュレーションを一時停止またはステップ送りしたか、速さを 1 以外に変更しました。その間も外部機器は実時間で動きます。最初の該当コマンドを報告します。 |
 | `unsynchronized-time-changed` | 注記 | 実時間で動く participant（ステップがない）のいる実行で、コマンドがシミュレーションを止めたかステップで進めたか、1 以外の速さにした。その間も、その participant は動いていた（実行に 1 つ。最初のそういうコマンドについて） |
 | `connect-nothing-received` | 注意 | ブリッジが実機のバスへフレームを送ったのに、そこの機器から応答がなかったことを示します。仮想 NIC を明示した場合は、物理インターフェースに関する案内をブリッジが直接出します。[外のバスとやりとりしたフレームの数](simulation-connect.md#外のバスとやりとりしたフレームの数) |
 | `outside-link-down`、`outside-bus-off` | 警告 | シミュレーションの実行中に、つないだネットワークのリンクやバスが落ち、ブリッジは動き続けた。回数と合計の時間（[リンクとバスの状態](simulation-connect.md#リンクとバスの状態)） |
@@ -859,7 +859,7 @@ passed: 0 errors, 1 warning, 1 note
 | `scenario-not-observed` | シナリオの手順は 1 つも動かず、`scenario.status` は `failed` です。指摘の文に、participant、その `sample_period` とステップ、直し方があります（[scenario.md](scenario.md#ecu-が値を送る頻度samples) の「ECU が値を送る頻度」）。 |
 | `variable-map-not-applied` | どれが、なぜ合わないかを書きます。 |
 | `before-start` | 処理は、`run` を関数として呼ぶ側が渡すものです（内部用）。 |
-| `behind-real-time` | 遅れたタイムステップの数、最大の遅れ、ずれの合計、全体の実際の速度、止まったまま終わったならそのときの遅れを書きます。外につながっていて実時間を保つ実行では、つながっている相手は待たないので、遅れた分だけ相手とずれたことも書きます。 |
+| `behind-real-time` | 遅れたタイムステップの数、最大の遅れ、ずれの合計、全体の実際の速度、止まったまま終わったならそのときの遅れを書きます。遅れは選んだ速度での各ステップの予定時刻から測ります。外部接続があれば、実時間で動き続けた相手も示します。 |
 | `coarse-time-step` | ECU のステップが最大で何 ms 遅れてまとまって動くかと、`time_step_ms` に書く値を書きます。 |
 | `timeline-write` | ファイルの中身は途中までなので使いません。シナリオの結果は変わりませんが、この指摘で実行は失敗です（終了コード 1）。空きを作るか、別のファイルを指定して、もう一度実行します（[シナリオの実行を時間の軸で記録する](timeline.md)）。 |
 | `timeline-limit` | 捨てた点の数を書きます。終わりの側の点は全部あります。どの系列のどの時刻かは、ファイルの `limits.dropped` にあります。全部の点が要るなら、シナリオを短くします。 |
@@ -1337,7 +1337,7 @@ vehicle_sil_launch test simulation.yaml --variant medium a.yaml b.yaml  # 1 つ�
 | `--variant <名前>` | その機種だけを実行します（繰り返せます。`--request` の `variant` を上書きします。順は設定ファイルの順のままです）。 |
 | `--case <名前>` | 一致するケースだけをファイル順で実行します（繰り返せます。`cases` のないシナリオはスキップします）。どのシナリオにも `<名前>` がなければ終了コード `4` です。 |
 | 1 組の実行 | `run <config> --variant <機種> --scenario <シナリオ> [--case <ケース>] --speed max`（または `--request` で指定した `speed`）と同じです。 |
-| 速度 | 実時間に固定されている場合や `--request` で `speed` を指定した場合を除き、最速です。 |
+| 速度 | `--request` の `speed` を使用します。省略時は、外部接続がある `realtime` の実行で速さ 1、それ以外は `max` です。 |
 | 組と組の間 | registry、controller、participant のプロセスを作り直します（前の組の状態は残りません）。 |
 | 同時の実行 | しません。 |
 
@@ -1447,7 +1447,7 @@ FAILED: 4 runs, 2 passed, 1 failed, 1 skipped
 - 機種のない設定ファイルでは、`variant` の列がありません。
 - 名前付きケースを持つ組が 1 つでもあるときは、`scenario` の後ろに `case` 列が表示されます（ケースなしの行は `-`）。
 
-実行中、`test` は起動する participant を名前だけ（`starting Engine`）で知らせ、`run` が出す長い起動コマンドは出しません。全文が要るときは、下の `run` コマンドで見ます。右の列は 80 文字で切られ、末尾に `...` が付きます。表の下に、失敗した組ごとに、その組だけを実行し直すコマンド（`to see a failed run in full, ...`）が出ます（多いときは 10 組まで。残りは `and N more failed runs` で知らせます）。表でエラーが切られたとき、または複数の組が失敗したときは、コマンドの前の行に、その組（`<variant> <scenario> <case>`）とエラーの全文が出ます。コマンドには、`test` に付けた引数のうち、その組に適用されるものを並べるので、同じ実効設定で再現されます。並べるのは、`--case`（名前付きケースの実行だったとき）、CLI の `--param`（その組のシナリオにある名前だけ。`--request` のパラメーターは `--request` 側に残ります）、CLI の `--disable`、CLI の `--enable`、`--strict` または `--strict=false`（`--request` を上書きするとき）、`--request`（`test` に `--request` を渡していた場合にそのまま引き継ぎ）、`--stop-at-ms`（`--request` なし、または CLI の `--stop-at-ms` が `--request` を上書きしていたとき）、`--participant-start-timeout-ms`、`--participant-stop-timeout-ms`、`--timeout-ms`、`--describe-timeout-ms`、`--external-registry` です。コマンドには、`test` が既定の速度で実行したとき `--speed max` が付きます。`speed` が `--request` から来ている場合や、時間のロックで速さ 1 になった組には付きません（[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)）。CLI で `--time-policy free` または `--time-policy realtime` を指定して設定・上書きしていれば、それも付きます。`-` で始まる相対パスの設定ファイル名には `./` を付けて `run` の直後に置きます（末尾の `["--", "<config>"]` は付きません）。`--` で始まるオプション値は `--opt=<value>` 形式で出力します。空白などを含むパスと値は、POSIX のシェル（sh、bash）表示用に `'...'` で囲みます。`rerun_command` は POSIX シェル表示専用であり、Windows のコマンドプロンプトや PowerShell へのコピペには対応していません。Windows やプログラムからの呼び出しでは、`rerun_args` を直接渡し（`subprocess.run([launcher, *args], shell=False)`）、相対パス解決のため元の作業ディレクトリを維持したうえで新しい出力ディレクトリへ保存してください。
+実行中、`test` は起動する participant を名前だけ（`starting Engine`）で知らせ、`run` が出す長い起動コマンドは出しません。全文が要るときは、下の `run` コマンドで見ます。右の列は 80 文字で切られ、末尾に `...` が付きます。表の下に、失敗した組ごとに、その組だけを実行し直すコマンド（`to see a failed run in full, ...`）が出ます（多いときは 10 組まで。残りは `and N more failed runs` で知らせます）。表でエラーが切られたとき、または複数の組が失敗したときは、コマンドの前の行に、その組（`<variant> <scenario> <case>`）とエラーの全文が出ます。コマンドには、`test` に付けた引数のうち、その組に適用されるものを並べるので、同じ実効設定で再現されます。並べるのは、`--case`（名前付きケースの実行だったとき）、CLI の `--param`（その組のシナリオにある名前だけ。`--request` のパラメーターは `--request` 側に残ります）、CLI の `--disable`、CLI の `--enable`、`--strict` または `--strict=false`（`--request` を上書きするとき）、`--request`（`test` に `--request` を渡していた場合にそのまま引き継ぎ）、`--stop-at-ms`（`--request` なし、または CLI の `--stop-at-ms` が `--request` を上書きしていたとき）、`--participant-start-timeout-ms`、`--participant-stop-timeout-ms`、`--timeout-ms`、`--describe-timeout-ms`、`--external-registry` です。最速の既定値で実行したとき、コマンドに `--speed max` が付きます。`speed` が `--request` から来ている場合や、時間のロックで速さ 1 になった組には付きません（[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)）。CLI で `--time-policy free` または `--time-policy realtime` を指定して設定・上書きしていれば、それも付きます。`-` で始まる相対パスの設定ファイル名には `./` を付けて `run` の直後に置きます（末尾の `["--", "<config>"]` は付きません）。`--` で始まるオプション値は `--opt=<value>` 形式で出力します。空白などを含むパスと値は、POSIX のシェル（sh、bash）表示用に `'...'` で囲みます。`rerun_command` は POSIX シェル表示専用であり、Windows のコマンドプロンプトや PowerShell へのコピペには対応していません。Windows やプログラムからの呼び出しでは、`rerun_args` を直接渡し（`subprocess.run([launcher, *args], shell=False)`）、相対パス解決のため元の作業ディレクトリを維持したうえで新しい出力ディレクトリへ保存してください。
 
 最後の行は、`passed`、`FAILED`、`interrupted` のどれかと、組の数です。`interrupted` と `not run` の数は、あるときだけ書きます。
 
@@ -1464,7 +1464,7 @@ FAILED: 4 runs, 2 passed, 1 failed, 1 skipped
 |---|---|---|
 | `test-nothing-run` | 警告 | 実行した組が 1 つもない（全部が `skipped`）ので、何も確認していない（`--strict` では失敗） |
 | `test-runs-left` | エラー | 中断されていないのに、実行しなかった組がある |
-| `test-speed-set` | 注記 | `role: bridge` の participant や `connect` の指定が外とつないでいるために、最速でなく速さ 1 で実行した組がある（`test` 全体で 1 回。最初のそういう組の注記 `outside-speed-set` の文を添える） |
+| `test-speed-set` | 注記 | 速さの指定を省き、外部接続の `realtime` 方針で速さ 1 になった組があります。最初の組の注記 `outside-speed-set` をバッチ全体の結果に添えます。 |
 | `request-params-unused` | 注記 | `--request` 由来のパラメーターのうち、どのシナリオでも宣言・使用されなかったもの（無視され、`--strict` でも失敗にしません） |
 
 `test-runs-left` は、ある組の後でランチャー自身の SIL Kit の接続が閉じなかったときに出ます（その組の警告 `connection-not-closed`。[止め方](#止め方)）。このとき `test` は、同じプロセスで次のシミュレーションを始めずに終わっています。`not run` の組を、`--variant` とシナリオの位置引数で選んで実行し直します。

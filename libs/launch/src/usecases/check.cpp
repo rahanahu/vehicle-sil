@@ -1166,7 +1166,7 @@ Checked detail::check_file_with_starts(const RunRequest& request, const CheckOpt
     overrides.manual = intent.manual;
     overrides.variant = intent.variant;
     overrides.origin = request.origin;
-    // A test's default speed does not count as a request that the time lock may refuse.
+    // C++ test callers can supply a fallback speed instead of an explicit selection.
     const std::optional<std::optional<double>> requested_speed =
         options.fastest_by_default ? std::optional<std::optional<double>>{} : intent.speed;
     const std::optional<double> default_speed = options.fastest_by_default ? intent.speed.value_or(std::nullopt)

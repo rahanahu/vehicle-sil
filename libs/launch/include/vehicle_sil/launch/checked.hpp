@@ -139,8 +139,8 @@ struct CheckOptions
     /// Standalone scenario validation (--scenario-only): reads `request.host.config` as a scenario
     /// file (or stdin when `config_from_stdin` is true) without a simulation configuration.
     bool scenario_only = false;
-    /// Treat RunIntent::speed as a test default. The run adopts it when the time lock is off;
-    /// with the time lock on, the run uses speed 1 without refusing the default.
+    /// Treat RunIntent::speed as the caller's fallback for a batch test. A time-locked run
+    /// defaults to speed 1.
     bool fastest_by_default = false;
     /// serve: refuse a configuration whose registry listens at a fixed address (registry_uri or a
     /// manual participant) as soon as the file is read, before any executable is described or

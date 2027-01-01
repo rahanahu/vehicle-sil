@@ -25,6 +25,15 @@ namespace vehicle_sil::runner {
 
 namespace {
 
+std::optional<double> starting_speed(const config::TimeLock& lock, const RunChoices& choices)
+{
+    if (choices.speed_is_default)
+    {
+        return config::planned_speed(lock, {}, choices.speed.value_or(std::nullopt));
+    }
+    return config::planned_speed(lock, choices.speed, {});
+}
+
 std::string autonomous_batch_start_disabled_reason(const config::CheckReport& check, const RunPlan& plan)
 {
     std::vector<std::string> reasons;
@@ -257,7 +266,7 @@ RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck
          check.checked_start_paused != choices.start_paused ||
          check.checked_after_scenario != choices.after_scenario ||
          check.run_timing->late_tolerance_ms != choices.late_tolerance_ms ||
-         check.run_timing->speed != config::planned_speed(check.time_lock, choices.speed, {}) ||
+         check.run_timing->speed != starting_speed(check.time_lock, choices) ||
          !config::valid_positive_millis(check.run_timing->time_step_ms) ||
          check.start_timeout_ms != choices.start_timeout_ms || check.stop_timeout_ms != choices.stop_timeout_ms))
     {
@@ -505,7 +514,7 @@ RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck
     else
     {
         plan.timing = config::detail::plan_time_step(*check.config, check, plan.stop_at_ms);
-        plan.timing.speed = config::planned_speed(plan.check.time_lock, choices.speed, {});
+        plan.timing.speed = starting_speed(plan.check.time_lock, choices);
         plan.timing.late_tolerance_ms = choices.late_tolerance_ms;
     }
     plan.timing.coarse_step_checked = std::any_of(plan.check.findings.begin(), plan.check.findings.end(),

@@ -566,7 +566,7 @@ Other rules:
 
 - In the participant table of the human-readable output, the name of a participant whose role is not `ecu` is followed by `(role: test)` or similar.
 - `check --json` writes the role to `participants[].role`.
-- A run with an enabled `role: bridge` participant keeps real time, as one with `--connect` does: it goes at speed 1, and `test` runs its scenarios at speed 1 too (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-connect.md](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)).
+- An enabled `role: bridge` participant activates the external time policy just as `--connect` does. With the default `realtime` policy, omitting speed gives 1x. [External time policy](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy).
 - A variant (`variants`) cannot change it, as with `describe` and `required`.
 
 ### Connecting a network outside (`external`, `--connect`)
@@ -644,7 +644,7 @@ A target is `none` or `[<backend>:]<selector>`. The backend says which way the n
 - The Vector XL bridge runs on Windows only. `xl:virtual:1` on Linux gives `connect-tool-missing`, which says that the network runs on SIL Kit only, unless a bridge is found anyway (a build for tests).
 - The check runs the bridge's `--describe` with the arguments below and `--name bridge.<network>`, the bridge's participant name. `run` starts it with the same arguments and `--name bridge.<network> --registry-uri <URI> --start-timeout-ms <start_timeout_ms>`. `bridge.<network>` is not a participant of the file: `--disable`, `--enable` and `--manual` do not take it. With `--describe`, the bridge opens neither the adapter nor the channel. A bridge that refuses the arguments is the error `connect-tool-failed`, with the bridge's own line.
 - On a connected network, the bridge counts as a participant (one ECU there is not `single-participant`), and a `role: bridge` participant on the same network is a loop (`connect-loop`).
-- A real bus does not wait for the virtual time: a run with `--connect` goes at speed 1 by default (the note `outside-speed-set`). An explicit speed other than 1 or `--start-paused` is the error `outside-real-time`. `--time-policy free` lifts this (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-connect.md](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)).
+- With the default `realtime` policy, `--connect` defaults speed to 1x when omitted. Both policies honor an explicit speed. Use `--time-policy free` for a paused start when connected outside. [External time policy](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy).
 
 The arguments that the launcher gives the bridge:
 
@@ -1089,7 +1089,7 @@ The usage above shows which commands accept each option. The Condition column of
 | `--timeout-ms <ms>` | `run`, and `test` (per run) | Limit on the wall-clock time from the start to the end of the simulation (an integer of 1 or more; default no limit). |
 | `--describe-timeout-ms <ms>` | | How long to wait for the `--describe` of one executable (an integer of 1 or more; default 10000). |
 | `--connect <network>=<target>` | `check`, `run` and `connections` | Connects the network to a real bus at `<target>` through its bridge; `none`: SIL Kit only (can be repeated, each network once; see [Connecting a network outside](#connecting-a-network-outside-external---connect)). In `connections`, checks whether `<target>` is listed and usable here (overriding `--request` per network; `none` clears a network without starting its bridge). |
-| `--time-policy realtime\|free` | | The time of a run that is connected outside the simulation: `realtime` (the default; also overrides `"time_policy": "free"` in `--request`) keeps it at speed 1, `free` leaves the speed and the time to you (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-connect.md](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)). |
+| `--time-policy realtime\|free` | | External time policy. `realtime` (default) uses 1x when speed is omitted and restricts pausing and stepping. `free` allows those operations. Explicit CLI policy overrides the request file. [External time policy](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy). |
 | `--request <file>` | `check`, `run`, `test` and `connections` | Reads what to run from a request file (JSON); an argument wins over the file, field by field (including `late_tolerance_ms`, which is set only in `--request` JSON or `serve` `intent`). `test` accepts shared execution settings (`variant`, `params`, `disable`, `enable`, `connect`, `time_policy`, `speed`, `strict`, `stop_at_ms`, `late_tolerance_ms`) and harmless defaults; `connections` reads only its `connect` and says whether each target can be used on this computer (see "Request files (`--request`)" in [simulation-run.md](simulation-run.md#request-files---request)). |
 | `--network <name>` | `connections` only | Lists the network `<name>` only. |
 | `--text-from-stdin` | `check` only | Reads the text of the configuration (or the scenario with `--scenario-only`) from stdin instead of from `<file>`. `<file>` still names it: its relative paths and the `scenario` of a request file are from its directory, and the findings and the JSON name it. The file need not exist. |
@@ -1136,7 +1136,7 @@ Notes on individual options:
 | `--connect` | `run` starts the bridge `bridge.<network>` before the other participants (see "[Connecting a bus outside](simulation-connect.md)" in simulation-connect.md). `test` refuses `--connect` on the CLI (use `connect` in `--request` for shared bench connections). |
 | `--request` | Only the file that is named is read; the launcher looks for none. |
 | `--request` | `scenario` in the file is from the directory of the configuration file, not from the working directory. |
-| `--time-policy` | `test` runs each scenario at speed 1 when the file has an enabled `role: bridge` participant or `--request` sets `connect`; `--time-policy free` runs them as fast as possible all the same. |
+| `--time-policy` | `test` uses `speed` from `--request` when supplied. Otherwise external connections under `realtime` select 1x and other runs use `max`. |
 | `--text-from-stdin` | The rules of a configuration file apply to the text (see [File format](#file-format)): UTF-8 with an optional BOM, no UTF-16 or NUL, at most 16 MiB. It is read as bytes, on Windows too, so CRLF line ends and the line numbers are as in a file. |
 | `--descriptions` | `--connect` and `connect` of a request file: no bridge is looked for or run; the rest is checked from the saved descriptions. |
 | `--descriptions` | Only the participant's name, its `command` and its executable are compared with what was saved: a changed file that the command names, library or environment goes unnoticed. With no usable output the check compares nothing and still passes. |

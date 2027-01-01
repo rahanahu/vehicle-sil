@@ -742,11 +742,11 @@ describe('<vsil-connect>', () => {
     expect(session1.draft.get().selection.connect).toEqual({ ETH_EXT: 'eth0' });
     expect(fixedSel.value).toBe('eth1');
 
-    // Because ETH_EXT is connected under default realtime policy, LaunchDraft omits speed from POST /api/run while preserving preferred speed.
+    // The connected launch carries the preferred speed.
     run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
     await settle();
     expect(front1.spies.start).toHaveBeenLastCalledWith(
-      { connect: { ETH_EXT: 'eth0' } },
+      { connect: { ETH_EXT: 'eth0' }, speed: 2 },
       { file: 'connect.yaml' },
     );
     expect(session1.speedPreference.get().preferred).toBe(2);
@@ -806,7 +806,7 @@ describe('<vsil-connect>', () => {
     choose(ethSel, 'ethB0');
     run.querySelector<HTMLButtonElement>('[data-action=start]')!.click();
     expect(front1.spies.start).toHaveBeenLastCalledWith(
-      { connect: { ETH_EXT: 'ethB0' } },
+      { connect: { ETH_EXT: 'ethB0' }, speed: 2 },
       { file: 'simulation.yaml' },
     );
 

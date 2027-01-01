@@ -1393,10 +1393,10 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
         ],
         findings: [
           makeFinding(
-            'warning',
+            'note',
             'outside-speed-set',
             'connect.yaml',
-            'ETH_EXT is connected outside: the run keeps real time (speed 1)',
+            'ETH_EXT is connected outside: the run defaults to speed 1',
             { line: 8, network: 'ETH_EXT' },
           ),
         ],

@@ -1244,7 +1244,7 @@ function scenarioStatusRefusal(
 /**
  * Single canonical builder for `checkRequest`, `startRequest`, `blockingReasons`, and `startRefusal`.
  * Enforces all free-run (`SCENARIO_SCOPED_FIELDS`), mutual-exclusion (`start_paused`, `stop_at_ms`,
- * `can_max_bytes`, Step-0 `parameters`), real-time lock speed omission, speed limit validation,
+ * `can_max_bytes`, Step-0 `parameters`), speed limit validation,
  * and variant-case compatibility rules in one place.
  */
 export function buildCanonicalLaunchRequest(
@@ -1290,7 +1290,6 @@ export function buildCanonicalLaunchRequest(
     ctx.checkResult,
     ctx.lastCheckedConnect,
   );
-  const timeLocked = effectiveTimeLock?.locked === true;
 
   const blockingReasons: Reason[] = [];
   const fileRefusal = fileStatusRefusal(fileEval.status, selection.file, ctx.configs);
@@ -1368,7 +1367,7 @@ export function buildCanonicalLaunchRequest(
 
   const speedRefusal = launchSpeedRefusal(ctx.preferredSpeed, ctx.speedLimits);
   if (speedRefusal) blockingReasons.push(speedRefusal);
-  const speedForIntent = timeLocked || speedRefusal ? null : ctx.preferredSpeed;
+  const speedForIntent = speedRefusal ? null : ctx.preferredSpeed;
 
   // Build canonical Intent (always omits `if_current` and Step-0 `parameters`)
   const rawIntent: Record<string, unknown> = {};

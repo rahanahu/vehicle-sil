@@ -334,7 +334,7 @@ describe('the buttons', () => {
     start.click();
     await settle();
     expect(front.spies.start).toHaveBeenLastCalledWith(
-      { record_can: true, connect: { CAN1: 'tap' } },
+      { record_can: true, connect: { CAN1: 'tap' }, speed: 2 },
       { file: 'simulation.yaml' },
     );
   });

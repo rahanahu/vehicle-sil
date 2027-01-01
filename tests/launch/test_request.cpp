@@ -358,14 +358,12 @@ TEST_CASE(a_check_reads_every_field_of_the_request_that_is_the_checks)
     const Checked asked = check_file(r);
     CHECK(codes(asked, "connect-tool-missing").empty());
     CHECK(asked.outside.size() == 1 && asked.outside.at(0).tool_path.parent_path() == dir / "tools");
-    // The speed and --start-paused of the run that the request asks for, for the time lock; a
-    // test's speed is its default, which the check does not judge.
+    // An explicit speed is accepted. A C++ test fallback is replaced by the locked default.
     r = of_file("sim.yaml");
     r.intent.speed = std::optional<double>(2.0);
-    CHECK(codes(check_file(r), "outside-real-time") == "outside-real-time ");
+    CHECK(codes(check_file(r), "outside-not-real-time") == "outside-not-real-time ");
     CHECK(codes(check_file(r, CheckOptions{.params_for_many = false, .file_only = false, .fastest_by_default = true}),
-                "outside-real-time")
-            .empty());
+                "outside-speed-set") == "outside-speed-set ");
     r = of_file("sim.yaml");
     r.intent.start_paused = true;
     CHECK(codes(check_file(r), "outside-real-time") == "outside-real-time ");

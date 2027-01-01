@@ -444,7 +444,9 @@ describe('<vsil-outside> bridge rows and reactive setUiText', () => {
     expect(items[1]!.dataset['role']).toBe('bridge');
     expect(items[1]!.dataset['participant']).toBe('CanBridge');
     expect(items[1]!.dataset['timeLocked']).toBe('true');
-    expect(items[1]!.textContent).toBe('CanBridge (role: bridge) → CAN_EXT: real-time locked');
+    expect(items[1]!.textContent).toBe(
+      'CanBridge (role: bridge) → CAN_EXT: pause and step unavailable',
+    );
 
     // Mount run, time, status, number elements BEFORE calling setUiText (tests ESM import/mount order independence)
     const statusEl = await mount('vsil-status', front);

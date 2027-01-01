@@ -3,7 +3,7 @@
 // 2. Direct Force stop (強制停止) from /variables without navigating back to /run
 // 3. 1-click "Disconnect external monitor & Start" chaining /api/can-monitor/stop -> /api/run
 // 4. Pre-run Step-0 role: parameter staging on /variables & app-control-bar -> auto-apply on Start & scenario conflict refusal
-// (1x real-time lock badge is verified alongside external connection in e2e/connect.spec.ts.)
+// (external time-policy badge is verified alongside external connection in e2e/connect.spec.ts.)
 import { WebSocketRoute, expect, test } from './support/gui-test';
 import { CONFIGS, REPLAY_LAUNCHER, GuiServer, launchGuiServer } from './support/gui-server';
 import {

@@ -38,7 +38,7 @@ def test_the_list_of_one_network_and_a_run_connected_to_a_target_of_it(tmp_path:
         assert {n["name"] for n in networks} == {"ETH_EXT"} and {n["backend"] for n in networks} == {"packet", "tap"}
         values = {t["value"]: t["usable"] for n in networks for t in n["list"]["targets"]}
         assert values["fake0"] is True and values["tap:lo"] is False
-        # The check relays the launcher's decision about the time: locked to real time, or not with free
+        # The check relays the launcher's pause and step restriction.
         status, reply = await c.post("api/check", {"file": FILE, "connect": {"ETH_EXT": "fake0"}})
         assert status == 200 and reply["check"]["time_lock"] == {"locked": True, "because": ["ETH_EXT"]}, reply
         assert reply["check"]["networks"][1]["outside"]["target"] == "fake0"
@@ -51,6 +51,7 @@ def test_the_list_of_one_network_and_a_run_connected_to_a_target_of_it(tmp_path:
         assert status == 200, reply
         got = await sock.until(is_ended)
         assert got[-1]["session"]["result"]["result"] == "passed"
+        assert got[-1]["session"]["result"]["timing"]["speed"] == 1
         outside = [m["event"] for m in got if m["type"] == "event" and m["event"]["event"] == "outside"]
         assert outside and outside[0]["network"] == "ETH_EXT"  # the launcher's event, passed on as it is
     run_stub_gui(main, tmp_path)
@@ -98,6 +99,53 @@ def test_ethernet_nic_selections_are_checked_and_restored_from_session_intent(tm
         assert any(row["target"] == "fake0" and row.get("virtual_target") == "tap:fake-tap" for row in state_rows)
         status, reply = await c.post("api/check", {"file": session["file"], **session["intent"]})
         assert status == 200 and reply["check"]["result"] == "passed", reply
+
+    run_stub_gui(main, tmp_path)
+
+
+@pytest.mark.parametrize("policy", ["realtime", "free"])
+def test_connected_run_accepts_a_requested_speed_and_runtime_changes(tmp_path: Path, policy: str) -> None:
+    async def main(c: Client) -> None:
+        await listed(c)
+        request = {"file": FILE, "connect": {"ETH_EXT": "fake0"}, "time_policy": policy, "speed": 2}
+        status, reply = await c.post("api/check", request)
+        assert status == 200 and reply["check"]["result"] == "passed", reply
+        assert any(f["code"] == "outside-not-real-time" for f in reply["check"]["findings"])
+        status, reply = await c.post("api/check", {**request, "start_paused": True})
+        assert status == 200, reply
+        assert reply["check"]["result"] == ("failed" if policy == "realtime" else "passed")
+        assert any(f["code"] == "outside-real-time" for f in reply["check"]["findings"]) == (policy == "realtime")
+
+        sock = await c.ws()
+        await sock.until(is_synced)
+        status, reply = await c.post("api/run", request)
+        assert status == 200, reply
+        target = {"instance": reply["instance"], "run_id": reply["run_id"]}
+
+        async def state_at(speed):
+            batch = await sock.until(
+                lambda m: m["type"] == "event" and m["event"]["event"] == "state"
+                and m["event"]["phase"] == "running" and m["event"]["speed"] == speed
+            )
+            return batch[-1]["event"]
+
+        state = await state_at(2)
+        assert state["allowed"]["speed"]["min"] == 1e-6
+        assert state["allowed"]["speed"]["max"] == 1e6
+        assert state["allowed"]["speed"]["caution"]["code"] == "outside-not-real-time"
+        assert state["allowed"]["pause"]["ok"] == (policy == "free")
+        assert state["allowed"]["run_until"]["ok"] == (policy == "free")
+        if policy == "realtime":
+            assert state["allowed"]["step"]["reason"] == "outside-real-time"
+
+        for speed in ("max", 1):
+            status, result = await c.post("api/time", {**target, "command": "speed", "value": speed, "wait": True})
+            assert status == 200 and result["decision"]["accepted"], result
+            await state_at(speed)
+
+        status, reply = await c.post("api/stop-session", target)
+        assert status == 200, reply
+        await sock.until(is_ended)
 
     run_stub_gui(main, tmp_path)
 

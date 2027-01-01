@@ -836,7 +836,7 @@ SPA で編集を維持するには、画面切替で破棄されない位置に�
 
 `controls.intent` は代入時に配列・辞書を含めて値をコピーします。読み出した値もコピーです。変更するときは `controls.intent = { ...controls.intent, start_paused: false }` のように再代入してください。`controls.intent = null` で上書きを解除し、ドラフトの値に戻せます。`<vsil-run-controls>` の JS プロパティ `startPaused` は boolean または `undefined` のみを受け付けます（非 boolean は暗黙変換せず `invalid-argument` / `refused` で拒否され、Reset 時も先に `false` へ変換しません）。HTML 属性の有無および `"false"` 文字列の規則は変わりません。`<vsil-time-controls>` の Run until は `controls.run_until` を参照し、`step` と理由コードが同じでも文面が異なる場合は別の `aria-describedby` 説明文を保ちます（`outside-real-time` のようにコードと文面が同じもののみ共用）。
 
-停止中は `owner.speedPreference.setPreferred(2)` で次回の目標を設定できます。実行中は `await owner.speedPreference.set(2)` で変更を要求します。サーバーから受信した目標だけを次回へ引き継ぎます。実時間固定で目標 1 倍を受信すれば解除後も 1 倍です。実速度は引き継ぎません。
+停止中は `owner.speedPreference.setPreferred(2)` で次回の目標を設定できます。実行中は `await owner.speedPreference.set(2)` で変更を要求します。サーバーから受信した目標だけを次回へ引き継ぎます。外部接続の時間ロックは一時停止とステップ送りを制限します。ロック中も、次回の実行には選択した目標速度が送られます。実速度は引き継ぎません。
 
 ### 部品でネットワークを外につなぐ
 

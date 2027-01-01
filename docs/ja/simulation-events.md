@@ -283,7 +283,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 
 `pause`、`resume`、`step`、`run_until`、`speed`、`stop` は、標準入力のコマンドとして答えます。`write`（変数の書き込み）は Control Server のクライアントにしかないので、クライアントとして答えます。Control Server のない実行（`--control` なし）では、`write` を送る口がないので、実行の間ずっと、`ok` が `false`、理由は `no-control-server` です。クライアントの時間の呼び出しへの答えは、シナリオの間も、標準入力のコマンドへの答えと同じです。`write` は静的・動的シナリオの実行中は拒否され（`scenario-running`）、静的シナリオが `after_scenario: "pause"` で成功して引き継いだとき（`handed_over: true`）、または動的シナリオが完了して `scenario_result` を出し自由実行へ戻ったとき（`handed_over` は `false` のまま）に許可（`ok: true`）になります。
 
-シミュレーションの外につながっていて実時間を保つ実行（`--time-policy realtime`、既定）では、`pause`、`step`、`run_until` は、理由 `outside-real-time` で `ok` が `false` になります。`speed` は `min` と `max` が 1 になります（受け付けるのは速さ 1 だけです）。`--time-policy free` では、通常の受付条件を満たす操作に限り、`caution` に `outside-not-real-time` が付きます。実行を外につないでいるものは、`check` イベントの `time_lock.because` にあります。
+外部接続があり、既定の方針が `realtime` の実行では、`pause`、`step`、`run_until` は理由 `outside-real-time` で `ok: false` になります。どちらの方針でも `speed` は通常の範囲を示し、注意 `outside-not-real-time` が付きます。`free` では受け付け可能な一時停止やステップ送りなどにも同じ注意が付きます。
 
 `state` を書くとき:
 
@@ -344,7 +344,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `scenario-busy` | 別の動的シナリオがすでに実行中のときに `run_scenario` を送りました（キューには入りません） |
 | `scenario-check-failed` | `run_scenario` がシナリオの読み込み・検証（エラー、または `--strict` / `strict: true` 時の警告。パラメーター書き込みや未対応の `samples` を含む）、または整合した開始時刻での仮想時刻オーバーフロー検査に失敗しました |
 | `no-control-server` | `state` の `allowed` にだけ出ます。Control Server のない実行（`--control` なし）で、Control Server のクライアントだけが送れる操作（`write`）です |
-| `outside-real-time` | 実行がシミュレーションの外につながっていて（`--connect`、または有効な `role: bridge` の participant）、実時間を保ちます（`--time-policy realtime`、既定）。`pause`、`step`、`run_until`、1 以外の `speed` は断ります。`resume`、`speed` 1、`stop` は受け付けます。時間を動かすには、`--time-policy free` で実行を始めます（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」） |
+| `outside-real-time` | 外部接続があり、方針が既定の `realtime` です。`pause`、`step`、`run_until` は断ります。これらを使うには `--time-policy free` を指定します。 |
 | `out-of-range` | 引数が範囲の外です（クライアントの速度、ステップ、時刻） |
 | `epoch-mismatch` | `step` または `run_until` が `if_time_epoch` を指定し、実行の現在の `time_epoch` と一致しなかった |
 | `future-pause` | 一時停止中に未来の一時停止予約（`pause_target > now`）がある状態で `step`（`if_time_epoch` の有無、標準入力・Control Server を問わず）を送りました。仮想時刻・既存の予約・`time_epoch` は変更されません（`if_time_epoch` が古い場合は `epoch-mismatch`、実際に一時停止していない場合は `not-paused` が優先されます） |
@@ -361,7 +361,7 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 
 | コード | 意味 |
 |---|---|
-| `outside-not-real-time` | 実行がシミュレーションの外につながっていて、`--time-policy free` で始めました。`pause`、`step`、`run_until`、`speed` は受け付けますが、つながっている相手は仮想時間を待たず、ブリッジは両方向にフレームを運び続けます（シミュレーションが止まっている間、外から来たフレームは溜まります）。最初のそういうコマンドの後、実行は注記 `outside-time-changed` を付けて終わります |
+| `outside-not-real-time` | シミュレーションの速さを変えた場合や、`free` で一時停止やステップ送りをした場合も、外部機器は実時間で動き、ブリッジは転送を続けます。最初の該当コマンドは実行終了時に `outside-time-changed` として報告されます。 |
 
 ### `participant` の `state`
 
@@ -689,13 +689,13 @@ participant の `log` の終わりの側には、保証がありません。part
 | 一時停止中の時刻指定なしの `pause`、進行中の `resume` | 受け付けると `time_epoch` が増え、未来の停止予約があれば解除します。 |
 | controller ができる前（照合の間など）に受けた `pause`、`resume`、`speed` | 覚えておき、controller ができたときに渡します。 |
 | ランチャーが構成ファイルを読む前に受けた時間のコマンド | 決めずに待たせます。ファイルを読んだ後に答えます（下）。 |
-| 外につながっていて実時間を保つ実行での `pause`、`step`、1 以外の `speed` | 受け付けません（`outside-real-time`）。 |
+| 外部接続がある `realtime` の実行での `pause`、`step`、`run_until` | 理由 `outside-real-time` で断ります。 |
 
 受け付けなかった理由は `message`（文）と `reason`（コード。[理由のコード](#理由のコード)）に書きます。コマンドを送る前には、`state` のイベントの `allowed` が同じことを伝えます。controller ができる前に受けた `pause` は、`--start-paused` と同じく 0 で止まります。
 
 一時停止しても、`phase` は `running` のままです。一時停止は `state` の `paused` で通知します。
 
-実行が実時間を保つかどうか（`--connect`、`role: bridge` の participant、`--time-policy`）は、ランチャーが構成ファイルを読むまで分かりません。それより前に届いた時間のコマンドは、届いたときには決めません。
+ランチャーは構成ファイルを読み込んでから外部接続と時間の方針を確定します。それ以前に届いた時刻のコマンドは、方針が確定するまで待ちます。
 
 - 待たせます。`command` イベントは、ファイルを読んだ後に、そのときの答えで書きます。待たせたコマンドには、届いた順に、後から届くどのコマンドよりも先に答えます。`command` イベントの順は、コマンドが効いた順のままです。
 - `stop` は待たせません。待っているものがあっても、すぐ受け付けます。
@@ -860,7 +860,7 @@ participant の `log` の終わりの側には、保証がありません。part
 | `connections` | `vehicle_sil_launch connections`: この PC で各ネットワークをどこにつなげるか（[simulation-connect.md](simulation-connect.md#つなげる先の一覧vehicle_sil_launch-connections) の「つなげる先の一覧（`vehicle_sil_launch connections`）」） |
 | `connect-counts` | つないだネットワークが実機のバスへ送ったフレームと、そこの機器から来たフレームの数（[simulation-connect.md](simulation-connect.md#外のバスとやりとりしたフレームの数) の「外のバスとやりとりしたフレームの数」） |
 | `state` | イベント `state`: 実行がいまどこにいるかと、いま受け付ける操作（[`state` のイベント](#state-のイベント)） |
-| `time-policy` | `check`、`run`、`test` の `--time-policy`。シミュレーションの外につながる実行は、`free` を選ばなければ実時間を保ちます（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」） |
+| `time-policy` | `check`、`run`、`test` の `--time-policy`。外部接続がある場合、既定の `realtime` では速さを省略すると速さ 1 で動き、一時停止とステップ送りを制限します。[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy) |
 | `stdin-run-until` | 標準入力の `run_until`（[標準入力のコマンド](#標準入力のコマンドrun---stdin-commands)を見てください） |
 | `request` | `check` と `run` の `--request <file>`。何を走らせるかを要求ファイルから読みます（[simulation-run.md](simulation-run.md#要求ファイル--request) の「要求ファイル（`--request`）」） |
 | `scenario-samples` | シナリオの最上位のキー `samples` と、シナリオが値を読む ECU のステップごとのサンプル（[scenario.md](scenario.md#ecu-が値を送る頻度samples) の「ECU が値を送る頻度」） |

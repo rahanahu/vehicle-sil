@@ -15,7 +15,7 @@ import sys
 import time
 from typing import Any, Callable
 
-from .common import allowed_map, emit, features, result_participants, run_check, version
+from .common import allowed_map, emit, features, outside_time_refusal, result_participants, run_check, version
 from .timeline import write_manual_timeline, write_scenario_timeline
 
 
@@ -200,6 +200,7 @@ class _RunContext:
                 self.want_control,
                 outside_locked=self.outside_locked,
                 handed_over=self.handed_over,
+                outside_connected=self.outside_eth is not None,
             ),
             outside=outside_rows,
         ))
@@ -1108,6 +1109,12 @@ def execute_run(
         if asked_run is not None and asked_run != run_id:
             emit(next_ev("command", command=cname, source="stdin", accepted=False,
                          reason="run-changed", asked_run=asked_run, id=cmd.get("id"), message="not current run"))
+            continue
+
+        if ctx.outside_locked and cname in ("pause", "step", "run_until"):
+            emit(next_ev("command", run=run_id, command=cname, source="stdin", accepted=False,
+                         reason="outside-real-time", id=cmd.get("id"), time_epoch=ctx.time_epoch,
+                         message=outside_time_refusal(cname)))
             continue
 
         if cname == "stop":

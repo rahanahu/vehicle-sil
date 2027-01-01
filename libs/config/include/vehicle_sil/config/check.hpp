@@ -457,7 +457,7 @@ struct CheckReport
     std::vector<Finding> findings{};               ///< in the order of sort_findings()
     /// --connect: the networks connected to a real bus (check_connections()); empty without it.
     std::vector<NetworkOutside> outside{};
-    /// Whether a run keeps real time because it is connected outside the simulation (time_lock()
+    /// External connections and whether pause and step are restricted (time_lock()
     /// of `config` and RunIntent::connect, time_policy); nothing without `config`.
     TimeLock time_lock{};
     /// --strict: a warning fails the check too (a note never does).

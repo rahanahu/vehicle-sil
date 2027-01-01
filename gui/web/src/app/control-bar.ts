@@ -68,7 +68,7 @@ export const SPEED_PRESETS: readonly SpeedPreset[] = [
 /**
  * Tier 2 persistent simulation control, telemetry, operational alerts, and status bar.
  * Single authoritative home for Start, Stop, Force stop, Pause, Resume, Step, Target speed,
- * 1x real-time lock badge, external monitor disconnect & start, Step-0 staged parameters pill,
+ * external time-policy badge, external monitor disconnect & start, Step-0 staged parameters pill,
  * global crash alert strip with inline stderr tail, Virtual time, Actual speed, Lag, and Outcome pill
  * across all routes.
  */
@@ -1521,11 +1521,11 @@ export class ControlBar {
     const because = speedLock.because;
     const label =
       because.length > 0
-        ? $localize`:@@headerRealTimeLockBecause:1x 実時間固定 (${because.join(', ')}:because:)`
-        : $localize`:@@headerRealTimeLock:1x 実時間固定`;
+        ? $localize`:@@headerRealTimeLockBecause:一時停止・ステップ不可 (${because.join(', ')}:because:)`
+        : $localize`:@@headerRealTimeLock:一時停止・ステップ不可`;
     const title =
       speedLock.reason?.message ??
-      $localize`:@@headerRealTimeLockTitle:外部接続または bridge により実時間 (1x) に固定されています`;
+      $localize`:@@headerRealTimeLockTitle:外部接続の実時間ポリシーでは一時停止とステップ送りは使えません`;
     return { label, title };
   });
 

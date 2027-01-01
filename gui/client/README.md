@@ -836,7 +836,7 @@ Use `draft.previewStart(intent)` to inspect the effective request and refusal fo
 
 Assigning `controls.intent` takes a snapshot, including lists and dictionaries. Reading it returns a copy. To change an override, reassign it (for example, `controls.intent = { ...controls.intent, start_paused: false }`). Set `controls.intent = null` to return to the draft values. On `<vsil-run-controls>`, the `startPaused` JavaScript property accepts only a boolean or `undefined` (non-boolean values are rejected with `invalid-argument` / `refused` without implicit boolean coercion, and Reset does not coerce invalid values to `false` first); HTML attribute presence and `"false"` rules remain unchanged. On `<vsil-time-controls>`, `run_until` reads `controls.run_until` and keeps its own `aria-describedby` reason text whenever the message differs from `step` (sharing only identical code and message pairs such as `outside-real-time`).
 
-While idle, use `owner.speedPreference.setPreferred(2)` for the next run. During a run, request a change with `await owner.speedPreference.set(2)`. Only a confirmed target carries over. A target of 1 received under a real-time lock persists after unlock. Actual speed never sets the target.
+While idle, use `owner.speedPreference.setPreferred(2)` for the next run. During a run, request a change with `await owner.speedPreference.set(2)`. Only a confirmed target carries over. An external time lock restricts pause and step. The launch draft sends the preferred speed while the lock is active. Actual speed never sets the target.
 
 ### Connecting a network outside with the parts
 

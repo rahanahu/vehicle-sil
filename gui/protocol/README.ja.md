@@ -165,7 +165,7 @@ API のバージョンは `vehicle_sil_gui`（今は 7）です。サーバー�
 `speed`（`"max"`、数）と `start_paused`（`true`）は、選ぶときだけ書きます。選ばないときはフィールドを省きます。`null` は、どのフィールドでも断ります（400 `invalid-field`）。
 
 - `speed` の数の範囲は `limits.speed_min` から `limits.speed_max` までです（ランチャーと同じ）。
-- `speed` を省くと、実時間（`limits.speed_default`、`1`）で実行します。コマンドラインと Python から始める実行の既定は最速で、GUI の既定は実時間です。
+- `speed` を省くと、実時間（`limits.speed_default`、`1`）で実行します。CLI と Python の既定は通常 `max` で、外部接続の `realtime` 方針では速さ 1 です。
 
 ### ネットワークを外につなぐ（`connect`、`time_policy`、`api/connections`）
 
@@ -173,7 +173,7 @@ API のバージョンは `vehicle_sil_gui`（今は 7）です。サーバー�
 
 1. **一覧を取る**: `POST api/connections` `{"file": "simulation.yaml", "network": "ETH_EXT"}` は、ランチャーの `connections --json --network ETH_EXT` を走らせ、`{file, network, exit_code, connections}` を返します。`connections` はランチャーの JSON そのままです（docs/simulation-run.md の「`connections --json`」）。`networks[]` はこの OS の方式（backend）ごとに 1 つずつで、`list.targets[]` に `value`、`label`、`detail`、`usable`、`reason` があります。一覧は、利用者がそのネットワークを開いたときだけ頼みます。そのネットワークのブリッジだけが起動するので、SIL Kit だけを使うコンピューターに Npcap の確認は出ません。`network` は、そのファイルのネットワーク（照合の `networks[].name`）です。ネットワークはどの variant でも同じなので、variant なしで一覧を取ります。ファイルにない名前は、ランチャーの使い方の誤りを 400 `unknown-network` に読み替えます。メッセージにランチャーの文が入り、`detail` は `{network, findings}`（ランチャーの所見）です。一覧は照合と同じ順番を待ちます（`api/check` と同じく 503 `check-busy`）。例: `connections.json`。
 2. **選ぶ**: Ethernet は `{"ETH_EXT": {"physical": "enp3s0", "virtual": "tap:vsil0"}}` のように `connect` を `api/check` と `api/run` に送ります。各項目は省略でき、`{"ETH_EXT": {}}` では SIL Kit 内だけで通信します。一覧で使用可能な `value` を指定します。Linux では物理 NIC に `packet`、仮想 NIC に `tap` の一覧を使います。Windows ではどちらも `npcap` の一覧を使い、両方を指定するときは異なるアダプターを選びます。CAN セレクター、従来の Ethernet の `tap:` 指定、`"none"` など、文字列の指定も引き続き使えます。
-3. **照合して始める**: 照合は、各ネットワークのつなぎ先（`networks[].outside`）と、実行が実時間を守るか（`time_lock`）を返します。仮想 NIC を指定した場合、照合、状態、結果に `virtual_target` が入ります。仮想 NIC だけの場合、`target` は `"none"` です。`time_policy`（たとえば `"free"`）はその固定を外します。ネットワークはつながったままで、照合に注記 `outside-not-real-time` が出ます。方針が何を意味するか、一時停止、ステップ、速さの変更を受けるか（要約の `allowed`）は、ランチャーが決めます。サーバーは `connect` と `time_policy` を要求ファイルで渡すだけで、時間の規則を持ちません。例: `check-connect.json`、`run-connect.json`。
+3. **照合して始める**。照合はネットワークの接続先を `networks[].outside` に、一時停止とステップ送りの制限を `time_lock` に返します。仮想 NIC を指定した場合、照合、状態、結果に `virtual_target` が入ります。仮想 NIC だけの場合、`target` は `"none"` です。どちらの方針でも `speed` を指定でき、GUI で省略すると速さ 1 になります。ランチャーが操作の可否を決め、`allowed` に出します。サーバーは `connect`、`time_policy`、`speed` を実行要求として渡します。例は `check-connect.json` と `run-connect.json` を参照してください。
 
 **守り（`target-not-listed`）**: ファイルにあるネットワークの `"none"` 以外の先は、そのファイルのそのネットワークの直近の一覧に、ちょうど同じ文字列で `usable: true` として載っていて、その一覧の後にファイルが変わっていないときだけ渡します。`api/check` は照合の後に照合と同じ順番の中で、`api/run` はランチャーを起こす直前に照らします。そうでなければ 400 `target-not-listed`（`detail` は `{network, target}`。メッセージに一覧の使える値の先頭を挙げます）で、何も始めません。ネットワークの一覧を取り直し、そこから選びます。こうして、ブラウザーからの値は、ランチャーがこのコンピューターで一覧に載せたときだけ、ブリッジのデバイスに届きます。照らすのは文字列そのものです。ランチャーは `packet:enp3s0` と `enp3s0` を同じ先として受けますが、ここでは一覧の `enp3s0` と別のものなので、一覧の `value` のとおりに書きます。あるネットワークの新しい一覧を頼むと、前の一覧はその場でなくなり、答えのなかった一覧（502、504、サーバーの終わり）は一覧を残しません。例: `error-target-not-listed.json`。照合の結果が現在の保存済み構成に対応している場合、`api/check` は `detail.check` にその結果を入れます。クライアントはその結果からネットワークの種類を更新できます。要求は拒否されているため、照合や実行を改めて行うときは現在の選択が検証されます。
 

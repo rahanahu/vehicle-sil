@@ -86,7 +86,7 @@ constexpr const char* kTopLevelHelp =
     "  --record-events[=true|false]        Record virtual-timestamped ECU events in --timeline (requires --timeline)\n" \
     "  --record-can[=true|false]           Record virtual-timestamped CAN frames in --timeline (requires --timeline)\n" \
     "  --can-max-bytes <bytes>             Byte budget for CAN recording ring buffer (65536..4294967296; default 67108864)\n" \
-    "  --time-policy realtime|free         Real-bus time lock: realtime (default, speed 1) or free\n"                 \
+    "  --time-policy realtime|free         External time policy: realtime (default, disallows pausing and stepping) or free\n"                 \
     "  --log-dir <dir>                     Write per-participant logs to <dir>/<name>.log\n"                          \
     "  --timeout-ms <ms>                   Abort if wall-clock runtime exceeds <ms>\n"                                \
     "  --stdin-commands[=true|false]       Read JSON time/stop/scenario commands on stdin; stop on stdin EOF\n"       \
@@ -142,7 +142,7 @@ constexpr const char* kCheckHelp =
     "  --allow-scenarios[=true|false]      Include opt-in dynamic scenario execution in request validation\n"
     "  --connect <network>=<target>        Check real-bus connection via its bridge (or <network>=none; repeatable)\n"
     "  --connect-virtual <network>=<target> Check an optional Ethernet virtual interface (repeatable)\n"
-    "  --time-policy realtime|free         Time lock when connected outside: realtime (default, speed 1) or free\n"
+    "  --time-policy realtime|free         External time policy: realtime (default, disallows pausing and stepping) or free\n"
     "  --speed <speed>                     Validate run speed (number or max)\n"
     "  --stop-at-ms <ms>                   Validate automatic virtual stop time\n"
     "  --request <file>                    Load run intent from JSON (schema/run-request.schema.json); CLI wins per field\n"
@@ -222,7 +222,7 @@ constexpr const char* kTestHelp =
     "  --strict[=true|false]               Fail on warnings (and when all runs are skipped); overrides request strict\n"
     "  --json[=true|false]                 Write the batch report as JSON to stdout\n"
     "  --stop-at-ms <ms>                   Automatic virtual stop time for each run\n"
-    "  --time-policy realtime|free         Time lock for real-bus connections / role: bridge: realtime (speed 1) or free\n"
+    "  --time-policy realtime|free         External time policy: realtime (default, disallows pausing and stepping) or free\n"
     "  --request <file>                    Load shared execution settings from JSON (schema/run-request.schema.json); CLI overrides it\n"
     "  --disable <name>                    Disable participant <name> for every run (repeatable)\n"
     "  --enable <name>                     Enable participant <name> for every run (repeatable)\n"
@@ -833,7 +833,7 @@ std::optional<std::string> test_run_only_option_error(std::string_view option_na
     }
     if (option_name == "speed")
     {
-        return "test does not accept --speed: test runs as fast as possible (or speed 1 when time-locked); "
+        return "test does not accept --speed: test defaults to max (1 with the external realtime policy); "
                "set speed in --request <file>, or run one simulation with vehicle_sil_launch run --speed <speed>";
     }
     if (option_name == "connect" || option_name == "connect-virtual")

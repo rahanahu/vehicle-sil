@@ -463,16 +463,19 @@ void push_option_arg(std::vector<std::string>& args, std::string_view option, st
 /// that name (run refuses one it does not have); none if the scenario was not read that far.
 std::vector<std::string> run_alone_args(const TestReport& report, const TestRun& run)
 {
-    // The time lock already selects speed 1; a request-file speed comes from --request.
-    // Otherwise reproduce the checked starting speed (default max).
-    const bool locked = run.run && run.run->check.time_lock.locked;
-    const std::optional<double> speed = run.run && run.run->check.run_timing ? run.run->check.run_timing->speed : std::nullopt;
+    // Reproduce the checked starting speed. A request-file speed comes from --request,
+    // and an omitted speed in a time-locked run already defaults to 1.
+    const config::CheckReport* check = run.run ? &run.run->check : nullptr;
+    const std::optional<double> speed = check && check->run_timing ? check->run_timing->speed : std::nullopt;
+    const bool uses_locked_default = check && check->time_lock.locked &&
+                                     (!check->run_timing ||
+                                      (speed == 1.0 && check->checked_speed.value_or(std::nullopt) != 1.0));
     const bool dash_file = !report.file.empty() && report.file.front() == '-' &&
                            process::path_from_utf8(report.file).is_relative();
     std::vector<std::string> args;
     args.emplace_back("run");
     args.push_back(dash_file ? "./" + report.file : report.file);
-    if (!report.given.speed_from_request && !locked)
+    if (!report.given.speed_from_request && !uses_locked_default)
     {
         args.emplace_back("--speed");
         args.push_back(config::speed_text(speed));

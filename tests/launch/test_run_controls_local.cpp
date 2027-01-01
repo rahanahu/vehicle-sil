@@ -456,7 +456,7 @@ TEST_CASE(a_run_until_of_stdin_is_refused_by_the_time_lock_and_the_state_says_so
         const vehicle_sil::runner::Command late = controls.time().apply(until, "stdin");
         CHECK(!late.accepted && !late.pending && late.reason == "outside-real-time");
         CHECK(late.message.find("run_until is refused") != std::string::npos);
-        CHECK(late.message.find("keeps to real time") != std::string::npos);
+        CHECK(late.message.find("uses --time-policy realtime") != std::string::npos);
         CHECK_EQ(answers.size(), std::size_t{2});
     }
 }
@@ -573,11 +573,11 @@ TEST_CASE(a_run_decides_the_time_commands_that_came_before_it_with_its_time_lock
         const auto report = run(config_file("bridged.yaml", engine + gateway), RunRequest{}, answers);
         CHECK(report.check.config.has_value());
         CHECK(report.check.time_lock.locked);
-        CHECK((answers.commands == std::vector<std::string>{"pause outside-real-time", "speed outside-real-time", "resume accepted"}));
+        CHECK((answers.commands == std::vector<std::string>{"pause outside-real-time", "speed accepted", "resume accepted"}));
         // The states: the first before the file is read; from the lock on, no pause; after the
-        // accepted resume (time_epoch increments); from the end on (the check failed), no time command.
-        CHECK((answers.pause == std::vector<std::string>{"ok", "outside-real-time", "outside-real-time", "not-running",
-                                                         "not-running"}));
+        // accepted speed and resume; from the end on (the check failed), no time command.
+        CHECK((answers.pause == std::vector<std::string>{"ok", "outside-real-time", "outside-real-time", "outside-real-time",
+                                                         "not-running", "not-running"}));
     }
     {
         // The same file with --time-policy free, and one without a bridge: taken, in their order.

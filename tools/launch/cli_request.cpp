@@ -401,8 +401,8 @@ launch::RunRequest read_request(const cli::Args& args, launch::RequestCommand co
         const std::optional<config::TimePolicy> policy = config::time_policy_named(args.str("time-policy", ""));
         if (!policy)
         {
-            throw cli::UsageError("--time-policy must be realtime (a run that is connected outside the simulation goes at "
-                                  "speed 1; the default) or free (its speed and time can be changed), not '" +
+            throw cli::UsageError("--time-policy must be realtime (default, disallows pausing and stepping with external "
+                                  "connections) or free (allows those operations), not '" +
                                   args.str("time-policy", "") + "'");
         }
         intent.time_policy = *policy;
@@ -832,17 +832,6 @@ ParsedTest build_test_options(const cli::Args& args, const RequestEnv& env)
     if (positionals.size() > 1)
     {
         options.scenario_targets.assign(positionals.begin() + 1, positionals.end());
-    }
-    if (!request.intent.speed)
-    {
-        // As fast as possible, whatever the file says (at speed 1 with the time lock): a default, not
-        // a speed the user asked for, which the check would refuse with the time lock.
-        request.intent.speed.emplace(std::optional<double>{});
-        options.fastest_by_default = true;
-    }
-    else
-    {
-        options.fastest_by_default = false;
     }
     options.request = std::move(request);
     return {std::move(options), args.flag("json")};

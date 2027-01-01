@@ -567,7 +567,7 @@ TEST_CASE(cli_request_test_options_and_request_overrides)
             "scenario": "one.yaml"
         })"}});
 
-    // Without --request: defaults to fastest_by_default = true and preserves extra scenario targets.
+    // Without --request: leaves speed omitted and preserves extra scenario targets.
     {
         const cli::Args args = parse_args(
             Subcommand::Test,
@@ -588,8 +588,8 @@ TEST_CASE(cli_request_test_options_and_request_overrides)
         CHECK_EQ(o.scenario_targets.size(), std::size_t{2});
         check_text(o.scenario_targets[0], "s1.yaml");
         check_text(o.scenario_targets[1], "scenarios_dir");
-        CHECK(o.fastest_by_default);
-        CHECK(o.request.intent.speed.has_value() && !o.request.intent.speed->has_value());
+        CHECK(!o.fastest_by_default);
+        CHECK(!o.request.intent.speed.has_value());
         CHECK(o.request.host.timeout == std::chrono::milliseconds(5000));
         check_text(o.request.host.external_registry_uri, "silkit://127.0.0.1:8500");
     }

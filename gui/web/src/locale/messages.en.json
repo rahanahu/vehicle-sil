@@ -1663,16 +1663,16 @@
       "target": "Enter a whole number of milliseconds from {$min} to {$max}."
     },
     "headerRealTimeLockBecause": {
-      "source": "1x 実時間固定 ({$because})",
-      "target": "1x Real-time lock ({$because})"
+      "source": "一時停止・ステップ不可 ({$because})",
+      "target": "Pause and step unavailable ({$because})"
     },
     "headerRealTimeLock": {
-      "source": "1x 実時間固定",
-      "target": "1x Real-time lock"
+      "source": "一時停止・ステップ不可",
+      "target": "Pause and step unavailable"
     },
     "headerRealTimeLockTitle": {
-      "source": "外部接続または bridge により実時間 (1x) に固定されています",
-      "target": "Locked to real time (1x) by an external connection or bridge participant"
+      "source": "外部接続の実時間ポリシーでは一時停止とステップ送りは使えません",
+      "target": "The realtime policy disables pause and step with external connections"
     },
     "headerStagedTooltipActive": {
       "source": "次回実行時の t=0 に自動適用されます（実行中は変更・クリアできません）: {$params}",

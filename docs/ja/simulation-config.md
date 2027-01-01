@@ -564,7 +564,7 @@ passed: 0 errors, 0 warnings, 1 note
 
 - 人向けの participant の表では、`ecu` でない participant の名前の後に `(role: test)` のように書きます。
 - `check --json` では、`participants[].role` に出力されます。
-- 有効な `role: bridge` の participant のいる実行は、`--connect` のある実行と同じく実時間を保ちます。速さ 1 で動き、`test` もシナリオを速さ 1 で実行します（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。
+- 有効な `role: bridge` の participant は、`--connect` と同じ外部接続の時間ポリシーを適用します。既定の `realtime` では、速さを省略すると速さ 1 で動きます。[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)
 - 機種（`variants`）では変えられません（`describe`、`required` と同じです）。
 
 ### ネットワークを外につなぐ（`external`、`--connect`）
@@ -642,7 +642,7 @@ vehicle_sil_launch run --connect-virtual ETH_EXT=vsil0 simulation.yaml
 - Vector XL のブリッジは Windows でだけ動きます。Linux で `xl:virtual:1` と書くと、`connect-tool-missing` が、そのネットワークは SIL Kit の中だけで動くと言います（見つかったブリッジ、つまり試験用のビルドがあれば、それを使います）。
 - 照合は、下の引数と `--name bridge.<network>`（ブリッジの participant 名）でブリッジの `--describe` を走らせます。`run` は、同じ引数と `--name bridge.<network> --registry-uri <URI> --start-timeout-ms <start_timeout_ms>` でブリッジを起動します。`bridge.<network>` はファイルの participant ではないので、`--disable`、`--enable`、`--manual` には書けません。`--describe` のブリッジは、アダプターもチャンネルも開きません。引数を受けないブリッジは誤り `connect-tool-failed` で、ブリッジ自身の行を出します。
 - つなぐネットワークでは、ブリッジを participant として数えます（ECU が 1 つでも `single-participant` になりません）。同じネットワークに `role: bridge` の participant がいると、輪です（`connect-loop`）。
-- 実機のバスは仮想時間を待ちません。`--connect` のある実行は、既定では速さ 1 で動きます（注記 `outside-speed-set`）。1 以外の速さを明示するか `--start-paused` を指定すると、エラー `outside-real-time` です。`--time-policy free` で外せます（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。
+- `--connect` のある実行は、既定の `realtime` で速さを省略すると速さ 1 になります。指定した速さはどちらの方針でも適用されます。外部接続がある状態で一時停止して始めるには `--time-policy free` を指定します。[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)
 
 ランチャーがブリッジに渡す引数は、次のとおりです。
 
@@ -1087,7 +1087,7 @@ vehicle_sil_launch version [--json[=true|false]]
 | `--timeout-ms <ms>` | `run` と `test`（1 組ごと） | シミュレーションの開始から終わりまでの実時間の上限です（1 以上の整数。既定は上限なし）。 |
 | `--describe-timeout-ms <ms>` | | 1 つの実行ファイルの `--describe` を待つ時間です（1 以上の整数。既定は 10000）。 |
 | `--connect <network>=<target>` | `check`、`run`、`connections` | ネットワークを、ブリッジで `<target>` の実機のバスにつなぎます。`none` は SIL Kit の中だけです（繰り返せます。1 つのネットワークは 1 回。[ネットワークを外につなぐ](#ネットワークを外につなぐexternal--connect)）。`connections` では `<target>` がこの PC の一覧にあり使えるかを確かめます（ネットワークごとに `--request` を上書きし、`none` はブリッジを起動せず接続を外します）。 |
-| `--time-policy realtime\|free` | | シミュレーションの外につながる実行の時間です。`realtime`（既定。`--request` の `"time_policy": "free"` も上書きして実時間ロックに戻します）は速さ 1 に保ち、`free` は速さと時間の操作を利用者に任せます（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。 |
+| `--time-policy realtime\|free` | | 外部接続時の時間ポリシーです。`realtime`（既定）は省略時の速さを 1 に設定し、一時停止とステップ送りを制限します。`free` はこれらの操作を許可します。CLI の指定は要求ファイルより優先されます。[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy) |
 | `--request <file>` | `check`、`run`、`test`、`connections` | 何を走らせるかを要求ファイル（JSON）から読みます。欄ごとに、引数がファイルに勝ちます（`late_tolerance_ms` は要求ファイル JSON または `serve` `intent` でのみ指定します）。`test` は共有できる実行設定（`variant`、`params`、`disable`、`enable`、`connect`、`time_policy`、`speed`、`strict`、`stop_at_ms`、`late_tolerance_ms`）と無害な既定値を受理し、`connections` が読むのは `connect` だけで、その先がこの PC で使えるかを答えます（[simulation-run.md](simulation-run.md#要求ファイル--request) の「要求ファイル（`--request`）」）。 |
 | `--network <name>` | `connections` だけ | ネットワーク `<name>` だけを出します。 |
 | `--text-from-stdin` | `check` だけ | 構成（`--scenario-only` ではシナリオ）の文を `<file>` からでなく標準入力から読みます。`<file>` は名前として使います。相対パスと要求ファイルの `scenario` はそのディレクトリから読み、指摘と JSON はその名前を書きます。ファイルはなくてもかまいません。 |
@@ -1134,7 +1134,7 @@ vehicle_sil_launch version [--json[=true|false]]
 | `--connect` | `run` は、ほかの participant より先にブリッジ `bridge.<network>` を起動します（[simulation-connect.md](simulation-connect.md)「バスを外につなぐ」）。`test` の CLI では `--connect` を拒否します（試験台共通の接続設定には `--request` の `connect` を使います）。 |
 | `--request` | 読むのは指定したファイルだけです。ランチャーが探すことはありません。 |
 | `--request` | ファイルの `scenario` は、作業ディレクトリからでなく、設定ファイルのディレクトリから読みます。 |
-| `--time-policy` | ファイルに有効な `role: bridge` の participant があるか、`--request` に `connect` が指定されているとき、`test` は各シナリオを速さ 1 で実行します。`--time-policy free` を付ければ、それでも最速で実行します。 |
+| `--time-policy` | `test` は `--request` の `speed` を使用します。省略時に外部接続があり `realtime` なら速さ 1、それ以外は `max` で実行します。 |
 | `--text-from-stdin` | 文には設定ファイルのルールが当たります（[ファイルの形式](#ファイルの形式)）。UTF-8（先頭の BOM は可）で、UTF-16 と NUL は読まず、16 MiB までです。Windows でもバイトのまま読むので、CRLF の改行と行番号はファイルと同じです。 |
 | `--descriptions` | `--connect` と要求ファイルの `connect`: ブリッジを探さず、起動もしません。ほかは保存した説明で照合します。 |
 | `--descriptions` | 保存したものと比べるのは、participant の名前、`command`、実行ファイルだけです。コマンドで渡すファイル、ライブラリ、環境変数が変わっても気づきません。使える出力がなければ、何も比べずに通ります。 |

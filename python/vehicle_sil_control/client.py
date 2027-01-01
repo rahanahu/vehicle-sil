@@ -144,9 +144,8 @@ class ControlError(Exception):
     than the server's: an earlier run's client at the same address), "run-required" (the server
     takes calls that name its run only: bind the Control to a run), "scenario-running" (the run
     plays a scenario, and a client cannot write meanwhile; it can move the time),
-    "outside-real-time" (the run is connected outside the simulation and keeps to real time: no
-    pause, step, run_until or speed other than 1; start it with --time-policy free to move its
-    time), and the other reasons of a refused command ("not-running", "not-paused", "not-set-up":
+    "outside-real-time" (an externally connected run under the realtime policy refuses pause,
+    step and run_until; --time-policy free enables those operations), and the other reasons of a refused command ("not-running", "not-paused", "not-set-up":
     docs/simulation-events.md lists them)."""
 
     def __init__(self, code: grpc.StatusCode, message: str, reason: str = ""):

@@ -237,7 +237,7 @@ def test_probe1_two_tabs_same_id_and_omitted_id_zero_collision(tmp_path: Path) -
             wid_c, wid_d = by_val[3.0], by_val[4.0]
             assert wid_c != wid_d
 
-            _emit_command(fake_run, command="speed", cmd_id=wid_d, accepted=False, reason="outside-real-time", message="locked")
+            _emit_command(fake_run, command="speed", cmd_id=wid_d, accepted=False, reason="not-running", message="run ended")
             _emit_command(fake_run, command="speed", cmd_id=wid_c, accepted=True, time_epoch=1)
 
             (st_c, body_c), (st_d, body_d) = await asyncio.gather(tab_c, tab_d)

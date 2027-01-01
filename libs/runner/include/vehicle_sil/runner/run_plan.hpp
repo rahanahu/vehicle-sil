@@ -84,7 +84,7 @@ struct SamplesSelection
 /// The plan, and so the Runner, reads nothing else of the request.
 struct RunChoices
 {
-    /// RunIntent::speed: omitted or explicitly fastest unless the time lock requires speed 1.
+    /// RunIntent::speed: omitted (use the default), a multiplier, or explicitly fastest.
     std::optional<std::optional<double>> speed{};
     /// RunIntent::start_paused: with a control server, the run holds before the first step.
     bool start_paused = false;
@@ -136,6 +136,8 @@ struct RunChoices
     std::optional<scenario::DerivedManifest> derived_manifest{};
     /// Explicit CLI authorizations (`--allow-derived-plugin <name>=<abs-path>`).
     std::vector<AllowedDerivedPlugin> allowed_derived_plugins{};
+    /// Interpret speed as a fallback, as in CheckOptions::fastest_by_default for C++ test callers.
+    bool speed_is_default = false;
 };
 
 /// What the plan knows of one participant of the run beside its entry in the configuration: what
@@ -272,7 +274,7 @@ struct RunPlan
 /// `scenario`: the check's scenario, null for a run without one; from a Checked, pass
 /// detail::scenario_of() (a Checked passed as the CheckReport alone loses it).
 /// The plan has copies of what it reads of `scenario`, `choices` and `limits`: none is kept.
-/// - The speed is planned_speed(): 1 with the time lock, else RunChoices::speed, else fastest.
+/// - planned_speed() uses the requested speed, or the policy's default when it was omitted.
 /// - The step is independent of speed and whether there is a scenario.
 /// - The bridges are participants at the end of the plan's check, marked in RunPlan::members, and
 ///   do not count for the step: the step is planned from the participants of the file. One whose

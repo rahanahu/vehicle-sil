@@ -703,16 +703,20 @@ def inspect_config(
                 "participant": None, "network": net_name,
                 "message": f"connect names {net_name!r}, which the configuration does not have",
             })
-    if (
-        outside is not None
-        and time_policy != "free"
-        and req.get("speed") is None
-    ):
+    connected_outside = outside is not None
+    outside_locked = connected_outside and time_policy != "free"
+    if outside_locked and req.get("speed") is None:
         findings.append({
             "severity": "note", "code": "outside-speed-set",
             "file": cfg_path, "line": None,
             "participant": None, "network": "ETH_EXT",
             "message": "--connect connects ETH_EXT to a real bus, which does not wait for the virtual time: the run goes at speed 1 (real time), not as fast as possible",
+        })
+    elif connected_outside and req.get("speed", 1) != 1:
+        findings.append({
+            "severity": "note", "code": "outside-not-real-time",
+            "file": cfg_path, "line": None, "participant": None, "network": "ETH_EXT",
+            "message": "External devices stay on wall-clock time when the simulation runs at another speed.",
         })
 
     if "0.0.0.0" in text or name == "network.yaml":
@@ -734,6 +738,18 @@ def inspect_config(
     result = "passed"
     exit_code = 0
     if not file_only:
+        if connected_outside:
+            for setting, enabled in (("start_paused", req.get("start_paused")), ("after_scenario pause", after_scenario == "pause")):
+                if not enabled:
+                    continue
+                if outside_locked:
+                    result, exit_code = "failed", 1
+                findings.append({
+                    "severity": "error" if outside_locked else "note",
+                    "code": "outside-real-time" if outside_locked else "outside-not-real-time",
+                    "file": req_path or cfg_path, "line": None, "participant": None, "network": "ETH_EXT",
+                    "message": f"{setting}: external devices continue while the simulation is paused.",
+                })
         if name == "check-error.yaml" or fault == "check-error":
             result = "failed"
             exit_code = 1
@@ -788,8 +804,8 @@ def inspect_config(
         "file_sha256": sha,
         "hot_eligibility": elig,
     }
-    if outside is not None:
-        doc["time_lock"] = {"locked": time_policy != "free", "because": ["ETH_EXT"]}
+    if connected_outside:
+        doc["time_lock"] = {"locked": outside_locked, "because": ["ETH_EXT"]}
     else:
         doc["time_lock"] = {"locked": False, "because": []}
     if scenario:
