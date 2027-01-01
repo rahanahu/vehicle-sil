@@ -4905,6 +4905,22 @@
     "designSaveFailedStart": {
       "source": "「開始」では保存済みの構成ファイルを使います。未保存の編集内容は実行に反映されません。",
       "target": "Start uses the saved configuration file. Unsaved edits will not be included in the run."
+    },
+    "3715782155604581409": {
+      "source": "失敗した条件（{$INTERPOLATION} 件）",
+      "target": "Failed conditions ({$INTERPOLATION})"
+    },
+    "8073672459840519728": {
+      "source": "失敗した書き込み（{$INTERPOLATION} 件）",
+      "target": "Failed writes ({$INTERPOLATION})"
+    },
+    "1321292987553970312": {
+      "source": "CAN 証拠（一致 {$INTERPOLATION} 件）",
+      "target": "CAN evidence ({$INTERPOLATION} matched)"
+    },
+    "435742072114700092": {
+      "source": "デコード済み信号なし",
+      "target": "No decoded signals"
     }
   }
 }

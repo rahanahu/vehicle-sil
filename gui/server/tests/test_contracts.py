@@ -1803,6 +1803,58 @@ def test_scenario_provenance_and_case_contracts() -> None:
 
     step_legacy = C.ScenarioStepSummary.model_validate({"index": 1, "status": "passed"})
     assert step_legacy.file is None and step_legacy.name is None and step_legacy.call_stack is None
+    assert step_legacy.failure is None and step_legacy.can_evidence is None
+    assert "failure" not in step_legacy.model_dump(exclude_unset=True)
+    assert "can_evidence" not in step_legacy.model_dump(exclude_unset=True)
+
+    # 1b. ScenarioStepSummary structured failure & can_evidence (OmitOnly rejects explicit None)
+    for bad_null in (
+        {"index": 1, "status": "failed", "failure": None},
+        {"index": 1, "status": "passed", "can_evidence": None},
+        {
+            "index": 1,
+            "status": "passed",
+            "can_evidence": {"network": "CAN1", "kind": "raw", "matched_count": True, "signals": []},
+        },
+        {
+            "index": 1,
+            "status": "failed",
+            "failure": {"at_ms": float("nan"), "code": "x", "conditions": [], "writes": []},
+        },
+    ):
+        with pytest.raises(ValidationError):
+            C.ScenarioStepSummary.model_validate(bad_null)
+
+    step_structured = C.ScenarioStepSummary.model_validate({
+        "index": 2,
+        "status": "failed",
+        "kind": "expect_can",
+        "failure": {
+            "at_ms": 150.0,
+            "code": "scenario-failed",
+            "conditions": [
+                {
+                    "variable": "Dashboard.speed",
+                    "expected": [{"op": "ge", "value": 1500, "tolerance": None}],
+                    "actual": 1200,
+                    "sample_ms": 150.0,
+                },
+            ],
+            "writes": [],
+        },
+        "can_evidence": {
+            "network": "CAN1",
+            "kind": "raw",
+            "can_id": 0x123,
+            "extended": False,
+            "matched_count": 0,
+            "signals": [],
+        },
+    })
+    assert step_structured.failure is not None and len(step_structured.failure.conditions) == 1
+    assert step_structured.failure.writes == []
+    assert step_structured.can_evidence is not None and step_structured.can_evidence.matched_count == 0
+    assert step_structured.can_evidence.signals == []
 
     # 2. SessionScenarioSummary with case present, None, or omitted
     base_sc = {
@@ -1811,7 +1863,7 @@ def test_scenario_provenance_and_case_contracts() -> None:
         "status": "passed",
         "step_count": 1,
         "over_at_ms": 100,
-        "steps": [step_with.model_dump()],
+        "steps": [step_with.model_dump(exclude_unset=True)],
         "steps_omitted": 0,
         "handed_over": False,
     }

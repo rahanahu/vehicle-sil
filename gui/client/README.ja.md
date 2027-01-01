@@ -161,6 +161,30 @@ try {
   - `problem`: `{ code, message } | null` — 接続エラーを最優先し、それ以外はランチャー異常終了・実行失敗・直近の操作失敗のうち最新のもの（変数書き込み失敗は `variable.get().problem` に出ます）。
 - **`clock`**: `{ sim_ms, speed, actual_speed, pacing }`（`pacing`: `'not-paced' | 'on-time' | 'late'`）。`sim_ms` は頻繁に更新されるため `status` から分離しています。実行がアクティブな間は、受信した `values` フレームに含まれるより新しい `sim_ms` も取り込むため、高頻度な変数 watch に対して時計表示が遅れません。実行切り替え時にリセットされ、終了・異常終了・後処理中（`finishing`）のセッション時刻を超えることはありません。
 - **`controls`**: `{ start, stop, force_stop, pause, resume, step, run_until, speed, save, write }`。各項目は `{ ok, reason, caution }` で、`reason` と `caution` は `{ code, message } | null` です。英語の `message` ではなく `code` で分岐してください。全 `controls.*.reason.code` と `caution.code` の網羅表（および `--time-policy` 優先順位・`free` 既定速度）は [docs/ja/gui-custom-screen.md](../../docs/ja/gui-custom-screen.md#操作の理由コード注意コードと---time-policy) の「操作の理由コード・注意コードと `--time-policy`」を参照してください。
+- **`scenario`**: `Readable<FrontScenario | null>`（`{ file, name, case?, params?, step_count, steps, steps_omitted, status, handed_over, over_at_ms }`）。`steps` の各 `ScenarioStep` は、任意の構造化 `failure`（`ScenarioStepFailure`: `at_ms`、`code`、`conditions[]`、`writes[]`）および `can_evidence`（`ScenarioStepCanEvidence`: `network`、`kind`、`matched_count`、`signals[]`、対象 ID/PGN・時刻メタデータ）をステップ本体に昇格して公開します。失敗条件・書き込み失敗・CAN 証拠を得るために `step.message` を文字列パースしないでください。未提供時はキー自体を省略（`undefined`）して空オブジェクトを捏造せず、提供済みの空配列（`conditions: []`、`writes: []`、`signals: []`）と `matched_count: 0` はそのまま保持されます。実行中は決定済み `expect_can` の `scenario_step` イベントで `can_evidence` が届き、実行結果（`result`）で `failure` が揃います（いずれも `GET api/session` 再接続後も保持されます）。
+
+```ts
+import type { ScenarioStep } from '@vehicle-sil/gui-client';
+
+function describeStepFailure(step: ScenarioStep): string[] {
+  const lines: string[] = [];
+  if (step.failure) {
+    for (const c of step.failure.conditions) {
+      lines.push(`${c.variable}: actual=${c.actual ?? 'none'} @ ${c.sample_ms ?? '-'} ms`);
+    }
+    for (const w of step.failure.writes) {
+      lines.push(`${w.variable}: applied=${w.applied ?? 'unknown'} (${w.reason ?? 'none'})`);
+    }
+  }
+  if (step.can_evidence) {
+    lines.push(`${step.can_evidence.network}: matched=${step.can_evidence.matched_count}`);
+    for (const s of step.can_evidence.signals) {
+      lines.push(`${s.name}: expected=${s.expected}, actual=${s.actual}, matched=${s.matched}`);
+    }
+  }
+  return lines;
+}
+```
 
 ### `run`、`time`、`until()`
 

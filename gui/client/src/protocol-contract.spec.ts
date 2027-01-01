@@ -2288,4 +2288,103 @@ describe('v0.13.0 >2^53 bigint HTTP & WS wire precision', () => {
       expect(msg.peers['Engine'].sample_seq).toBe(1844674407370955161n);
     }
   });
+
+  it('validates ScenarioStep failure and can_evidence against generated OpenAPI 3.1 SessionResponse schema', async () => {
+    const { openapi } = await protocolSchemas(protocolDir());
+    const paths = openapi['paths'] as Record<string, Record<string, JsonSchema>>;
+    const sessionRespSchema = (
+      paths['/api/session']['get']['responses'] as Record<
+        string,
+        { content: { 'application/json': { schema: JsonSchema } } }
+      >
+    )['200'].content['application/json'].schema;
+
+    const baseResp = structuredClone(
+      (buildProtocolExample('session-ended') as { response: Record<string, unknown> }).response,
+    );
+    const baseSession = baseResp['session'] as Record<string, unknown>;
+    baseSession['scenario'] = {
+      file: 'scenarios/check.yaml',
+      name: 'check',
+      status: 'failed',
+      step_count: 2,
+      over_at_ms: 200,
+      steps_omitted: 0,
+      handed_over: false,
+      steps: [
+        {
+          index: 1,
+          status: 'passed',
+          kind: 'set',
+          text: 'set Engine.throttle = 50',
+          line: 3,
+          start_ms: 0,
+          at_ms: 0,
+          end_ms: 0,
+          code: null,
+          message: null,
+          call_stack: null,
+        },
+        {
+          index: 2,
+          status: 'failed',
+          kind: 'expect_can',
+          text: 'expect_can CAN1 0x123',
+          line: 8,
+          start_ms: 50,
+          at_ms: 200,
+          end_ms: 200,
+          code: 'scenario-failed',
+          message: 'no frame matched',
+          call_stack: null,
+          failure: {
+            at_ms: 200,
+            code: 'scenario-failed',
+            conditions: [],
+            writes: [
+              {
+                variable: 'Engine.throttle',
+                at_ms: 50,
+                value: 50,
+                applied: false,
+                reason: 'late',
+              },
+            ],
+          },
+          can_evidence: {
+            network: 'CAN1',
+            kind: 'raw',
+            can_id: 0x123,
+            extended: false,
+            matched_count: 0,
+            signals: [],
+          },
+        },
+      ],
+    };
+
+    expect(validateAgainstSchema(openapi, sessionRespSchema, baseResp)).toEqual([]);
+    const parsed = readSessionResponse(baseResp);
+    expect(parsed?.unreadable).toEqual([]);
+    expect('failure' in (parsed?.scenario?.steps[0] ?? {})).toBe(false);
+    expect('can_evidence' in (parsed?.scenario?.steps[0] ?? {})).toBe(false);
+    expect(parsed?.scenario?.steps[1]?.failure?.conditions).toEqual([]);
+    expect(parsed?.scenario?.steps[1]?.failure?.writes).toHaveLength(1);
+    expect(parsed?.scenario?.steps[1]?.can_evidence?.matched_count).toBe(0);
+    expect(parsed?.scenario?.steps[1]?.can_evidence?.signals).toEqual([]);
+
+    // Explicit null on failure / can_evidence is rejected by the OpenAPI schema (OmitOnly).
+    const withNullFailure = structuredClone(baseResp);
+    (
+      (
+        (withNullFailure['session'] as Record<string, unknown>)['scenario'] as Record<
+          string,
+          unknown
+        >
+      )['steps'] as Record<string, unknown>[]
+    )[0]['failure'] = null;
+    expect(
+      validateAgainstSchema(openapi, sessionRespSchema, withNullFailure).length,
+    ).toBeGreaterThan(0);
+  });
 });

@@ -123,6 +123,292 @@ def test_session_projection_scenario_sanitization_and_merge() -> None:
     assert summary["params"][0] is not sanitized[0]
 
 
+def test_session_projection_step_failure_and_can_evidence_preservation_and_bounds() -> None:
+    # 1. Absent / null / non-object omits failure and can_evidence keys completely (never fabricates None).
+    plain = session_projection.sanitize_scenario_step({"index": 1, "status": "passed"}, None, 100)
+    assert "failure" not in plain and "can_evidence" not in plain
+    nulls = session_projection.sanitize_scenario_step(
+        {"index": 1, "status": "failed", "failure": None, "can_evidence": None}, None, 100,
+    )
+    assert "failure" not in nulls and "can_evidence" not in nulls
+    non_obj = session_projection.sanitize_scenario_step(
+        {"index": 1, "status": "failed", "failure": ["bad"], "can_evidence": "bad"}, None, 100,
+    )
+    assert "failure" not in non_obj and "can_evidence" not in non_obj
+
+    # 2. Empty arrays and zero matched_count are strictly preserved when present.
+    empty_ev_step = session_projection.sanitize_scenario_step(
+        {
+            "index": 2,
+            "kind": "expect_can",
+            "status": "failed",
+            "failure": {"at_ms": 200.0, "code": "scenario-failed", "conditions": [], "writes": []},
+            "can_evidence": {
+                "network": "CAN1",
+                "kind": "raw",
+                "can_id": 0x123,
+                "extended": False,
+                "matched_count": 0,
+                "signals": [],
+            },
+        },
+        None,
+        100,
+    )
+    assert empty_ev_step["failure"] == {
+        "at_ms": 200.0,
+        "code": "scenario-failed",
+        "conditions": [],
+        "writes": [],
+    }
+    assert empty_ev_step["can_evidence"] == {
+        "network": "CAN1",
+        "kind": "raw",
+        "can_id": 0x123,
+        "extended": False,
+        "matched_count": 0,
+        "signals": [],
+    }
+
+    # 3. Carry-forward rules: failure carries forward ONLY while status == "failed", drops on non-failed;
+    #    can_evidence carries forward on partial update.
+    partial_failed = session_projection.sanitize_scenario_step(
+        {"index": 2, "status": "failed"}, empty_ev_step, 100,
+    )
+    assert partial_failed["failure"] == empty_ev_step["failure"]
+    assert partial_failed["can_evidence"] == empty_ev_step["can_evidence"]
+
+    partial_passed = session_projection.sanitize_scenario_step(
+        {"index": 2, "status": "passed"}, empty_ev_step, 100,
+    )
+    assert "failure" not in partial_passed
+    assert partial_passed["can_evidence"] == empty_ev_step["can_evidence"]
+
+    # Non-failed step with failure payload also omits failure.
+    passed_with_failure = session_projection.sanitize_scenario_step(
+        {"index": 2, "status": "passed", "failure": {"at_ms": 1, "code": "x", "conditions": [], "writes": []}},
+        None,
+        100,
+    )
+    assert "failure" not in passed_with_failure
+
+    # 4. Rich failure (conditions + compared + availability + transition + writes) & J1939 can_evidence.
+    rich_step = session_projection.sanitize_scenario_step(
+        {
+            "index": 3,
+            "status": "failed",
+            "failure": {
+                "at_ms": 150.5,
+                "code": "scenario-failed",
+                "conditions": [
+                    {
+                        "variable": "Dashboard.speed",
+                        "expected": [
+                            {"op": "near", "value": None, "variable": "Engine.speed", "tolerance": 50.0},
+                            {"op": "eq", "value": False, "tolerance": None},
+                        ],
+                        "actual": 0,
+                        "sample_ms": 150.0,
+                        "compared": [{"variable": "Engine.speed", "value": 1800, "sample_ms": 150.0}],
+                        "expected_availability": "active",
+                        "actual_availability": "inactive",
+                        "availability_ms": 150.0,
+                        "availability_since_ms": 100.0,
+                        "availability_reason": "mismatch",
+                        "expected_transition": "rising",
+                        "previous": 1200,
+                        "previous_sample_ms": 140.0,
+                        "transition_reason": "mismatch",
+                    },
+                ],
+                "writes": [
+                    {
+                        "variable": "Engine.throttle",
+                        "at_ms": 50.0,
+                        "value": 50,
+                        "applied": False,
+                        "reason": "late",
+                        "expected_apply_ms": 50.0,
+                        "actual_apply_ms": 60.0,
+                    },
+                ],
+            },
+            "can_evidence": {
+                "network": "CAN1",
+                "kind": "j1939",
+                "message": "EEC1",
+                "pgn": 61444,
+                "sa": 0,
+                "da": 255,
+                "at_ms": 120.0,
+                "started_at_ms": 100.0,
+                "observable_at_ms": 120.0,
+                "ack_at_ms": 125.0,
+                "first_seq": 10,
+                "last_seq": 12,
+                "matched_count": 2,
+                "signals": [
+                    {"name": "EngineSpeed", "expected": ">= 1500", "actual": "1200", "state": "ok", "matched": False},
+                ],
+            },
+        },
+        None,
+        100,
+    )
+    assert rich_step["failure"]["conditions"][0]["actual"] == 0
+    assert rich_step["failure"]["conditions"][0]["expected"][1]["value"] is False
+    assert rich_step["failure"]["conditions"][0]["compared"][0]["variable"] == "Engine.speed"
+    assert rich_step["failure"]["conditions"][0]["expected_availability"] == "active"
+    assert rich_step["failure"]["conditions"][0]["expected_transition"] == "rising"
+    assert rich_step["failure"]["writes"][0]["expected_apply_ms"] == 50.0
+    assert rich_step["can_evidence"]["pgn"] == 61444
+    assert rich_step["can_evidence"]["signals"][0]["matched"] is False
+
+    # 5. Adversarial inputs: NaN/Inf, bool-as-number, lone surrogates, non-object elements, 10,000-element arrays.
+    huge_conditions = ["bad", 123, {"variable": 99}] + [
+        {
+            "variable": f"V.x_{i}\ud800",
+            "expected": [
+                "not-a-dict",
+                {"op": "ge", "value": float("nan"), "tolerance": float("inf")},
+                {"op": "eq", "value": True, "tolerance": True},
+            ],
+            "actual": float("-inf"),
+            "sample_ms": True,
+        }
+        for i in range(10_000)
+    ]
+    huge_writes = ["bad", {"variable": None}] + [
+        {
+            "variable": f"W.y_{i}\udc00",
+            "at_ms": float("nan"),
+            "value": float("inf"),
+            "applied": 1,
+            "reason": "r" * 200,
+            "expected_apply_ms": True,
+            "actual_apply_ms": float("-inf"),
+        }
+        for i in range(10_000)
+    ]
+    adv_failure = session_projection.sanitize_step_failure(
+        {
+            "at_ms": float("nan"),
+            "code": "bad\ud800code",
+            "conditions": huge_conditions,
+            "writes": huge_writes,
+        },
+        30,
+    )
+    assert adv_failure is not None
+    assert adv_failure["at_ms"] is None
+    assert "\ud800" not in adv_failure["code"]
+    assert len(adv_failure["conditions"]) == session_projection.MAX_FAILURE_CONDITIONS
+    assert len(adv_failure["writes"]) == session_projection.MAX_FAILURE_WRITES
+    c0 = adv_failure["conditions"][0]
+    assert "\ud800" not in c0["variable"]
+    assert c0["actual"] is None and c0["sample_ms"] is None
+    assert c0["expected"][0]["value"] is None and c0["expected"][0]["tolerance"] is None
+    assert c0["expected"][1]["value"] is True and c0["expected"][1]["tolerance"] is None
+    w0 = adv_failure["writes"][0]
+    assert "\udc00" not in w0["variable"]
+    assert w0["at_ms"] is None and w0["value"] is None and w0["applied"] is None
+    assert w0["expected_apply_ms"] is None and w0["actual_apply_ms"] is None
+    assert w0["reason"].endswith("more characters)")
+
+    # Bool matched_count rejected; NaN/Inf/bool optional timestamps dropped; huge signals capped & surrogates cleaned.
+    assert session_projection.sanitize_can_evidence(
+        {"network": "CAN1", "kind": "raw", "matched_count": True, "signals": []}, 30,
+    ) is None
+    assert session_projection.sanitize_can_evidence(
+        {"network": "CAN1", "kind": "raw", "matched_count": -1, "signals": []}, 30,
+    ) is None
+    huge_signals = ["junk", {"name": "no-bool", "matched": 1}] + [
+        {
+            "name": f"Sig_{i}\ud800",
+            "expected": "x" * 100,
+            "actual": "y\udc00",
+            "state": "ok",
+            "matched": (i % 2 == 0),
+        }
+        for i in range(10_000)
+    ]
+    adv_ev = session_projection.sanitize_can_evidence(
+        {
+            "network": "CAN\ud800",
+            "kind": "raw",
+            "can_id": True,
+            "extended": 1,
+            "at_ms": float("inf"),
+            "started_at_ms": True,
+            "observable_at_ms": float("nan"),
+            "ack_at_ms": 12.5,
+            "seq": False,
+            "matched_count": 0,
+            "signals": huge_signals,
+        },
+        30,
+    )
+    assert adv_ev is not None
+    assert "\ud800" not in adv_ev["network"]
+    assert "can_id" not in adv_ev and "extended" not in adv_ev and "seq" not in adv_ev
+    assert "at_ms" not in adv_ev and "started_at_ms" not in adv_ev and "observable_at_ms" not in adv_ev
+    assert adv_ev["ack_at_ms"] == 12.5
+    assert adv_ev["matched_count"] == 0
+    assert len(adv_ev["signals"]) == session_projection.MAX_CAN_EVIDENCE_SIGNALS
+    assert "\ud800" not in adv_ev["signals"][0]["name"]
+    assert "\udc00" not in adv_ev["signals"][0]["actual"]
+
+    # 6. Malformed failure / can_evidence missing required arrays are rejected (never fabricated)
+    #    and never overwrite a previously valid failure / can_evidence on partial update.
+    for bad_failure in (
+        {},
+        {"bogus": 1},
+        {"conditions": []},
+        {"writes": []},
+        {"conditions": "bad", "writes": 123},
+        {"conditions": None, "writes": []},
+    ):
+        assert session_projection.sanitize_step_failure(bad_failure, 100) is None
+        omitted = session_projection.sanitize_scenario_step(
+            {"index": 2, "status": "failed", "failure": bad_failure}, None, 100,
+        )
+        assert "failure" not in omitted
+        preserved = session_projection.sanitize_scenario_step(
+            {"index": 2, "status": "failed", "failure": bad_failure}, rich_step, 100,
+        )
+        assert preserved["failure"] == rich_step["failure"]
+
+    for bad_ev in (
+        {"network": "CAN1", "kind": "raw", "matched_count": 0},
+        {"network": "CAN1", "kind": "raw", "matched_count": 0, "signals": None},
+        {"network": "CAN1", "kind": "raw", "matched_count": 0, "signals": "bad"},
+        {"network": "CAN1", "kind": "raw", "matched_count": 0, "signals": {}},
+    ):
+        assert session_projection.sanitize_can_evidence(bad_ev, 100) is None
+        omitted_ev = session_projection.sanitize_scenario_step(
+            {"index": 2, "status": "failed", "can_evidence": bad_ev}, None, 100,
+        )
+        assert "can_evidence" not in omitted_ev
+        preserved_ev = session_projection.sanitize_scenario_step(
+            {"index": 2, "status": "failed", "can_evidence": bad_ev}, rich_step, 100,
+        )
+        assert preserved_ev["can_evidence"] == rich_step["can_evidence"]
+
+    # 7. Explicit null on partial update preserves prior valid failure/can_evidence on failed steps
+    #    (matching TS mergeStep parity), while non-failed transition still clears failure.
+    partial_null_failed = session_projection.sanitize_scenario_step(
+        {"index": 3, "status": "failed", "failure": None, "can_evidence": None}, rich_step, 100,
+    )
+    assert partial_null_failed["failure"] == rich_step["failure"]
+    assert partial_null_failed["can_evidence"] == rich_step["can_evidence"]
+
+    partial_null_passed = session_projection.sanitize_scenario_step(
+        {"index": 3, "status": "passed", "failure": None, "can_evidence": None}, rich_step, 100,
+    )
+    assert "failure" not in partial_null_passed
+    assert partial_null_passed["can_evidence"] == rich_step["can_evidence"]
+
+
 def test_session_logs_store_eviction_shared_bucket_and_replay_dedup() -> None:
     limits = session_projection.Limits(log_lines_per_source=2, log_sources=1, log_bytes=10_000)
     store = session_logs._LogStore(limits)

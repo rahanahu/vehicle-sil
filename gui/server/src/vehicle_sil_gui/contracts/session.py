@@ -10,6 +10,7 @@ from .base import (
     AtMs,
     CommandId,
     ContractModel,
+    FiniteFloat,
     FiniteNumber,
     NonEmptyStr,
     NonEmptyUtf8Str,
@@ -197,6 +198,84 @@ class SessionProblem(ContractModel):
     detail: Any
 
 
+ScenarioStepFailureScalar = StrictBool | StrictInt | FiniteFloat
+
+
+class ScenarioStepExpectedComparisonSummary(OpenContractModel):
+    op: Utf8Str
+    value: ScenarioStepFailureScalar | None = None
+    variable: Annotated[Utf8Str | None, OmitOnly] = None
+    tolerance: FiniteNumber | None = None
+
+
+class ScenarioStepComparedValueSummary(OpenContractModel):
+    variable: Utf8Str
+    value: ScenarioStepFailureScalar | None = None
+    sample_ms: FiniteNumber | None = None
+
+
+class ScenarioStepFailedConditionSummary(OpenContractModel):
+    variable: Utf8Str
+    expected: list[ScenarioStepExpectedComparisonSummary]
+    actual: ScenarioStepFailureScalar | None = None
+    sample_ms: FiniteNumber | None = None
+    compared: Annotated[list[ScenarioStepComparedValueSummary] | None, OmitOnly] = None
+    expected_availability: Annotated[Utf8Str | None, OmitOnly] = None
+    actual_availability: Utf8Str | None = None
+    availability_ms: FiniteNumber | None = None
+    availability_since_ms: FiniteNumber | None = None
+    availability_reason: Utf8Str | None = None
+    expected_transition: Annotated[Utf8Str | None, OmitOnly] = None
+    previous: ScenarioStepFailureScalar | None = None
+    previous_sample_ms: FiniteNumber | None = None
+    transition_reason: Utf8Str | None = None
+
+
+class ScenarioStepFailedWriteSummary(OpenContractModel):
+    variable: Utf8Str
+    at_ms: FiniteNumber | None = None
+    value: ScenarioStepFailureScalar | None = None
+    applied: StrictBool | None = None
+    reason: Utf8Str | None = None
+    expected_apply_ms: FiniteNumber | None = None
+    actual_apply_ms: FiniteNumber | None = None
+
+
+class ScenarioStepFailureSummary(OpenContractModel):
+    at_ms: FiniteNumber | None = None
+    code: Utf8Str | None = None
+    conditions: list[ScenarioStepFailedConditionSummary]
+    writes: list[ScenarioStepFailedWriteSummary]
+
+
+class ScenarioStepCanSignalEvidenceSummary(OpenContractModel):
+    name: Utf8Str
+    expected: Utf8Str
+    actual: Utf8Str
+    state: Utf8Str
+    matched: StrictBool
+
+
+class ScenarioStepCanEvidenceSummary(OpenContractModel):
+    network: Utf8Str
+    kind: Utf8Str
+    message: Annotated[Utf8Str | None, OmitOnly] = None
+    can_id: Annotated[NonNegInt | None, OmitOnly] = None
+    extended: Annotated[StrictBool | None, OmitOnly] = None
+    pgn: Annotated[NonNegInt | None, OmitOnly] = None
+    sa: Annotated[NonNegInt | None, OmitOnly] = None
+    da: Annotated[NonNegInt | None, OmitOnly] = None
+    at_ms: Annotated[FiniteNumber | None, OmitOnly] = None
+    started_at_ms: Annotated[FiniteNumber | None, OmitOnly] = None
+    observable_at_ms: Annotated[FiniteNumber | None, OmitOnly] = None
+    ack_at_ms: Annotated[FiniteNumber | None, OmitOnly] = None
+    seq: Annotated[NonNegInt | None, OmitOnly] = None
+    first_seq: Annotated[NonNegInt | None, OmitOnly] = None
+    last_seq: Annotated[NonNegInt | None, OmitOnly] = None
+    matched_count: NonNegInt
+    signals: list[ScenarioStepCanSignalEvidenceSummary]
+
+
 class ScenarioStepSummary(OpenContractModel):
     index: PosInt
     status: Utf8Str
@@ -212,6 +291,8 @@ class ScenarioStepSummary(OpenContractModel):
     code: Utf8Str | None = None
     message: Utf8Str | None = None
     call_stack: list[ScenarioCallFrame] | None = None
+    failure: Annotated[ScenarioStepFailureSummary | None, OmitOnly] = None
+    can_evidence: Annotated[ScenarioStepCanEvidenceSummary | None, OmitOnly] = None
 
 
 class SessionScenarioSummary(ContractModel):

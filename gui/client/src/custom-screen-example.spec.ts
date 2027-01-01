@@ -2178,4 +2178,61 @@ describe('custom HTML/CSS screen example and contracts', () => {
       dispose();
     }
   });
+
+  it('summarizeStepFailure reads promoted failure and can_evidence without parsing step.message', () => {
+    expect(
+      screenMod.summarizeStepFailure({
+        index: 1,
+        line: 5,
+        kind: 'expect',
+        text: 'expect Engine.speed ge 1500',
+        status: 'failed',
+        start_ms: 0,
+        at_ms: 100,
+        end_ms: 100,
+        code: 'scenario-failed',
+        message: 'actual 1200 (expected >= 1500)',
+      }),
+    ).toEqual({ conditions: null, writes: null, canEvidence: null });
+
+    expect(
+      screenMod.summarizeStepFailure({
+        index: 2,
+        line: 10,
+        kind: 'expect_can',
+        text: 'expect_can CAN1 0x123',
+        status: 'failed',
+        start_ms: 0,
+        at_ms: 200,
+        end_ms: 200,
+        code: 'scenario-failed',
+        message: 'no match',
+        failure: {
+          at_ms: 200,
+          code: 'scenario-failed',
+          conditions: [
+            {
+              variable: 'Dashboard.speed',
+              expected: [{ op: 'ge', value: 1500, tolerance: null }],
+              actual: 0,
+              sample_ms: 200,
+            },
+          ],
+          writes: [],
+        },
+        can_evidence: {
+          network: 'CAN1',
+          kind: 'raw',
+          can_id: 0x123,
+          extended: false,
+          matched_count: 0,
+          signals: [],
+        },
+      }),
+    ).toEqual({
+      conditions: [{ variable: 'Dashboard.speed', actual: 0, sampleMs: 200, expectedCount: 1 }],
+      writes: [],
+      canEvidence: { network: 'CAN1', kind: 'raw', matchedCount: 0, signals: [] },
+    });
+  });
 });

@@ -713,3 +713,170 @@ def test_discard_failed_start_removes_timeline_and_canlog_sidecar(tmp_path: Path
             assert not sidecar.exists()
 
     asyncio.run(main())
+
+
+def test_scenario_step_failure_and_can_evidence_survive_session_reconnect(tmp_path: Path) -> None:
+    """GET /api/session reconnect preserves step.failure and step.can_evidence (including []/0 and oversized results)."""
+    from vehicle_sil_gui import contracts as C
+    from vehicle_sil_gui.session_projection import Limits
+
+    root = _simple_config(tmp_path)
+    (root / "scenarios").mkdir()
+    (root / "scenarios" / "check.yaml").write_text("vehicle_sil_scenario: 2\nsteps: []\n", encoding="utf-8")
+
+    can_ev_zero = {
+        "network": "CAN1",
+        "kind": "raw",
+        "can_id": 0x123,
+        "extended": False,
+        "matched_count": 0,
+        "signals": [],
+    }
+    step1_failure = {
+        "at_ms": 150.0,
+        "code": "scenario-failed",
+        "conditions": [
+            {
+                "variable": "Dashboard.speed",
+                "expected": [{"op": "ge", "value": 1500, "tolerance": None}],
+                "actual": 1200,
+                "sample_ms": 150.0,
+            },
+        ],
+        "writes": [
+            {
+                "variable": "Engine.throttle",
+                "at_ms": 50.0,
+                "value": 50,
+                "applied": False,
+                "reason": "late",
+            },
+        ],
+    }
+    step2_failure = {
+        "at_ms": 200.0,
+        "code": "scenario-failed",
+        "conditions": [],
+        "writes": [],
+    }
+
+    async def main() -> None:
+        async with in_process_gui(root) as app:
+            sock = await app.client.ws()
+            await sock.until(is_synced)
+            status, _ = await app.client.post(
+                "api/run", {"file": "simple.yaml", "scenario": "scenarios/check.yaml"},
+            )
+            assert status == 200
+            run = app.runtime.runs[0]
+            assert run.started.is_set()
+
+            run.emit("run_start", run="r-1")
+            run.emit("phase", phase="running")
+            # Live step 1: plain failed step (no failure object yet, no can_evidence)
+            run.emit(
+                "scenario_step",
+                index=1,
+                line=5,
+                kind="expect",
+                text="expect Dashboard.speed ge 1500",
+                status="failed",
+                start_ms=50.0,
+                at_ms=150.0,
+                end_ms=150.0,
+                code="scenario-failed",
+                message="actual 1200",
+            )
+            # Live step 2: expect_can failed with can_evidence (matched_count=0, signals=[]) and no failure yet
+            run.emit(
+                "scenario_step",
+                index=2,
+                line=10,
+                kind="expect_can",
+                text="expect_can CAN1 0x123",
+                status="failed",
+                start_ms=150.0,
+                at_ms=200.0,
+                end_ms=200.0,
+                code="scenario-failed",
+                message="no matching CAN frame",
+                can_evidence=can_ev_zero,
+            )
+            await sock.until(
+                lambda m: m.get("type") == "event"
+                and m["event"].get("event") == "scenario_step"
+                and m["event"].get("index") == 2
+            )
+
+            # Mid-run GET /api/session reconnect before result
+            st, mid = await app.client.get("api/session")
+            assert st == 200
+            C.SessionResponse.model_validate(mid)
+            mid_steps = mid["session"]["scenario"]["steps"]
+            assert "failure" not in mid_steps[0] and "can_evidence" not in mid_steps[0]
+            assert "failure" not in mid_steps[1]
+            assert mid_steps[1]["can_evidence"] == can_ev_zero
+
+            # Final result arrives (with huge padding so summary.result is oversized and stripped,
+            # verifying summary.scenario.steps remains authoritative on reconnect)
+            run.emit(
+                "result",
+                result={
+                    "vehicle_sil_run": 3,
+                    "result": "failed",
+                    "end": "completed",
+                    "ok": False,
+                    "padding": "x" * (Limits().object_bytes + 1024),
+                    "scenario": {
+                        "file": "scenarios/check.yaml",
+                        "name": "check",
+                        "status": "failed",
+                        "over_at_ms": 200.0,
+                        "steps": [
+                            {
+                                "index": 1,
+                                "line": 5,
+                                "kind": "expect",
+                                "text": "expect Dashboard.speed ge 1500",
+                                "status": "failed",
+                                "start_ms": 50.0,
+                                "at_ms": 150.0,
+                                "end_ms": 150.0,
+                                "code": "scenario-failed",
+                                "message": "actual 1200",
+                                "failure": step1_failure,
+                            },
+                            {
+                                "index": 2,
+                                "line": 10,
+                                "kind": "expect_can",
+                                "text": "expect_can CAN1 0x123",
+                                "status": "failed",
+                                "start_ms": 150.0,
+                                "at_ms": 200.0,
+                                "end_ms": 200.0,
+                                "code": "scenario-failed",
+                                "message": "no matching CAN frame",
+                                "can_evidence": can_ev_zero,
+                                "failure": step2_failure,
+                            },
+                        ],
+                    },
+                },
+            )
+            await run.finish(returncode=1)
+            await sock.until(is_ended)
+
+            # Post-end GET /api/session reconnect preserves both failure and can_evidence even when result was oversized
+            st, after = await app.client.get("api/session")
+            assert st == 200
+            C.SessionResponse.model_validate(after)
+            assert "scenario" not in after["session"]["result"]
+            after_steps = after["session"]["scenario"]["steps"]
+            assert after_steps[0]["failure"] == step1_failure
+            assert "can_evidence" not in after_steps[0]
+            assert after_steps[1]["failure"] == step2_failure
+            assert after_steps[1]["can_evidence"] == can_ev_zero
+            await sock.close()
+
+    asyncio.run(main())

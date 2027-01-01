@@ -17,11 +17,12 @@ import {
   speedLabel,
 } from './labels';
 import { formatCallFrame } from './scenario-panel';
+import { ScenarioStepDetail } from './scenario-step-detail';
 
 /** 実行の結果: 結果と、どう終わったか、時間の進み方、シナリオ出典・パラメータ、理由（所見）。 */
 @Component({
   selector: 'app-result-panel',
-  imports: [MatButtonModule, FindingsList, MeasurePipe],
+  imports: [MatButtonModule, FindingsList, MeasurePipe, ScenarioStepDetail],
   template: `
     <!-- ランチャーの英語の値（result、simulation、interrupted_by）は、日本語の横に並べず title に置く -->
     <div class="outcome-row">
@@ -98,6 +99,7 @@ import { formatCallFrame } from './scenario-panel';
               {{ step.message }}
             </p>
           }
+          <app-scenario-step-detail [step]="step" [testIdPrefix]="'result-scenario'" />
           @if (step.call_stack && step.call_stack.length > 0) {
             <details class="call-stack" data-testid="result-scenario-call-stack" open>
               <summary i18n>呼び出し元（{{ step.call_stack.length }} 段）</summary>

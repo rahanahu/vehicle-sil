@@ -1,4 +1,10 @@
-import { CheckResult, LauncherEvent, RunResult, SessionSummary } from './protocol';
+import {
+  CheckResult,
+  LauncherEvent,
+  RunResult,
+  SessionSummary,
+  readLauncherEvent,
+} from './protocol';
 import {
   MAX_LOG_LINES,
   MAX_LOG_LINES_PER_SOURCE,
@@ -2173,5 +2179,292 @@ describe('addProblem', () => {
       }),
     );
     expect(updated.intent).toEqual({ scenario: 'sub/scenarios/cases.yaml', case: 'load' });
+  });
+
+  it('merges step failure and can_evidence across live scenario_step, result, applySummary, and clears failure on non-failed', () => {
+    const canEvZero = {
+      network: 'CAN1',
+      kind: 'raw' as const,
+      can_id: 0x123,
+      extended: false,
+      matched_count: 0,
+      signals: [],
+    };
+    const failureDetail = {
+      at_ms: 150,
+      code: 'scenario-failed',
+      conditions: [
+        {
+          variable: 'Dashboard.speed',
+          expected: [{ op: 'ge' as const, value: 1500, tolerance: null }],
+          actual: 1200,
+          sample_ms: 150,
+        },
+      ],
+      writes: [],
+    };
+    const base = sessionFromSummary(
+      summary({
+        scenario: {
+          file: 'scenarios/can_check.yaml',
+          name: 'can_check',
+          step_count: 2,
+          steps: [],
+          steps_omitted: 0,
+          status: null,
+          over_at_ms: null,
+        },
+      }),
+    );
+
+    // 1. Live scenario_step with can_evidence (no failure yet)
+    const afterLive = applyEvents(
+      base,
+      eventsFrom(1, [
+        {
+          event: 'scenario_step',
+          step: {
+            index: 1,
+            file: 'scenarios/can_check.yaml',
+            line: 5,
+            kind: 'expect_can',
+            name: null,
+            text: 'expect_can CAN1 0x123',
+            status: 'failed',
+            start_ms: 0,
+            at_ms: 150,
+            end_ms: 150,
+            code: 'scenario-failed',
+            message: 'no match',
+            call_stack: null,
+            can_evidence: canEvZero,
+          },
+        },
+      ]),
+    );
+    expect(afterLive.scenario?.steps[0]?.can_evidence).toEqual(canEvZero);
+    expect('failure' in (afterLive.scenario?.steps[0] ?? {})).toBe(false);
+
+    // 2. Partial failed update carries forward can_evidence and adds failure; subsequent partial failed carries forward both.
+    const afterFailure = applyEvents(
+      afterLive,
+      eventsFrom(2, [
+        {
+          event: 'scenario_step',
+          step: {
+            index: 1,
+            file: null,
+            line: 5,
+            kind: 'expect_can',
+            name: null,
+            text: 'expect_can CAN1 0x123',
+            status: 'failed',
+            start_ms: 0,
+            at_ms: 150,
+            end_ms: 150,
+            code: 'scenario-failed',
+            message: 'no match',
+            call_stack: null,
+            failure: failureDetail,
+          },
+        },
+        {
+          event: 'scenario_step',
+          step: {
+            index: 1,
+            file: null,
+            line: 5,
+            kind: 'expect_can',
+            name: null,
+            text: 'expect_can CAN1 0x123',
+            status: 'failed',
+            start_ms: 0,
+            at_ms: 150,
+            end_ms: 150,
+            code: 'scenario-failed',
+            message: 'no match',
+            call_stack: null,
+          },
+        },
+      ]),
+    );
+    expect(afterFailure.scenario?.steps[0]?.failure).toEqual(failureDetail);
+    expect(afterFailure.scenario?.steps[0]?.can_evidence).toEqual(canEvZero);
+
+    // 3. Transition from failed -> passed clears failure (key omitted) while keeping can_evidence.
+    const afterCleared = applyEvents(
+      afterFailure,
+      eventsFrom(4, [
+        {
+          event: 'scenario_step',
+          step: {
+            index: 1,
+            file: null,
+            line: 5,
+            kind: 'expect_can',
+            name: null,
+            text: 'expect_can CAN1 0x123',
+            status: 'passed',
+            start_ms: 0,
+            at_ms: 160,
+            end_ms: 160,
+            code: null,
+            message: null,
+            call_stack: null,
+          },
+        },
+      ]),
+    );
+    expect('failure' in (afterCleared.scenario?.steps[0] ?? {})).toBe(false);
+    expect(afterCleared.scenario?.steps[0]?.can_evidence).toEqual(canEvZero);
+
+    // 4. Final result delivers both failure and can_evidence, and applySummary reconnect preserves them.
+    const finalStep = {
+      index: 1,
+      file: 'scenarios/can_check.yaml',
+      line: 5,
+      kind: 'expect_can' as const,
+      name: null,
+      text: 'expect_can CAN1 0x123',
+      status: 'failed' as const,
+      start_ms: 0,
+      at_ms: 150,
+      end_ms: 150,
+      code: 'scenario-failed',
+      message: 'no match',
+      call_stack: null,
+      failure: failureDetail,
+      can_evidence: canEvZero,
+    };
+    const afterResult = applyEvents(
+      afterLive,
+      eventsFrom(5, [
+        {
+          event: 'result',
+          result: {
+            file: 'sim.yaml',
+            result: 'failed',
+            end: 'completed',
+            ok: false,
+            message: 'failed',
+            errors: 1,
+            warnings: 0,
+            notes: 0,
+            simulation: 'ran',
+            interrupted_by: null,
+            timing: null,
+            participants: [],
+            findings: [],
+            check: null,
+            scenario: {
+              file: 'scenarios/can_check.yaml',
+              name: 'can_check',
+              status: 'failed',
+              over_at_ms: 150,
+              steps: [finalStep],
+            },
+          } as unknown as RunResult,
+        },
+      ]),
+    );
+    expect(afterResult.scenario?.steps[0]?.failure).toEqual(failureDetail);
+    expect(afterResult.scenario?.steps[0]?.can_evidence).toEqual(canEvZero);
+
+    const reconnected = applySummary(
+      emptySession(),
+      summary({
+        state: 'ended',
+        scenario: {
+          file: 'scenarios/can_check.yaml',
+          name: 'can_check',
+          step_count: 1,
+          steps: [finalStep],
+          steps_omitted: 0,
+          status: 'failed',
+          over_at_ms: 150,
+        },
+      }),
+    );
+    expect(reconnected.scenario?.steps[0]?.failure).toEqual(failureDetail);
+    expect(reconnected.scenario?.steps[0]?.can_evidence).toEqual(canEvZero);
+
+    // 5. Malformed failure: {} or can_evidence missing signals does NOT overwrite previously valid values.
+    const malformedEv = readLauncherEvent(
+      {
+        event: 'scenario_step',
+        seq: 10,
+        t_ms: 200,
+        index: 1,
+        line: 5,
+        kind: 'expect_can',
+        text: 'expect_can CAN1 0x123',
+        status: 'failed',
+        start_ms: 0,
+        at_ms: 150,
+        end_ms: 150,
+        code: 'scenario-failed',
+        message: 'no match',
+        failure: {},
+        can_evidence: { network: 'CAN1', kind: 'raw', matched_count: 0 },
+      },
+      'event',
+      true,
+    );
+    expect(malformedEv).not.toBeNull();
+    const afterMalformed = applyEvents(afterFailure, malformedEv ? [malformedEv] : []);
+    expect(afterMalformed.scenario?.steps[0]?.failure).toEqual(failureDetail);
+    expect(afterMalformed.scenario?.steps[0]?.can_evidence).toEqual(canEvZero);
+
+    // 6. Explicit null on partial update preserves prior valid failure/can_evidence on failed steps
+    //    (matching Python sanitize_scenario_step parity), while failed -> passed clears failure.
+    const nullFailedEv = readLauncherEvent(
+      {
+        event: 'scenario_step',
+        seq: 11,
+        t_ms: 210,
+        index: 1,
+        line: 5,
+        kind: 'expect_can',
+        text: 'expect_can CAN1 0x123',
+        status: 'failed',
+        start_ms: 0,
+        at_ms: 150,
+        end_ms: 150,
+        code: 'scenario-failed',
+        message: 'no match',
+        failure: null,
+        can_evidence: null,
+      },
+      'event',
+      true,
+    );
+    const afterNullFailed = applyEvents(afterFailure, nullFailedEv ? [nullFailedEv] : []);
+    expect(afterNullFailed.scenario?.steps[0]?.failure).toEqual(failureDetail);
+    expect(afterNullFailed.scenario?.steps[0]?.can_evidence).toEqual(canEvZero);
+
+    const nullPassedEv = readLauncherEvent(
+      {
+        event: 'scenario_step',
+        seq: 12,
+        t_ms: 220,
+        index: 1,
+        line: 5,
+        kind: 'expect_can',
+        text: 'expect_can CAN1 0x123',
+        status: 'passed',
+        start_ms: 0,
+        at_ms: 160,
+        end_ms: 160,
+        code: null,
+        message: null,
+        failure: null,
+        can_evidence: null,
+      },
+      'event',
+      true,
+    );
+    const afterNullPassed = applyEvents(afterNullFailed, nullPassedEv ? [nullPassedEv] : []);
+    expect('failure' in (afterNullPassed.scenario?.steps[0] ?? {})).toBe(false);
+    expect(afterNullPassed.scenario?.steps[0]?.can_evidence).toEqual(canEvZero);
   });
 });

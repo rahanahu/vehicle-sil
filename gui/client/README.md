@@ -161,6 +161,30 @@ Data fields use the wire's snake_case names (`force_stop`, `sim_ms`, `can_write`
   - `problem`: `{ code, message } | null` — connection errors first, otherwise the newest of launcher crash, failed run, or last failed action (variable write errors appear on `variable.get().problem` instead).
 - **`clock`**: `{ sim_ms, speed, actual_speed, pacing }` (`pacing`: `'not-paced' | 'on-time' | 'late'`). Separated from `status` because `sim_ms` updates frequently. While a run is active, `sim_ms` also reflects newer `sim_ms` timestamps carried by incoming `values` frames so the displayed clock does not lag behind high-frequency variable watches; it resets on run switch and never exceeds an ended, crashed, or finishing run's session time.
 - **`controls`**: `{ start, stop, force_stop, pause, resume, step, run_until, speed, save, write }`. Each entry is `{ ok, reason, caution }` where `reason` and `caution` are `{ code, message } | null`. Branch on `code` rather than matching the English `message`. For the complete table of every `controls.*.reason.code` and `caution.code` (plus `--time-policy` precedence and `free` default speed), see "[Control reason codes, caution codes, and `--time-policy`](../../docs/gui-custom-screen.md#control-reason-codes-caution-codes-and---time-policy)" in `docs/gui-custom-screen.md`.
+- **`scenario`**: `Readable<FrontScenario | null>` (`{ file, name, case?, params?, step_count, steps, steps_omitted, status, handed_over, over_at_ms }`). Each `ScenarioStep` in `steps` promotes optional structured `failure` (`ScenarioStepFailure`: `at_ms`, `code`, `conditions[]`, `writes[]`) and `can_evidence` (`ScenarioStepCanEvidence`: `network`, `kind`, `matched_count`, `signals[]`, and target ID/PGN/timestamp metadata) directly on the step—do not parse `step.message` to recover failed conditions, writes, or CAN signals. Absent keys stay `undefined` (omitted) and are never fabricated as empty objects, while present empty arrays (`conditions: []`, `writes: []`, `signals: []`) and `matched_count: 0` are preserved as-is. During a run, `can_evidence` arrives on decided `expect_can` `scenario_step` events and `failure` arrives on the run `result` (both survive `GET api/session` reconnects).
+
+```ts
+import type { ScenarioStep } from '@vehicle-sil/gui-client';
+
+function describeStepFailure(step: ScenarioStep): string[] {
+  const lines: string[] = [];
+  if (step.failure) {
+    for (const c of step.failure.conditions) {
+      lines.push(`${c.variable}: actual=${c.actual ?? 'none'} @ ${c.sample_ms ?? '-'} ms`);
+    }
+    for (const w of step.failure.writes) {
+      lines.push(`${w.variable}: applied=${w.applied ?? 'unknown'} (${w.reason ?? 'none'})`);
+    }
+  }
+  if (step.can_evidence) {
+    lines.push(`${step.can_evidence.network}: matched=${step.can_evidence.matched_count}`);
+    for (const s of step.can_evidence.signals) {
+      lines.push(`${s.name}: expected=${s.expected}, actual=${s.actual}, matched=${s.matched}`);
+    }
+  }
+  return lines;
+}
+```
 
 ### `run`, `time`, and `until()`
 
