@@ -850,8 +850,8 @@ export class WatchRegistry {
     // Register newly created period buckets before updating existing buckets (preserves deterministic
     // bucket id allocation when a key moves from an existing bucket to a newly added shorter tier).
     const orderedWanted = [...wanted.entries()].sort(([pA], [pB]) => {
-      const aExisting = this.buckets.get(pA)?.askedKey != null ? 1 : 0;
-      const bExisting = this.buckets.get(pB)?.askedKey != null ? 1 : 0;
+      const aExisting = this.buckets.get(pA)?.serverId != null ? 1 : 0;
+      const bExisting = this.buckets.get(pB)?.serverId != null ? 1 : 0;
       return aExisting - bExisting;
     });
     for (const [periodMs, keys] of orderedWanted) {
@@ -863,12 +863,14 @@ export class WatchRegistry {
       );
       if (variablesKey === bucket.askedKey && !renew.has(periodMs)) continue;
       const isPureShrink = !renew.has(periodMs) && isPureShrinkKeys(bucket.askedKeys, askedKeys);
-      if (bucket.askedKey !== null && !isPureShrink) {
-        // Rotate bucket id so in-flight `values` frames from the previous variable set cannot
-        // falsely satisfy paused settlement for newly added variables.
-        const oldId = bucket.id;
+      if (bucket.serverId !== null && !isPureShrink) {
+        // Rotate bucket id so in-flight `values` frames from the previous server watch cannot
+        // falsely satisfy paused settlement for newly added variables or pollute a reopened handle.
+        const oldId = bucket.serverId;
         this.activeBucketsById.delete(oldId);
         this.pausedByWatchId.delete(oldId);
+        this.activeBucketsById.delete(bucket.id);
+        this.pausedByWatchId.delete(bucket.id);
         this.host.send({ type: 'unwatch', id: oldId });
         bucket.serverId = null;
         bucket.id = this.nextId++;

@@ -2973,7 +2973,8 @@ describe('WatchRegistry reset unwatch and pure-shrink watch_id preservation', ()
     server.applyFrom(sent());
     expect([...server.watches.keys()]).toEqual([1]);
 
-    // Same-socket hello(null) while watch stays open, then Run 2 starts: re-registers in place on id 1.
+    // Same-socket hello(null) while watch stays open, then Run 2 starts: rotates watch_id via
+    // unwatch(1) + watch(2) so server watch count stays 1 without reusing the pre-reset id.
     await deliver(hello(null), { type: 'synced', run_id: null, last_seq: null });
     await vi.advanceTimersByTimeAsync(0);
     server.applyFrom(sent());
@@ -2987,6 +2988,7 @@ describe('WatchRegistry reset unwatch and pure-shrink watch_id preservation', ()
     server.applyFrom(sent());
     expect(server.watches.size).toBe(1);
     const [activeId] = [...server.watches.keys()];
+    expect(activeId).toBe(2);
     await deliver(values(activeId!, 50, false, engine(50, 77), 2));
     expect(watch.value(ENGINE)?.value).toBe(77);
 
@@ -3235,6 +3237,238 @@ describe('WatchRegistry reset unwatch and pure-shrink watch_id preservation', ()
 
     wEngine.close();
     wTempAgain.close();
+    client.close();
+  });
+
+  it('rotates watch_id on expansion after same-socket hello(null) and rejects in-flight frames on the old id', async () => {
+    const { client, sent, deliver } = setup();
+    const server = createServerWatchTracker(16);
+
+    await deliver(hello(1, readyThreeVars()), { type: 'synced', run_id: '1', last_seq: null });
+    const wEngine = client.variables.watch([ENGINE], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect([...server.watches.keys()]).toEqual([1]);
+
+    await deliver(values(1, 100, true, engine(100, 10), 1));
+    expect(pausedSettlementFor(client.variables, ENGINE)?.simMs).toBe(100);
+
+    // Same-socket reset clears askedKey/askedKeys while server watch id 1 remains live.
+    await deliver(hello(null), { type: 'synced', run_id: null, last_seq: null });
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect([...server.watches.keys()]).toEqual([1]);
+
+    // Expand {ENGINE} -> {ENGINE, SPEED} before Run 2 starts; sync must rotate away from id 1.
+    const beforeExpand = sent().length;
+    const wSpeed = client.variables.watch([SPEED], { periodMs: 100 });
+    await deliver(
+      { type: 'session', session: summary(2) },
+      { type: 'variables', run_id: '2', variables: readyThreeVars() },
+      { type: 'synced', run_id: '2', last_seq: null },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+
+    expect(sent().slice(beforeExpand)).toEqual([
+      { type: 'unwatch', id: 1 },
+      { type: 'watch', id: 2, variables: [ENGINE, SPEED], period_ms: 100 },
+    ]);
+    expect(server.watches.size).toBe(1);
+    expect([...server.watches.keys()]).toEqual([2]);
+
+    // In-flight paused frame from pre-update server watch id 1 must be rejected and must not
+    // falsely satisfy pausedSettlementFor(SPEED).
+    await deliver(values(1, 0, true, engine(0, 99), 2));
+    expect(pausedSettlementFor(client.variables, SPEED)).toBeNull();
+    expect(wEngine.value(ENGINE)).toBeUndefined();
+    expect(wSpeed.value(SPEED)).toBeUndefined();
+
+    // Fresh paused frame on rotated id 2 settles both variables cleanly.
+    await deliver(values(2, 0, true, engine(0, 12, 500), 2));
+    expect(pausedSettlementFor(client.variables, SPEED)?.simMs).toBe(0);
+    expect(wEngine.value(ENGINE)?.value).toBe(12);
+    expect(wSpeed.value(SPEED)?.value).toBe(500);
+
+    wEngine.close();
+    wSpeed.close();
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect(server.watches.size).toBe(0);
+    client.close();
+  });
+
+  it('rotates watch_id on key replacement after same-socket hello(null) and rejects in-flight frames on the old id', async () => {
+    const { client, sent, deliver } = setup();
+    const server = createServerWatchTracker(16);
+
+    await deliver(hello(1, readyThreeVars()), { type: 'synced', run_id: '1', last_seq: null });
+    const wEngine = client.variables.watch([ENGINE], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect([...server.watches.keys()]).toEqual([1]);
+
+    await deliver(values(1, 100, true, engine(100, 10), 1));
+    expect(pausedSettlementFor(client.variables, ENGINE)?.simMs).toBe(100);
+
+    // Same-socket reset leaves watch id 1 live on the server while askedKey/askedKeys are cleared.
+    await deliver(hello(null), { type: 'synced', run_id: null, last_seq: null });
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect([...server.watches.keys()]).toEqual([1]);
+
+    // Replace {ENGINE} -> {SPEED} for Run 2: must rotate away from id 1.
+    const beforeReplace = sent().length;
+    wEngine.close();
+    const wSpeed = client.variables.watch([SPEED], { periodMs: 100 });
+    await deliver(
+      { type: 'session', session: summary(2) },
+      { type: 'variables', run_id: '2', variables: readyThreeVars() },
+      { type: 'synced', run_id: '2', last_seq: null },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+
+    expect(sent().slice(beforeReplace)).toEqual([
+      { type: 'unwatch', id: 1 },
+      { type: 'watch', id: 2, variables: [SPEED], period_ms: 100 },
+    ]);
+    expect(server.watches.size).toBe(1);
+    expect([...server.watches.keys()]).toEqual([2]);
+
+    // In-flight paused frame from pre-replacement server watch id 1 must not settle SPEED.
+    await deliver(values(1, 0, true, engine(0, 77), 2));
+    expect(pausedSettlementFor(client.variables, SPEED)).toBeNull();
+    expect(wSpeed.value(SPEED)).toBeUndefined();
+
+    // Fresh paused frame on rotated id 2 settles SPEED cleanly.
+    await deliver(
+      values(2, 0, true, { Engine: { sample_ms: 0, values: { 'engine.speed': 1500 } } }, 2),
+    );
+    expect(pausedSettlementFor(client.variables, SPEED)?.simMs).toBe(0);
+    expect(wSpeed.value(SPEED)?.value).toBe(1500);
+
+    wSpeed.close();
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect(server.watches.size).toBe(0);
+    client.close();
+  });
+
+  it('rotates watch_id when same-socket resync interrupts a queued expansion', async () => {
+    const { client, sent, deliver } = setup();
+    const server = createServerWatchTracker(16);
+
+    await deliver(hello(1, readyThreeVars()), { type: 'synced', run_id: '1', last_seq: null });
+    const wEngine = client.variables.watch([ENGINE], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect([...server.watches.keys()]).toEqual([1]);
+
+    await deliver(values(1, 100, true, engine(100, 10), 1));
+    expect(pausedSettlementFor(client.variables, ENGINE)?.simMs).toBe(100);
+
+    // Queue expansion synchronously on `variables` in the same batch right before `resync`
+    // invokes resyncWatches() before the microtask can flush.
+    let armed = true;
+    let wSpeed: ReturnType<typeof client.variables.watch> | null = null;
+    const stopState = client.variables.state.subscribe(() => {
+      if (!armed) return;
+      armed = false;
+      wSpeed = client.variables.watch([SPEED], { periodMs: 100 });
+    });
+
+    const beforeResync = sent().length;
+    await deliver(
+      { type: 'variables', run_id: '1', variables: readyThreeVars() },
+      { type: 'resync', message: 'slow-client' },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    stopState();
+    server.applyFrom(sent());
+
+    expect(wSpeed).not.toBeNull();
+    expect(sent().slice(beforeResync)).toEqual([
+      { type: 'unwatch', id: 1 },
+      { type: 'watch', id: 2, variables: [ENGINE, SPEED], period_ms: 100 },
+    ]);
+    expect(server.watches.size).toBe(1);
+    expect([...server.watches.keys()]).toEqual([2]);
+
+    // In-flight paused frame from pre-expansion watch id 1 must be rejected.
+    await deliver(values(1, 100, true, engine(100, 99), 1));
+    expect(pausedSettlementFor(client.variables, SPEED)).toBeNull();
+    expect(wEngine.value(ENGINE)?.value).toBe(10);
+    expect(wSpeed!.value(SPEED)).toBeUndefined();
+
+    // Fresh paused frame on rotated id 2 settles both variables.
+    await deliver(values(2, 100, true, engine(100, 14, 600), 1));
+    expect(pausedSettlementFor(client.variables, SPEED)?.simMs).toBe(100);
+    expect(wEngine.value(ENGINE)?.value).toBe(14);
+    expect(wSpeed!.value(SPEED)?.value).toBe(600);
+
+    wEngine.close();
+    wSpeed!.close();
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect(server.watches.size).toBe(0);
+    client.close();
+  });
+
+  it('rotates watch_id when same-socket resync interrupts a queued close-reopen renew', async () => {
+    const { client, sent, deliver } = setup();
+    const server = createServerWatchTracker(16);
+
+    await deliver(hello(1, readyThreeVars()), { type: 'synced', run_id: '1', last_seq: null });
+    const wEngine = client.variables.watch([ENGINE], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect([...server.watches.keys()]).toEqual([1]);
+
+    await deliver(values(1, 100, true, engine(100, 10), 1));
+    expect(wEngine.value(ENGINE)?.value).toBe(10);
+
+    // Queue close + reopen synchronously on `variables` in the same batch right before `resync`.
+    let armed = true;
+    let wReopened: ReturnType<typeof client.variables.watch> | null = null;
+    const stopState = client.variables.state.subscribe(() => {
+      if (!armed) return;
+      armed = false;
+      wEngine.close();
+      wReopened = client.variables.watch([ENGINE], { periodMs: 100 });
+    });
+
+    const beforeResync = sent().length;
+    await deliver(
+      { type: 'variables', run_id: '1', variables: readyThreeVars() },
+      { type: 'resync', message: 'slow-client' },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    stopState();
+    server.applyFrom(sent());
+
+    expect(wReopened).not.toBeNull();
+    expect(sent().slice(beforeResync)).toEqual([
+      { type: 'unwatch', id: 1 },
+      { type: 'watch', id: 2, variables: [ENGINE], period_ms: 100 },
+    ]);
+    expect(server.watches.size).toBe(1);
+    expect([...server.watches.keys()]).toEqual([2]);
+
+    // Stale pre-renew frame on old id 1 must not pollute the reopened handle or settle paused state.
+    await deliver(values(1, 100, true, engine(100, 99), 1));
+    expect(wReopened!.value(ENGINE)).toBeUndefined();
+    expect(pausedSettlementFor(client.variables, ENGINE)).toBeNull();
+
+    // Fresh frame on rotated id 2 populates the reopened handle cleanly.
+    await deliver(values(2, 100, true, engine(100, 42), 1));
+    expect(wReopened!.value(ENGINE)?.value).toBe(42);
+    expect(pausedSettlementFor(client.variables, ENGINE)?.simMs).toBe(100);
+
+    wReopened!.close();
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect(server.watches.size).toBe(0);
     client.close();
   });
 });
