@@ -1430,6 +1430,8 @@ def _check_direct_extract_setup_venv(tmp: Path) -> None:
 
     # Also verify report() for a direct Windows extract under mocked os.name == "nt" (no current -> line).
     win_direct_path = PureWindowsPath("D:\\tools")
+    win_direct_bin = str(win_direct_path / "bin")
+    win_direct_py = str(win_direct_path / "python")
     win_rep_out = io.StringIO()
     with (
         mock.patch.object(mod.os, "name", "nt"),
@@ -1438,7 +1440,7 @@ def _check_direct_extract_setup_venv(tmp: Path) -> None:
     ):
         mod.report(win_direct_path, "windows-x86_64", "already there")
     win_rep_text = win_rep_out.getvalue()
-    check("D:\\tools\\bin" in win_rep_text and "D:\\tools\\python" in win_rep_text and "current ->" not in win_rep_text,
+    check(win_direct_bin in win_rep_text and win_direct_py in win_rep_text and "current ->" not in win_rep_text,
           f"Windows direct extract report under os.name=nt ({win_rep_text})")
 
     tools_win_bad = _make_tools(tmp / "win-bad", launcher="vehicle_sil_launch")
