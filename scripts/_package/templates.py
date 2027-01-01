@@ -441,7 +441,14 @@ else
 fi
 
 if [ -z "$py" ]; then
+  reqs="$tools/python/requirements-control.txt"
+  if [ "$is_msys" -eq 1 ]; then
+    reqs=$(cygpath -w "$reqs")
+  fi
+  echo "vehicle-sil-control: missing Python dependencies ($import_stmt)." >&2
   echo "Run: python3 get_tools.py --setup-venv" >&2
+  echo "Or set VEHICLE_SIL_PYTHON to a Python 3.11+ with the control dependencies installed." >&2
+  echo "Or install directly: python3 -m pip install --require-hashes -r \"$reqs\"" >&2
   exit 2
 fi
 exec "$py" -P -m vehicle_sil_control "$@"
@@ -636,7 +643,10 @@ echo vehicle-sil-control: install uv (https://docs.astral.sh/uv/) or Python 3.11
 exit /b 2
 
 :missing_deps
-echo Run: python3 get_tools.py --setup-venv 1>&2
+echo vehicle-sil-control: missing Python dependencies (%VSIL_IMPORT%). 1>&2
+echo Run: python get_tools.py --setup-venv 1>&2
+echo Or set VEHICLE_SIL_PYTHON to a Python 3.11+ with the control dependencies installed. 1>&2
+echo Or install directly: python -m pip install --require-hashes -r "%VSIL_TOOLS%\python\requirements-control.txt" 1>&2
 exit /b 2
 """
 
