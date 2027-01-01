@@ -4093,4 +4093,142 @@ describe('WatchRegistry reset unwatch and pure-shrink watch_id preservation', ()
     expect(server.watches.size).toBe(0);
     client.close();
   });
+
+  it('clears paused settlement and rotates watch_id on reopen after a transient socket.send() failure during pure shrink', async () => {
+    const sockets = new FakeWebSockets();
+    const http = new FakeHttp();
+    const errors: unknown[] = [];
+    let failNextSend = 0;
+    const client = createClient({
+      baseUrl: 'http://127.0.0.1:8765/',
+      token: 'secret',
+      socket: (url, handlers) => {
+        const s = sockets.factory(url, handlers);
+        return {
+          send: (text) => {
+            if (failNextSend > 0) {
+              failNextSend--;
+              throw new Error('transient send failure');
+            }
+            s.send(text);
+          },
+          close: () => s.close(),
+        };
+      },
+      http: http.transport,
+      onError: (error) => errors.push(error),
+    });
+    client.connect();
+    const socket = () => sockets.sockets[sockets.sockets.length - 1];
+    socket().open();
+    const deliver = createStreamDeliver(socket);
+    const sent = (s: FakeSocket = socket()) =>
+      s.sent.filter((m) => (m as { type: string }).type !== 'auth');
+    const server = createServerWatchTracker(16);
+
+    await deliver(hello(1, readyThreeVars()), { type: 'synced', run_id: '1', last_seq: null });
+
+    const wA = client.variables.watch([ENGINE], { periodMs: 100 });
+    const wB = client.variables.watch([SPEED], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect(sent()).toEqual([{ type: 'watch', id: 1, variables: [ENGINE, SPEED], period_ms: 100 }]);
+
+    await deliver(values(1, 100, true, engine(100, 10, 1000)));
+    expect(wA.value(ENGINE)?.value).toBe(10);
+    expect(wB.value(SPEED)?.value).toBe(1000);
+    expect(pausedSettlementFor(client.variables, SPEED)?.simMs).toBe(100);
+
+    // Pure shrink fails to send on the live open socket: must invalidate local asked/paused state
+    // while keeping serverId so the subsequent reopen rotates watch_id cleanly.
+    const beforeShrink = sent().length;
+    failNextSend = 1;
+    wB.close();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(errors).toHaveLength(1);
+    expect(sent().slice(beforeShrink)).toEqual([]);
+    expect(pausedSettlementFor(client.variables, ENGINE)).toBeNull();
+
+    const wB2 = client.variables.watch([SPEED], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect(sent().slice(beforeShrink)).toEqual([
+      { type: 'unwatch', id: 1 },
+      { type: 'watch', id: 2, variables: [ENGINE, SPEED], period_ms: 100 },
+    ]);
+    expect([...server.watches.keys()]).toEqual([2]);
+    expect(pausedSettlementFor(client.variables, SPEED)).toBeNull();
+    expect(pausedSettlementFor(client.variables, ENGINE)).toBeNull();
+    expect(wB2.value(SPEED)).toBeUndefined();
+
+    // Stale paused frame on old watch_id 1 is ignored; fresh frame on watch_id 2 settles SPEED.
+    await deliver(values(1, 100, true, engine(100, 99, 9999)));
+    expect(pausedSettlementFor(client.variables, SPEED)).toBeNull();
+    expect(wB2.value(SPEED)).toBeUndefined();
+
+    await deliver(values(2, 100, true, engine(100, 12, 1200)));
+    expect(pausedSettlementFor(client.variables, SPEED)?.simMs).toBe(100);
+    expect(wB2.value(SPEED)?.value).toBe(1200);
+
+    wA.close();
+    wB2.close();
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect(server.watches.size).toBe(0);
+    client.close();
+  });
+
+  it('clears paused settlement on reopen while disconnected after an unsent pure shrink and resumes without spurious unwatch', async () => {
+    const { client, sockets, socket, sent, deliver } = setup();
+    await deliver(hello(1, readyThreeVars()), { type: 'synced', run_id: '1', last_seq: null });
+
+    const wA = client.variables.watch([ENGINE], { periodMs: 100 });
+    const wB = client.variables.watch([SPEED], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent()).toEqual([{ type: 'watch', id: 1, variables: [ENGINE, SPEED], period_ms: 100 }]);
+
+    await deliver(values(1, 100, true, engine(100, 10, 1000)));
+    expect(wA.value(ENGINE)?.value).toBe(10);
+    expect(wB.value(SPEED)?.value).toBe(1000);
+    expect(pausedSettlementFor(client.variables, SPEED)?.simMs).toBe(100);
+
+    // Disconnect, close B (unsent pure shrink), then reopen B before reconnect.
+    socket().fail();
+    wB.close();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pausedSettlementFor(client.variables, ENGINE)).toBeNull();
+
+    const wB2 = client.variables.watch([SPEED], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pausedSettlementFor(client.variables, SPEED)).toBeNull();
+    expect(pausedSettlementFor(client.variables, ENGINE)).toBeNull();
+    expect(wB2.value(SPEED)).toBeUndefined();
+
+    // Reconnect sends a fresh watch with zero spurious unwatch frames.
+    await vi.advanceTimersByTimeAsync(500);
+    expect(sockets.sockets.length).toBe(2);
+    const sock2 = socket();
+    sock2.open();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent(sock2)).toEqual([
+      { type: 'watch', id: 2, variables: [ENGINE, SPEED], period_ms: 100 },
+    ]);
+    expect(pausedSettlementFor(client.variables, SPEED)).toBeNull();
+    expect(wB2.value(SPEED)).toBeUndefined();
+
+    deliver.reset();
+    await deliver(hello(1, readyThreeVars()), { type: 'synced', run_id: '1', last_seq: null });
+    await deliver(values(2, 100, true, engine(100, 15, 1500)));
+    expect(pausedSettlementFor(client.variables, SPEED)?.simMs).toBe(100);
+    expect(wB2.value(SPEED)?.value).toBe(1500);
+
+    wA.close();
+    wB2.close();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent(sock2)).toEqual([
+      { type: 'watch', id: 2, variables: [ENGINE, SPEED], period_ms: 100 },
+      { type: 'unwatch', id: 2 },
+    ]);
+    client.close();
+  });
 });

@@ -894,6 +894,10 @@ export class WatchRegistry {
         bucket.serverId = bucket.id;
         this.activeBucketsById.set(bucket.id, bucket);
       } else {
+        this.activeBucketsById.delete(bucket.id);
+        this.pausedByWatchId.delete(bucket.id);
+        bucket.askedKey = null;
+        bucket.askedKeys = null;
         anyUnsent = true;
       }
     }
