@@ -2,7 +2,7 @@ import { TestBed } from '@angular/core/testing';
 import { BATCH_MS } from '@vehicle-sil/gui-client/low';
 import { toWaveformSegments } from '@vehicle-sil/gui-client/ui';
 import { GraphWidget, plot } from './graph-widget';
-import { Visibility } from './visibility';
+import { EAGER_VARIABLE_WATCH, Visibility } from './visibility';
 import { GUI_CLIENT } from '../core/session/gui-client';
 import {
   TAKES,
@@ -609,6 +609,121 @@ describe('GraphWidget upstream waveform segmentation', () => {
     } finally {
       keepWatch.close();
     }
+  });
+
+  it('retains multi-segment history across unmount/remount and ECU stop/same-value restart without any per-card pin toggle', async () => {
+    const first = await mountGraph();
+    expect(first.nativeElement.querySelector('[data-testid="graph-retain-toggle"]')).toBeNull();
+
+    await rig.deliver(first, valuesMsg(100, { 'engine.speed': 1200 }, { connectionId: 1 }));
+    await rig.deliver(first, valuesMsg(200, { 'engine.speed': 1200 }, { connectionId: 1 }));
+    expect(rig.element<SVGElement>(first, 'svg').dataset['points']).toBe('2');
+
+    // Simulate leaving /variables (component destroyed) while Engine stops and restarts at same value.
+    first.destroy();
+    TestBed.tick();
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+
+    const sock = rig.fake.last();
+    const activeWatchIds = () => {
+      const ids = new Set<number>();
+      for (const msg of sock.sent as Record<string, unknown>[]) {
+        if (typeof msg['id'] !== 'number') continue;
+        if (msg['type'] === 'watch') ids.add(msg['id']);
+        if (msg['type'] === 'unwatch') ids.delete(msg['id']);
+      }
+      return [...ids];
+    };
+    const sendRaw = async (msg: Record<string, unknown>) => {
+      sock.send(msg);
+      await vi.advanceTimersByTimeAsync(BATCH_MS);
+      TestBed.tick();
+    };
+
+    await sendRaw({ ...peerMsg(false, 0, 'inc-Engine'), stream_seq: 100 });
+    await sendRaw({ ...peerMsg(true, 2, 'inc-Engine-2'), stream_seq: 101 });
+    for (const id of activeWatchIds()) {
+      await sendRaw(valuesMsg(500, { 'engine.speed': 1200 }, { connectionId: 2, watchId: id }));
+      await sendRaw(valuesMsg(600, { 'engine.speed': 1200 }, { connectionId: 2, watchId: id }));
+    }
+
+    // Simulate returning to /variables (new GraphWidget instance).
+    const second = TestBed.createComponent(GraphWidget);
+    second.componentRef.setInput('ref', ref('engine.speed'));
+    second.detectChanges();
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    second.detectChanges();
+
+    const svg = rig.element<SVGElement>(second, 'svg');
+    expect(svg.dataset['points']).toBe('4');
+    expect(svg.dataset['segments']).toBe('2');
+    expect(svg.dataset['gaps']).toBe('1');
+    expect(svg.querySelectorAll('polyline.line')).toHaveLength(2);
+    expect(second.nativeElement.querySelector('[data-testid="graph-retain-toggle"]')).toBeNull();
+  });
+
+  it('immediately renders retained pre-stop points when scrolling back in non-eager (>64) mode after a peer restart before any post-restart sample', async () => {
+    expect(TestBed.inject(EAGER_VARIABLE_WATCH)()).toBe(false);
+    let listener: ((shown: boolean) => void) | null = null;
+    vi.spyOn(TestBed.inject(Visibility), 'observe').mockImplementation(
+      (_el: Element, cb: (shown: boolean) => void) => {
+        listener = cb;
+        cb(true);
+        return () => {
+          listener = null;
+        };
+      },
+    );
+
+    const fixture = await mountGraph();
+    const sock = rig.fake.last();
+    const activeWatchIds = () => {
+      const ids = new Set<number>();
+      for (const msg of sock.sent as Record<string, unknown>[]) {
+        if (typeof msg['id'] !== 'number') continue;
+        if (msg['type'] === 'watch') ids.add(msg['id']);
+        if (msg['type'] === 'unwatch') ids.delete(msg['id']);
+      }
+      return [...ids];
+    };
+    const sendToActive = async (ms: number, rpm: number, connectionId: number) => {
+      await rig.deliver(
+        fixture,
+        ...activeWatchIds().map((id) =>
+          valuesMsg(ms, { 'engine.speed': rpm }, { connectionId, watchId: id }),
+        ),
+      );
+    };
+
+    await sendToActive(100, 1200, 1);
+    await sendToActive(200, 1200, 1);
+    const svg = rig.element<SVGElement>(fixture, 'svg');
+    expect(svg.dataset['points']).toBe('2');
+
+    // Scroll out of view: widget closes its watch while retention keeps HistoryStore active.
+    listener!(false);
+    fixture.detectChanges();
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    fixture.detectChanges();
+    expect(svg.dataset['points']).toBe('0');
+
+    // Peer stops and restarts with a new incarnation while scrolled out (no post-restart sample yet).
+    await rig.deliver(fixture, peerMsg(false, 0, 'inc-Engine'));
+    await rig.deliver(fixture, peerMsg(true, 2, 'inc-Engine-2'));
+
+    // Scroll back into view before any post-restart sample: retained pre-stop points render immediately.
+    listener!(true);
+    fixture.detectChanges();
+    expect(svg.dataset['points']).toBe('2');
+    expect(svg.dataset['segments']).toBe('1');
+    expect(svg.querySelectorAll('polyline.line')).toHaveLength(1);
+
+    // Subsequent post-restart sample splits cleanly with a gap.
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await sendToActive(500, 1200, 2);
+    expect(svg.dataset['points']).toBe('3');
+    expect(svg.dataset['segments']).toBe('2');
+    expect(svg.dataset['gaps']).toBe('1');
   });
 });
 

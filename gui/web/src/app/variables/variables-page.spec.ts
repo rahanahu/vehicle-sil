@@ -15,6 +15,7 @@ import { SOCKET_FACTORY } from '../core/session/gui-client';
 import { EcuVariables } from '../core/session/ecu-variables';
 import { ManualInputScreen } from '../core/session/manual-input-screen';
 import { RunCommands } from '../core/session/run-commands';
+import { WaveformHistoryRetention } from '../core/session/waveform-history-retention';
 import { VisibleNow, provideVisibleNow } from '../testing/visible-now';
 import { Visibility } from '../widgets/visibility';
 import { VariablesPage } from './variables-page';
@@ -363,7 +364,11 @@ describe('VariablesPage', () => {
   });
 
   /** Opens the page against a fake server that answers with `message` (and the given dashboard). */
-  async function mount(message: Rec = hello(), dashboard: Rec = noDashboard) {
+  async function mount(
+    message: Rec = hello(),
+    dashboard: Rec = noDashboard,
+    visibility?: Pick<Visibility, 'observe'>,
+  ) {
     vi.useFakeTimers();
     streamSeq = 1;
     sessionStorage.setItem('vehicle-sil-gui-token', 'secret');
@@ -376,7 +381,7 @@ describe('VariablesPage', () => {
         provideHttpClient(withInterceptors([authInterceptor])),
         provideHttpClientTesting(),
         { provide: SOCKET_FACTORY, useValue: fake.factory },
-        provideVisibleNow(),
+        visibility ? { provide: Visibility, useValue: visibility } : provideVisibleNow(),
       ],
     }).compileComponents();
     http = TestBed.inject(HttpTestingController);
@@ -2132,6 +2137,349 @@ describe('VariablesPage', () => {
       TestBed.tick();
       expect(paramField.value).toBe('');
       expect(paramRow.querySelector(tid('dense-staged'))).toBeNull();
+    });
+  });
+
+  describe('waveform history retention toolbar and guards', () => {
+    it('displays toolbar count N/32 with LRU tooltip, renders zero per-card pin toggles, clears without re-add loop, and survives Standard <-> Workbench toggle', async () => {
+      await mountPeers([
+        peerOf(
+          'Engine',
+          output('engine.speed', { min: 0, max: 6000, unit: 'rpm' }),
+          output('engine.temp', { min: -40, max: 150, unit: 'C' }),
+        ),
+      ]);
+
+      const retention = TestBed.inject(WaveformHistoryRetention);
+      expect(retention.retainedCount()).toBe(2);
+      expect(qAll(tid('graph-retain-toggle'))).toHaveLength(0);
+
+      const bar = q<HTMLElement>(tid('retained-waveforms-bar'));
+      expect(bar).not.toBeNull();
+      expect(bar!.title).toContain('32');
+      expect(text('retained-waveforms-count')).toBe('保持中: 2/32');
+
+      await pushValues(100, { Engine: { 'engine.speed': 1200, 'engine.temp': 80 } });
+      await pushValues(200, { Engine: { 'engine.speed': 1300, 'engine.temp': 81 } });
+
+      // Switching to Workbench mode keeps background retention active and receives new samples.
+      click(tid('view-mode-workbench'));
+      expect(q(tid('retained-waveforms-bar'))).not.toBeNull();
+      expect(text('retained-waveforms-count')).toBe('保持中: 2/32');
+      await pushValues(300, { Engine: { 'engine.speed': 1400, 'engine.temp': 82 } });
+
+      // Returning to Standard view restores all 3 points including the off-screen Workbench sample.
+      click(tid('view-mode-standard'));
+      await renderDefers();
+      const speedSvg = rowOf('Engine/engine.speed').querySelector('svg')!;
+      expect(speedSvg.getAttribute('data-points')).toBe('3');
+
+      // Clicking Clear drops retainedCount to 0 and hides the bar without re-adding mounted graphs.
+      click(tid('retained-waveforms-clear'));
+      await flush();
+      expect(retention.retainedCount()).toBe(0);
+      expect(q(tid('retained-waveforms-bar'))).toBeNull();
+      await pushValues(400, { Engine: { 'engine.speed': 1500, 'engine.temp': 83 } });
+      expect(retention.retainedCount()).toBe(0);
+      expect(q(tid('retained-waveforms-bar'))).toBeNull();
+    });
+
+    it('hides the retention bar and never registers signals while idle (pre-run check screen)', async () => {
+      await mount(idleHello());
+
+      const runCommands = TestBed.inject(RunCommands);
+      for (const req of http.match('api/configs')) {
+        req.flush({
+          root: '/root',
+          files: [{ path: 'simulation.yaml', simulation: true, modified: '', size: 10 }],
+          truncated: false,
+        });
+      }
+      await flush(0);
+      for (const req of http.match((r) => r.url.startsWith('api/scenarios'))) {
+        if (!req.cancelled) {
+          req.flush({
+            file: 'simulation.yaml',
+            directory: 'scenarios',
+            found: true,
+            scenarios: [],
+            truncated: false,
+          });
+        }
+      }
+      runCommands.draft.setFile('simulation.yaml');
+      const checked = runCommands.draft.check();
+      http
+        .expectOne('api/check')
+        .flush(
+          checkBody([
+            checkParticipant('Engine', [
+              { name: 'engine.speed', type: 'real', causality: 'output', min: 0, max: 6000 },
+            ]),
+          ]),
+        );
+      await checked;
+      await flush(0);
+      await answerDashboards();
+
+      const retention = TestBed.inject(WaveformHistoryRetention);
+      expect(rowOf('Engine/engine.speed').querySelector('svg')).not.toBeNull();
+      expect(retention.hasRun()).toBe(false);
+      expect(retention.retainedCount()).toBe(0);
+      expect(q(tid('retained-waveforms-bar'))).toBeNull();
+      expect(qAll(tid('graph-retain-toggle'))).toHaveLength(0);
+    });
+
+    it('preserves the toolbar on an ended Run for the same config, and hides it + blocks cross-config registration when isShowingOtherConfig() is true', async () => {
+      const speedVar = output('engine.speed', { min: 0, max: 6000, unit: 'rpm' });
+      await mount(
+        hello({
+          state: {
+            phase: 'ended',
+            speed: 1,
+            stop: { requests: 1, by: 'stop' },
+            allowed: { write: refusal('ended', 'run ended') },
+          },
+          session: {
+            file: 'configA.yaml',
+            state: 'ended',
+            phase: 'ended',
+            allowed: {
+              start: ok,
+              stop: refusal('not-running', 'not running'),
+              force: refusal('not-running', 'not running'),
+              save: ok,
+            },
+            result: {
+              result: 'stopped',
+              end: 'stopped',
+              ok: true,
+              message: 'stopped',
+              findings: [],
+              participants: [],
+            },
+            launcher: { ...RUNNING_LAUNCHER, running: false, process_alive: false, exit_code: 0 },
+            variables: variablesMessage(
+              [{ ...peerOf('Engine', speedVar), connected: false }],
+              'ended',
+            ).variables,
+          },
+        }),
+      );
+
+      const retention = TestBed.inject(WaveformHistoryRetention);
+      expect(retention.hasRun()).toBe(true);
+      expect(retention.retainedCount()).toBe(1);
+      expect(text('retained-waveforms-count')).toBe('保持中: 1/32');
+
+      // Switch to Config B while ended Run on Config A remains active in session.
+      const runCommands = TestBed.inject(RunCommands);
+      for (const req of http.match('api/configs')) {
+        req.flush({
+          root: '/root',
+          files: [
+            { path: 'configA.yaml', simulation: true, modified: '', size: 10 },
+            { path: 'configB.yaml', simulation: true, modified: '', size: 10 },
+          ],
+          truncated: false,
+        });
+      }
+      await flush(0);
+      runCommands.draft.setFile('configB.yaml');
+      await flush(0);
+      for (const req of http.match((r) => r.url.startsWith('api/scenarios'))) {
+        if (!req.cancelled) {
+          req.flush({
+            file: 'configB.yaml',
+            directory: 'scenarios',
+            found: true,
+            scenarios: [],
+            truncated: false,
+          });
+        }
+      }
+      const checked = runCommands.draft.check();
+      const configBCheck = checkBody([
+        checkParticipant('Engine', [
+          { name: 'engine.speed', type: 'real', causality: 'output', min: 0, max: 6000 },
+        ]),
+        checkParticipant('Motor', [
+          { name: 'motor.rpm', type: 'real', causality: 'output', min: 0, max: 8000 },
+        ]),
+      ]);
+      http.expectOne('api/check').flush({
+        check: { ...configBCheck.check, file: 'configB.yaml' },
+      });
+      await checked;
+      await flush(0);
+      await answerDashboards();
+
+      expect(TestBed.inject(EcuVariables).isShowingOtherConfig()).toBe(true);
+      expect(rowOf('Motor/motor.rpm').querySelector('svg')).not.toBeNull();
+      // Toolbar must be hidden and Motor/motor.rpm must NOT be registered into ended Config A's Run.
+      expect(q(tid('retained-waveforms-bar'))).toBeNull();
+      expect(retention.retainedCount()).toBe(1);
+      expect(retention.isRetained({ peer: 'Motor', name: 'motor.rpm' })).toBe(false);
+
+      // Switching back to Config A restores Config A's retention bar.
+      runCommands.draft.setFile('configA.yaml');
+      await flush(0);
+      for (const req of http.match((r) => r.url.startsWith('api/scenarios'))) {
+        if (!req.cancelled) {
+          req.flush({
+            file: 'configA.yaml',
+            directory: 'scenarios',
+            found: true,
+            scenarios: [],
+            truncated: false,
+          });
+        }
+      }
+      await answerDashboards();
+      expect(TestBed.inject(EcuVariables).isShowingOtherConfig()).toBe(false);
+      expect(q(tid('retained-waveforms-bar'))).not.toBeNull();
+      expect(text('retained-waveforms-count')).toBe('保持中: 1/32');
+    });
+
+    it('keeps retainedCount at 0 after clear across variables updates, search filtering, ECU pill selection, and Run ending', async () => {
+      const peers = [
+        peerOf(
+          'Engine',
+          output('engine.speed', { min: 0, max: 6000, unit: 'rpm' }),
+          output('engine.temp', { min: -40, max: 150, unit: 'C' }),
+        ),
+        peerOf('Body', input('body.headlamp')),
+      ];
+      await mountPeers(peers);
+
+      const retention = TestBed.inject(WaveformHistoryRetention);
+      expect(retention.retainedCount()).toBe(2);
+
+      // Click toolbar Clear.
+      click(tid('retained-waveforms-clear'));
+      await flush();
+      expect(retention.retainedCount()).toBe(0);
+      expect(q(tid('retained-waveforms-bar'))).toBeNull();
+
+      // Routine variables WS update must not re-retain mounted graphs.
+      send(variablesMessage(peers));
+      await flush();
+      expect(retention.retainedCount()).toBe(0);
+      expect(q(tid('retained-waveforms-bar'))).toBeNull();
+
+      // Typing a search filter that keeps both Engine graphs mounted must not re-retain them.
+      const filterInput = q<HTMLInputElement>(tid('variables-filter'))!;
+      typeInto(filterInput, 'engine.');
+      TestBed.tick();
+      expect(rowOf('Engine/engine.speed').querySelector('svg')).not.toBeNull();
+      expect(rowOf('Engine/engine.temp').querySelector('svg')).not.toBeNull();
+      expect(retention.retainedCount()).toBe(0);
+      expect(q(tid('retained-waveforms-bar'))).toBeNull();
+
+      // Clicking the Engine ECU pill while keeping both Engine graphs mounted must not re-retain them.
+      click('[data-testid="ecu-pill"][data-ecu="Engine"]');
+      expect(rowOf('Engine/engine.speed').querySelector('svg')).not.toBeNull();
+      expect(rowOf('Engine/engine.temp').querySelector('svg')).not.toBeNull();
+      expect(retention.retainedCount()).toBe(0);
+      expect(q(tid('retained-waveforms-bar'))).toBeNull();
+
+      // Transitioning Run to ended must keep retainedCount at 0.
+      const endedPeers = peers.map((p) => ({ ...p, connected: false }));
+      send({
+        type: 'session',
+        session: {
+          ...hello({ peers: endedPeers }).session,
+          state: 'ended',
+          phase: 'ended',
+          launcher_state: null,
+          result: {
+            result: 'stopped',
+            end: 'stopped',
+            ok: true,
+            message: 'stopped',
+            findings: [],
+            participants: [],
+          },
+          launcher: { ...RUNNING_LAUNCHER, running: false, process_alive: false, exit_code: 0 },
+          variables: variablesMessage(endedPeers, 'ended').variables,
+        },
+      });
+      send(variablesMessage(endedPeers, 'ended'));
+      await flush();
+      expect(retention.hasRun()).toBe(true);
+      expect(retention.retainedCount()).toBe(0);
+      expect(q(tid('retained-waveforms-bar'))).toBeNull();
+    });
+
+    it('gates retention on raw viewport visibility in 33..64 eager-watch catalogs without evicting top graphs or breaking eager watch', async () => {
+      const observers = new Map<Element, (visible: boolean) => void>();
+      const viewport: Pick<Visibility, 'observe'> = {
+        observe(element: Element, listener: (visible: boolean) => void) {
+          observers.set(element, listener);
+          return () => {
+            observers.delete(element);
+          };
+        },
+      };
+      const setViewportVisible = (variableKey: string, shown: boolean) => {
+        for (const [hostEl, listener] of observers) {
+          if (hostEl.querySelector(`[data-variable="${variableKey}"]`)) {
+            listener(shown);
+            return;
+          }
+        }
+        throw new Error(`No observed graph widget for ${variableKey}`);
+      };
+
+      const fortyOutputs = Array.from({ length: 40 }, (_, i) =>
+        output(`sig.val_${String(i).padStart(2, '0')}`, { min: 0, max: 5000, unit: 'rpm' }),
+      );
+      await mount(hello({ peers: [peerOf('Engine', ...fortyOutputs)] }), noDashboard, viewport);
+
+      const retention = TestBed.inject(WaveformHistoryRetention);
+      expect(fixture.componentInstance.watchAll()).toBe(true);
+
+      // Report only 00..07 in viewport and 08..39 below the fold.
+      for (let i = 0; i < 40; i++) {
+        setViewportVisible(`Engine/sig.val_${String(i).padStart(2, '0')}`, i < 8);
+      }
+      TestBed.tick();
+
+      expect(retention.retainedCount()).toBe(8);
+      for (let i = 0; i < 8; i++) {
+        expect(
+          retention.isRetained({ peer: 'Engine', name: `sig.val_${String(i).padStart(2, '0')}` }),
+        ).toBe(true);
+      }
+      for (let i = 8; i < 40; i++) {
+        expect(
+          retention.isRetained({ peer: 'Engine', name: `sig.val_${String(i).padStart(2, '0')}` }),
+        ).toBe(false);
+      }
+
+      // Eager watch remains active for below-the-fold graphs (sig.val_39 still receives live readings).
+      await pushValues(100, { Engine: { 'sig.val_39': 1234 } });
+      expect(rowOf('Engine/sig.val_39').querySelector(tid('widget-value'))?.textContent).toContain(
+        '1234',
+      );
+      expect(retention.isRetained({ peer: 'Engine', name: 'sig.val_39' })).toBe(false);
+      expect(retention.retainedCount()).toBe(8);
+
+      // Scroll 00..07 out and 08..39 in (evicting 00 past the 32 cap), then scroll 00 back in: 00 is re-retained.
+      for (let i = 0; i < 8; i++) {
+        setViewportVisible(`Engine/sig.val_${String(i).padStart(2, '0')}`, false);
+      }
+      for (let i = 8; i < 40; i++) {
+        setViewportVisible(`Engine/sig.val_${String(i).padStart(2, '0')}`, true);
+      }
+      TestBed.tick();
+      expect(retention.retainedCount()).toBe(32);
+      expect(retention.isRetained({ peer: 'Engine', name: 'sig.val_00' })).toBe(false);
+
+      setViewportVisible('Engine/sig.val_00', true);
+      TestBed.tick();
+      expect(retention.retainedCount()).toBe(32);
+      expect(retention.isRetained({ peer: 'Engine', name: 'sig.val_00' })).toBe(true);
     });
   });
 });

@@ -27,6 +27,7 @@ import { EcuVariables } from '../core/session/ecu-variables';
 import { ServerConnection } from '../core/session/server-connection';
 import { ServerInfo } from '../core/session/server-info';
 import { SimulationTime } from '../core/session/simulation-time';
+import { WaveformHistoryRetention } from '../core/session/waveform-history-retention';
 import {
   autoDashboard,
   countItems,
@@ -305,6 +306,34 @@ interface Notice {
             </div>
 
             <div class="mode-controls">
+              @if (
+                retention.hasRun() &&
+                retention.retainedCount() > 0 &&
+                !variables.isShowingOtherConfig()
+              ) {
+                <div
+                  class="retained-bar"
+                  data-testid="retained-waveforms-bar"
+                  [title]="retainedTooltip"
+                >
+                  <span
+                    class="pw-mono"
+                    data-testid="retained-waveforms-count"
+                    i18n="@@variablesRetainedCount"
+                  >
+                    保持中: {{ retention.retainedCount() }}/{{ retention.maxRetained }}
+                  </span>
+                  <button
+                    type="button"
+                    class="seg-btn"
+                    data-testid="retained-waveforms-clear"
+                    (click)="retention.clearAll()"
+                    i18n="@@variablesRetainedClear"
+                  >
+                    履歴クリア
+                  </button>
+                </div>
+              }
               <div
                 class="segmented"
                 role="group"
@@ -548,6 +577,21 @@ interface Notice {
       gap: 8px;
       margin-inline-start: auto;
       min-inline-size: 0;
+      max-inline-size: 100%;
+    }
+
+    .retained-bar {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-block-size: 30px;
+      padding: 2px 6px;
+      border: 1px solid var(--pw-border);
+      border-radius: 6px;
+      background: var(--pw-surface-2);
+      font-size: 0.75rem;
+      color: var(--pw-text-muted);
+      max-inline-size: 100%;
     }
 
     .segmented {
@@ -716,6 +760,7 @@ interface Notice {
         color: HighlightText;
       }
 
+      .retained-bar,
       .staged-params-bar,
       .staged-chip,
       .staged-clear-all {
@@ -728,9 +773,11 @@ export class VariablesPage {
   private readonly window = inject(DOCUMENT).defaultView;
   protected readonly auth = inject(AuthToken);
   protected readonly variables = inject(EcuVariables);
+  protected readonly retention = inject(WaveformHistoryRetention);
   private readonly server = inject(ServerConnection);
   private readonly info = inject(ServerInfo);
   private readonly time = inject(SimulationTime);
+  protected readonly retainedTooltip = $localize`:@@variablesRetainedTooltip:直近表示した最大 ${this.retention.maxRetained}:max: 信号の波形履歴を自動保持します（上限超過時は古い順に自動退避）`;
 
   protected readonly densities = WORKBENCH_DENSITIES;
 
