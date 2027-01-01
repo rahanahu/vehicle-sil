@@ -464,4 +464,33 @@ describe('WaveformHistoryRetention', () => {
     fixture.detectChanges();
     expect(retention.retainedCount()).toBe(0);
   });
+
+  it('clears retained entries and increments runRevision on a same-batch [hello(session: null), session(id: 1), synced] with identical instance and run_id', async () => {
+    const retention = TestBed.inject(WaveformHistoryRetention);
+    await deliver(makeHello({ runId: '1', instance: 'inst-1', varCount: 4 }), {
+      type: 'synced',
+      run_id: '1',
+      last_seq: 1,
+    });
+    expect(retention.retain(sigRef(0))).toBe(true);
+    await sendSample(100, { 'sig.val_0': 500 });
+    expect(retention.retainedCount()).toBe(1);
+    expect(activeWatchIds().length).toBeGreaterThan(0);
+
+    const revBefore = retention.runRevision();
+    await deliver(
+      makeHello({ runId: null, instance: 'inst-1', varCount: 4 }),
+      {
+        type: 'session',
+        session: makeHello({ runId: '1', instance: 'inst-1', varCount: 4 }).session,
+      },
+      { type: 'synced', run_id: '1', last_seq: 1 },
+    );
+
+    expect(retention.hasRun()).toBe(true);
+    expect(retention.runRevision()).toBe(revBefore + 1);
+    expect(retention.retainedCount()).toBe(0);
+    expect(retention.isRetained(sigRef(0))).toBe(false);
+    expect(activeWatchIds()).toHaveLength(0);
+  });
 });

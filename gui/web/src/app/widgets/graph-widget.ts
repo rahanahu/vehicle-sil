@@ -240,8 +240,8 @@ export class GraphWidget {
   constructor() {
     effect(() => {
       this.retention.runRevision();
-      const target = this.ref();
-      const shown = this.variable.visible();
+      const target = this.variable.ref();
+      const shown = this.variable.inView();
       const hasInfo = this.hasInfo();
       const points = this.historyPoints();
       if (

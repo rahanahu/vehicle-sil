@@ -122,7 +122,10 @@ export class WaveformHistoryRetention {
     const session = this.client.session.session.get();
     if (session === null) return null;
     const target = this.client.session.currentTarget();
-    return target ? `${target.instance}\u0000${target.run_id}` : `\u0000${session.id}`;
+    const switchSeq = this.client.session.runSwitchSeq();
+    return target
+      ? `${target.instance}\u0000${target.run_id}\u0000${switchSeq}`
+      : `\u0000${session.id}\u0000${switchSeq}`;
   }
 
   private syncRunIdentity(): void {

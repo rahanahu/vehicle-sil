@@ -98,11 +98,17 @@ test.describe('standard GUI automatic LRU waveform history retention', () => {
     await expect(dashGraph).toBeVisible();
 
     // Minimal UI: toolbar shows count + clear; zero per-card pin buttons exist.
+    // Only the in-viewport Engine graph is retained initially; Dashboard is below the fold.
     const bar = page.getByTestId('retained-waveforms-bar');
     await expect(bar).toBeVisible();
     await expect(bar).toHaveAttribute('title', /32/);
-    await expect(page.getByTestId('retained-waveforms-count')).toContainText('2/32');
+    await expect(page.getByTestId('retained-waveforms-count')).toContainText('1/32');
     await expect(page.getByTestId('graph-retain-toggle')).toHaveCount(0);
+
+    // Scrolling Dashboard/dashboard.engine_speed into view retains it as well (2/32).
+    await scrollWidgetIntoView(page, 'Dashboard', 'dashboard.engine_speed');
+    await expect(page.getByTestId('retained-waveforms-count')).toContainText('2/32');
+    await scrollWidgetIntoView(page, 'Engine', 'engine.speed');
 
     // Collect 2 initial samples (100 ms, 200 ms).
     await expect(speedGraph).toHaveAttribute('data-points', '1');
@@ -183,6 +189,8 @@ test.describe('standard GUI automatic LRU waveform history retention', () => {
     await expect(speedGraph).toHaveAttribute('data-points', '2');
     await expect(speedGraph).toHaveAttribute('data-gaps', '0');
     await expect(speedGraph).toHaveAttribute('aria-label', /1\.0 から 1\.1 秒/);
+    await expect(page.getByTestId('retained-waveforms-count')).toContainText('1/32');
+    await scrollWidgetIntoView(page, 'Dashboard', 'dashboard.engine_speed');
     await expect(page.getByTestId('retained-waveforms-count')).toContainText('2/32');
 
     expect(errors).toEqual([]);
@@ -368,9 +376,13 @@ test.describe('standard GUI automatic LRU waveform history retention', () => {
     await expect(page.getByTestId('retained-waveforms-bar')).toHaveCount(0);
     await expect(page.getByTestId('graph-retain-toggle')).toHaveCount(0);
 
-    // 2. Start Run 1 on engine_dashboard.yaml, retain its 2 graphs, then end Run 1.
+    // 2. Start Run 1 on engine_dashboard.yaml: only the in-viewport Engine graph is retained
+    // initially; scrolling Dashboard/dashboard.engine_speed into view brings retention to 2/32.
     server.switchTarget({ runId: '1', simMs: 100 });
+    await expect(page.getByTestId('retained-waveforms-count')).toContainText('1/32');
+    await scrollWidgetIntoView(page, 'Dashboard', 'dashboard.engine_speed');
     await expect(page.getByTestId('retained-waveforms-count')).toContainText('2/32');
+    await scrollWidgetIntoView(page, 'Engine', 'engine.speed');
     server.simMs = 200;
     server.broadcastValues();
     await expect(
