@@ -32,6 +32,7 @@ import {
   watchKeyOf,
   watchRefsFor,
   writeStatusFromError,
+  type BusGateBindButtonOptions,
   type BusGateRowState,
   type BusGateSelectOptions,
   type BusGateTargetPin,
@@ -44,6 +45,15 @@ import {
   type RowWriteEntry,
 } from './bus-gate-control-helpers';
 import { clientErrorSink } from './client';
+import {
+  assertAllowedOptionKeys,
+  assertButtonArg,
+  assertOptionalFunction,
+  assertOptionalRoot,
+  assertOptionalSignal,
+  bindControllerButton,
+  isPlainOptionObject,
+} from './control-button-bind';
 import { isFrontClosed, tryGetLowClient } from './front-low';
 import {
   ActionError,
@@ -71,6 +81,7 @@ import {
 import { failedOutcome, formatFailedOperationMessage } from './write-outcome';
 
 export type {
+  BusGateBindButtonOptions,
   BusGateRowState,
   BusGateSelectOptions,
   BusGateTargetPin,
@@ -83,6 +94,16 @@ export type {
 
 const WATCH_PERIOD_MS_MIN = WATCH_PERIODS_MS[0];
 const WATCH_PERIOD_MS_MAX = WATCH_PERIODS_MS[WATCH_PERIODS_MS.length - 1];
+const BUS_GATE_BIND_BUTTON_OPTION_FIELDS = new Set([
+  'peer',
+  'network',
+  'mode',
+  'isValid',
+  'onCommit',
+  'onError',
+  'signal',
+  'root',
+]);
 
 /**
  * Creates a DOM-free reactive controller for per-bus directional gates (`ecu.connected` and
@@ -152,6 +173,7 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
   const peerPins = new Map<string, BusGateTargetPin>();
   const pinMeta = new WeakMap<BusGateTargetPin, PinMeta>();
   const activeSubscribers = new Set<() => void>();
+  const boundButtons = new Set<() => void>();
 
   let currentRows: BusGateNetwork[] = [];
   let refreshing = false;
@@ -583,6 +605,8 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
     if (!pin || closed || isFrontClosed(front)) return false;
     const meta = pinMeta.get(pin);
     if (!meta) return false;
+    if (sessionApi && sessionHelloResyncSeq(sessionApi) !== lastUpstreamHelloSeq) return false;
+    if (varsApi && variablesNotReadySeq(varsApi) !== lastUpstreamNotReadySeq) return false;
     const varsState = readVariablesState();
     const status = front.status.get();
     const sessionView = sessionReadable?.get() ?? null;
@@ -617,7 +641,7 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
   if (writeBridge) unsubs.push(writeBridge.onCompoundChange(refresh));
   if (sessionReadable) unsubs.push(sessionReadable.subscribe(refresh));
 
-  return {
+  const controller: BusGatesController = {
     state: {
       get: () => cell.get(),
       subscribe: (listener, subOptions) => {
@@ -950,9 +974,88 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
       return true;
     },
 
+    bindButton(button: HTMLButtonElement, bindOptions: BusGateBindButtonOptions): () => void {
+      assertButtonArg(button, 'BusGatesController.bindButton');
+      if (!isPlainOptionObject(bindOptions)) {
+        throw new ActionError(
+          'invalid-argument',
+          'the options of BusGatesController.bindButton must be a plain object',
+          'refused',
+        );
+      }
+      assertAllowedOptionKeys(
+        bindOptions,
+        BUS_GATE_BIND_BUTTON_OPTION_FIELDS,
+        'BusGatesController.bindButton',
+      );
+      const peer = bindOptions['peer'];
+      const network = bindOptions['network'];
+      const mode = bindOptions['mode'] as BusGateTargetMode;
+      if (typeof peer !== 'string' || peer.length === 0) {
+        throw new ActionError(
+          'invalid-argument',
+          'options.peer must be a non-empty string',
+          'refused',
+        );
+      }
+      if (typeof network !== 'string' || network.length === 0) {
+        throw new ActionError(
+          'invalid-argument',
+          'options.network must be a non-empty string',
+          'refused',
+        );
+      }
+      if (
+        mode !== 'connected' &&
+        mode !== 'rx-cut' &&
+        mode !== 'tx-cut' &&
+        mode !== 'disconnected'
+      ) {
+        throw new ActionError(
+          'invalid-argument',
+          "options.mode must be 'connected', 'rx-cut', 'tx-cut', or 'disconnected'",
+          'refused',
+        );
+      }
+      const extraIsValid = assertOptionalFunction<NonNullable<BusGateBindButtonOptions['isValid']>>(
+        bindOptions['isValid'],
+        'isValid',
+      );
+      const onCommit = assertOptionalFunction<NonNullable<BusGateBindButtonOptions['onCommit']>>(
+        bindOptions['onCommit'],
+        'onCommit',
+      );
+      const onError = assertOptionalFunction<NonNullable<BusGateBindButtonOptions['onError']>>(
+        bindOptions['onError'],
+        'onError',
+      );
+      const signal = assertOptionalSignal(bindOptions['signal']);
+      const root = assertOptionalRoot(bindOptions['root']);
+
+      return bindControllerButton<BusGateTargetPin>({
+        front,
+        state: controller.state,
+        button,
+        registry: boundButtons,
+        isClosed: () => closed,
+        capture: () => controller.captureTarget(peer),
+        isValid: (pin) =>
+          controller.isTargetCurrent(pin) && (extraIsValid === undefined || extraIsValid(pin)),
+        onCommit: (pin) => {
+          if (onCommit) return onCommit(pin);
+          controller.selectMode(peer, network, mode, { pin });
+        },
+        onError,
+        signal,
+        root,
+      });
+    },
+
     close(): void {
       if (closed) return;
       closed = true;
+      for (const unbind of [...boundButtons]) unbind();
+      boundButtons.clear();
       closeWatch();
       for (const unsub of [...pendingSettledUnsubs]) unsub();
       pendingSettledUnsubs.clear();
@@ -964,4 +1067,5 @@ export function createBusGates(front: Front, options?: BusGatesOptions): BusGate
       rowWrites.clear();
     },
   };
+  return controller;
 }

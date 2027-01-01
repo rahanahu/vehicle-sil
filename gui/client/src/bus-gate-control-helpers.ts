@@ -1,5 +1,6 @@
 // Pure types, snapshot comparison, error normalization, and write-block evaluation helpers
 // shared by `createBusGates()` (`bus-gate-control.ts`).
+import type { AbortSignalLike } from './abort-signal';
 import { ECU_CONNECTED_VARIABLE } from './bus-gates';
 import type { BusGateMode, BusGateNetwork, BusGateState, BusGateTargetMode } from './bus-gates';
 import {
@@ -157,7 +158,19 @@ export interface BusGateSelectOptions {
   readonly target?: RunTarget | null | undefined;
 }
 
-/** Headless controller managing bus-gate watches, target pinning, and atomic 3-variable writes. */
+/** Options accepted by `BusGatesController.bindButton()`. */
+export interface BusGateBindButtonOptions {
+  readonly peer: string;
+  readonly network: string;
+  readonly mode: BusGateTargetMode;
+  readonly isValid?: ((pin: BusGateTargetPin) => boolean) | undefined;
+  readonly onCommit?: ((pin: BusGateTargetPin) => void | Promise<unknown>) | undefined;
+  readonly onError?: ((error: unknown) => void) | undefined;
+  readonly signal?: AbortSignalLike | undefined;
+  readonly root?: Node | undefined;
+}
+
+/** Headless controller managing bus-gate watches, target pinning, atomic 3-variable writes, and button binding. */
 export interface BusGatesController {
   readonly state: Readable<BusGatesSnapshot>;
   /** Controls whether the controller holds a live watch while online and running. */
@@ -178,7 +191,14 @@ export interface BusGatesController {
     targetMode: BusGateTargetMode,
     options?: BusGateSelectOptions,
   ): boolean;
-  /** Unsubscribes all listeners, closes active watches, and invalidates captured pins. */
+  /**
+   * Binds a bus-gate mode `<button>` using the shared `action-button.ts` gesture-pinning engine:
+   * captures `BusGateTargetPin` on press start, auto-invalidates on run/link/resync/peer changes,
+   * calls `selectMode(peer, network, mode, { pin })` on commit, and unbinds automatically on
+   * returned cleanup, `AbortSignal`, or `controller.close()`.
+   */
+  bindButton(button: HTMLButtonElement, options: BusGateBindButtonOptions): () => void;
+  /** Unsubscribes all listeners, unbinds buttons, closes active watches, and invalidates captured pins. */
   close(): void;
 }
 

@@ -237,6 +237,7 @@ import {
   busGateWritesForMode,
   caseOptionsFor,
   computeBusGateState,
+  createBusGates,
   createMomentary,
   createPeerControlView,
   createPeerOpTracker,
@@ -251,10 +252,14 @@ import type {
   ActionButtonScope,
   BindActionButtonOptions,
   BindNumberInputOptions,
+  BusGateBindButtonOptions,
+  BusGatesController,
   BusGateState,
   CaseOption,
   NumberInputInvalidDetail,
+  PeerActionOutcome,
   PeerActionPin,
+  PeerControlBindButtonOptions,
   PeerControlView,
   VariableEditor,
   WaveformGapKind,
@@ -295,14 +300,33 @@ async function checkDomSubpaths(): Promise<void> {
   void [segPt, segGap];
   const peerTracker = createPeerOpTracker(front);
   const peerView: PeerControlView = createPeerControlView(front, { tracker: peerTracker });
+  const ownedPeerView: PeerControlView = createPeerControlView(front);
   const peerPin: PeerActionPin | null = peerView.captureAction('Engine');
   const peerPinValid: boolean = peerView.isActionCurrent(peerPin);
+  const peerBindOpts: PeerControlBindButtonOptions = {
+    peer: 'Engine',
+    onResult: (outcome: PeerActionOutcome) => void outcome.ok,
+  };
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  const unbindPeerBtn = ownedPeerView.bindButton(btn, peerBindOpts);
+  void ownedPeerView.executeAction(peerPin);
+  ownedPeerView.clearProblem('Engine');
+  unbindPeerBtn();
+  ownedPeerView.close();
   peerView.close();
   peerTracker.close();
   void peerPinValid;
+  const busGates: BusGatesController = createBusGates(front);
+  const busBindOpts: BusGateBindButtonOptions = {
+    peer: 'Engine',
+    network: 'CAN1',
+    mode: 'rx-cut',
+  };
+  const unbindBusBtn = busGates.bindButton(btn, busBindOpts);
+  unbindBusBtn();
+  busGates.close();
   const editor: VariableEditor = createVariableEditor(front, 'Engine.engine.throttle', { visible: true });
-  const btn = document.createElement('button');
-  btn.type = 'button';
   const mom = createMomentary(front, 'Cab.cab.horn');
   const unbind = bindMomentary(mom, btn);
   const manual = front.createManualInputs();

@@ -2183,4 +2183,76 @@ describe('<vsil-peer-controls>', () => {
       vi.useRealTimers();
     }
   });
+
+  it('clears stale explicit-input localError immediately when a peer connects and before a stop HTTP response settles', async () => {
+    const front = fakeFront();
+    setRunningSession(front);
+    setLivePeers(front, [{ name: 'Brake', connected: false, step0_eligible: true, variables: [] }]);
+    const el = document.createElement('vsil-peer-controls');
+    scope(front).append(el);
+    await settle();
+
+    const btn = el.querySelector<HTMLButtonElement>('button.vsil-peer-toggle')!;
+    const modeSelect = el.querySelector<HTMLSelectElement>('select.vsil-peer-mode')!;
+    const explicitInput = el.querySelector<HTMLInputElement>('input.vsil-peer-inputs')!;
+    const note = el.querySelector<HTMLElement>('.vsil-note')!;
+
+    // Trigger a local parse error while stopped.
+    modeSelect.value = 'explicit';
+    modeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    explicitInput.value = 'invalid_entry';
+    explicitInput.dispatchEvent(new Event('input', { bubbles: true }));
+    btn.click();
+    await settle();
+    expect(note.hidden).toBe(false);
+    expect(note.textContent).toContain('variable=value');
+
+    // Peer becomes connected externally: stale explicit-input localError clears immediately.
+    setLivePeers(front, [
+      {
+        name: 'Brake',
+        connected: true,
+        incarnation: 'inc-brake-1',
+        connection_id: 7,
+        step0_eligible: true,
+        variables: [],
+      },
+    ]);
+    await settle();
+    expect(btn.dataset['action']).toBe('stop');
+    expect(note.hidden).toBe(true);
+    expect(note.textContent).toBe('');
+
+    // Hold the Stop HTTP request open and confirm note stays clear while in flight.
+    let resolveStop!: (v: {
+      instance: string;
+      run_id: string;
+      peer: string;
+      connection_id: number;
+      incarnation: string;
+      forced: boolean;
+    }) => void;
+    front.spies.stopPeer.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveStop = resolve;
+        }),
+    );
+    btn.click();
+    await settle();
+    expect(front.spies.stopPeer).toHaveBeenCalledTimes(1);
+    expect(note.hidden).toBe(true);
+    expect(note.textContent).toBe('');
+
+    resolveStop({
+      instance: 'inst-1',
+      run_id: '1',
+      peer: 'Brake',
+      connection_id: 7,
+      incarnation: 'inc-brake-1',
+      forced: false,
+    });
+    await settle();
+    expect(note.hidden).toBe(true);
+  });
 });

@@ -57,6 +57,7 @@ export const PANEL_DTS_FILENAME = 'panel.d.ts';
 const FORBIDDEN_ROOT_INPUT_SUFFIXES = [
   'src/waveforms.ts',
   'src/waveform-segments.ts',
+  'src/control-button-bind.ts',
   'src/can-query.ts',
   'src/can-query-engine.ts',
   'src/can-decode-cache.ts',

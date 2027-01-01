@@ -39,7 +39,9 @@ export { createPeerOpTracker, parseExplicitInitialInputs } from './peer-control-
 export type { PeerOpPhase, PeerOpProblem, PeerOpState, PeerOpTracker } from './peer-control-state';
 export { createPeerControlView } from './peer-control-view';
 export type {
+  PeerActionOutcome,
   PeerActionPin,
+  PeerControlBindButtonOptions,
   PeerControlRow,
   PeerControlSnapshot,
   PeerControlStatusKind,
@@ -125,6 +127,7 @@ export type {
 } from './bus-gates';
 export { createBusGates } from './bus-gate-control';
 export type {
+  BusGateBindButtonOptions,
   BusGateRowState,
   BusGateSelectOptions,
   BusGateTargetPin,
