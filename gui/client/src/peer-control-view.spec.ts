@@ -1464,4 +1464,217 @@ describe('createPeerControlView', () => {
       }
     }
   });
+
+  it('invalidates captured pins on a same-WebSocket 1-tick hello+synced resync even with zero state emits', async () => {
+    const rig = await createRig();
+    const view = createPeerControlView(rig.front);
+    try {
+      const stopPin = view.captureAction('Engine');
+      const startPin = view.captureAction('Dashboard');
+      expect(stopPin?.action).toBe('stop');
+      expect(startPin?.action).toBe('start');
+      expect(view.isActionCurrent(stopPin)).toBe(true);
+      expect(view.isActionCurrent(startPin)).toBe(true);
+
+      let stateEmits = 0;
+      const off = view.state.subscribe(() => {
+        stateEmits += 1;
+      });
+
+      const ls = stateEvent(1);
+      const identicalSess = summary(
+        {
+          launcher_state: ls,
+          allowed: serverAllowed(1, alreadyRunning),
+          check: { ok: true, participants: defaultCheckParticipants() },
+          participants: [
+            { name: 'Engine', state: 'joined', manual: false },
+            { name: 'Dashboard', state: 'ended', manual: false },
+            { name: 'StandbyEcu', state: 'disabled', manual: false },
+            { name: 'DisabledNoEvidence', state: 'disabled', manual: false },
+            { name: 'ManualEcu', state: 'manual', manual: true },
+            { name: 'BridgePeer', state: 'joined', manual: false },
+            {
+              name: 'NoControlEcu',
+              state: 'ended',
+              manual: false,
+              control_link: { state: 'not_offered' },
+            },
+          ],
+          variables: varsMsg(rig.runId, [
+            { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+            { name: 'Dashboard', connected: false },
+          ]).variables,
+        },
+        rig.runId,
+      );
+
+      // Deliver hello + synced in one batch on the same WebSocket with identical state.
+      await deliver(
+        rig,
+        helloMsg({
+          instance: 'inst-1',
+          session: identicalSess,
+          allowed: serverAllowed(1, alreadyRunning),
+        }),
+        { type: 'synced', run_id: rig.runId, last_seq: rig.eventSeq },
+      );
+      off();
+
+      expect(stateEmits).toBe(0);
+      expect(view.isActionCurrent(stopPin)).toBe(false);
+      expect(view.isActionCurrent(startPin)).toBe(false);
+
+      // Fresh pins captured after the resync remain valid.
+      const freshStop = view.captureAction('Engine');
+      const freshStart = view.captureAction('Dashboard');
+      expect(freshStop?.action).toBe('stop');
+      expect(freshStart?.action).toBe('start');
+      expect(view.isActionCurrent(freshStop)).toBe(true);
+      expect(view.isActionCurrent(freshStart)).toBe(true);
+    } finally {
+      view.close();
+      rig.front.close();
+    }
+  });
+
+  it('supports internal-owned vs shared PeerOpTracker lifecycle, executeAction, and clearProblem across in-flight 200/409/504 and view.close()', async () => {
+    // 1. Internal-owned tracker: executeAction, clearProblem, stale pin returns null, close() closes tracker cleanly.
+    {
+      const rig = await createRig();
+      const view = createPeerControlView(rig.front);
+      try {
+        expect(await view.executeAction(null)).toBeNull();
+        expect(await view.executeAction(undefined)).toBeNull();
+
+        const startPin = view.captureAction('Dashboard')!;
+        expect(startPin.action).toBe('start');
+        const p409 = view.executeAction(startPin, { keepInputs: 'all' }).catch((e: unknown) => e);
+        expect(view.state.get().peer('Dashboard').op.phase).toBe('starting');
+        // Second executeAction while busy sends 0 HTTP and returns null.
+        expect(await view.executeAction(startPin)).toBeNull();
+
+        const req = rig.http.expectOne('api/runs/run-1/peers/start');
+        expect(req.request.body).toEqual({
+          instance: 'inst-1',
+          peer: 'Dashboard',
+          keep_inputs: 'all',
+        });
+        req.flush(
+          {
+            error: {
+              code: 'already-active',
+              message: 'peer already active',
+              detail: { mutated: false },
+            },
+          },
+          { status: 409, statusText: 'Conflict' },
+        );
+        const err = await p409;
+        expect(err).toBeInstanceOf(ActionError);
+        expect((err as ActionError).code).toBe('already-active');
+        expect(view.state.get().peer('Dashboard').op.problem?.code).toBe('already-active');
+
+        view.clearProblem('Dashboard');
+        expect(view.state.get().peer('Dashboard').op.problem).toBeNull();
+
+        // In-flight 504 when view.close() is called twice: closes internal tracker with no unhandled rejection.
+        const pin2 = view.captureAction('Dashboard')!;
+        const p504 = view.executeAction(pin2).catch((e: unknown) => e);
+        const req2 = rig.http.expectOne('api/runs/run-1/peers/start');
+        view.close();
+        view.close();
+        view.clearProblem();
+        expect(await view.executeAction(pin2)).toBeNull();
+        req2.flush(
+          { error: { code: 'peer-start-timeout', message: 'timed out' } },
+          { status: 504, statusText: 'Gateway Timeout' },
+        );
+        const err2 = await p504;
+        expect(err2).toBeInstanceOf(ActionError);
+        expect((err2 as ActionError).outcome).toBe('unknown');
+        rig.http.verify();
+      } finally {
+        view.close();
+        rig.front.close();
+      }
+    }
+
+    // 2. Shared external tracker: closing view1 mid-flight preserves tracker and updates view2 for 200, 409, and 504.
+    for (const outcomeKind of ['ok', '409', '504'] as const) {
+      const rig = await createRig();
+      const sharedTracker = createPeerOpTracker(rig.front);
+      const view1 = createPeerControlView(rig.front, { tracker: sharedTracker });
+      const view2 = createPeerControlView(rig.front, { tracker: sharedTracker });
+      try {
+        const pin = view1.captureAction('Dashboard')!;
+        const opPromise = view1.executeAction(pin).catch((e: unknown) => e);
+        const req = rig.http.expectOne('api/runs/run-1/peers/start');
+        expect(sharedTracker.isBusy('Dashboard')).toBe(true);
+        expect(view2.state.get().peer('Dashboard').op.phase).toBe('starting');
+
+        // Closing view1 must NOT close the caller-owned sharedTracker.
+        view1.close();
+        expect(sharedTracker.isBusy('Dashboard')).toBe(true);
+
+        if (outcomeKind === 'ok') {
+          req.flush({
+            instance: 'inst-1',
+            run_id: 'run-1',
+            peer: 'Dashboard',
+            connection_id: 11,
+            incarnation: 'dash-11',
+          });
+          await opPromise;
+          expect(view2.state.get().peer('Dashboard').op.problem).toBeNull();
+        } else if (outcomeKind === '409') {
+          req.flush(
+            {
+              error: {
+                code: 'already-active',
+                message: 'already active',
+                detail: { mutated: false },
+              },
+            },
+            { status: 409, statusText: 'Conflict' },
+          );
+          await opPromise;
+          expect(view2.state.get().peer('Dashboard').op.problem).toMatchObject({
+            code: 'already-active',
+            outcome: 'refused',
+          });
+        } else {
+          req.flush(
+            { error: { code: 'peer-start-timeout', message: 'timed out' } },
+            { status: 504, statusText: 'Gateway Timeout' },
+          );
+          await opPromise;
+          expect(view2.state.get().peer('Dashboard').op.problem).toMatchObject({
+            code: 'peer-start-timeout',
+            outcome: 'unknown',
+          });
+        }
+
+        expect(sharedTracker.isBusy('Dashboard')).toBe(false);
+        // Subsequent operation through view2 succeeds cleanly on the surviving shared tracker.
+        const nextPin = view2.captureAction('Dashboard')!;
+        const nextPromise = view2.executeAction(nextPin);
+        rig.http.expectOne('api/runs/run-1/peers/start').flush({
+          instance: 'inst-1',
+          run_id: 'run-1',
+          peer: 'Dashboard',
+          connection_id: 12,
+          incarnation: 'dash-12',
+        });
+        await nextPromise;
+        expect(view2.state.get().peer('Dashboard').op.problem).toBeNull();
+        rig.http.verify();
+      } finally {
+        view1.close();
+        view2.close();
+        sharedTracker.close();
+        rig.front.close();
+      }
+    }
+  });
 });

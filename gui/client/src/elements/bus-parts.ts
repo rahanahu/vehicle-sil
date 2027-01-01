@@ -14,7 +14,6 @@ import type { Front } from '../index';
 import type { VsilWriteEventMap, WriteOutcome, WriteQueuedInfo } from './contracts';
 import { Part, h, isQuietReason, setData } from './part';
 import { onReasonTextChange, reasonText } from './reasons';
-import { bindPinnedWriteButton, createStatusPinTracker } from './target-pin';
 import { onUiTextChange, uiText } from './ui-text';
 
 const WATCH_PERIOD_MS_MIN = WATCH_PERIODS_MS[0];
@@ -175,9 +174,6 @@ export class VsilBusGatesElement extends Part {
     emptyNote.hidden = true;
     root.append(list, emptyNote);
 
-    const tracker = createStatusPinTracker(client);
-    this.own(tracker.stop);
-
     const controller = createBusGates(client, {
       peer: peerFilter,
       network: networkFilter,
@@ -285,18 +281,12 @@ export class VsilBusGatesElement extends Part {
           label,
         );
         rowDom.unbindPins.push(
-          bindPinnedWriteButton({
-            button: btn,
-            root,
-            tracker,
-            alive,
+          controller.bindButton(btn, {
             peer: row.gate.peer,
-            captureExtra: () => controller.captureTarget(row.gate.peer),
-            isExtraValid: (busPin) => controller.isTargetCurrent(busPin),
-            onInvoke: (_target, _runPin, _peerTarget, busPin) => {
-              if (!alive() || btn.getAttribute('aria-disabled') === 'true') return;
-              controller.selectMode(row.gate.peer, row.gate.network, mode, { pin: busPin });
-            },
+            network: row.gate.network,
+            mode,
+            root,
+            isValid: () => alive(),
           }),
         );
         buttons.set(mode, btn);
@@ -377,22 +367,13 @@ export class VsilBusGatesElement extends Part {
 
     this.own(() => {
       controller.close();
-      for (const dom of rowMap.values()) {
-        for (const stopPin of dom.unbindPins) stopPin();
-        dom.unbindPins.length = 0;
-      }
       rowMap.clear();
       setData(this, 'empty', null);
       setData(this, 'canWrite', null);
       setData(this, 'writeStatus', null);
     });
 
-    this.own(
-      controller.state.subscribe((snap) => {
-        tracker.notify();
-        render(snap);
-      }),
-    );
+    this.own(controller.state.subscribe(render));
     this.own(onReasonTextChange(() => render()));
     this.own(onUiTextChange(() => render()));
     render();
