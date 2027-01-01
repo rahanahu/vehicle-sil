@@ -326,7 +326,7 @@ run_uv_stdlib() {
 if [ "$use_stdlib" -eq 1 ]; then
   if [ -n "${VEHICLE_SIL_PYTHON:-}" ]; then
     if ! check_stdlib_python "$VEHICLE_SIL_PYTHON"; then
-      echo "vehicle-sil-control: VEHICLE_SIL_PYTHON ($VEHICLE_SIL_PYTHON) is not a usable Python 3.11+ (check the executable path and PYTHONHOME)." >&2
+      printf 'vehicle-sil-control: VEHICLE_SIL_PYTHON (%s) is not a usable Python 3.11+ (check the executable path and PYTHONHOME).\n' "$VEHICLE_SIL_PYTHON" >&2
       exit 2
     fi
     exec "$VEHICLE_SIL_PYTHON" -S -P -m vehicle_sil_control "$@"
@@ -400,7 +400,7 @@ if [ -n "${VEHICLE_SIL_PYTHON:-}" ]; then
   if check_python "$VEHICLE_SIL_PYTHON"; then
     py="$VEHICLE_SIL_PYTHON"
   elif ! check_stdlib_python "$VEHICLE_SIL_PYTHON"; then
-    echo "vehicle-sil-control: VEHICLE_SIL_PYTHON ($VEHICLE_SIL_PYTHON) is not a usable Python 3.11+ (check the executable path and PYTHONHOME)." >&2
+    printf 'vehicle-sil-control: VEHICLE_SIL_PYTHON (%s) is not a usable Python 3.11+ (check the executable path and PYTHONHOME).\n' "$VEHICLE_SIL_PYTHON" >&2
     exit 2
   fi
 else
@@ -445,10 +445,10 @@ if [ -z "$py" ]; then
   if [ "$is_msys" -eq 1 ]; then
     reqs=$(cygpath -w "$reqs")
   fi
-  echo "vehicle-sil-control: missing Python dependencies ($import_stmt)." >&2
-  echo "Run: python3 get_tools.py --setup-venv" >&2
-  echo "Or set VEHICLE_SIL_PYTHON to a Python 3.11+ with the control dependencies installed." >&2
-  echo "Or install directly: python3 -m pip install --require-hashes -r \"$reqs\"" >&2
+  printf 'vehicle-sil-control: missing Python dependencies (%s).\n' "$import_stmt" >&2
+  printf '%s\n' "Run: python3 get_tools.py --setup-venv" >&2
+  printf '%s\n' "Or set VEHICLE_SIL_PYTHON to a Python 3.11+ with the control dependencies installed." >&2
+  printf 'Or install directly: python3 -m pip install --require-hashes -r "%s"\n' "$reqs" >&2
   exit 2
 fi
 exec "$py" -P -m vehicle_sil_control "$@"
