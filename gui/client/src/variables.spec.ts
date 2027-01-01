@@ -3686,4 +3686,411 @@ describe('WatchRegistry reset unwatch and pure-shrink watch_id preservation', ()
     await vi.advanceTimersByTimeAsync(0);
     client.close();
   });
+
+  it('narrows askedKeys on overflow-to-overflow shrink without wire traffic so a later below-limit reopen rotates watch_id', async () => {
+    const { client, http, sent, deliver } = setup();
+    const server = createServerWatchTracker(16);
+    const TORQUE = { peer: 'Engine', name: 'engine.torque' };
+    const readyFourVars = () =>
+      makeVariablesSummary([
+        {
+          name: 'Engine',
+          connected: true,
+          variables: [
+            makeVarDef('engine.demand', { unit: '%', min: 0, max: 100 }),
+            makeVarDef('engine.speed'),
+            makeVarDef('engine.temp'),
+            makeVarDef('engine.torque'),
+          ],
+        },
+      ]);
+
+    const app = httpExample('app').response as { limits: Record<string, number> };
+    const loading = client.loadApp();
+    http.expectOne('api/app').flush({ ...app, limits: { ...app.limits, watch_variables: 2 } });
+    await loading;
+
+    await deliver(hello(1, readyFourVars()), { type: 'synced', run_id: '1', last_seq: null });
+
+    // 4 named variables exceed watch_variables=2 -> wire subscribes with 'all' on watch_id 1.
+    const wA = client.variables.watch([ENGINE], { periodMs: 100 });
+    const wBC = client.variables.watch([SPEED, TEMP], { periodMs: 100 });
+    const wD = client.variables.watch([TORQUE], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect(sent()).toEqual([{ type: 'watch', id: 1, variables: 'all', period_ms: 100 }]);
+
+    await deliver(
+      values(1, 100, true, {
+        Engine: {
+          sample_ms: 100,
+          values: {
+            'engine.demand': 10,
+            'engine.speed': 1000,
+            'engine.temp': 80,
+            'engine.torque': 250,
+          },
+        },
+      }),
+    );
+    expect(wD.value(TORQUE)?.value).toBe(250);
+    expect(pausedSettlementFor(client.variables, TORQUE)?.simMs).toBe(100);
+
+    // Pure shrink {ENGINE, SPEED, TEMP, TORQUE} -> {ENGINE, SPEED, TEMP} stays overflowed on wire:
+    // must narrow askedKeys with zero extra wire traffic.
+    const beforeShrink = sent().length;
+    wD.close();
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect(sent().slice(beforeShrink)).toEqual([]);
+    expect([...server.watches.keys()]).toEqual([1]);
+    expect(pausedSettlementFor(client.variables, ENGINE)?.simMs).toBe(100);
+
+    // Transition {ENGINE, SPEED, TEMP} -> {ENGINE, TORQUE} (below limit): TORQUE is no longer in
+    // narrowed askedKeys, so sync must rotate watch_id and clear stale paused settlement.
+    const beforeReopen = sent().length;
+    wBC.close();
+    const wD2 = client.variables.watch([TORQUE], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+
+    expect(sent().slice(beforeReopen)).toEqual([
+      { type: 'unwatch', id: 1 },
+      { type: 'watch', id: 2, variables: [ENGINE, TORQUE], period_ms: 100 },
+    ]);
+    expect([...server.watches.keys()]).toEqual([2]);
+    expect(pausedSettlementFor(client.variables, TORQUE)).toBeNull();
+    expect(wD2.value(TORQUE)).toBeUndefined();
+
+    // Stale paused frame on old watch_id 1 is rejected; fresh frame on watch_id 2 settles TORQUE.
+    await deliver(
+      values(1, 100, true, {
+        Engine: {
+          sample_ms: 100,
+          values: { 'engine.demand': 99, 'engine.torque': 999 },
+        },
+      }),
+    );
+    expect(pausedSettlementFor(client.variables, TORQUE)).toBeNull();
+    expect(wD2.value(TORQUE)).toBeUndefined();
+
+    await deliver(
+      values(2, 100, true, {
+        Engine: {
+          sample_ms: 100,
+          values: { 'engine.demand': 12, 'engine.torque': 260 },
+        },
+      }),
+    );
+    expect(pausedSettlementFor(client.variables, TORQUE)?.simMs).toBe(100);
+    expect(wD2.value(TORQUE)?.value).toBe(260);
+
+    wA.close();
+    wD2.close();
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect(server.watches.size).toBe(0);
+    client.close();
+  });
+
+  it("narrows askedKeys when closing watch('all') with an overflowed named set remaining so a later below-limit replacement rotates watch_id", async () => {
+    const { client, http, sent, deliver } = setup();
+    const server = createServerWatchTracker(16);
+    const TORQUE = { peer: 'Engine', name: 'engine.torque' };
+    const readyFourVars = () =>
+      makeVariablesSummary([
+        {
+          name: 'Engine',
+          connected: true,
+          variables: [
+            makeVarDef('engine.demand', { unit: '%', min: 0, max: 100 }),
+            makeVarDef('engine.speed'),
+            makeVarDef('engine.temp'),
+            makeVarDef('engine.torque'),
+          ],
+        },
+      ]);
+
+    const app = httpExample('app').response as { limits: Record<string, number> };
+    const loading = client.loadApp();
+    http.expectOne('api/app').flush({ ...app, limits: { ...app.limits, watch_variables: 2 } });
+    await loading;
+
+    await deliver(hello(1, readyFourVars()), { type: 'synced', run_id: '1', last_seq: null });
+
+    // Open watch('all') alongside an overflowed named set {ENGINE, SPEED, TEMP} (> watch_variables=2).
+    const wAll = client.variables.watch('all', { periodMs: 100 });
+    const wA = client.variables.watch([ENGINE], { periodMs: 100 });
+    const wBC = client.variables.watch([SPEED, TEMP], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect(sent()).toEqual([{ type: 'watch', id: 1, variables: 'all', period_ms: 100 }]);
+
+    await deliver(
+      values(1, 100, true, {
+        Engine: {
+          sample_ms: 100,
+          values: {
+            'engine.demand': 10,
+            'engine.speed': 1000,
+            'engine.temp': 80,
+            'engine.torque': 250,
+          },
+        },
+      }),
+    );
+    expect(wAll.value(TORQUE)?.value).toBe(250);
+    expect(pausedSettlementFor(client.variables, ENGINE)?.simMs).toBe(100);
+
+    // Closing watch('all') leaves overflowed {ENGINE, SPEED, TEMP}: wire stays 'all' with 0 extra
+    // traffic while askedKeys narrows from 'all' to {ENGINE, SPEED, TEMP}.
+    const beforeCloseAll = sent().length;
+    wAll.close();
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect(sent().slice(beforeCloseAll)).toEqual([]);
+    expect([...server.watches.keys()]).toEqual([1]);
+    expect(pausedSettlementFor(client.variables, ENGINE)?.simMs).toBe(100);
+
+    // Replacing {ENGINE, SPEED, TEMP} with {ENGINE, TORQUE} (below limit) must rotate watch_id.
+    const beforeReplace = sent().length;
+    wBC.close();
+    const wD = client.variables.watch([TORQUE], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+
+    expect(sent().slice(beforeReplace)).toEqual([
+      { type: 'unwatch', id: 1 },
+      { type: 'watch', id: 2, variables: [ENGINE, TORQUE], period_ms: 100 },
+    ]);
+    expect([...server.watches.keys()]).toEqual([2]);
+    expect(pausedSettlementFor(client.variables, TORQUE)).toBeNull();
+    expect(wD.value(TORQUE)).toBeUndefined();
+
+    // Stale paused frame on old watch_id 1 is rejected; fresh frame on watch_id 2 settles TORQUE.
+    await deliver(
+      values(1, 100, true, {
+        Engine: {
+          sample_ms: 100,
+          values: { 'engine.demand': 99, 'engine.torque': 999 },
+        },
+      }),
+    );
+    expect(pausedSettlementFor(client.variables, TORQUE)).toBeNull();
+    expect(wD.value(TORQUE)).toBeUndefined();
+
+    await deliver(
+      values(2, 100, true, {
+        Engine: {
+          sample_ms: 100,
+          values: { 'engine.demand': 14, 'engine.torque': 270 },
+        },
+      }),
+    );
+    expect(pausedSettlementFor(client.variables, TORQUE)?.simMs).toBe(100);
+    expect(wD.value(TORQUE)?.value).toBe(270);
+
+    wA.close();
+    wD.close();
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect(server.watches.size).toBe(0);
+    client.close();
+  });
+
+  it('rotates watch_id on overflow-to-overflow expansion so newly added variables keep pausedSettlementFor null', async () => {
+    const { client, http, sent, deliver } = setup();
+    const server = createServerWatchTracker(16);
+    const TORQUE = { peer: 'Engine', name: 'engine.torque' };
+    const readyFourVars = () =>
+      makeVariablesSummary([
+        {
+          name: 'Engine',
+          connected: true,
+          variables: [
+            makeVarDef('engine.demand', { unit: '%', min: 0, max: 100 }),
+            makeVarDef('engine.speed'),
+            makeVarDef('engine.temp'),
+            makeVarDef('engine.torque'),
+          ],
+        },
+      ]);
+
+    const app = httpExample('app').response as { limits: Record<string, number> };
+    const loading = client.loadApp();
+    http.expectOne('api/app').flush({ ...app, limits: { ...app.limits, watch_variables: 2 } });
+    await loading;
+
+    await deliver(hello(1, readyFourVars()), { type: 'synced', run_id: '1', last_seq: null });
+
+    // Start with overflowed {ENGINE, SPEED, TEMP} (> watch_variables=2) on watch_id 1.
+    const wABC = client.variables.watch([ENGINE, SPEED, TEMP], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect(sent()).toEqual([{ type: 'watch', id: 1, variables: 'all', period_ms: 100 }]);
+
+    // Paused frame includes unwatched TORQUE, which takeValues() discards.
+    await deliver(
+      values(1, 100, true, {
+        Engine: {
+          sample_ms: 100,
+          values: {
+            'engine.demand': 10,
+            'engine.speed': 1000,
+            'engine.temp': 80,
+            'engine.torque': 250,
+          },
+        },
+      }),
+    );
+    expect(pausedSettlementFor(client.variables, ENGINE)?.simMs).toBe(100);
+
+    // Expand {ENGINE, SPEED, TEMP} -> {ENGINE, SPEED, TEMP, TORQUE} (still overflowed on wire):
+    // must rotate watch_id so TORQUE does not inherit stale paused settlement from watch_id 1.
+    const beforeExpand = sent().length;
+    const wD = client.variables.watch([TORQUE], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+
+    expect(sent().slice(beforeExpand)).toEqual([
+      { type: 'unwatch', id: 1 },
+      { type: 'watch', id: 2, variables: 'all', period_ms: 100 },
+    ]);
+    expect([...server.watches.keys()]).toEqual([2]);
+    expect(pausedSettlementFor(client.variables, TORQUE)).toBeNull();
+    expect(wD.value(TORQUE)).toBeUndefined();
+
+    // Stale paused frame on old watch_id 1 is rejected; fresh frame on watch_id 2 settles TORQUE.
+    await deliver(
+      values(1, 100, true, {
+        Engine: {
+          sample_ms: 100,
+          values: { 'engine.demand': 99, 'engine.torque': 999 },
+        },
+      }),
+    );
+    expect(pausedSettlementFor(client.variables, TORQUE)).toBeNull();
+    expect(wD.value(TORQUE)).toBeUndefined();
+
+    await deliver(
+      values(2, 100, true, {
+        Engine: {
+          sample_ms: 100,
+          values: {
+            'engine.demand': 15,
+            'engine.speed': 1100,
+            'engine.temp': 81,
+            'engine.torque': 280,
+          },
+        },
+      }),
+    );
+    expect(pausedSettlementFor(client.variables, TORQUE)?.simMs).toBe(100);
+    expect(wD.value(TORQUE)?.value).toBe(280);
+
+    wABC.close();
+    wD.close();
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect(server.watches.size).toBe(0);
+    client.close();
+  });
+
+  it("rotates watch_id when watch('all') is added to an overflowed named bucket so unwatched variables keep pausedSettlementFor null", async () => {
+    const { client, http, sent, deliver } = setup();
+    const server = createServerWatchTracker(16);
+    const TORQUE = { peer: 'Engine', name: 'engine.torque' };
+    const readyFourVars = () =>
+      makeVariablesSummary([
+        {
+          name: 'Engine',
+          connected: true,
+          variables: [
+            makeVarDef('engine.demand', { unit: '%', min: 0, max: 100 }),
+            makeVarDef('engine.speed'),
+            makeVarDef('engine.temp'),
+            makeVarDef('engine.torque'),
+          ],
+        },
+      ]);
+
+    const app = httpExample('app').response as { limits: Record<string, number> };
+    const loading = client.loadApp();
+    http.expectOne('api/app').flush({ ...app, limits: { ...app.limits, watch_variables: 2 } });
+    await loading;
+
+    await deliver(hello(1, readyFourVars()), { type: 'synced', run_id: '1', last_seq: null });
+
+    // Start with overflowed {ENGINE, SPEED, TEMP} (> watch_variables=2) on watch_id 1.
+    const wABC = client.variables.watch([ENGINE, SPEED, TEMP], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect(sent()).toEqual([{ type: 'watch', id: 1, variables: 'all', period_ms: 100 }]);
+
+    // Paused frame includes unwatched TORQUE, which takeValues() discards.
+    await deliver(
+      values(1, 100, true, {
+        Engine: {
+          sample_ms: 100,
+          values: {
+            'engine.demand': 10,
+            'engine.speed': 1000,
+            'engine.temp': 80,
+            'engine.torque': 250,
+          },
+        },
+      }),
+    );
+    expect(pausedSettlementFor(client.variables, ENGINE)?.simMs).toBe(100);
+
+    // Adding watch('all') while wire is already 'all' must rotate watch_id so TORQUE does not
+    // inherit stale paused settlement from watch_id 1.
+    const beforeAll = sent().length;
+    const wAll = client.variables.watch('all', { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+
+    expect(sent().slice(beforeAll)).toEqual([
+      { type: 'unwatch', id: 1 },
+      { type: 'watch', id: 2, variables: 'all', period_ms: 100 },
+    ]);
+    expect([...server.watches.keys()]).toEqual([2]);
+    expect(pausedSettlementFor(client.variables, TORQUE)).toBeNull();
+    expect(wAll.value(TORQUE)).toBeUndefined();
+
+    // Stale paused frame on old watch_id 1 is rejected; fresh frame on watch_id 2 settles TORQUE.
+    await deliver(
+      values(1, 100, true, {
+        Engine: {
+          sample_ms: 100,
+          values: { 'engine.demand': 99, 'engine.torque': 999 },
+        },
+      }),
+    );
+    expect(pausedSettlementFor(client.variables, TORQUE)).toBeNull();
+    expect(wAll.value(TORQUE)).toBeUndefined();
+
+    await deliver(
+      values(2, 100, true, {
+        Engine: {
+          sample_ms: 100,
+          values: {
+            'engine.demand': 16,
+            'engine.speed': 1200,
+            'engine.temp': 82,
+            'engine.torque': 290,
+          },
+        },
+      }),
+    );
+    expect(pausedSettlementFor(client.variables, TORQUE)?.simMs).toBe(100);
+    expect(wAll.value(TORQUE)?.value).toBe(290);
+
+    wABC.close();
+    wAll.close();
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect(server.watches.size).toBe(0);
+    client.close();
+  });
 });

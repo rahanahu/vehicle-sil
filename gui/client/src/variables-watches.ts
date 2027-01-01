@@ -865,8 +865,12 @@ export class WatchRegistry {
         bucket.periodMs,
         keys,
       );
-      if (variablesKey === bucket.askedKey && !renew.has(periodMs)) continue;
       const isPureShrink = !renew.has(periodMs) && isPureShrinkKeys(bucket.askedKeys, askedKeys);
+      const isSameAll = bucket.askedKeys === 'all' && askedKeys === 'all';
+      if (variablesKey === bucket.askedKey && !renew.has(periodMs) && (isPureShrink || isSameAll)) {
+        bucket.askedKeys = askedKeys;
+        continue;
+      }
       if (bucket.serverId !== null && !isPureShrink) {
         // Rotate bucket id so in-flight `values` frames from the previous server watch cannot
         // falsely satisfy paused settlement for newly added variables or pollute a reopened handle.
