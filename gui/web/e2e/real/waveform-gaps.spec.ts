@@ -5,7 +5,7 @@ import { expect, test, type Locator, type Page } from '@playwright/test';
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { GUI_PORT, GuiServer, REPOSITORY, guiToken, launchGuiServer } from '../support/gui-server';
-import { RUN_TIMEOUT } from '../support/run-page';
+import { RUN_TIMEOUT, selectRunTab } from '../support/run-page';
 import {
   Target,
   currentTarget,
@@ -260,6 +260,91 @@ test('standard GUI GraphWidget: single-point dot, Pause/Step/Resume continuity, 
     await expect(speedGraph).toHaveAttribute('data-segments', '1', { timeout: RUN_TIMEOUT });
     await expect(speedGraph).toHaveAttribute('data-gaps', '0');
     await expect(speedGraph.locator('polyline.line')).toHaveCount(1, { timeout: RUN_TIMEOUT });
+
+    expect(errors).toEqual([]);
+  } finally {
+    await stopRun(page, target, RUN_TIMEOUT);
+  }
+});
+
+test('standard GUI waveform history retention: /variables -> / (ParticipantStatus ECU Stop & same-value Start) -> /variables restores 2 segments with zero false continuous lines', async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const errors: string[] = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') errors.push(msg.text());
+  });
+
+  const target: Target = { base: `http://127.0.0.1:${GUI_PORT}/`, token: guiToken() };
+  await stopRun(page, target, RUN_TIMEOUT);
+  await startRun(page, target, 'forever.yaml', false);
+
+  try {
+    await waitForVariables(page, target, 'Engine', RUN_TIMEOUT);
+    await waitForVariables(page, target, 'Dashboard', RUN_TIMEOUT);
+    await openVariables(page, target);
+
+    await scrollWidgetIntoView(page, 'Engine', 'engine.speed');
+    await scrollWidgetIntoView(page, 'Dashboard', 'dashboard.engine_speed');
+    const speedGraph = widget(page, 'Engine', 'engine.speed').getByTestId('widget-graph');
+    const dashGraph = widget(page, 'Dashboard', 'dashboard.engine_speed').getByTestId(
+      'widget-graph',
+    );
+    await expect(speedGraph).toBeVisible({ timeout: RUN_TIMEOUT });
+    await expect(dashGraph).toBeVisible({ timeout: RUN_TIMEOUT });
+    await expect(page.getByTestId('graph-retain-toggle')).toHaveCount(0);
+
+    // Wait for >= 2 pre-stop samples so pre-stop polyline is established and retained in toolbar.
+    await expect
+      .poll(async () => Number((await speedGraph.getAttribute('data-points')) ?? '0'), {
+        timeout: RUN_TIMEOUT,
+      })
+      .toBeGreaterThanOrEqual(2);
+    await expect(speedGraph).toHaveAttribute('data-segments', '1');
+    await expect(speedGraph).toHaveAttribute('data-gaps', '0');
+    await expect(page.getByTestId('retained-waveforms-bar')).toBeVisible({ timeout: RUN_TIMEOUT });
+    await expect(page.getByTestId('retained-waveforms-count')).toContainText(/\/32/);
+
+    // Navigate to Run screen (/) and stop/restart Engine via ParticipantStatus controls.
+    await page.getByTestId('nav').getByRole('link', { name: '実行' }).click();
+    await expect(page).toHaveURL(/\/$/);
+    await selectRunTab(page, 'diagnostics');
+
+    const engineToggle = page.getByTestId('peer-toggle-Engine');
+    await expect(engineToggle).toHaveAttribute('data-action', 'stop', { timeout: RUN_TIMEOUT });
+    await expect(engineToggle).toBeEnabled({ timeout: RUN_TIMEOUT });
+    await engineToggle.click();
+
+    await expect(engineToggle).toHaveAttribute('data-action', 'start', { timeout: RUN_TIMEOUT });
+    await expect(engineToggle).toBeEnabled({ timeout: RUN_TIMEOUT });
+    await engineToggle.click();
+
+    await expect(engineToggle).toHaveAttribute('data-action', 'stop', { timeout: RUN_TIMEOUT });
+    await waitForVariables(page, target, 'Engine', RUN_TIMEOUT);
+
+    // Return to /variables: Engine/engine.speed must restore 2 distinct polylines separated by 1 gap
+    // (same 1200 rpm before and after restart, zero false continuous line), while Dashboard stays continuous.
+    await page.getByTestId('nav').getByRole('link', { name: '変数' }).click();
+    await expect(page).toHaveURL(/\/variables$/);
+
+    await scrollWidgetIntoView(page, 'Engine', 'engine.speed');
+    await scrollWidgetIntoView(page, 'Dashboard', 'dashboard.engine_speed');
+    await expect(speedGraph).toHaveAttribute('data-segments', '2', { timeout: RUN_TIMEOUT });
+    await expect(speedGraph).toHaveAttribute('data-gaps', '1');
+    await expect(speedGraph.locator('polyline.line')).toHaveCount(2, { timeout: RUN_TIMEOUT });
+    const bounds = await polylineXBounds(speedGraph);
+    expect(bounds).toHaveLength(2);
+    expect(bounds[0]![1]).toBeLessThan(bounds[1]![0]);
+
+    await expect(dashGraph).toHaveAttribute('data-segments', '1');
+    await expect(dashGraph).toHaveAttribute('data-gaps', '0');
+    await expect(dashGraph.locator('polyline.line')).toHaveCount(1);
+
+    // Toolbar Clear hides the retention bar cleanly without re-adding mounted widgets.
+    await page.getByTestId('retained-waveforms-clear').click();
+    await expect(page.getByTestId('retained-waveforms-bar')).toHaveCount(0);
 
     expect(errors).toEqual([]);
   } finally {

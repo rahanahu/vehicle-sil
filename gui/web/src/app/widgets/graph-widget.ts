@@ -1,7 +1,17 @@
-import { ChangeDetectionStrategy, Component, computed, input } from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  computed,
+  effect,
+  inject,
+  input,
+  untracked,
+} from '@angular/core';
 import type { VariableInfo, VariableRef } from '@vehicle-sil/gui-client';
 import { toWaveformSegments, type HistoryPoint } from '@vehicle-sil/gui-client/ui';
 import { formatMeasure } from '../core/format/measure-pipe';
+import { EcuVariables } from '../core/session/ecu-variables';
+import { WaveformHistoryRetention } from '../core/session/waveform-history-retention';
 import { bindVariable } from './variable-binding';
 import { VariableFrame } from './variable-frame';
 import { hasRange } from './dashboard-spec';
@@ -211,17 +221,39 @@ export function plot(
   `,
 })
 export class GraphWidget {
+  private readonly ecuVariables = inject(EcuVariables);
+  private readonly retention = inject(WaveformHistoryRetention);
   readonly ref = input.required<VariableRef>();
   readonly label = input<string | null | undefined>(null);
   readonly options = input<Readonly<Record<string, unknown>> | null | undefined>(null);
-  protected readonly variable = bindVariable(this.ref, {
-    history: () => {
-      const asked = this.options()?.['points'];
-      return typeof asked === 'number' && Number.isInteger(asked) && asked >= 2
-        ? asked
-        : GRAPH_POINTS;
-    },
+  private readonly historyPoints = computed(() => {
+    const asked = this.options()?.['points'];
+    return typeof asked === 'number' && Number.isInteger(asked) && asked >= 2
+      ? asked
+      : GRAPH_POINTS;
   });
+  protected readonly variable = bindVariable(this.ref, {
+    history: () => this.historyPoints(),
+  });
+  private readonly hasInfo = computed(() => this.variable.info() !== undefined);
+
+  constructor() {
+    effect(() => {
+      this.retention.runRevision();
+      const target = this.ref();
+      const shown = this.variable.visible();
+      const hasInfo = this.hasInfo();
+      const points = this.historyPoints();
+      if (
+        shown &&
+        hasInfo &&
+        this.retention.hasRun() &&
+        !this.ecuVariables.isShowingOtherConfig()
+      ) {
+        untracked(() => this.retention.retain(target, points));
+      }
+    });
+  }
 
   protected readonly width = WIDTH;
   protected readonly height = HEIGHT;

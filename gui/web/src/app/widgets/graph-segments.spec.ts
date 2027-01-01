@@ -610,6 +610,57 @@ describe('GraphWidget upstream waveform segmentation', () => {
       keepWatch.close();
     }
   });
+
+  it('retains multi-segment history across unmount/remount and ECU stop/same-value restart without any per-card pin toggle', async () => {
+    const first = await mountGraph();
+    expect(first.nativeElement.querySelector('[data-testid="graph-retain-toggle"]')).toBeNull();
+
+    await rig.deliver(first, valuesMsg(100, { 'engine.speed': 1200 }, { connectionId: 1 }));
+    await rig.deliver(first, valuesMsg(200, { 'engine.speed': 1200 }, { connectionId: 1 }));
+    expect(rig.element<SVGElement>(first, 'svg').dataset['points']).toBe('2');
+
+    // Simulate leaving /variables (component destroyed) while Engine stops and restarts at same value.
+    first.destroy();
+    TestBed.tick();
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+
+    const sock = rig.fake.last();
+    const activeWatchIds = () => {
+      const ids = new Set<number>();
+      for (const msg of sock.sent as Record<string, unknown>[]) {
+        if (typeof msg['id'] !== 'number') continue;
+        if (msg['type'] === 'watch') ids.add(msg['id']);
+        if (msg['type'] === 'unwatch') ids.delete(msg['id']);
+      }
+      return [...ids];
+    };
+    const sendRaw = async (msg: Record<string, unknown>) => {
+      sock.send(msg);
+      await vi.advanceTimersByTimeAsync(BATCH_MS);
+      TestBed.tick();
+    };
+
+    await sendRaw({ ...peerMsg(false, 0, 'inc-Engine'), stream_seq: 100 });
+    await sendRaw({ ...peerMsg(true, 2, 'inc-Engine-2'), stream_seq: 101 });
+    for (const id of activeWatchIds()) {
+      await sendRaw(valuesMsg(500, { 'engine.speed': 1200 }, { connectionId: 2, watchId: id }));
+      await sendRaw(valuesMsg(600, { 'engine.speed': 1200 }, { connectionId: 2, watchId: id }));
+    }
+
+    // Simulate returning to /variables (new GraphWidget instance).
+    const second = TestBed.createComponent(GraphWidget);
+    second.componentRef.setInput('ref', ref('engine.speed'));
+    second.detectChanges();
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    second.detectChanges();
+
+    const svg = rig.element<SVGElement>(second, 'svg');
+    expect(svg.dataset['points']).toBe('4');
+    expect(svg.dataset['segments']).toBe('2');
+    expect(svg.dataset['gaps']).toBe('1');
+    expect(svg.querySelectorAll('polyline.line')).toHaveLength(2);
+    expect(second.nativeElement.querySelector('[data-testid="graph-retain-toggle"]')).toBeNull();
+  });
 });
 
 describe('workbench-waves upstream segmentation and history inheritance', () => {

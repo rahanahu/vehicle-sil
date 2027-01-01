@@ -3978,6 +3978,18 @@
       "source": "{$INTERPOLATION} 個の変数",
       "target": "Variables: {$INTERPOLATION}"
     },
+    "variablesRetainedCount": {
+      "source": " 保持中: {$INTERPOLATION}/{$INTERPOLATION_1} ",
+      "target": " Retained: {$INTERPOLATION}/{$INTERPOLATION_1} "
+    },
+    "variablesRetainedClear": {
+      "source": " 履歴クリア ",
+      "target": " Clear history "
+    },
+    "variablesRetainedTooltip": {
+      "source": "直近表示した最大 {$max} 信号の波形履歴を自動保持します（上限超過時は古い順に自動退避）",
+      "target": "Automatically retains waveform history for up to {$max} recently viewed signals (evicts least-recently viewed when the cap is reached)"
+    },
     "variablesViewModeLabel": {
       "source": "表示モード",
       "target": "View mode"

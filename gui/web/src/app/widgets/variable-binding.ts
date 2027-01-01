@@ -74,6 +74,8 @@ export interface VariableBinding {
   readonly condition: Signal<ValueCondition>;
   /** 値を待つ前の、画面外で購読を保留している状態。 */
   readonly deferred: Signal<boolean>;
+  /** 部品が現在見えているか（`EAGER_VARIABLE_WATCH` または viewport 内）。 */
+  readonly visible: Signal<boolean>;
   /** いま書けない理由（書けるなら null）。 */
   readonly block: Signal<WriteBlock | null>;
   /** Stable identity for the editable variable and, when staging, its configuration. */
@@ -297,6 +299,7 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
     }),
     condition,
     deferred,
+    visible,
     block,
     editContext,
     launcherReason: computed(() =>
