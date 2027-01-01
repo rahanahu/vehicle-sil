@@ -504,10 +504,10 @@ TEST_CASE(the_findings_about_the_time_name_the_request_file_for_what_it_gave)
     origin.fields = {"variant"};
     const auto words = [&](const TimeLock& lock, const RequestOrigin& from) {
         std::string text = lines(time_lock_findings(lock, five, 1.0, true, from));
-        const std::string file = "set time_policy free in bench.json";
-        for (std::size_t at = text.find(file); at != std::string::npos; at = text.find(file, at))
+        const std::string file_policy_hint = "set time_policy free in bench.json";
+        for (std::size_t at = text.find(file_policy_hint); at != std::string::npos; at = text.find(file_policy_hint, at))
         {
-            text.replace(at, file.size(), "pass --time-policy free");
+            text.replace(at, file_policy_hint.size(), "pass --time-policy free");
         }
         return text;
     };
