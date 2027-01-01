@@ -3471,4 +3471,219 @@ describe('WatchRegistry reset unwatch and pure-shrink watch_id preservation', ()
     expect(server.watches.size).toBe(0);
     client.close();
   });
+
+  it('rotates watch_id when a watch_variables-overflowed bucket drops below limit with a newly added key', async () => {
+    const { client, http, sent, deliver } = setup();
+    const server = createServerWatchTracker(16);
+    const TORQUE = { peer: 'Engine', name: 'engine.torque' };
+    const readyFourVars = () =>
+      makeVariablesSummary([
+        {
+          name: 'Engine',
+          connected: true,
+          variables: [
+            makeVarDef('engine.demand', { unit: '%', min: 0, max: 100 }),
+            makeVarDef('engine.speed'),
+            makeVarDef('engine.temp'),
+            makeVarDef('engine.torque'),
+          ],
+        },
+      ]);
+
+    const app = httpExample('app').response as { limits: Record<string, number> };
+    const loading = client.loadApp();
+    http.expectOne('api/app').flush({ ...app, limits: { ...app.limits, watch_variables: 2 } });
+    await loading;
+
+    await deliver(hello(1, readyFourVars()), { type: 'synced', run_id: '1', last_seq: null });
+
+    // 3 named variables exceed watch_variables=2 -> wire subscribes with 'all'.
+    const wA = client.variables.watch([ENGINE], { periodMs: 100 });
+    const wBC = client.variables.watch([SPEED, TEMP], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect(sent()).toEqual([{ type: 'watch', id: 1, variables: 'all', period_ms: 100 }]);
+
+    // Paused frame includes unwatched TORQUE, which takeValues() discards because no handle watches it.
+    await deliver(
+      values(1, 100, true, {
+        Engine: {
+          sample_ms: 100,
+          values: {
+            'engine.demand': 10,
+            'engine.speed': 1000,
+            'engine.temp': 80,
+            'engine.torque': 250,
+          },
+        },
+      }),
+    );
+    expect(wA.value(ENGINE)?.value).toBe(10);
+    expect(pausedSettlementFor(client.variables, ENGINE)?.simMs).toBe(100);
+
+    // Replace {ENGINE, SPEED, TEMP} -> {ENGINE, TORQUE} (below limit): TORQUE was never watched
+    // under id 1, so sync must rotate watch_id and clear stale paused settlement.
+    const beforeReplace = sent().length;
+    wBC.close();
+    const wD = client.variables.watch([TORQUE], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+
+    expect(sent().slice(beforeReplace)).toEqual([
+      { type: 'unwatch', id: 1 },
+      { type: 'watch', id: 2, variables: [ENGINE, TORQUE], period_ms: 100 },
+    ]);
+    expect([...server.watches.keys()]).toEqual([2]);
+    expect(pausedSettlementFor(client.variables, TORQUE)).toBeNull();
+    expect(pausedSettlementFor(client.variables, ENGINE)).toBeNull();
+    expect(wD.value(TORQUE)).toBeUndefined();
+
+    // Stale in-flight paused frame on old watch_id 1 must be ignored.
+    await deliver(
+      values(1, 100, true, {
+        Engine: {
+          sample_ms: 100,
+          values: { 'engine.demand': 99, 'engine.torque': 999 },
+        },
+      }),
+    );
+    expect(pausedSettlementFor(client.variables, TORQUE)).toBeNull();
+    expect(wD.value(TORQUE)).toBeUndefined();
+
+    // Fresh paused frame on rotated watch_id 2 settles TORQUE cleanly.
+    await deliver(
+      values(2, 100, true, {
+        Engine: {
+          sample_ms: 100,
+          values: { 'engine.demand': 12, 'engine.torque': 260 },
+        },
+      }),
+    );
+    expect(pausedSettlementFor(client.variables, TORQUE)?.simMs).toBe(100);
+    expect(wD.value(TORQUE)?.value).toBe(260);
+
+    wA.close();
+    wD.close();
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect(server.watches.size).toBe(0);
+    client.close();
+  });
+
+  it('rotates watch_id when a byte-overflowed named bucket drops below limit with a newly added key', async () => {
+    const { client, sent, deliver } = setup();
+    const server = createServerWatchTracker(16);
+    const LONG_B = { peer: 'Engine', name: 'b_' + 'x'.repeat(110_000) };
+    const LONG_C = { peer: 'Engine', name: 'c_' + 'y'.repeat(110_000) };
+
+    await deliver(hello(1, readyThreeVars()), { type: 'synced', run_id: '1', last_seq: null });
+
+    // 3 named variables fit within watch_variables (2000) but exceed WATCH_MESSAGE_BYTES (200 KiB).
+    const wA = client.variables.watch([ENGINE], { periodMs: 100 });
+    const wLongBC = client.variables.watch([LONG_B, LONG_C], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect(sent()).toEqual([{ type: 'watch', id: 1, variables: 'all', period_ms: 100 }]);
+
+    // Paused frame includes unwatched SPEED, which takeValues() discards.
+    await deliver(
+      values(1, 100, true, {
+        Engine: {
+          sample_ms: 100,
+          values: {
+            'engine.demand': 15,
+            [LONG_B.name]: 1,
+            [LONG_C.name]: 2,
+            'engine.speed': 1200,
+          },
+        },
+      }),
+    );
+    expect(wA.value(ENGINE)?.value).toBe(15);
+    expect(pausedSettlementFor(client.variables, ENGINE)?.simMs).toBe(100);
+
+    // Replace {ENGINE, LONG_B, LONG_C} -> {ENGINE, SPEED} (below byte limit): must rotate watch_id.
+    const beforeReplace = sent().length;
+    wLongBC.close();
+    const wD = client.variables.watch([SPEED], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+
+    expect(sent().slice(beforeReplace)).toEqual([
+      { type: 'unwatch', id: 1 },
+      { type: 'watch', id: 2, variables: [ENGINE, SPEED], period_ms: 100 },
+    ]);
+    expect([...server.watches.keys()]).toEqual([2]);
+    expect(pausedSettlementFor(client.variables, SPEED)).toBeNull();
+    expect(wD.value(SPEED)).toBeUndefined();
+
+    // Stale paused frame on old watch_id 1 is rejected; fresh frame on watch_id 2 settles SPEED.
+    await deliver(values(1, 100, true, engine(100, 99, 9999)));
+    expect(pausedSettlementFor(client.variables, SPEED)).toBeNull();
+    expect(wD.value(SPEED)).toBeUndefined();
+
+    await deliver(values(2, 100, true, engine(100, 16, 1300)));
+    expect(pausedSettlementFor(client.variables, SPEED)?.simMs).toBe(100);
+    expect(wD.value(SPEED)?.value).toBe(1300);
+
+    wA.close();
+    wD.close();
+    await vi.advanceTimersByTimeAsync(0);
+    server.applyFrom(sent());
+    expect(server.watches.size).toBe(0);
+    client.close();
+  });
+
+  it('preserves watch_id with zero dropped in-flight frames when a watch_variables-overflowed bucket purely shrinks below limit', async () => {
+    const { client, http, sent, deliver } = setup();
+    const app = httpExample('app').response as { limits: Record<string, number> };
+    const loading = client.loadApp();
+    http.expectOne('api/app').flush({ ...app, limits: { ...app.limits, watch_variables: 2 } });
+    await loading;
+
+    await deliver(hello(1, readyThreeVars()), { type: 'synced', run_id: '1', last_seq: null });
+
+    // 3 named variables exceed watch_variables=2 -> wire subscribes with 'all' on watch_id 1.
+    const wAB = client.variables.watch([ENGINE, SPEED], { periodMs: 100, history: 10 });
+    const wC = client.variables.watch([TEMP], { periodMs: 100 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent()).toEqual([{ type: 'watch', id: 1, variables: 'all', period_ms: 100 }]);
+
+    const threeVarsFrame = (watchId: number, ms: number, demand: number, speed: number) =>
+      values(watchId, ms, false, {
+        Engine: {
+          sample_ms: ms,
+          values: { 'engine.demand': demand, 'engine.speed': speed, 'engine.temp': 75 },
+        },
+      });
+
+    await deliver(threeVarsFrame(1, 100, 10, 1000));
+    const beforeShrink = sent().length;
+
+    // Pure shrink {ENGINE, SPEED, TEMP} -> {ENGINE, SPEED} (within watch_variables=2) keeps id 1.
+    wC.close();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sent().slice(beforeShrink)).toEqual([
+      { type: 'watch', id: 1, variables: [ENGINE, SPEED], period_ms: 100 },
+    ]);
+
+    // In-flight frame carrying all 3 pre-shrink variables and post-shrink frame both arrive cleanly.
+    await deliver(threeVarsFrame(1, 200, 20, 2000), values(1, 300, false, engine(300, 30, 3000)));
+    expect(wAB.history(ENGINE)).toEqual([
+      { sampleMs: 100, value: 10 },
+      { sampleMs: 200, value: 20 },
+      { sampleMs: 300, value: 30 },
+    ]);
+    expect(wAB.history(SPEED)).toEqual([
+      { sampleMs: 100, value: 1000 },
+      { sampleMs: 200, value: 2000 },
+      { sampleMs: 300, value: 3000 },
+    ]);
+    expect(wAB.history(ENGINE).every((p) => p.gapBefore === undefined)).toBe(true);
+    expect(wAB.history(SPEED).every((p) => p.gapBefore === undefined)).toBe(true);
+
+    wAB.close();
+    await vi.advanceTimersByTimeAsync(0);
+    client.close();
+  });
 });

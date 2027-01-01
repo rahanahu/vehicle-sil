@@ -753,20 +753,18 @@ export class WatchRegistry {
   }
 
   /**
-   * O(1) over period tiers: per interval, the variables to request (null: all). A variable goes to the shortest
-   * interval among the watches that observe it.
+   * O(1) over period tiers: per interval, the variables to request (null only when a true `'all'`
+   * handle owns that period). A variable goes to the shortest interval among the watches that observe it.
    */
   private wanted(): Map<number, ReadonlySet<string> | null> {
     const allPeriod = minKey(this.allPeriodCounts);
     const out = new Map<number, ReadonlySet<string> | null>();
     if (allPeriod !== null) out.set(allPeriod, null);
-    const limit = this.host.limits().watch_variables ?? WATCH_VARIABLES;
     for (const [periodMs, keys] of this.keysByFastestPeriod) {
       if (keys.size === 0) continue;
       // If an "all" subscription has the same or a shorter interval, the values arrive there
       if (allPeriod !== null && allPeriod <= periodMs) continue;
-      // Beyond the number that can be named, that interval asks for all (and uses only the watched variables on receipt)
-      out.set(periodMs, keys.size > limit ? null : keys);
+      out.set(periodMs, keys);
     }
     return out;
   }
@@ -801,13 +799,19 @@ export class WatchRegistry {
       period_ms: periodMs,
     });
     if (wanted === null) return { message: make('all'), variablesKey: '"all"', askedKeys: 'all' };
+    const limit = this.host.limits().watch_variables ?? WATCH_VARIABLES;
+    if (wanted.size > limit) {
+      // Beyond the number that can be named, ask for "all" on the wire while keeping the actual
+      // watched keys in `askedKeys` (unwatched keys in received frames are discarded by takeValues).
+      return { message: make('all'), variablesKey: '"all"', askedKeys: new Set(wanted) };
+    }
     const list = [...wanted].sort().map((key) => {
       const cut = key.indexOf('\u0000');
       return { peer: key.slice(0, cut), name: key.slice(cut + 1) };
     });
     const named = make(list);
     if (utf8Length(JSON.stringify(named)) > WATCH_MESSAGE_BYTES) {
-      return { message: make('all'), variablesKey: '"all"', askedKeys: 'all' };
+      return { message: make('all'), variablesKey: '"all"', askedKeys: new Set(wanted) };
     }
     return { message: named, variablesKey: JSON.stringify(list), askedKeys: new Set(wanted) };
   }
