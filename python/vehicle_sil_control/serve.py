@@ -764,7 +764,12 @@ def _capture_reap_evidence(result_obj: Any, started_names: frozenset[str]) -> _R
 
 
 class RunHandle:
-    """One run inside a resident `Serve` launcher (`run_id` bound)."""
+    """One run inside a resident `Serve` launcher (`run_id` bound).
+
+    When running with `allow_scenarios=True`, call `run.wait_for_event("state", phase="running")`
+    before `run.run_scenario()`. With `start_paused=True`, `resume()` is required for dynamic
+    scenarios to advance (calling `step()` leaves step-0 hold but keeps the simulation paused).
+    """
 
     def __init__(self, serve: "Serve", run_id: str, run_start_event: dict) -> None:
         self._serve = serve
@@ -860,6 +865,11 @@ class RunHandle:
         timeout: float = 30.0,
     ) -> dict:
         """Start a dynamic scenario inside this run (`run_scenario` command).
+
+        Call `wait_for_event("state", phase="running")` after starting a run with
+        `allow_scenarios=True` before calling `run_scenario()`. With `start_paused=True`,
+        call `resume()` first so the dynamic scenario can advance (calling `step()` leaves
+        step-0 hold but keeps the simulation paused).
 
         Returns the `scenario_start` event dict if `wait=False`, or waits for and
         returns the matching `scenario_result` event dict if `wait=True`.
@@ -1855,7 +1865,13 @@ class RunHandle:
 
 
 class Serve:
-    """`vehicle_sil_launch serve [--once] <config>` as a resident child process (standard library only)."""
+    """`vehicle_sil_launch serve [--once] <config>` as a resident child process (standard library only).
+
+    After `runner.start(..., allow_scenarios=True)`, call
+    `run.wait_for_event("state", phase="running")` before `run.run_scenario()`. When starting
+    with `start_paused=True`, `resume()` is required for dynamic scenarios to advance (calling
+    `step()` leaves step-0 hold but keeps the simulation paused).
+    """
 
     def __init__(
         self,

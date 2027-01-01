@@ -444,10 +444,20 @@ def _print_timeline_summary(data: dict[str, Any]) -> None:
             rng = f" [{_fmt_scalar(v['min'])}..{_fmt_scalar(v['max'])}]"
         unit = f" {v['unit']}" if v.get("unit") else ""
         na = f" not_applied={v['not_applied_count']}" if v.get("not_applied_count") else ""
+        gaps_count = v.get("gaps_count", 0)
+        if gaps_count > 0:
+            gap_reasons = v.get("gap_reasons")
+            if isinstance(gap_reasons, Mapping) and gap_reasons:
+                breakdown = ", ".join(f"{k}={c}" for k, c in sorted(gap_reasons.items()))
+                gaps_s = f" gaps={gaps_count} ({breakdown})"
+            else:
+                gaps_s = f" gaps={gaps_count}"
+        else:
+            gaps_s = ""
         print(
             f"  {v['name']}{unit}\t{init_s} -> {fin_s}{rng}\t"
             f"changes={v.get('changes', 0)} last={_fmt_num_ms(v.get('last_change_ms'))} "
-            f"pts={v.get('points', 0)}{na}"
+            f"pts={v.get('points', 0)}{na}{gaps_s}"
         )
 
     ev_block = data.get("events", {})

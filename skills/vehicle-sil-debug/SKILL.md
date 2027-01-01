@@ -150,7 +150,7 @@ tools/current/bin/vehicle-sil-control timeline export fail.timeline.json \
   --format asc -o fail_window.asc --network J1939_CAN --from-ms 150 --to-ms 350 --json
 ```
 
-Check `limits` in `summary` and `dropped_gaps` in `window`/`stats` (and `series[].gaps[]` entries such as `ecu_stopped`, `disconnected`, `generation_changed`, `schema_incompatible`, or `derived_invalid` when a derived variable's dependency became unavailable). Note that `--limit` in `timeline window` is a **per-signal (`limit_per_series`) limit**, so always pass `--var` / `--participant` as well when many variables exist. If points, events, or CAN frames were dropped at limits, re-run with a narrower variable list, larger `--can-max-bytes`, or shorter duration before drawing conclusions across a dropped gap.
+Check `limits` and per-variable `gaps_count` / `gap_reasons` (rendered as ` gaps=<N> (...)` in text output only when `gaps_count > 0`) in `summary`, and `dropped_gaps` in `window`/`stats` (and `series[].gaps[]` entries such as `ecu_stopped`, `disconnected`, `generation_changed`, `schema_incompatible`, or `derived_invalid` when a derived variable's dependency became unavailable). Note that `--limit` in `timeline window` is a **per-signal (`limit_per_series`) limit**, so always pass `--var` / `--participant` as well when many variables exist. If points, events, or CAN frames were dropped at limits, re-run with a narrower variable list, larger `--can-max-bytes`, or shorter duration before drawing conclusions across a dropped gap.
 
 **Quick `--json` key reference (avoid one-liner key mismatches):**
 - `timeline summary --json`: variable entries use `variables.items[].name` (whereas `timeline diff --json` uses `variables.items[].variable`).
