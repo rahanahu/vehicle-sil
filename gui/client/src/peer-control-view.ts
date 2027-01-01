@@ -12,6 +12,7 @@ import {
   assertOptionalRoot,
   assertOptionalSignal,
   bindControllerButton,
+  isButtonDisabled,
   isPlainOptionObject,
   reportToErrorSink,
   resolveFrontErrorSink,
@@ -1037,7 +1038,7 @@ export function createPeerControlView(
         capture: () => view.captureAction(peer),
         isValid: (pin) =>
           view.isActionCurrent(pin) && (extraIsValid === undefined || extraIsValid(pin)),
-        onCommit: (pin, isAlive) => {
+        onCommit: (pin, isAlive, isCurrentValid) => {
           if (onCommit) return onCommit(pin);
           let resolvedStart: PeerStartOptions | undefined;
           if (pin.action === 'start') {
@@ -1045,11 +1046,7 @@ export function createPeerControlView(
               const computed = startOptions();
               if (computed === null) return;
               resolvedStart = computed;
-              if (
-                !isAlive() ||
-                !view.isActionCurrent(pin) ||
-                (extraIsValid !== undefined && !extraIsValid(pin))
-              ) {
+              if (!isAlive() || isButtonDisabled(button) || !isCurrentValid(pin)) {
                 return;
               }
             } else {

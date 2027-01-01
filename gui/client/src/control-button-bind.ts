@@ -123,6 +123,13 @@ export function assertOptionalRoot(root: unknown): Node | undefined {
   return root as Node;
 }
 
+export function isButtonDisabled(button: HTMLButtonElement): boolean {
+  return (
+    Boolean(button.disabled) ||
+    (typeof button.getAttribute === 'function' && button.getAttribute('aria-disabled') === 'true')
+  );
+}
+
 export function bindControllerButton<TPin>(params: {
   readonly front: Front;
   readonly state: Readable<unknown>;
@@ -131,7 +138,11 @@ export function bindControllerButton<TPin>(params: {
   readonly isClosed: () => boolean;
   readonly capture: () => TPin | null;
   readonly isValid: (pin: TPin) => boolean;
-  readonly onCommit: (pin: TPin, isAlive: () => boolean) => void | Promise<unknown>;
+  readonly onCommit: (
+    pin: TPin,
+    isAlive: () => boolean,
+    isCurrentValid: (pin: TPin) => boolean,
+  ) => void | Promise<unknown>;
   readonly onError?: ((error: unknown) => void) | undefined;
   readonly signal?: AbortSignalLike | undefined;
   readonly root?: Node | undefined;
@@ -149,12 +160,13 @@ export function bindControllerButton<TPin>(params: {
     signal,
     root,
   } = params;
-  if (isClosed() || isFrontClosed(front) || signal?.aborted) return () => undefined;
 
   const previousUnbind = activeButtonBindings.get(button);
   if (previousUnbind) {
     previousUnbind();
   }
+
+  if (isClosed() || isFrontClosed(front) || signal?.aborted) return () => undefined;
 
   const errorSink = resolveFrontErrorSink(front);
   const { tracker: pinTracker, release: releasePinTracker } = acquireSharedPinTracker(front);
@@ -175,43 +187,70 @@ export function bindControllerButton<TPin>(params: {
     reportToErrorSink(errorSink, error);
   };
 
-  const stopState = state.subscribe(() => {
-    if (isAlive()) pinTracker.notify();
-  });
+  const safeIsValid = (pin: TPin): boolean => {
+    if (!isAlive()) return false;
+    try {
+      return Boolean(isValid(pin));
+    } catch (error) {
+      reportError(error);
+      return false;
+    }
+  };
 
-  const isDisabled = (): boolean =>
-    button.disabled || button.getAttribute('aria-disabled') === 'true';
+  const isDisabled = (): boolean => isButtonDisabled(button);
 
-  const unbindGesture = bindPinnedButtonGesture<{ readonly kind: 'pinned'; readonly pin: TPin }>({
-    button,
-    ...(root !== undefined ? { root } : {}),
-    tracker: pinTracker,
-    alive: isAlive,
-    isDisabled,
-    capture: () => {
-      if (!isAlive() || isDisabled()) return { kind: 'invalidated' };
-      const pin = capture();
-      if (pin === null || !isValid(pin)) return { kind: 'invalidated' };
-      return { kind: 'pinned', pin };
-    },
-    isValid: ({ pin }) => isAlive() && isValid(pin),
-    onCommit: ({ pin }) => {
-      if (!isAlive() || !isValid(pin)) return;
-      try {
-        const res = onCommit(pin, isAlive);
-        if (
-          res !== null &&
-          typeof res === 'object' &&
-          typeof (res as PromiseLike<unknown>).then === 'function'
-        ) {
-          void Promise.resolve(res).catch(reportError);
+  let stopState: (() => void) | undefined;
+  let unbindGesture: (() => void) | undefined;
+  try {
+    stopState = state.subscribe(() => {
+      if (isAlive()) pinTracker.notify();
+    });
+
+    unbindGesture = bindPinnedButtonGesture<{ readonly kind: 'pinned'; readonly pin: TPin }>({
+      button,
+      ...(root !== undefined ? { root } : {}),
+      tracker: pinTracker,
+      alive: isAlive,
+      isDisabled,
+      capture: () => {
+        if (!isAlive() || isDisabled()) return { kind: 'invalidated' };
+        const pin = capture();
+        if (pin === null || !safeIsValid(pin)) return { kind: 'invalidated' };
+        return { kind: 'pinned', pin };
+      },
+      isValid: ({ pin }) => safeIsValid(pin),
+      onCommit: ({ pin }) => {
+        if (!safeIsValid(pin)) return;
+        try {
+          const res = onCommit(pin, isAlive, safeIsValid);
+          if (
+            res !== null &&
+            typeof res === 'object' &&
+            typeof (res as PromiseLike<unknown>).then === 'function'
+          ) {
+            void Promise.resolve(res).catch(reportError);
+          }
+        } catch (error) {
+          reportError(error);
         }
-      } catch (error) {
-        reportError(error);
+      },
+    });
+  } catch (error) {
+    unbound = true;
+    try {
+      unbindGesture?.();
+    } finally {
+      try {
+        stopState?.();
+      } finally {
+        releasePinTracker();
       }
-    },
-  });
+    }
+    throw error;
+  }
 
+  const unbindGestureFn = unbindGesture;
+  const stopStateFn = stopState;
   const onAbort = () => unbind();
   const unbind = (): void => {
     if (unbound) return;
@@ -220,8 +259,8 @@ export function bindControllerButton<TPin>(params: {
       activeButtonBindings.delete(button);
     }
     registry.delete(unbind);
-    unbindGesture();
-    stopState();
+    unbindGestureFn();
+    stopStateFn();
     releasePinTracker();
     if (signal) {
       try {

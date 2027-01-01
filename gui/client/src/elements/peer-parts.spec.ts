@@ -2255,4 +2255,94 @@ describe('<vsil-peer-controls>', () => {
     await settle();
     expect(note.hidden).toBe(true);
   });
+
+  it('clears stale explicit-input localError immediately when transitioning to external launching state', async () => {
+    const front = fakeFront();
+    const setParticipants = (state: string) => {
+      front.cells.status.patch({
+        link: 'online',
+        run: 'running',
+        run_id: '1',
+        target: { instance: 'inst-1', run_id: '1' },
+      });
+      front.cells.session.set({
+        id: '1',
+        state: 'running',
+        launcher: {
+          running: true,
+          mode: 'cold',
+          processAlive: true,
+          exitCode: null,
+          signal: null,
+          silentSeconds: null,
+        },
+        participants: [
+          {
+            name: 'Brake',
+            state,
+            required: true,
+            pid: state === 'started' ? 42 : null,
+            exitCode: null,
+            signal: null,
+            failure: null,
+            message: null,
+            stopRequested: false,
+            omittedFields: [],
+            controlLink: null,
+            manual: false,
+            commandLine: null,
+            workingDirectory: null,
+            environment: {},
+          },
+        ],
+        check: null,
+        stopRequests: 0,
+        result: null,
+        lastCommand: null,
+        launcherState: { paused: false, paused_at_ns: null, time_epoch: 1, holding: false },
+      } as unknown as SessionView);
+    };
+
+    setParticipants('ended');
+    setLivePeers(front, [{ name: 'Brake', connected: false, step0_eligible: true, variables: [] }]);
+    const el = document.createElement('vsil-peer-controls');
+    el.peer = 'Brake';
+    scope(front).append(el);
+    await settle();
+
+    const row = el.querySelector<HTMLLIElement>('li.vsil-peer-row[data-peer="Brake"]')!;
+    const btn = row.querySelector<HTMLButtonElement>('button.vsil-peer-toggle')!;
+    const modeSelect = row.querySelector<HTMLSelectElement>('select.vsil-peer-mode')!;
+    const explicitInput = row.querySelector<HTMLInputElement>('input.vsil-peer-inputs')!;
+    const note = row.querySelector<HTMLElement>('.vsil-note')!;
+
+    // Trigger explicit-input localError while stopped.
+    modeSelect.value = 'explicit';
+    modeSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    explicitInput.value = 'invalid_entry';
+    explicitInput.dispatchEvent(new Event('input', { bubbles: true }));
+    btn.click();
+    await settle();
+    expect(front.spies.startPeer).not.toHaveBeenCalled();
+    expect(row.dataset['state']).toBe('stopped');
+    expect(note.hidden).toBe(false);
+    expect(note.textContent).toContain('variable=value');
+
+    // External launcher starts Brake -> row transitions to launching (data-state="starting").
+    // Stale explicit-input localError must clear immediately.
+    setParticipants('started');
+    await settle();
+    expect(row.dataset['state']).toBe('starting');
+    expect(btn.disabled).toBe(true);
+    expect(explicitInput.disabled).toBe(true);
+    expect(note.hidden).toBe(true);
+    expect(note.textContent).toBe('');
+
+    // Returning to stopped keeps the cleared localError absent until the user retries invalid input.
+    setParticipants('ended');
+    await settle();
+    expect(row.dataset['state']).toBe('stopped');
+    expect(note.hidden).toBe(true);
+    expect(note.textContent).toBe('');
+  });
 });

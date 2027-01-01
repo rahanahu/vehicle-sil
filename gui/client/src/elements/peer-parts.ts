@@ -409,7 +409,10 @@ export class VsilPeerControlsElement extends Part {
           list.append(row.li);
         }
 
-        if ((connected || op.busy) && (row.localError !== null || peerLocalErrors.has(name))) {
+        if (
+          (connected || op.busy || launching) &&
+          (row.localError !== null || peerLocalErrors.has(name))
+        ) {
           row.localError = null;
           peerLocalErrors.delete(name);
         }
