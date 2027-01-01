@@ -1361,7 +1361,6 @@ const FIXTURE_BUILDERS: Record<string, () => unknown> = {
       makeStandardCheck({
         file: 'connect.yaml',
         stopAtMs: 1000,
-        warnings: 1,
         notes: 1,
         participants: [
           makeCheckParticipant('Engine', {

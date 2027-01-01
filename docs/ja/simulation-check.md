@@ -569,8 +569,8 @@ failed: 3 errors, 1 warning, 0 notes
 | `networks[].line` | 設定ファイルの行 |
 | `networks[].participants` | ネットワークを使う participant 名（設定ファイルの順。`network_names` を当てた後の名前で数える） |
 | `networks[].codecs` | ネットワークに宣言されたコーデックファイル（設定ファイルの `codecs:`、なければ `[]`）。各要素は `file`（相対パス）、`dbc_mode`（`"auto"`、`"raw"`、`"j1939"`）、`line`（1 始まりの行番号）を持つ |
-| `time_lock.locked` | 外部につながる実行の方針が `realtime` のときに `true` になります。既定では速さ 1 で動き、一時停止とステップ送りが制限されます。[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)。設定ファイルを読めないとき、`time_lock` は `null` です |
-| `time_lock.because` | 実行を外につなぐもの: `--connect` または `--connect-virtual` でつなぐネットワーク（先が `none` でないもの）の名前、その後に有効な `role: bridge` の participant の名前。`--time-policy free` では `locked` が `false` で、名前は同じように並びます。外につなぐものがなければ空です |
+| `time_lock.locked` | 外部につながる実行の方針が `realtime` のときに `true` になります。既定では速さ 1 で動き、一時停止とステップ送りが制限されます。[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)を参照してください。設定ファイルを読めないとき、`time_lock` は `null` です |
+| `time_lock.because` | 実行を外につなぐもの: 外部接続のあるネットワーク（`--connect-virtual` で仮想 NIC だけを指定した Ethernet も含む）の名前、その後に有効な `role: bridge` の participant の名前。`--time-policy free` では `locked` が `false` で、名前は同じように並びます。外につなぐものがなければ空です |
 | `networks[].outside` | `--connect` または `--connect-virtual` でつなぐネットワークでは、そのブリッジです（下のキー）。ほかのネットワークでは `null` です（ブリッジを探さないので、出力がその PC の道具で変わりません） |
 | `networks[].outside.tool` | ブリッジの実行ファイル（`vehicle_sil_ethernet_bridge`、`vehicle_sil_vector_xl_bridge`） |
 | `networks[].outside.tool_path` | 見つけた場所（見つからなければ `null`） |

@@ -410,7 +410,10 @@ export interface Intent {
    * (`target-not-listed`).
    */
   connect?: Record<string, ConnectSelection>;
-  /** A run connected outside keeps real time (`realtime`, the launcher's default) unless `free` is chosen. */
+  /**
+   * With external connections, `realtime` is the default policy. It uses 1x when speed is omitted and
+   * refuses pausing and stepping. Choose `free` to allow those operations.
+   */
   time_policy?: Open<'realtime' | 'free'>;
 }
 

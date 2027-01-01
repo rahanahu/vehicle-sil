@@ -319,7 +319,7 @@ rm token.header
 
 | 要素 | 表示や動き |
 |---|---|
-| `<vsil-connect network="...">` | 次の実行でネットワークをつなぐ先。Ethernet では `network-kind="ethernet"` を付けると、初期値が **None** の **Physical NIC** と **Virtual NIC** が表示されます。CAN では 1 つの選択欄を使い、初期値は **SIL Kit only (not connected)** です。先の一覧は、開いたときにだけ取ります。一覧は GUI サーバーが動いている PC のもので、ブラウザーの PC のものではありません。選ぶと、その選択について check が言うことを、ランチャーの文のまま出します（たとえば、実行が実時間を保つこと）。`<vsil-run-controls>` の「Start」は、この選択で開始します。 |
+| `<vsil-connect network="...">` | 次の実行でネットワークをつなぐ先。Ethernet では `network-kind="ethernet"` を付けると、初期値が **None** の **Physical NIC** と **Virtual NIC** が表示されます。CAN では 1 つの選択欄を使い、初期値は **SIL Kit only (not connected)** です。先の一覧は、開いたときにだけ取ります。一覧は GUI サーバーが動いている PC のもので、ブラウザーの PC のものではありません。選ぶと、その選択について check が言うことを、ランチャーの文のまま出します（たとえば、速度を省略した場合の既定値が `1` になること）。`<vsil-run-controls>` の「Start」は、この選択で開始します。 |
 | `<vsil-outside>` | 実行中、つないだネットワークごとに 1 行: リンクかバス、状態、フレームの数。なければ何も出しません。 |
 
 外部接続があっても、`owner.speedPreference.setPreferred(2)` で開始時の速さを指定できます。既定の `realtime` では一時停止とステップ送りが制限されます。外部機器がそのタイミングに対応できる場合は、`owner.draft.update({ time_policy: 'free' })` で使えるようになります。

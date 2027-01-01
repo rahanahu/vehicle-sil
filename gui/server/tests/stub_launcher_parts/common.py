@@ -230,12 +230,24 @@ def allowed_map(
             "stop": ok,
             "write": wr,
         }
+
+    def with_outside_caution(command: str, allowed: dict) -> dict:
+        if not outside_connected or not allowed["ok"]:
+            return allowed
+        return {**allowed, "caution": {
+            "code": "outside-not-real-time",
+            "message": "this run is connected outside the simulation and its time is left to you: "
+                       f"{command} is taken, but what is connected does not wait for the virtual time and its bridge still carries "
+                       "frames both ways (frames from outside pile up while the simulation stands still); the run then ends "
+                       "with the note outside-time-changed",
+        }}
+
     return {
-        "pause": ok,
+        "pause": with_outside_caution("pause", ok),
         "resume": ok,
-        "step": ok_step if paused else not_paused_step,
+        "step": with_outside_caution("step", ok_step if paused else not_paused_step),
         "speed": speed,
-        "run_until": ok,
+        "run_until": with_outside_caution("run_until", ok),
         "stop": ok,
         "write": wr,
     }

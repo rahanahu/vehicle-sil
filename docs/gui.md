@@ -479,7 +479,7 @@ While the run is paced at a numeric speed (not as fast as possible), the screen 
 
 | Request | What it does |
 |---|---|
-| `speed` and `start_paused` of `POST api/run` | The launcher's `--speed` and `--start-paused`. A run that starts without `speed` goes at real time (`1`): runs started from the GUI go at real time by default, runs started from the command line or Python at `max` (returns `{instance, run_id}` Ack on success, or synchronous `422 check-failed` on check failure without clearing the prior run screen) |
+| `speed` and `start_paused` of `POST api/run` | The launcher's `--speed` and `--start-paused`. When `speed` is omitted, the GUI uses 1x. CLI and Python runs default to `max`, or to 1x with an external connection under the `realtime` policy. On success the API returns an `{instance, run_id}` Ack. If the check fails, the API returns `422 check-failed` synchronously without clearing the prior run screen. |
 | `POST api/time` `{"run_id": "<run_id>", "instance": "<instance>", "command": "pause"}` or `"resume"` | Pause, resume (returns `{run_id, command}` Ack) |
 | `POST api/time` `{"run_id": "<run_id>", "instance": "<instance>", "command": "step", "ms": <ms>}` | Step (only while paused; the launcher rounds up to a multiple of the time step; returns `{run_id, command}` Ack) |
 | `POST api/time` `{"run_id": "<run_id>", "instance": "<instance>", "command": "run_until", "at_ms": <ms>}` | Run until `at_ms` and pause (whether currently paused or running; returns `{run_id, command}` Ack) |

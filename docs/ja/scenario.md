@@ -508,7 +508,7 @@ steps:
 #### 対象範囲と制限
 
 - 対象は自動ポート割り当てを使うローカルの単純仮想 CAN（`start` 中は既存稼働 ECU が `--autonomous-late-join` 下で仮想時間を進めます）、管理下の登録済み必須 SIL ECU（`ecu_main` 作成）、静的 YAML の直列シナリオに限ります。
-- 外部 Registry、外部接続、実時間固定、詳細 CAN、`faults`、手動・任意 peer、非互換の管理下 peer、`--after-scenario pause` 引き継ぎは拒否され、先頭の該当 `start` / `stop` 手順に由来（テンプレート展開時の `file`、`line`、`call_stack` を保持）が帰属されます。
+- 外部 Registry、外部接続、実時間ロック、詳細 CAN、`faults`、手動・任意 peer、非互換の管理下 peer、`--after-scenario pause` 引き継ぎは拒否され、先頭の該当 `start` / `stop` 手順に由来（テンプレート展開時の `file`、`line`、`call_stack` を保持）が帰属されます。
 - **単体 JSON Schema と `check`:** `schema/scenario.schema.json`（Draft-07）が検証するのは表現可能な構文（単一アクション、時間キー排他、リテラル名形式、`parallel` 直下除外）だけです。手順順、テンプレート展開、ECU の存在、待機適格性、実行モード規則は `vehicle_sil_launch check` が検証します。
 - **サンプリング（`samples: every_step`）と `--record` のみ:** `samples: every_step` では、`--record` のみ・未購読・待機 ECU を含むすべての再起動対象を検査済みスキーマおよび正の仮想周期と照合し、周期ドリフトや不正な wire period はフェイルクローズします。`--record` のみ対象 ECU の再起動初回ステップが未観測でも、`peer_generations[].first_step_ms` は `null` を維持し、それだけで通常成功の合否を変えません。
 - **仮想時刻の決定性:** `start` / `stop` 手順を含むシナリオは実行間の厳密な仮想時刻決定性の保証対象外です。`start` / `stop` を含まない通常シナリオの決定性保証は維持されます。

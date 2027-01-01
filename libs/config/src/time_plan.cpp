@@ -300,8 +300,9 @@ std::vector<Finding> time_lock_findings(const TimeLock& lock, const std::optiona
                   (effective ? " runs the simulation at that speed" : " runs the simulation as fast as possible")
             : effective ? "the simulation runs at the default speed " + value
                         : std::string("the simulation runs as fast as possible");
+        const std::string defaultPolicy = !asked && !lock.locked && origin.has("time_policy") ? "with " + policy + " " : "";
         out.push_back(Finding{Severity::Note, "outside-not-real-time",
-                              what + ", which does not wait for the virtual time, and " + runs +
+                              what + ", which does not wait for the virtual time, and " + defaultPolicy + runs +
                                   ". External devices stay on wall-clock time and " + kFreeCarries +
                                   ". Check that the external devices can handle the timing and frame rate. "
                                   "Set speed to 1 to pace the simulation in real time",

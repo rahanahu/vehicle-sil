@@ -231,7 +231,10 @@ describe('createSpeedPreference', () => {
     expect(pref.get().realTimeLock).toMatchObject({
       locked: true,
       because: ['CAN1'],
-      reason: { code: 'outside-real-time' },
+      reason: {
+        code: 'outside-real-time',
+        message: 'Pause and step unavailable with external connections (CAN1)',
+      },
     });
 
     await pref.set(8);

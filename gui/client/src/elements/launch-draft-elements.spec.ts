@@ -842,6 +842,7 @@ describe('D7: running-edit deferred check & SpeedPreference isolation/locking', 
       expect(speedPref.get().effective).toBe(0.5);
       expect(speedSel.value).toBe('0.5');
       expect(speedSel.disabled).toBe(false);
+      expect(speedSel.dataset['preferred']).toBe('0.5');
       expect(speedSel.dataset['reason']).toBeUndefined();
       const speedWhy = document.getElementById(speedSel.getAttribute('aria-describedby')!)!;
       expect(speedWhy.hidden).toBe(true);

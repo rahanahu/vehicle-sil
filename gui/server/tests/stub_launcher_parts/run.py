@@ -163,6 +163,15 @@ class _RunContext:
             time_epoch=self.time_epoch, **extra,
         ))
 
+    def refuse_outside_time_command(self, cmd: dict) -> bool:
+        command = cmd.get("command")
+        if self.outside_locked and command in ("pause", "step", "run_until"):
+            emit(self.next_ev("command", run=self.run_id, command=command, source="stdin", accepted=False,
+                              reason="outside-real-time", id=cmd.get("id"), time_epoch=self.time_epoch,
+                              message=outside_time_refusal(command)))
+            return True
+        return False
+
     def emit_state(self, phase_name: str) -> None:
         self.state_rev += 1
         outside_rows = (
@@ -654,6 +663,8 @@ def _run_scenario_phase(ctx: _RunContext) -> tuple[bool, int | None]:
                 if ctx.ctrl_server is not None:
                     ctx.ctrl_server.stop()
                 return True, 0
+            if ctx.refuse_outside_time_command(cmd):
+                continue
             cname = cmd.get("command")
             if cname == "stop":
                 ctx.stop_reqs = max(ctx.stop_reqs, 2 if cmd.get("force") is True else 1)
@@ -1111,10 +1122,7 @@ def execute_run(
                          reason="run-changed", asked_run=asked_run, id=cmd.get("id"), message="not current run"))
             continue
 
-        if ctx.outside_locked and cname in ("pause", "step", "run_until"):
-            emit(next_ev("command", run=run_id, command=cname, source="stdin", accepted=False,
-                         reason="outside-real-time", id=cmd.get("id"), time_epoch=ctx.time_epoch,
-                         message=outside_time_refusal(cname)))
+        if ctx.refuse_outside_time_command(cmd):
             continue
 
         if cname == "stop":

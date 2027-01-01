@@ -104,10 +104,11 @@ def test_ethernet_nic_selections_are_checked_and_restored_from_session_intent(tm
 
 
 @pytest.mark.parametrize("policy", ["realtime", "free"])
-def test_connected_run_accepts_a_requested_speed_and_runtime_changes(tmp_path: Path, policy: str) -> None:
+@pytest.mark.parametrize("selection", ["fake0", {"virtual": "tap:fake-tap"}])
+def test_connected_run_accepts_a_requested_speed_and_runtime_changes(tmp_path: Path, policy: str, selection: str | dict) -> None:
     async def main(c: Client) -> None:
         await listed(c)
-        request = {"file": FILE, "connect": {"ETH_EXT": "fake0"}, "time_policy": policy, "speed": 2}
+        request = {"file": FILE, "connect": {"ETH_EXT": selection}, "time_policy": policy, "speed": 2}
         status, reply = await c.post("api/check", request)
         assert status == 200 and reply["check"]["result"] == "passed", reply
         assert any(f["code"] == "outside-not-real-time" for f in reply["check"]["findings"])
@@ -122,10 +123,11 @@ def test_connected_run_accepts_a_requested_speed_and_runtime_changes(tmp_path: P
         assert status == 200, reply
         target = {"instance": reply["instance"], "run_id": reply["run_id"]}
 
-        async def state_at(speed):
+        async def state_at(speed, *, paused=False):
             batch = await sock.until(
                 lambda m: m["type"] == "event" and m["event"]["event"] == "state"
                 and m["event"]["phase"] == "running" and m["event"]["speed"] == speed
+                and m["event"]["paused"] is paused
             )
             return batch[-1]["event"]
 
@@ -137,11 +139,60 @@ def test_connected_run_accepts_a_requested_speed_and_runtime_changes(tmp_path: P
         assert state["allowed"]["run_until"]["ok"] == (policy == "free")
         if policy == "realtime":
             assert state["allowed"]["step"]["reason"] == "outside-real-time"
+        else:
+            for command in ("pause", "run_until"):
+                caution = state["allowed"][command]["caution"]
+                assert caution["code"] == "outside-not-real-time"
+                assert f"{command} is taken" in caution["message"]
+            assert state["allowed"]["step"]["reason"] == "not-paused"
+            assert state["allowed"]["step"]["caution"] is None
 
-        for speed in ("max", 1):
+        for speed in (10, "max", 0.5, 2, 1):
             status, result = await c.post("api/time", {**target, "command": "speed", "value": speed, "wait": True})
             assert status == 200 and result["decision"]["accepted"], result
             await state_at(speed)
+
+        if policy == "free":
+            status, result = await c.post("api/time", {**target, "command": "pause", "wait": True})
+            assert status == 200 and result["decision"]["accepted"], result
+            paused = await state_at(1, paused=True)
+            step = paused["allowed"]["step"]
+            assert step["ok"] and step["caution"]["code"] == "outside-not-real-time"
+            assert "step is taken" in step["caution"]["message"]
+
+        status, reply = await c.post("api/stop-session", target)
+        assert status == 200, reply
+        await sock.until(is_ended)
+
+    run_stub_gui(main, tmp_path)
+
+
+def test_connected_slow_scenario_refuses_pause_step_and_run_until(tmp_path: Path) -> None:
+    async def main(c: Client) -> None:
+        await listed(c)
+        sock = await c.ws()
+        await sock.until(is_synced)
+        status, reply = await c.post("api/run", {
+            "file": FILE, "connect": {"ETH_EXT": "fake0"},
+            "scenario": "scenarios/throttle.yaml", "speed": 0.01,
+        })
+        assert status == 200, reply
+        target = {"instance": reply["instance"], "run_id": reply["run_id"]}
+        batch = await sock.until(
+            lambda m: m["type"] == "event" and m["event"]["event"] == "scenario_step"
+            and m["event"]["index"] == 2 and m["event"]["status"] == "running"
+        )
+        running = next(m["event"] for m in batch if m["type"] == "event"
+                       and m["event"]["event"] == "state" and m["event"]["phase"] == "running")
+        for command in ({"command": "pause"}, {"command": "step", "ms": 10},
+                        {"command": "run_until", "at_ms": 100}):
+            allowed = running["allowed"][command["command"]]
+            assert not allowed["ok"] and allowed["reason"] == "outside-real-time"
+            status, result = await c.post("api/time", {**target, **command, "wait": True})
+            assert status == 200, result
+            decision = result["decision"]
+            assert not decision["accepted"] and decision["reason"] == "outside-real-time", decision
+            assert decision["message"] == allowed["message"]
 
         status, reply = await c.post("api/stop-session", target)
         assert status == 200, reply

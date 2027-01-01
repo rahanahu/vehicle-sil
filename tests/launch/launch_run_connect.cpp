@@ -796,9 +796,11 @@ void connect_time_locked(const Options& base)
             require(contains(line, "\"phase\":\"checking\"") || contains(line, "\"pause\":{\"ok\":false,"),
                     "no state after the check takes a pause:\n" + line);
         }
-        require(contains(finding_in(lines, "outside-time-changed"), "the time command 'speed 5' from stdin") &&
-                    contains(lines.back(), "\"errors\":0,"),
-                "the first accepted speed change is reported:\n" + lines.back());
+        const std::string changed = finding_in(lines, "outside-time-changed");
+        require(contains(changed, "\"severity\":\"note\"") &&
+                    contains(changed, "the time command 'speed 5' from stdin") &&
+                    contains(lines.back(), "\"errors\":0,\"warnings\":0,"),
+                "the first accepted speed change is reported as a note:\n" + out_of(lines));
     }
     {
         // Without --events: the answers of the commands that were refused are lines on stderr,

@@ -491,6 +491,14 @@ TEST_CASE(the_findings_about_the_time_name_the_request_file_for_what_it_gave)
     const std::string file = lines(time_lock_findings(free, max, 1.0, true, origin));
     CHECK(file.find("speed max in bench.json runs the simulation as fast as possible") != std::string::npos);
     CHECK(file.find("time_policy free in bench.json start_paused in bench.json makes the simulation wait") != std::string::npos);
+    // With a bridge and an omitted speed, the file's free policy lets the default speed apply.
+    const RunRequest policyOnly = with_request_file(RunRequest{}, file_of(with(R"("time_policy": "free")")));
+    const TimeLock bridge{false, {}, {"Gateway"}};
+    const std::string fastest = lines(time_lock_findings(bridge, policyOnly.intent.speed, std::nullopt, false, policyOnly.origin));
+    CHECK(fastest.starts_with("N outside-not-real-time: participant 'Gateway' is a bridge"));
+    CHECK(fastest.find("with time_policy free in bench.json the simulation runs as fast as possible") != std::string::npos);
+    const std::string paced = lines(time_lock_findings(bridge, policyOnly.intent.speed, 2.0, false, policyOnly.origin));
+    CHECK(paced.find("with time_policy free in bench.json the simulation runs at the default speed 2") != std::string::npos);
     // A file that gave none of them: the words of the command line, except the way to the free policy,
     // which a user of the request file gives in the file.
     origin.fields = {"variant"};
