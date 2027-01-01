@@ -122,6 +122,7 @@ struct RunControlsAccess
     static void look_time(RunControls& controls, SimulationController& controller, bool publish_state,
                           const std::function<void(const TimeState& gate)>& emit_time);
     static void open_peer_op_intake(RunControls& controls);
+    static void set_peer_op_disabled_reason(RunControls& controls, std::string reason);
     static DroppedPeerOp close_peer_op_intake(RunControls& controls);
     [[nodiscard]] static bool has_pending_peer_op(const RunControls& controls) noexcept;
     [[nodiscard]] static bool has_pending_peer_stop(const RunControls& controls) noexcept;

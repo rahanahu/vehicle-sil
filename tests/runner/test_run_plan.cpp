@@ -1331,3 +1331,156 @@ TEST_CASE(plan_common_recording_can_output_and_limit_fields_parity)
         CHECK(what == "plan_individual_initial_run: static scenario options are not supported");
     }
 }
+
+TEST_CASE(plan_run_records_peer_control_disabled_reason_and_initial_run_registry_message)
+{
+    const auto make_autonomous_given = []() {
+        Given g = checked({10000});
+        for (auto& pr : g.report.participants)
+        {
+            pr.ecu->description.features.push_back(
+                std::string(vehicle_sil::ecu_executable::kFeatureAutonomousBatchStart));
+        }
+        return g;
+    };
+
+    // 1. Eligible autonomous run leaves peer_control_disabled_reason empty.
+    {
+        const Given g = make_autonomous_given();
+        const RunPlan plan = plan_run(g.report, nullptr, "dir", RunChoices{});
+        CHECK(plan.autonomous_batch_start);
+        CHECK(plan.peer_control_disabled_reason.empty());
+    }
+
+    // 2. Fixed loopback registry_uri records concrete reason.
+    for (const std::string& uri : {std::string("silkit://127.0.0.1:18500"), std::string("silkit://127.0.0.1:0")})
+    {
+        Given g = make_autonomous_given();
+        g.report.config->registry_uri = uri;
+        const RunPlan plan = plan_run(g.report, nullptr, "dir", RunChoices{});
+        CHECK(!plan.autonomous_batch_start);
+        CHECK(plan.peer_control_disabled_reason == "fixed registry_uri is configured");
+    }
+
+    // 3. Network registry_uri records concrete reason.
+    {
+        Given g = make_autonomous_given();
+        g.report.config->registry_uri = "silkit://0.0.0.0:8500";
+        const RunPlan plan = plan_run(g.report, nullptr, "dir", RunChoices{});
+        CHECK(!plan.autonomous_batch_start);
+        CHECK(plan.peer_control_disabled_reason == "fixed network registry_uri is configured");
+    }
+
+    // 4. --external-registry records concrete reason.
+    {
+        const Given g = make_autonomous_given();
+        RunChoices choices;
+        choices.external_registry_uri = "silkit://127.0.0.1:18500";
+        const RunPlan plan = plan_run(g.report, nullptr, "dir", choices);
+        CHECK(!plan.autonomous_batch_start);
+        CHECK(plan.peer_control_disabled_reason == "--external-registry is set");
+    }
+
+    // 5. CAN faults, fixed scenario, handover, time lock, and combined causes.
+    {
+        const Given g = make_autonomous_given();
+        RunChoices with_faults;
+        with_faults.faults.push_back(vehicle_sil::config::CanFaultConfig{});
+        const RunPlan plan = plan_run(g.report, nullptr, "dir", with_faults);
+        CHECK(!plan.autonomous_batch_start);
+        CHECK(plan.peer_control_disabled_reason == "CAN faults are configured");
+    }
+    {
+        const Given g = with_scenario(make_autonomous_given());
+        const RunPlan plan = plan_run(g.report, g.scenario_check(), "dir", RunChoices{});
+        CHECK(!plan.autonomous_batch_start);
+        CHECK(plan.peer_control_disabled_reason == "fixed scenario run");
+    }
+    {
+        Given g = with_scenario(make_autonomous_given());
+        g.scenario->scenario->has_peer_actions = true;
+        RunChoices pause_choices;
+        pause_choices.after_scenario = AfterScenario::Pause;
+        const RunPlan plan = plan_run(g.report, g.scenario_check(), "dir", pause_choices);
+        CHECK(!plan.autonomous_batch_start);
+        CHECK(plan.peer_control_disabled_reason == "--after-scenario pause (handover)");
+    }
+    {
+        Given g = make_autonomous_given();
+        g.report.time_lock.locked = true;
+        const RunPlan plan = plan_run(g.report, nullptr, "dir", RunChoices{});
+        CHECK(!plan.autonomous_batch_start);
+        CHECK(plan.peer_control_disabled_reason == "real-time lock is active");
+    }
+    {
+        Given g = make_autonomous_given();
+        g.report.config->participants[0].manual = true;
+        g.report.config->registry_uri = "silkit://127.0.0.1:18500";
+        const RunPlan plan = plan_run(g.report, nullptr, "dir", RunChoices{});
+        CHECK(!plan.autonomous_batch_start);
+        CHECK(plan.peer_control_disabled_reason ==
+              "fixed registry_uri is configured; enabled participant 'Ecu0' is manual");
+    }
+
+    // 6. plan_individual_initial_run explicitly names fixed registry_uri, --external-registry, or network registry.
+    {
+        const auto make_initial_input = []() {
+            IndividualInitialStartInput in;
+            in.file = "vehicle.yaml";
+            in.participant_base = "dir";
+            in.working_directory = "dir";
+            ParticipantConfig p;
+            p.name = "Engine";
+            p.enabled = true;
+            p.required = true;
+            p.describe = true;
+            p.role = ParticipantRole::Ecu;
+            in.fixed_config.participants.push_back(p);
+            in.effective_participant = p;
+            ParticipantResult pr;
+            pr.status = ParticipantStatus::Described;
+            pr.ecu.emplace();
+            pr.ecu->description.name = "Engine";
+            pr.ecu->description.step = std::chrono::milliseconds(10);
+            pr.ecu->description.features.push_back(
+                std::string(vehicle_sil::ecu_executable::kFeatureAutonomousBatchStart));
+            in.result = std::move(pr);
+            in.initial_timing.time_step_ms = 10;
+            return in;
+        };
+
+        const auto expect_registry_rejection = [](IndividualInitialStartInput in, const RunChoices& choices) {
+            bool caught = false;
+            std::string what;
+            try
+            {
+                static_cast<void>(plan_individual_initial_run(std::move(in), choices));
+            }
+            catch (const std::invalid_argument& e)
+            {
+                caught = true;
+                what = e.what();
+            }
+            CHECK(caught);
+            CHECK(what ==
+                  "plan_individual_initial_run: fixed registry_uri, --external-registry, or network registry is not "
+                  "supported");
+        };
+
+        {
+            IndividualInitialStartInput loopback = make_initial_input();
+            loopback.fixed_config.registry_uri = "silkit://127.0.0.1:18500";
+            expect_registry_rejection(std::move(loopback), RunChoices{});
+        }
+        {
+            IndividualInitialStartInput net = make_initial_input();
+            net.fixed_config.registry_uri = "silkit://0.0.0.0:8500";
+            expect_registry_rejection(std::move(net), RunChoices{});
+        }
+        {
+            RunChoices ext;
+            ext.external_registry_uri = "silkit://127.0.0.1:18500";
+            expect_registry_rejection(make_initial_input(), ext);
+        }
+    }
+}
