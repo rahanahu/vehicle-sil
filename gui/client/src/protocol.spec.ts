@@ -1690,5 +1690,101 @@ describe('the readers refuse what they cannot read', () => {
       expect('failure' in badTypes.step).toBe(false);
       expect('can_evidence' in badTypes.step).toBe(false);
     }
+
+    // 5. Malformed failure objects missing required arrays (conditions / writes) and malformed
+    //    can_evidence missing required signals array are omitted (never fabricated as [] / null).
+    for (const badFailure of [
+      {},
+      { bogus: 1 },
+      { conditions: [] },
+      { writes: [] },
+      { conditions: 'bad', writes: 123 },
+      { conditions: null, writes: [] },
+    ]) {
+      const parsed = readLauncherEvent(
+        {
+          event: 'scenario_step',
+          seq: 7,
+          t_ms: 60,
+          index: 6,
+          line: 30,
+          kind: 'expect',
+          text: 'expect x eq 1',
+          status: 'failed',
+          start_ms: 0,
+          at_ms: 60,
+          end_ms: 60,
+          code: 'scenario-failed',
+          message: 'failed',
+          failure: badFailure,
+        },
+        'e',
+        true,
+      );
+      expect(parsed?.unreadable).toEqual(expect.arrayContaining(['scenario_step.failure']));
+      if (parsed?.event === 'scenario_step') {
+        expect('failure' in parsed.step).toBe(false);
+      }
+    }
+
+    for (const badCanEv of [
+      { network: 'CAN1', kind: 'raw', matched_count: 0 },
+      { network: 'CAN1', kind: 'raw', matched_count: 0, signals: null },
+      { network: 'CAN1', kind: 'raw', matched_count: 0, signals: 'bad' },
+      { network: 'CAN1', kind: 'raw', matched_count: 0, signals: {} },
+    ]) {
+      const parsed = readLauncherEvent(
+        {
+          event: 'scenario_step',
+          seq: 8,
+          t_ms: 70,
+          index: 7,
+          line: 35,
+          kind: 'expect_can',
+          text: 'expect_can CAN1 0x123',
+          status: 'failed',
+          start_ms: 0,
+          at_ms: 70,
+          end_ms: 70,
+          code: 'scenario-failed',
+          message: 'failed',
+          can_evidence: badCanEv,
+        },
+        'e',
+        true,
+      );
+      expect(parsed?.unreadable).toEqual(expect.arrayContaining(['scenario_step.can_evidence']));
+      if (parsed?.event === 'scenario_step') {
+        expect('can_evidence' in parsed.step).toBe(false);
+      }
+    }
+
+    // 6. Non-failed step with a stray wire failure omits step.failure (matching Python & mergeStep).
+    for (const nonFailedStatus of ['passed', 'running', 'skipped'] as const) {
+      const parsed = readLauncherEvent(
+        {
+          event: 'scenario_step',
+          seq: 9,
+          t_ms: 80,
+          index: 8,
+          line: 40,
+          kind: 'expect',
+          text: 'expect x eq 1',
+          status: nonFailedStatus,
+          start_ms: 0,
+          at_ms: 80,
+          end_ms: 80,
+          code: null,
+          message: null,
+          failure: { at_ms: 80, code: 'scenario-failed', conditions: [], writes: [] },
+        },
+        'e',
+        true,
+      );
+      if (parsed?.event === 'scenario_step') {
+        expect('failure' in parsed.step).toBe(false);
+        expect(parsed.step.failure).toBeUndefined();
+      }
+    }
   });
 });

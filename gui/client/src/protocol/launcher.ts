@@ -474,174 +474,170 @@ const readStepFailure = (
     return undefined;
   }
   const f = value;
-  const conditions: ScenarioStepFailedCondition[] = [];
   const rawConditions = f['conditions'];
-  if (Array.isArray(rawConditions)) {
-    const scanLimit = Math.min(rawConditions.length, MAX_FAILURE_CONDITIONS * 16);
-    for (let i = 0; i < scanLimit && conditions.length < MAX_FAILURE_CONDITIONS; i++) {
-      const cPath = `${path}.conditions[${i}]`;
-      const rawCond = rawConditions[i];
-      if (!isPlainObject(rawCond) || typeof rawCond['variable'] !== 'string') {
-        u?.add(cPath);
-        continue;
+  const rawWrites = f['writes'];
+  if (!Array.isArray(rawConditions) || !Array.isArray(rawWrites)) {
+    u?.add(path);
+    return undefined;
+  }
+  const conditions: ScenarioStepFailedCondition[] = [];
+  const condScanLimit = Math.min(rawConditions.length, MAX_FAILURE_CONDITIONS * 16);
+  for (let i = 0; i < condScanLimit && conditions.length < MAX_FAILURE_CONDITIONS; i++) {
+    const cPath = `${path}.conditions[${i}]`;
+    const rawCond = rawConditions[i];
+    if (!isPlainObject(rawCond) || typeof rawCond['variable'] !== 'string') {
+      u?.add(cPath);
+      continue;
+    }
+    const expected: ScenarioStepExpectedComparison[] = [];
+    const rawExpected = rawCond['expected'];
+    if (Array.isArray(rawExpected)) {
+      const expScan = Math.min(rawExpected.length, MAX_FAILURE_EXPECTED * 16);
+      for (let j = 0; j < expScan && expected.length < MAX_FAILURE_EXPECTED; j++) {
+        const ePath = `${cPath}.expected[${j}]`;
+        const rawExp = rawExpected[j];
+        if (!isPlainObject(rawExp) || typeof rawExp['op'] !== 'string') {
+          u?.add(ePath);
+          continue;
+        }
+        const expVar = readOptString(rawExp, 'variable', ePath, u);
+        expected.push(
+          withRaw(rawExp, {
+            op: rawExp['op'],
+            value: readFailureScalar(rawExp['value'], `${ePath}.value`, u),
+            ...(expVar === undefined ? {} : { variable: expVar }),
+            tolerance: readFiniteOrNull(rawExp['tolerance'], `${ePath}.tolerance`, u),
+          }),
+        );
       }
-      const expected: ScenarioStepExpectedComparison[] = [];
-      const rawExpected = rawCond['expected'];
-      if (Array.isArray(rawExpected)) {
-        const expScan = Math.min(rawExpected.length, MAX_FAILURE_EXPECTED * 16);
-        for (let j = 0; j < expScan && expected.length < MAX_FAILURE_EXPECTED; j++) {
-          const ePath = `${cPath}.expected[${j}]`;
-          const rawExp = rawExpected[j];
-          if (!isPlainObject(rawExp) || typeof rawExp['op'] !== 'string') {
-            u?.add(ePath);
+    } else if (rawExpected !== undefined) {
+      u?.add(`${cPath}.expected`);
+    }
+
+    let compared: ScenarioStepComparedValue[] | undefined;
+    if ('compared' in rawCond && rawCond['compared'] !== undefined) {
+      if (Array.isArray(rawCond['compared'])) {
+        compared = [];
+        const cmpScan = Math.min(rawCond['compared'].length, MAX_FAILURE_COMPARED * 16);
+        for (let j = 0; j < cmpScan && compared.length < MAX_FAILURE_COMPARED; j++) {
+          const cmpPath = `${cPath}.compared[${j}]`;
+          const rawCmp = rawCond['compared'][j];
+          if (!isPlainObject(rawCmp) || typeof rawCmp['variable'] !== 'string') {
+            u?.add(cmpPath);
             continue;
           }
-          const expVar = readOptString(rawExp, 'variable', ePath, u);
-          expected.push(
-            withRaw(rawExp, {
-              op: rawExp['op'],
-              value: readFailureScalar(rawExp['value'], `${ePath}.value`, u),
-              ...(expVar === undefined ? {} : { variable: expVar }),
-              tolerance: readFiniteOrNull(rawExp['tolerance'], `${ePath}.tolerance`, u),
+          compared.push(
+            withRaw(rawCmp, {
+              variable: rawCmp['variable'],
+              value: readFailureScalar(rawCmp['value'], `${cmpPath}.value`, u),
+              sample_ms: readFiniteOrNull(rawCmp['sample_ms'], `${cmpPath}.sample_ms`, u),
             }),
           );
         }
-      } else if (rawExpected !== undefined) {
-        u?.add(`${cPath}.expected`);
+      } else {
+        u?.add(`${cPath}.compared`);
       }
-
-      let compared: ScenarioStepComparedValue[] | undefined;
-      if ('compared' in rawCond && rawCond['compared'] !== undefined) {
-        if (Array.isArray(rawCond['compared'])) {
-          compared = [];
-          const cmpScan = Math.min(rawCond['compared'].length, MAX_FAILURE_COMPARED * 16);
-          for (let j = 0; j < cmpScan && compared.length < MAX_FAILURE_COMPARED; j++) {
-            const cmpPath = `${cPath}.compared[${j}]`;
-            const rawCmp = rawCond['compared'][j];
-            if (!isPlainObject(rawCmp) || typeof rawCmp['variable'] !== 'string') {
-              u?.add(cmpPath);
-              continue;
-            }
-            compared.push(
-              withRaw(rawCmp, {
-                variable: rawCmp['variable'],
-                value: readFailureScalar(rawCmp['value'], `${cmpPath}.value`, u),
-                sample_ms: readFiniteOrNull(rawCmp['sample_ms'], `${cmpPath}.sample_ms`, u),
-              }),
-            );
-          }
-        } else {
-          u?.add(`${cPath}.compared`);
-        }
-      }
-
-      const expAvail = readOptString(rawCond, 'expected_availability', cPath, u);
-      const expTrans = readOptString(rawCond, 'expected_transition', cPath, u);
-
-      conditions.push(
-        withRaw(rawCond, {
-          variable: rawCond['variable'],
-          expected,
-          actual: readFailureScalar(rawCond['actual'], `${cPath}.actual`, u),
-          sample_ms: readFiniteOrNull(rawCond['sample_ms'], `${cPath}.sample_ms`, u),
-          ...(compared === undefined ? {} : { compared }),
-          ...(expAvail === undefined
-            ? {}
-            : {
-                expected_availability: expAvail,
-                actual_availability: readStringOrNull(
-                  rawCond['actual_availability'],
-                  `${cPath}.actual_availability`,
-                  u,
-                ),
-                availability_ms: readFiniteOrNull(
-                  rawCond['availability_ms'],
-                  `${cPath}.availability_ms`,
-                  u,
-                ),
-                availability_since_ms: readFiniteOrNull(
-                  rawCond['availability_since_ms'],
-                  `${cPath}.availability_since_ms`,
-                  u,
-                ),
-                availability_reason: readStringOrNull(
-                  rawCond['availability_reason'],
-                  `${cPath}.availability_reason`,
-                  u,
-                ),
-              }),
-          ...(expTrans === undefined
-            ? {}
-            : {
-                expected_transition: expTrans,
-                previous: readFailureScalar(rawCond['previous'], `${cPath}.previous`, u),
-                previous_sample_ms: readFiniteOrNull(
-                  rawCond['previous_sample_ms'],
-                  `${cPath}.previous_sample_ms`,
-                  u,
-                ),
-                transition_reason: readStringOrNull(
-                  rawCond['transition_reason'],
-                  `${cPath}.transition_reason`,
-                  u,
-                ),
-              }),
-        }),
-      );
     }
-  } else if (rawConditions !== undefined) {
-    u?.add(`${path}.conditions`);
+
+    const expAvail = readOptString(rawCond, 'expected_availability', cPath, u);
+    const expTrans = readOptString(rawCond, 'expected_transition', cPath, u);
+
+    conditions.push(
+      withRaw(rawCond, {
+        variable: rawCond['variable'],
+        expected,
+        actual: readFailureScalar(rawCond['actual'], `${cPath}.actual`, u),
+        sample_ms: readFiniteOrNull(rawCond['sample_ms'], `${cPath}.sample_ms`, u),
+        ...(compared === undefined ? {} : { compared }),
+        ...(expAvail === undefined
+          ? {}
+          : {
+              expected_availability: expAvail,
+              actual_availability: readStringOrNull(
+                rawCond['actual_availability'],
+                `${cPath}.actual_availability`,
+                u,
+              ),
+              availability_ms: readFiniteOrNull(
+                rawCond['availability_ms'],
+                `${cPath}.availability_ms`,
+                u,
+              ),
+              availability_since_ms: readFiniteOrNull(
+                rawCond['availability_since_ms'],
+                `${cPath}.availability_since_ms`,
+                u,
+              ),
+              availability_reason: readStringOrNull(
+                rawCond['availability_reason'],
+                `${cPath}.availability_reason`,
+                u,
+              ),
+            }),
+        ...(expTrans === undefined
+          ? {}
+          : {
+              expected_transition: expTrans,
+              previous: readFailureScalar(rawCond['previous'], `${cPath}.previous`, u),
+              previous_sample_ms: readFiniteOrNull(
+                rawCond['previous_sample_ms'],
+                `${cPath}.previous_sample_ms`,
+                u,
+              ),
+              transition_reason: readStringOrNull(
+                rawCond['transition_reason'],
+                `${cPath}.transition_reason`,
+                u,
+              ),
+            }),
+      }),
+    );
   }
 
   const writes: ScenarioStepFailedWrite[] = [];
-  const rawWrites = f['writes'];
-  if (Array.isArray(rawWrites)) {
-    const scanLimit = Math.min(rawWrites.length, MAX_FAILURE_WRITES * 16);
-    for (let i = 0; i < scanLimit && writes.length < MAX_FAILURE_WRITES; i++) {
-      const wPath = `${path}.writes[${i}]`;
-      const rawWrite = rawWrites[i];
-      if (!isPlainObject(rawWrite) || typeof rawWrite['variable'] !== 'string') {
-        u?.add(wPath);
-        continue;
-      }
-      let applied: boolean | null = null;
-      if (rawWrite['applied'] === null || rawWrite['applied'] === undefined) {
-        applied = null;
-      } else if (typeof rawWrite['applied'] === 'boolean') {
-        applied = rawWrite['applied'];
-      } else {
-        u?.add(`${wPath}.applied`);
-      }
-      writes.push(
-        withRaw(rawWrite, {
-          variable: rawWrite['variable'],
-          at_ms: readFiniteOrNull(rawWrite['at_ms'], `${wPath}.at_ms`, u),
-          value: readFailureScalar(rawWrite['value'], `${wPath}.value`, u),
-          applied,
-          reason: readStringOrNull(rawWrite['reason'], `${wPath}.reason`, u),
-          ...('expected_apply_ms' in rawWrite && rawWrite['expected_apply_ms'] !== undefined
-            ? {
-                expected_apply_ms: readFiniteOrNull(
-                  rawWrite['expected_apply_ms'],
-                  `${wPath}.expected_apply_ms`,
-                  u,
-                ),
-              }
-            : {}),
-          ...('actual_apply_ms' in rawWrite && rawWrite['actual_apply_ms'] !== undefined
-            ? {
-                actual_apply_ms: readFiniteOrNull(
-                  rawWrite['actual_apply_ms'],
-                  `${wPath}.actual_apply_ms`,
-                  u,
-                ),
-              }
-            : {}),
-        }),
-      );
+  const writeScanLimit = Math.min(rawWrites.length, MAX_FAILURE_WRITES * 16);
+  for (let i = 0; i < writeScanLimit && writes.length < MAX_FAILURE_WRITES; i++) {
+    const wPath = `${path}.writes[${i}]`;
+    const rawWrite = rawWrites[i];
+    if (!isPlainObject(rawWrite) || typeof rawWrite['variable'] !== 'string') {
+      u?.add(wPath);
+      continue;
     }
-  } else if (rawWrites !== undefined) {
-    u?.add(`${path}.writes`);
+    let applied: boolean | null = null;
+    if (rawWrite['applied'] === null || rawWrite['applied'] === undefined) {
+      applied = null;
+    } else if (typeof rawWrite['applied'] === 'boolean') {
+      applied = rawWrite['applied'];
+    } else {
+      u?.add(`${wPath}.applied`);
+    }
+    writes.push(
+      withRaw(rawWrite, {
+        variable: rawWrite['variable'],
+        at_ms: readFiniteOrNull(rawWrite['at_ms'], `${wPath}.at_ms`, u),
+        value: readFailureScalar(rawWrite['value'], `${wPath}.value`, u),
+        applied,
+        reason: readStringOrNull(rawWrite['reason'], `${wPath}.reason`, u),
+        ...('expected_apply_ms' in rawWrite && rawWrite['expected_apply_ms'] !== undefined
+          ? {
+              expected_apply_ms: readFiniteOrNull(
+                rawWrite['expected_apply_ms'],
+                `${wPath}.expected_apply_ms`,
+                u,
+              ),
+            }
+          : {}),
+        ...('actual_apply_ms' in rawWrite && rawWrite['actual_apply_ms'] !== undefined
+          ? {
+              actual_apply_ms: readFiniteOrNull(
+                rawWrite['actual_apply_ms'],
+                `${wPath}.actual_apply_ms`,
+                u,
+              ),
+            }
+          : {}),
+      }),
+    );
   }
 
   return withRaw(f, {
@@ -666,12 +662,14 @@ const readStepCanEvidence = (
   const network = f['network'];
   const kind = f['kind'];
   const rawMatched = f['matched_count'];
+  const rawSignals = f['signals'];
   if (
     typeof network !== 'string' ||
     typeof kind !== 'string' ||
     typeof rawMatched !== 'number' ||
     !Number.isSafeInteger(rawMatched) ||
-    rawMatched < 0
+    rawMatched < 0 ||
+    !Array.isArray(rawSignals)
   ) {
     u?.add(path);
     return undefined;
@@ -692,40 +690,35 @@ const readStepCanEvidence = (
   const lastSeq = readOptNonNegInt(f, 'last_seq', path, u);
 
   const signals: ScenarioStepCanSignalEvidence[] = [];
-  const rawSignals = f['signals'];
-  if (Array.isArray(rawSignals)) {
-    const scanLimit = Math.min(rawSignals.length, MAX_CAN_EVIDENCE_SIGNALS * 16);
-    for (let i = 0; i < scanLimit && signals.length < MAX_CAN_EVIDENCE_SIGNALS; i++) {
-      const sPath = `${path}.signals[${i}]`;
-      const rawSig = rawSignals[i];
-      if (
-        !isPlainObject(rawSig) ||
-        typeof rawSig['name'] !== 'string' ||
-        typeof rawSig['matched'] !== 'boolean'
-      ) {
-        u?.add(sPath);
-        continue;
-      }
-      const expected =
-        typeof rawSig['expected'] === 'string'
-          ? rawSig['expected']
-          : (u?.add(`${sPath}.expected`), '');
-      const actual =
-        typeof rawSig['actual'] === 'string' ? rawSig['actual'] : (u?.add(`${sPath}.actual`), '');
-      const state =
-        typeof rawSig['state'] === 'string' ? rawSig['state'] : (u?.add(`${sPath}.state`), '');
-      signals.push(
-        withRaw(rawSig, {
-          name: rawSig['name'],
-          expected,
-          actual,
-          state,
-          matched: rawSig['matched'],
-        }),
-      );
+  const scanLimit = Math.min(rawSignals.length, MAX_CAN_EVIDENCE_SIGNALS * 16);
+  for (let i = 0; i < scanLimit && signals.length < MAX_CAN_EVIDENCE_SIGNALS; i++) {
+    const sPath = `${path}.signals[${i}]`;
+    const rawSig = rawSignals[i];
+    if (
+      !isPlainObject(rawSig) ||
+      typeof rawSig['name'] !== 'string' ||
+      typeof rawSig['matched'] !== 'boolean'
+    ) {
+      u?.add(sPath);
+      continue;
     }
-  } else if (rawSignals !== undefined) {
-    u?.add(`${path}.signals`);
+    const expected =
+      typeof rawSig['expected'] === 'string'
+        ? rawSig['expected']
+        : (u?.add(`${sPath}.expected`), '');
+    const actual =
+      typeof rawSig['actual'] === 'string' ? rawSig['actual'] : (u?.add(`${sPath}.actual`), '');
+    const state =
+      typeof rawSig['state'] === 'string' ? rawSig['state'] : (u?.add(`${sPath}.state`), '');
+    signals.push(
+      withRaw(rawSig, {
+        name: rawSig['name'],
+        expected,
+        actual,
+        state,
+        matched: rawSig['matched'],
+      }),
+    );
   }
 
   return withRaw(f, {
@@ -787,17 +780,20 @@ export interface ScenarioStep extends FromLauncher {
 }
 
 const readScenarioStepFields = (f: Fields, path: string, u?: Unreadable): ScenarioStep => {
-  const failure = readStepFailure(f['failure'], `${path}.failure`, u);
+  const index = field(f, path, 'index', integer);
+  const status = field(f, path, 'status', string);
+  const failure =
+    status === 'failed' ? readStepFailure(f['failure'], `${path}.failure`, u) : undefined;
   const canEvidence = readStepCanEvidence(f['can_evidence'], `${path}.can_evidence`, u);
   return withRaw(f, {
-    index: field(f, path, 'index', integer),
+    index,
     file: field(f, path, 'file', soft(nullable(string), null, u)),
     line: field(f, path, 'line', soft(nullable(integer), null, u)),
     failed_line: field(f, path, 'failed_line', soft(nullable(integer), null, u)),
     kind: field(f, path, 'kind', lenient(string, '', u)),
     name: field(f, path, 'name', soft(nullable(string), null, u)),
     text: field(f, path, 'text', lenient(string, '', u)),
-    status: field(f, path, 'status', string),
+    status,
     start_ms: field(f, path, 'start_ms', soft(nullable(number), null, u)),
     at_ms: field(f, path, 'at_ms', soft(nullable(number), null, u)),
     end_ms: field(f, path, 'end_ms', soft(nullable(number), null, u)),

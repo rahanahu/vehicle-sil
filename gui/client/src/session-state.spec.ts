@@ -1,4 +1,10 @@
-import { CheckResult, LauncherEvent, RunResult, SessionSummary } from './protocol';
+import {
+  CheckResult,
+  LauncherEvent,
+  RunResult,
+  SessionSummary,
+  readLauncherEvent,
+} from './protocol';
 import {
   MAX_LOG_LINES,
   MAX_LOG_LINES_PER_SOURCE,
@@ -2381,5 +2387,32 @@ describe('addProblem', () => {
     );
     expect(reconnected.scenario?.steps[0]?.failure).toEqual(failureDetail);
     expect(reconnected.scenario?.steps[0]?.can_evidence).toEqual(canEvZero);
+
+    // 5. Malformed failure: {} or can_evidence missing signals does NOT overwrite previously valid values.
+    const malformedEv = readLauncherEvent(
+      {
+        event: 'scenario_step',
+        seq: 10,
+        t_ms: 200,
+        index: 1,
+        line: 5,
+        kind: 'expect_can',
+        text: 'expect_can CAN1 0x123',
+        status: 'failed',
+        start_ms: 0,
+        at_ms: 150,
+        end_ms: 150,
+        code: 'scenario-failed',
+        message: 'no match',
+        failure: {},
+        can_evidence: { network: 'CAN1', kind: 'raw', matched_count: 0 },
+      },
+      'event',
+      true,
+    );
+    expect(malformedEv).not.toBeNull();
+    const afterMalformed = applyEvents(afterFailure, malformedEv ? [malformedEv] : []);
+    expect(afterMalformed.scenario?.steps[0]?.failure).toEqual(failureDetail);
+    expect(afterMalformed.scenario?.steps[0]?.can_evidence).toEqual(canEvZero);
   });
 });

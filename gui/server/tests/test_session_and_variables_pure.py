@@ -358,6 +358,42 @@ def test_session_projection_step_failure_and_can_evidence_preservation_and_bound
     assert "\ud800" not in adv_ev["signals"][0]["name"]
     assert "\udc00" not in adv_ev["signals"][0]["actual"]
 
+    # 6. Malformed failure / can_evidence missing required arrays are rejected (never fabricated)
+    #    and never overwrite a previously valid failure / can_evidence on partial update.
+    for bad_failure in (
+        {},
+        {"bogus": 1},
+        {"conditions": []},
+        {"writes": []},
+        {"conditions": "bad", "writes": 123},
+        {"conditions": None, "writes": []},
+    ):
+        assert session_projection.sanitize_step_failure(bad_failure, 100) is None
+        omitted = session_projection.sanitize_scenario_step(
+            {"index": 2, "status": "failed", "failure": bad_failure}, None, 100,
+        )
+        assert "failure" not in omitted
+        preserved = session_projection.sanitize_scenario_step(
+            {"index": 2, "status": "failed", "failure": bad_failure}, rich_step, 100,
+        )
+        assert preserved["failure"] == rich_step["failure"]
+
+    for bad_ev in (
+        {"network": "CAN1", "kind": "raw", "matched_count": 0},
+        {"network": "CAN1", "kind": "raw", "matched_count": 0, "signals": None},
+        {"network": "CAN1", "kind": "raw", "matched_count": 0, "signals": "bad"},
+        {"network": "CAN1", "kind": "raw", "matched_count": 0, "signals": {}},
+    ):
+        assert session_projection.sanitize_can_evidence(bad_ev, 100) is None
+        omitted_ev = session_projection.sanitize_scenario_step(
+            {"index": 2, "status": "failed", "can_evidence": bad_ev}, None, 100,
+        )
+        assert "can_evidence" not in omitted_ev
+        preserved_ev = session_projection.sanitize_scenario_step(
+            {"index": 2, "status": "failed", "can_evidence": bad_ev}, rich_step, 100,
+        )
+        assert preserved_ev["can_evidence"] == rich_step["can_evidence"]
+
 
 def test_session_logs_store_eviction_shared_bucket_and_replay_dedup() -> None:
     limits = session_projection.Limits(log_lines_per_source=2, log_sources=1, log_bytes=10_000)

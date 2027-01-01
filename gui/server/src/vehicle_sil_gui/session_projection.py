@@ -276,98 +276,98 @@ def _clean_str(value: object, limit: int) -> str | None:
 def sanitize_step_failure(raw: object, message_chars: int) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
-    conditions: list[dict[str, Any]] = []
     raw_conditions = raw.get("conditions")
-    if isinstance(raw_conditions, list):
-        for cond in raw_conditions[: MAX_FAILURE_CONDITIONS * 16]:
-            if not isinstance(cond, dict):
-                continue
-            var = _clean_str(cond.get("variable"), message_chars)
-            if var is None:
-                continue
-            expected: list[dict[str, Any]] = []
-            raw_expected = cond.get("expected")
-            if isinstance(raw_expected, list):
-                for exp in raw_expected[: MAX_FAILURE_EXPECTED * 16]:
-                    if not isinstance(exp, dict):
-                        continue
-                    op = _clean_str(exp.get("op"), message_chars)
-                    if op is None:
-                        continue
-                    exp_entry: dict[str, Any] = {
-                        "op": op,
-                        "value": _control_scalar(exp.get("value")),
-                        "tolerance": _finite_number(exp.get("tolerance")),
-                    }
-                    exp_var = _clean_str(exp.get("variable"), message_chars)
-                    if exp_var is not None:
-                        exp_entry["variable"] = exp_var
-                    expected.append(exp_entry)
-                    if len(expected) >= MAX_FAILURE_EXPECTED:
-                        break
-            cond_entry: dict[str, Any] = {
-                "variable": var,
-                "expected": expected,
-                "actual": _control_scalar(cond.get("actual")),
-                "sample_ms": _finite_number(cond.get("sample_ms")),
-            }
-            if "compared" in cond and isinstance(cond.get("compared"), list):
-                compared: list[dict[str, Any]] = []
-                for rhs in cond["compared"][: MAX_FAILURE_COMPARED * 16]:
-                    if not isinstance(rhs, dict):
-                        continue
-                    rhs_var = _clean_str(rhs.get("variable"), message_chars)
-                    if rhs_var is None:
-                        continue
-                    compared.append({
-                        "variable": rhs_var,
-                        "value": _control_scalar(rhs.get("value")),
-                        "sample_ms": _finite_number(rhs.get("sample_ms")),
-                    })
-                    if len(compared) >= MAX_FAILURE_COMPARED:
-                        break
-                cond_entry["compared"] = compared
-            exp_avail = _clean_str(cond.get("expected_availability"), message_chars)
-            if exp_avail is not None:
-                cond_entry["expected_availability"] = exp_avail
-                cond_entry["actual_availability"] = _clean_str(cond.get("actual_availability"), message_chars)
-                cond_entry["availability_ms"] = _finite_number(cond.get("availability_ms"))
-                cond_entry["availability_since_ms"] = _finite_number(cond.get("availability_since_ms"))
-                cond_entry["availability_reason"] = _clean_str(cond.get("availability_reason"), message_chars)
-            exp_trans = _clean_str(cond.get("expected_transition"), message_chars)
-            if exp_trans is not None:
-                cond_entry["expected_transition"] = exp_trans
-                cond_entry["previous"] = _control_scalar(cond.get("previous"))
-                cond_entry["previous_sample_ms"] = _finite_number(cond.get("previous_sample_ms"))
-                cond_entry["transition_reason"] = _clean_str(cond.get("transition_reason"), message_chars)
-            conditions.append(cond_entry)
-            if len(conditions) >= MAX_FAILURE_CONDITIONS:
-                break
+    raw_writes = raw.get("writes")
+    if not isinstance(raw_conditions, list) or not isinstance(raw_writes, list):
+        return None
+    conditions: list[dict[str, Any]] = []
+    for cond in raw_conditions[: MAX_FAILURE_CONDITIONS * 16]:
+        if not isinstance(cond, dict):
+            continue
+        var = _clean_str(cond.get("variable"), message_chars)
+        if var is None:
+            continue
+        expected: list[dict[str, Any]] = []
+        raw_expected = cond.get("expected")
+        if isinstance(raw_expected, list):
+            for exp in raw_expected[: MAX_FAILURE_EXPECTED * 16]:
+                if not isinstance(exp, dict):
+                    continue
+                op = _clean_str(exp.get("op"), message_chars)
+                if op is None:
+                    continue
+                exp_entry: dict[str, Any] = {
+                    "op": op,
+                    "value": _control_scalar(exp.get("value")),
+                    "tolerance": _finite_number(exp.get("tolerance")),
+                }
+                exp_var = _clean_str(exp.get("variable"), message_chars)
+                if exp_var is not None:
+                    exp_entry["variable"] = exp_var
+                expected.append(exp_entry)
+                if len(expected) >= MAX_FAILURE_EXPECTED:
+                    break
+        cond_entry: dict[str, Any] = {
+            "variable": var,
+            "expected": expected,
+            "actual": _control_scalar(cond.get("actual")),
+            "sample_ms": _finite_number(cond.get("sample_ms")),
+        }
+        if "compared" in cond and isinstance(cond.get("compared"), list):
+            compared: list[dict[str, Any]] = []
+            for rhs in cond["compared"][: MAX_FAILURE_COMPARED * 16]:
+                if not isinstance(rhs, dict):
+                    continue
+                rhs_var = _clean_str(rhs.get("variable"), message_chars)
+                if rhs_var is None:
+                    continue
+                compared.append({
+                    "variable": rhs_var,
+                    "value": _control_scalar(rhs.get("value")),
+                    "sample_ms": _finite_number(rhs.get("sample_ms")),
+                })
+                if len(compared) >= MAX_FAILURE_COMPARED:
+                    break
+            cond_entry["compared"] = compared
+        exp_avail = _clean_str(cond.get("expected_availability"), message_chars)
+        if exp_avail is not None:
+            cond_entry["expected_availability"] = exp_avail
+            cond_entry["actual_availability"] = _clean_str(cond.get("actual_availability"), message_chars)
+            cond_entry["availability_ms"] = _finite_number(cond.get("availability_ms"))
+            cond_entry["availability_since_ms"] = _finite_number(cond.get("availability_since_ms"))
+            cond_entry["availability_reason"] = _clean_str(cond.get("availability_reason"), message_chars)
+        exp_trans = _clean_str(cond.get("expected_transition"), message_chars)
+        if exp_trans is not None:
+            cond_entry["expected_transition"] = exp_trans
+            cond_entry["previous"] = _control_scalar(cond.get("previous"))
+            cond_entry["previous_sample_ms"] = _finite_number(cond.get("previous_sample_ms"))
+            cond_entry["transition_reason"] = _clean_str(cond.get("transition_reason"), message_chars)
+        conditions.append(cond_entry)
+        if len(conditions) >= MAX_FAILURE_CONDITIONS:
+            break
 
     writes: list[dict[str, Any]] = []
-    raw_writes = raw.get("writes")
-    if isinstance(raw_writes, list):
-        for write in raw_writes[: MAX_FAILURE_WRITES * 16]:
-            if not isinstance(write, dict):
-                continue
-            var = _clean_str(write.get("variable"), message_chars)
-            if var is None:
-                continue
-            applied_raw = write.get("applied")
-            write_entry: dict[str, Any] = {
-                "variable": var,
-                "at_ms": _finite_number(write.get("at_ms")),
-                "value": _control_scalar(write.get("value")),
-                "applied": applied_raw if isinstance(applied_raw, bool) else None,
-                "reason": _clean_str(write.get("reason"), message_chars),
-            }
-            if "expected_apply_ms" in write:
-                write_entry["expected_apply_ms"] = _finite_number(write.get("expected_apply_ms"))
-            if "actual_apply_ms" in write:
-                write_entry["actual_apply_ms"] = _finite_number(write.get("actual_apply_ms"))
-            writes.append(write_entry)
-            if len(writes) >= MAX_FAILURE_WRITES:
-                break
+    for write in raw_writes[: MAX_FAILURE_WRITES * 16]:
+        if not isinstance(write, dict):
+            continue
+        var = _clean_str(write.get("variable"), message_chars)
+        if var is None:
+            continue
+        applied_raw = write.get("applied")
+        write_entry: dict[str, Any] = {
+            "variable": var,
+            "at_ms": _finite_number(write.get("at_ms")),
+            "value": _control_scalar(write.get("value")),
+            "applied": applied_raw if isinstance(applied_raw, bool) else None,
+            "reason": _clean_str(write.get("reason"), message_chars),
+        }
+        if "expected_apply_ms" in write:
+            write_entry["expected_apply_ms"] = _finite_number(write.get("expected_apply_ms"))
+        if "actual_apply_ms" in write:
+            write_entry["actual_apply_ms"] = _finite_number(write.get("actual_apply_ms"))
+        writes.append(write_entry)
+        if len(writes) >= MAX_FAILURE_WRITES:
+            break
 
     return {
         "at_ms": _finite_number(raw.get("at_ms")),
@@ -383,7 +383,13 @@ def sanitize_can_evidence(raw: object, message_chars: int) -> dict[str, Any] | N
     network = _clean_str(raw.get("network"), message_chars)
     kind = _clean_str(raw.get("kind"), message_chars)
     matched_count = raw.get("matched_count")
-    if network is None or kind is None or not (is_int(matched_count) and matched_count >= 0):
+    raw_signals = raw.get("signals")
+    if (
+        network is None
+        or kind is None
+        or not (is_int(matched_count) and matched_count >= 0)
+        or not isinstance(raw_signals, list)
+    ):
         return None
 
     out: dict[str, Any] = {
@@ -411,24 +417,22 @@ def sanitize_can_evidence(raw: object, message_chars: int) -> dict[str, Any] | N
     out["matched_count"] = matched_count
 
     signals: list[dict[str, Any]] = []
-    raw_signals = raw.get("signals")
-    if isinstance(raw_signals, list):
-        for sig in raw_signals[: MAX_CAN_EVIDENCE_SIGNALS * 16]:
-            if not isinstance(sig, dict):
-                continue
-            sig_name = _clean_str(sig.get("name"), message_chars)
-            sig_matched = sig.get("matched")
-            if sig_name is None or not isinstance(sig_matched, bool):
-                continue
-            signals.append({
-                "name": sig_name,
-                "expected": _clean_str(sig.get("expected"), message_chars) or "",
-                "actual": _clean_str(sig.get("actual"), message_chars) or "",
-                "state": _clean_str(sig.get("state"), message_chars) or "",
-                "matched": sig_matched,
-            })
-            if len(signals) >= MAX_CAN_EVIDENCE_SIGNALS:
-                break
+    for sig in raw_signals[: MAX_CAN_EVIDENCE_SIGNALS * 16]:
+        if not isinstance(sig, dict):
+            continue
+        sig_name = _clean_str(sig.get("name"), message_chars)
+        sig_matched = sig.get("matched")
+        if sig_name is None or not isinstance(sig_matched, bool):
+            continue
+        signals.append({
+            "name": sig_name,
+            "expected": _clean_str(sig.get("expected"), message_chars) or "",
+            "actual": _clean_str(sig.get("actual"), message_chars) or "",
+            "state": _clean_str(sig.get("state"), message_chars) or "",
+            "matched": sig_matched,
+        })
+        if len(signals) >= MAX_CAN_EVIDENCE_SIGNALS:
+            break
     out["signals"] = signals
     return out
 
@@ -445,18 +449,22 @@ def sanitize_scenario_step(step: dict, prev: dict | None, message_chars: int) ->
                 if k not in step:
                     if prev is not None and isinstance(prev.get(k), dict):
                         kept[k] = prev[k]
-                else:
+                elif v is not None:
                     sanitized_failure = sanitize_step_failure(v, message_chars)
                     if sanitized_failure is not None:
                         kept[k] = sanitized_failure
+                    elif prev is not None and isinstance(prev.get(k), dict):
+                        kept[k] = prev[k]
         elif k == "can_evidence":
             if k not in step:
                 if prev is not None and isinstance(prev.get(k), dict):
                     kept[k] = prev[k]
-            else:
+            elif v is not None:
                 sanitized_ev = sanitize_can_evidence(v, message_chars)
                 if sanitized_ev is not None:
                     kept[k] = sanitized_ev
+                elif prev is not None and isinstance(prev.get(k), dict):
+                    kept[k] = prev[k]
         elif k == "index":
             kept[k] = index
         elif k == "line":
