@@ -394,6 +394,20 @@ def test_session_projection_step_failure_and_can_evidence_preservation_and_bound
         )
         assert preserved_ev["can_evidence"] == rich_step["can_evidence"]
 
+    # 7. Explicit null on partial update preserves prior valid failure/can_evidence on failed steps
+    #    (matching TS mergeStep parity), while non-failed transition still clears failure.
+    partial_null_failed = session_projection.sanitize_scenario_step(
+        {"index": 3, "status": "failed", "failure": None, "can_evidence": None}, rich_step, 100,
+    )
+    assert partial_null_failed["failure"] == rich_step["failure"]
+    assert partial_null_failed["can_evidence"] == rich_step["can_evidence"]
+
+    partial_null_passed = session_projection.sanitize_scenario_step(
+        {"index": 3, "status": "passed", "failure": None, "can_evidence": None}, rich_step, 100,
+    )
+    assert "failure" not in partial_null_passed
+    assert partial_null_passed["can_evidence"] == rich_step["can_evidence"]
+
 
 def test_session_logs_store_eviction_shared_bucket_and_replay_dedup() -> None:
     limits = session_projection.Limits(log_lines_per_source=2, log_sources=1, log_bytes=10_000)

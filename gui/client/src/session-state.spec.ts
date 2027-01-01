@@ -2414,5 +2414,57 @@ describe('addProblem', () => {
     const afterMalformed = applyEvents(afterFailure, malformedEv ? [malformedEv] : []);
     expect(afterMalformed.scenario?.steps[0]?.failure).toEqual(failureDetail);
     expect(afterMalformed.scenario?.steps[0]?.can_evidence).toEqual(canEvZero);
+
+    // 6. Explicit null on partial update preserves prior valid failure/can_evidence on failed steps
+    //    (matching Python sanitize_scenario_step parity), while failed -> passed clears failure.
+    const nullFailedEv = readLauncherEvent(
+      {
+        event: 'scenario_step',
+        seq: 11,
+        t_ms: 210,
+        index: 1,
+        line: 5,
+        kind: 'expect_can',
+        text: 'expect_can CAN1 0x123',
+        status: 'failed',
+        start_ms: 0,
+        at_ms: 150,
+        end_ms: 150,
+        code: 'scenario-failed',
+        message: 'no match',
+        failure: null,
+        can_evidence: null,
+      },
+      'event',
+      true,
+    );
+    const afterNullFailed = applyEvents(afterFailure, nullFailedEv ? [nullFailedEv] : []);
+    expect(afterNullFailed.scenario?.steps[0]?.failure).toEqual(failureDetail);
+    expect(afterNullFailed.scenario?.steps[0]?.can_evidence).toEqual(canEvZero);
+
+    const nullPassedEv = readLauncherEvent(
+      {
+        event: 'scenario_step',
+        seq: 12,
+        t_ms: 220,
+        index: 1,
+        line: 5,
+        kind: 'expect_can',
+        text: 'expect_can CAN1 0x123',
+        status: 'passed',
+        start_ms: 0,
+        at_ms: 160,
+        end_ms: 160,
+        code: null,
+        message: null,
+        failure: null,
+        can_evidence: null,
+      },
+      'event',
+      true,
+    );
+    const afterNullPassed = applyEvents(afterNullFailed, nullPassedEv ? [nullPassedEv] : []);
+    expect('failure' in (afterNullPassed.scenario?.steps[0] ?? {})).toBe(false);
+    expect(afterNullPassed.scenario?.steps[0]?.can_evidence).toEqual(canEvZero);
   });
 });

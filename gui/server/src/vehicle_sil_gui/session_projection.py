@@ -446,20 +446,20 @@ def sanitize_scenario_step(step: dict, prev: dict | None, message_chars: int) ->
             kept[k] = prev[k] if k not in step and prev is not None else sanitize_call_stack(v, message_chars)
         elif k == "failure":
             if step.get("status") == "failed":
-                if k not in step:
+                if k not in step or v is None:
                     if prev is not None and isinstance(prev.get(k), dict):
                         kept[k] = prev[k]
-                elif v is not None:
+                else:
                     sanitized_failure = sanitize_step_failure(v, message_chars)
                     if sanitized_failure is not None:
                         kept[k] = sanitized_failure
                     elif prev is not None and isinstance(prev.get(k), dict):
                         kept[k] = prev[k]
         elif k == "can_evidence":
-            if k not in step:
+            if k not in step or v is None:
                 if prev is not None and isinstance(prev.get(k), dict):
                     kept[k] = prev[k]
-            elif v is not None:
+            else:
                 sanitized_ev = sanitize_can_evidence(v, message_chars)
                 if sanitized_ev is not None:
                     kept[k] = sanitized_ev
