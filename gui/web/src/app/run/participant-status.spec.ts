@@ -278,7 +278,7 @@ describe('ParticipantStatus', () => {
     [launcherGone]="gone()"
     [ended]="ended()"
     [stays]="stays()"
-    [peerControls]="true"
+    [peerControls]="peerControls()"
   />`,
 })
 class PeerControlHost {
@@ -287,6 +287,27 @@ class PeerControlHost {
   readonly gone = signal(false);
   readonly ended = signal(false);
   readonly stays = signal<ReadonlyMap<string, string>>(new Map());
+  readonly peerControls = signal(true);
+}
+
+@Component({
+  selector: 'app-test-deferred-peer-control-host',
+  imports: [ParticipantStatus],
+  template: `<app-participant-status
+    [participants]="participants()"
+    [launcherGone]="gone()"
+    [ended]="ended()"
+    [stays]="stays()"
+    [peerControls]="peerControls()"
+  />`,
+})
+class DeferredPeerControlHost {
+  readonly changeDetector = inject(ChangeDetectorRef);
+  readonly participants = signal<readonly ParticipantView[]>([]);
+  readonly gone = signal(false);
+  readonly ended = signal(false);
+  readonly stays = signal<ReadonlyMap<string, string>>(new Map());
+  readonly peerControls = signal(false);
 }
 
 describe('ParticipantStatus peer controls', () => {
@@ -2401,5 +2422,179 @@ describe('ParticipantStatus peer controls', () => {
     expect(peerNote('Engine')?.textContent).toContain('実行中のシミュレーションがありません');
     toggleButton('Engine')!.click();
     http.verify();
+  });
+
+  it('rejects mid-press and pre-CD clicks across consecutive runs with identical peer identity and accepts the post-CD click on the new run', async () => {
+    const identicalPeer = {
+      name: 'Engine',
+      connected: true,
+      incarnation: 'same-inc',
+      connection_id: 1,
+    };
+    fixture.componentInstance.participants.set([
+      participant('Engine', { controlLink: link('connected', { variables: 4 }) }),
+    ]);
+    await deliver(makeHello('1', [identicalPeer]), { type: 'synced', run_id: '1', last_seq: 1 });
+
+    const btn = toggleButton('Engine')!;
+    const compCdr = fixture.debugElement
+      .query(By.directive(ParticipantStatus))
+      .injector.get(ChangeDetectorRef);
+    const renderedRow = () =>
+      fixture.debugElement.query(By.css('[data-testid="peer-controls-Engine"]')).context as {
+        runTarget: { instance: string; run_id: string } | null;
+      };
+    expect(btn.textContent?.trim()).toBe('停止');
+    expect(btn.getAttribute('data-action')).toBe('stop');
+    expect(renderedRow().runTarget).toEqual({ instance: 'inst-1', run_id: '1' });
+
+    // Hold ParticipantStatus unrendered across both mid-press switch and pre-CD clicks.
+    const hostCdr = fixture.componentInstance.changeDetector;
+    hostCdr.detach();
+    compCdr.detach();
+    try {
+      // 1. Mid-press switch Run 1 -> Run 2 with identical peer name, label, and generation -> 0 HTTP.
+      btn.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, pointerId: 61, bubbles: true }),
+      );
+      await deliverBatch(makeHello('2', [identicalPeer]), {
+        type: 'synced',
+        run_id: '2',
+        last_seq: 1,
+      });
+      expect(toggleButton('Engine')).toBe(btn);
+      expect(btn.textContent?.trim()).toBe('停止');
+      expect(renderedRow().runTarget).toEqual({ instance: 'inst-1', run_id: '1' });
+      btn.dispatchEvent(
+        new PointerEvent('click', { button: 0, detail: 1, pointerId: 61, bubbles: true }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      http.verify();
+
+      // 2. Pre-CD clicks (pointer, Space, Enter, standalone .click()) still rendered for Run 1 -> 0 HTTP.
+      expect(renderedRow().runTarget).toEqual({ instance: 'inst-1', run_id: '1' });
+      btn.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, pointerId: 62, bubbles: true }),
+      );
+      btn.dispatchEvent(
+        new PointerEvent('click', { button: 0, detail: 1, pointerId: 62, bubbles: true }),
+      );
+      btn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      btn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+      btn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+      btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      btn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+      btn.click();
+      await vi.advanceTimersByTimeAsync(0);
+      http.verify();
+    } finally {
+      compCdr.reattach();
+      hostCdr.reattach();
+    }
+
+    // 3. After change detection updates rendered row for Run 2 (even with identical PeerControlSnapshot),
+    // a fresh click dispatches exactly 1 pinned Stop for Run 2.
+    fixture.detectChanges();
+    await fixture.whenStable();
+    expect(toggleButton('Engine')).toBe(btn);
+    expect(btn.textContent?.trim()).toBe('停止');
+    expect(renderedRow().runTarget).toEqual({ instance: 'inst-1', run_id: '2' });
+    btn.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 63, bubbles: true }));
+    btn.dispatchEvent(
+      new PointerEvent('click', { button: 0, detail: 1, pointerId: 63, bubbles: true }),
+    );
+    const run2Stop = http.expectOne('api/runs/2/peers/stop');
+    expect(run2Stop.request.body).toEqual({
+      instance: 'inst-1',
+      target: { peer: 'Engine', incarnation: 'same-inc', connection_id: 1 },
+    });
+    run2Stop.flush({
+      instance: 'inst-1',
+      run_id: '2',
+      peer: 'Engine',
+      incarnation: 'same-inc',
+      connection_id: 1,
+      forced: false,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    http.verify();
+  });
+
+  it('rejects pre-CD clicks after WS session ended when peerControls is enabled dynamically from false to true', async () => {
+    fixture.destroy();
+    const dynFixture = TestBed.createComponent(DeferredPeerControlHost);
+    dynFixture.componentInstance.participants.set([
+      participant('Engine', { controlLink: link('connected', { variables: 4 }) }),
+    ]);
+    dynFixture.detectChanges();
+    await dynFixture.whenStable();
+
+    const hello = makeHello('1', [
+      { name: 'Engine', connected: true, incarnation: 'eng-1', connection_id: 1 },
+    ]);
+    await deliverBatch(hello, { type: 'synced', run_id: '1', last_seq: 1 });
+    dynFixture.detectChanges();
+    await dynFixture.whenStable();
+
+    const queryToggle = () =>
+      (dynFixture.nativeElement as HTMLElement).querySelector(
+        '[data-testid="peer-toggle-Engine"]',
+      ) as HTMLButtonElement | null;
+    expect(queryToggle()).toBeNull();
+
+    // Enable peerControls dynamically from false -> true.
+    dynFixture.componentInstance.peerControls.set(true);
+    dynFixture.detectChanges();
+    await dynFixture.whenStable();
+    dynFixture.detectChanges();
+
+    const btn = queryToggle()!;
+    expect(btn).not.toBeNull();
+    expect(btn.getAttribute('data-action')).toBe('stop');
+    expect(btn.getAttribute('aria-disabled')).not.toBe('true');
+
+    // Deliver WS `session` ended WITHOUT running Angular change detection.
+    const endedSession = {
+      ...hello.session,
+      state: 'ended',
+      phase: 'ended',
+      launcher: { ...hello.session.launcher, running: false, process_alive: false, exit_code: 0 },
+      result: { end: 'stopped', scenario: null, ok: true, message: null },
+      variables: makeVarsPayload([{ name: 'Engine', connected: false }], 'ready'),
+    };
+    const hostCdr = dynFixture.componentInstance.changeDetector;
+    const compCdr = dynFixture.debugElement
+      .query(By.directive(ParticipantStatus))
+      .injector.get(ChangeDetectorRef);
+    hostCdr.detach();
+    compCdr.detach();
+    try {
+      await deliverBatch({ type: 'session', session: endedSession });
+
+      // Button is still rendered as Stop before CD, yet all click types must send 0 HTTP.
+      expect(btn.isConnected).toBe(true);
+      expect(btn.getAttribute('data-action')).toBe('stop');
+      btn.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, pointerId: 71, bubbles: true }),
+      );
+      btn.dispatchEvent(
+        new PointerEvent('click', { button: 0, detail: 1, pointerId: 71, bubbles: true }),
+      );
+      btn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      btn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+      btn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+      btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      btn.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+      btn.click();
+      await vi.advanceTimersByTimeAsync(0);
+      http.verify();
+    } finally {
+      compCdr.reattach();
+      hostCdr.reattach();
+    }
+
+    dynFixture.detectChanges();
+    expect(btn.getAttribute('aria-disabled')).toBe('true');
+    dynFixture.destroy();
   });
 });

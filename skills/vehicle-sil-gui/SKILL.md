@@ -39,7 +39,7 @@ Keep the GUI server (`vehicle-sil-gui --version`), launcher (`vehicle_sil_launch
 
 - **Source-checkout invocation**: When running `vehicle-sil-gui --root <dir> <config>` from a repository checkout, the positional `<config>` path is resolved relative to the current working directory (not relative to `--root`) and must lie inside `--root`.
 - **Individual ECU Start/Stop vs standard GUI / server-only features**:
-  - Do **not** reimplement raw HTTP/WS peer-control protocol or custom lock/retry state machines. When a custom screen needs mid-run Start/Stop for registered participants, use the public SDK APIs and keep these four layers distinct: (1) operability display via `createPeerControlView(front, { tracker?, filterPeer? })` (`state` + `launchEpoch`), (2) gesture target pinning via `captureAction(peer)` / `isActionCurrent(pin)` (or `bindActionButton`), (3) actual operation via `front.run.startPeer(peer, options?)` / `front.run.stopPeer(peer, options?)` (or `RunHandle.startPeer` / `stopPeer`, coordinated with `createPeerOpTracker(front)`), and (4) server-side dynamic refusals / `unknown` outcomes via `PeerOpTracker` / `row.op.problem` / `ActionError` (never auto-retry).
+  - Do **not** reimplement raw HTTP/WS peer-control protocol or custom lock/retry state machines. When a custom screen needs mid-run Start/Stop for registered participants, use `createPeerControlView(front, { tracker?, filterPeer? })` from `@vehicle-sil/gui-client/ui` (omitting `tracker` creates an internally owned `PeerOpTracker` closed on `view.close()`, or pass a shared `createPeerOpTracker(front)`) and keep these four layers distinct: (1) operability display via `view.state` (`blocked`, `peers`, `peer(name)`, `launchEpoch`), (2) gesture-pinned `<button>` binding via `view.bindButton(button, { peer, startOptions?, isValid?, onResult?, onError?, signal?, root? })` (or manual `captureAction(peer)` / `isActionCurrent(pin)` / `executeAction(pin, startOptions?)`), (3) server-side Start/Stop execution via `executeAction` / `PeerOpTracker` over `front.run.startPeer` / `stopPeer`, and (4) server-side dynamic refusals / `unknown` outcomes via `row.op.problem` / `onResult` / `ActionError` (never auto-retry; clear with `view.clearProblem(peer?)`).
   - Unregistered diagnostics (`peers/prepare`, `peers/attach`) remain scoped to the standard GUI and low-level `diagnosticPeers` API (see `docs/gui.md` and `gui/protocol/README.md`).
   - For standalone Direct Vector XL diagnostics (`vehicle-sil-gui --direct-xl PEER SIL DIRECT BRIDGE`), use `front.direct` (`candidates`, `status`, `prepare`, `start`, `stopAll`) or the on-demand `createDirectDiagnostics(front, { open?, signal? })` controller in `@vehicle-sil/gui-client/ui`—do **not** add custom polling loops, WebSocket extensions, or retry wrappers (the SDK refreshes on open, action completion, manual refresh, and reconnect while open, distinguishes stop acceptance from hardware release, and leaves targets independent of SIL Runs).
 
@@ -135,36 +135,54 @@ Key input-path distinctions and `ManualInputs` rules:
 - **Prefer `@vehicle-sil/gui-client/ui` custom-screen binders over hand-rolled DOM wiring**:
   - `bindActionButton(front, button, { scope, peer?, isValid?, onCommit, onError? })`: gesture-pinned Run-targeted buttons (`scope: 'same-run'` for Stop/Force Stop across reconnect, `'run'` for Pause/peer ops, `'point'` for paused Step/Resume; requires active `pin.target !== null`, not idle Start Run; set `type="button"` inside `<form>`).
   - `bindNumberInput(front, ref, { input, form?, submit?, manual?, onInvalid?, onError? })`: shares `<vsil-number>`'s draft preservation, full-width normalization, range/integer validation, single-submit `<form>` commit, pause-epoch/run-boundary invalidation, and `ManualInputs` staging (prefer `<input type="text" inputmode="decimal">`).
-  - `createPeerControlView(front, { tracker?, filterPeer? })` + `createPeerOpTracker(front)`: read-only reactive per-peer Start/Stop operability (`state` + `launchEpoch`), press-to-release pinning (`captureAction(peer)` / `isActionCurrent(pin)`), and single-slot operation tracking over `front.run.startPeer` / `stopPeer` (server-only dynamic refusals still surface on `PeerOpTracker` / `row.op.problem` / `ActionError` — never read a nonexistent `row.problem`). Minimal press-to-release wiring and cleanup:
+  - `createPeerControlView(front, { tracker?, filterPeer? })` + `createBusGates(front, { peer?, network?, gates?, periodMs?, visible?, onWriteQueued?, onWriteResult? })`: prefer `peerView.bindButton(...)` and `busGates.bindButton(...)` instead of hand-wiring `pointerdown` + `click` listeners. Omitting `tracker` lets `createPeerControlView(front)` own and dispose an internal `PeerOpTracker` on `peerView.close()` (pass a shared `createPeerOpTracker(front)` only when sharing busy/problem state across multiple views; `peerView.close()` never closes a caller-owned tracker). Both `bindButton()` methods capture press-time pins, auto-invalidate across run switches, reconnects, same-WS `hello` resyncs, peer generation swaps, and transient launches, auto-replace any existing binding on the same `<button>`, and unbind automatically on `close()`, `AbortSignal` abort, or returned cleanup. Server-only dynamic refusals still surface on `row.op.problem` / `onResult` / `ActionError` (never read a nonexistent `row.problem`). Notice `busGates.bindButton()` takes `network` (not `bus`):
 
 ```js
-import { createPeerControlView, createPeerOpTracker } from '@vehicle-sil/gui-client/ui';
+import { createBusGates, createPeerControlView } from '@vehicle-sil/gui-client/ui';
 
-const tracker = createPeerOpTracker(front);
-const peerView = createPeerControlView(front, { tracker });
-let pressedPin = null;
+const peerView = createPeerControlView(front);
+const busGates = createBusGates(front);
 
-peerBtn.addEventListener('pointerdown', () => {
-  pressedPin = peerView.captureAction('Engine');
-});
-peerBtn.addEventListener('click', () => {
-  const pin = pressedPin;
-  pressedPin = null;
-  if (!pin || !peerView.isActionCurrent(pin)) return;
-  if (pin.action === 'stop') {
-    // tracker records errors in row.op.problem and rethrows; catch to prevent unhandledrejection
-    void tracker.stop(pin.peer, pin.target, pin.stopTarget).catch(() => {});
-  } else {
-    void tracker.start(pin.peer, pin.target).catch(() => {});
-  }
+const unbindPeer = peerView.bindButton(peerBtn, {
+  peer: 'Engine',
+  startOptions: () => ({ keepInputs: 'all' }), // return null to cancel before any HTTP request
+  onResult: (outcome) => {
+    if (!outcome.ok) showError(`${outcome.peer}: ${outcome.error.code} (${outcome.error.outcome})`);
+  },
+  onError: (err) => handleActionError(err),
 });
 
-// On teardown (always dispose both in reverse order):
+const unbindBus = busGates.bindButton(rxCutBtn, {
+  peer: 'Engine',
+  network: 'CAN1',
+  mode: 'rx-cut',
+});
+
+// On teardown (`close()` also automatically unbinds all buttons bound through each controller):
+unbindPeer();
+unbindBus();
+busGates.close();
 peerView.close();
-tracker.close();
 ```
 
-  - `createBusGates(front, { peer?, network?, gates?, periodMs?, visible?, onWriteQueued?, onWriteResult? })`: shared DOM-free per-bus directional gate controller (`state`, `setVisible()`, `setGates()`, `captureTarget()`, `isTargetCurrent()`, `selectMode()`, `close()`) reusing `bus-gates.ts` and `WriteBlock` with press-time run/peer-generation pinning, atomic 3-variable batch writes (`connected`/`tx`/`rx`), and passive settlement without wall-clock timeouts while paused. Keep the **3 per-bus gate categories** distinct (do not confuse UI display labels with `BusGateMode`): (1) normal 4 modes (`BusGateMode`: `'connected' | 'rx-cut' | 'tx-cut' | 'disconnected'`, plus `'unknown'` before readings arrive), (2) parent ECU-wide override (`row.state.overriddenByEcu === true` when `ecu.connected === false` — standard Angular GUI shows `'ecu-disconnected'`, effective TX/RX are `false`, and `row.state.mode` keeps the underlying per-bus setting intact; `'ecu-disconnected'` is **not** a `BusGateMode`), and (3) ECU Control disconnect (`row.block === 'peer-disconnected'`, distinct from `state.overriddenByEcu`).
+  - **Safe React pattern for `bindButton()` (CRITICAL)**: **Never** pass an inline per-render callback ref (such as `ref={bindPeerRef(peer)}` or `ref={(el) => ...}` creating a new function each render). React invokes `oldRef(null)` -> `unbind()` and `newRef(btn)` -> `bindButton()` on every re-render (e.g., 50 ms bus ticks), wiping the held press state and dropping clicks. Always bind inside a dedicated button component with `useEffect` (depending only on `[view, peer]` or `[controller, peer, network, mode]`), or cache one stable ref callback per key:
+
+```tsx
+function PeerToggleButton({ view, peer, disabled, label }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    if (!ref.current || !view) return;
+    return view.bindButton(ref.current, { peer });
+  }, [view, peer]);
+  return (
+    <button ref={ref} type="button" disabled={disabled}>
+      {label}
+    </button>
+  );
+}
+```
+
+  - **3 per-bus gate categories (`createBusGates`)**: keep these distinct (do not confuse UI display labels with `BusGateMode`): (1) normal 4 modes (`BusGateMode`: `'connected' | 'rx-cut' | 'tx-cut' | 'disconnected'`, plus `'unknown'` before readings arrive), (2) parent ECU-wide override (`row.state.overriddenByEcu === true` when `ecu.connected === false` — standard Angular GUI shows `'ecu-disconnected'`, effective TX/RX are `false`, and `row.state.mode` keeps the underlying per-bus setting intact; `'ecu-disconnected'` is **not** a `BusGateMode`), and (3) ECU Control disconnect (`row.block === 'peer-disconnected'`, distinct from `state.overriddenByEcu`).
   - `createDirectDiagnostics(front, { open?, signal? })`: on-demand standalone Direct Vector XL diagnostics controller (`setOpen()`, `load()`, `refresh()`, `prepare()`, `cancel()`, `start()`, `stopAll({ includeRun?, plan? })`, `close()`) over `front.direct`, refreshing only on open, action completion, manual refresh, and reconnect while open (zero polling timers, one-shot preparation consumption, stale-response discarding, and separate `request`/`release` outcomes).
 - For programmatic paused writes outside a manual UI panel, use `const q = await variable.enqueue(value, { atMs })` -> `await run.time.step(ms)` (or `runUntil`) -> `await q.applied()`, or `run.stepAndRead(...)`. `applied()` (and `write()`) rejects with `'run-paused'` while stationary paused unless `{ allowPausedWait: true }` is passed (bounded by real-time `timeoutMs` and disconnect; use `{ allowPausedWait: true }` only when another actor will advance time).
 
