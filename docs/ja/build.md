@@ -222,6 +222,8 @@ MSYS2 を入れずにスタンドアロン UCRT64 MinGW-w64 GCC・CMake・Ninja�
 
 Windows でビルド済み ZIP とテンプレート（`vehicle-sil-template-*.zip`）を使う場合は、**通常の PowerShell** で `uv run --no-project python get_tools.py`（または `python get_tools.py`）の実行、`tools/current/bin` の `PATH` 追加、および `vehicle_sil_launch`・`vehicle-sil-control`・`vehicle-sil-gui` の実行を行い、テンプレート ECU のビルド（`cmake --preset windows` / `cmake --build --preset windows`）は **MSYS2 UCRT64**（または単体 UCRT64 MinGW）で行います（[template/README.ja.md](../../template/README.ja.md)）。
 
+`vehicle-sil-control` の gRPC・YAML コマンド向けに Python 仮想環境を整えるには、`python3 get_tools.py --setup-venv`（Windows では `python get_tools.py --setup-venv`）を実行します。`--archive` を指定せず標準のバージョン付きディレクトリ（`tools/vehicle-sil-tools-<version>-<platform>/`）がない場合、`--setup-venv` は `tools/current/` または `tools/` に直接展開済みのアーカイブも、ダウンロードせずにオフラインで再利用します。ただし `VERSION` の厳密一致に加え、`python/requirements-control.txt` と `bin/vehicle_sil_launch`（Windows では `.exe`）が揃っていることが条件です（既存の `tools/current/` ディレクトリやシンボリックリンクは変更しません）。カレントディレクトリに `get_tools.py` がない場合は、依存関係を導入済みの Python 3.11+ を `VEHICLE_SIL_PYTHON` に指定するか、`python -m pip install --require-hashes -r "<tools>/python/requirements-control.txt"` で直接インストールしてください。
+
 ブラウザの GUI に自分の画面を作るときは、同じ版のクライアントのライブラリを `npm install @vehicle-sil/gui-client@<version>`（npm のレジストリから）でインストールするか、リリースのページの `vehicle-sil-gui-client-<version>.tgz` を `npm install <その URL かファイル>` でインストールします。クライアントのライブラリを `@vehicle-sil/gui-client` として使えます（[gui-custom-screen.md](gui-custom-screen.md#自分の画面を作る) の「自分の画面を作る」）。同じファイルが、ツールのアーカイブの `client/` にも入っています。
 
 アーカイブは `scripts/package.py` が作ります。
