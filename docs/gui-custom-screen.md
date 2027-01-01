@@ -501,6 +501,19 @@ for (const network of result?.traffic?.networks ?? []) console.log(network.name,
 const strict = result?.raw?.['strict']; // a key without a typed field: unknown
 ```
 
+For scenario step failures and `expect_can` evidence, read the typed `step.failure` (`conditions`, `writes`) and `step.can_evidence` (`matched_count`, `signals`) directly from `front.scenario.get()?.steps` instead of parsing `step.message` or dropping down to `raw`. Absent fields are omitted (`undefined`), whereas present empty arrays (`conditions: []`, `writes: []`, `signals: []`) and `matched_count: 0` are preserved.
+
+```ts
+for (const step of front.scenario.get()?.steps ?? []) {
+  if (step.failure) {
+    console.log(step.index, step.failure.conditions.length, step.failure.writes.length);
+  }
+  if (step.can_evidence) {
+    console.log(step.index, step.can_evidence.network, step.can_evidence.matched_count);
+  }
+}
+```
+
 Check the run result and each required observation separately. For sweep rows (`SweepCaseResult`), `row.ok` indicates whether the run succeeded, not whether every required observation was collected. `0` and `false` are valid observed values; `null`, `undefined`, and missing keys indicate missing observations. Checking whether an observed value meets pass/fail criteria is also separate.
 
 ```ts

@@ -1374,4 +1374,321 @@ describe('the readers refuse what they cannot read', () => {
       ).toThrow(ProtocolError);
     }
   });
+
+  it('promotes structured ScenarioStep failure and can_evidence with strict absent vs empty/zero and adversarial bounds', () => {
+    // 1. Absent or null omits failure / can_evidence keys completely (never parses step.message).
+    const plainEv = readLauncherEvent(
+      {
+        event: 'scenario_step',
+        seq: 1,
+        t_ms: 10,
+        index: 1,
+        line: 5,
+        kind: 'expect',
+        text: 'expect Engine.speed ge 1500',
+        status: 'failed',
+        start_ms: 0,
+        at_ms: 100,
+        end_ms: 100,
+        code: 'scenario-failed',
+        message: 'actual 1200 (expected >= 1500)',
+      },
+      'e',
+      true,
+    );
+    expect(plainEv?.event).toBe('scenario_step');
+    if (plainEv?.event === 'scenario_step') {
+      expect('failure' in plainEv.step).toBe(false);
+      expect('can_evidence' in plainEv.step).toBe(false);
+      expect(plainEv.step.failure).toBeUndefined();
+      expect(plainEv.step.can_evidence).toBeUndefined();
+    }
+
+    const nullEv = readLauncherEvent(
+      {
+        event: 'scenario_step',
+        seq: 2,
+        t_ms: 10,
+        index: 1,
+        line: 5,
+        kind: 'expect_can',
+        text: 'expect_can CAN1 0x123',
+        status: 'failed',
+        start_ms: 0,
+        at_ms: 100,
+        end_ms: 100,
+        code: 'scenario-failed',
+        message: 'no match',
+        failure: null,
+        can_evidence: null,
+      },
+      'e',
+      true,
+    );
+    if (nullEv?.event === 'scenario_step') {
+      expect('failure' in nullEv.step).toBe(false);
+      expect('can_evidence' in nullEv.step).toBe(false);
+    }
+
+    // 2. Empty arrays (conditions: [], writes: []) and zero matched_count / empty signals are strictly preserved.
+    const emptyStruct = readLauncherEvent(
+      {
+        event: 'scenario_step',
+        seq: 3,
+        t_ms: 20,
+        index: 2,
+        line: 10,
+        kind: 'expect_can',
+        text: 'expect_can CAN1 0x123',
+        status: 'failed',
+        start_ms: 10,
+        at_ms: 20,
+        end_ms: 20,
+        code: 'scenario-failed',
+        message: 'no frame',
+        failure: { at_ms: 20, code: 'scenario-failed', conditions: [], writes: [] },
+        can_evidence: {
+          network: 'CAN1',
+          kind: 'raw',
+          can_id: 0x123,
+          extended: false,
+          matched_count: 0,
+          signals: [],
+        },
+      },
+      'e',
+      true,
+    );
+    expect(emptyStruct?.unreadable).toBeUndefined();
+    if (emptyStruct?.event === 'scenario_step') {
+      expect(emptyStruct.step.kind).toBe('expect_can');
+      expect(emptyStruct.step.failure).toEqual({
+        at_ms: 20,
+        code: 'scenario-failed',
+        conditions: [],
+        writes: [],
+      });
+      expect(emptyStruct.step.can_evidence).toEqual({
+        network: 'CAN1',
+        kind: 'raw',
+        can_id: 0x123,
+        extended: false,
+        matched_count: 0,
+        signals: [],
+      });
+    }
+
+    // 3. Full structured failure (conditions + compared + availability + transition + writes) & J1939 can_evidence.
+    const rich = readLauncherEvent(
+      {
+        event: 'scenario_step',
+        seq: 4,
+        t_ms: 30,
+        index: 3,
+        line: 15,
+        kind: 'expect',
+        text: 'expect Dashboard.speed near Engine.speed',
+        status: 'failed',
+        start_ms: 10,
+        at_ms: 150,
+        end_ms: 150,
+        code: 'scenario-failed',
+        message: 'mismatch',
+        failure: {
+          at_ms: 150,
+          code: 'scenario-failed',
+          conditions: [
+            {
+              variable: 'Dashboard.speed',
+              expected: [
+                { op: 'near', value: null, variable: 'Engine.speed', tolerance: 50 },
+                { op: 'eq', value: false, tolerance: null },
+              ],
+              actual: 0,
+              sample_ms: 150,
+              compared: [{ variable: 'Engine.speed', value: 1800, sample_ms: 150 }],
+              expected_availability: 'active',
+              actual_availability: 'inactive',
+              availability_ms: 150,
+              availability_since_ms: 100,
+              availability_reason: 'mismatch',
+              expected_transition: 'rising',
+              previous: 1200,
+              previous_sample_ms: 140,
+              transition_reason: 'mismatch',
+            },
+          ],
+          writes: [
+            {
+              variable: 'Engine.throttle',
+              at_ms: 50,
+              value: 50,
+              applied: false,
+              reason: 'late',
+              expected_apply_ms: 50,
+              actual_apply_ms: 60,
+            },
+          ],
+        },
+        can_evidence: {
+          network: 'CAN1',
+          kind: 'j1939',
+          message: 'EEC1',
+          pgn: 61444,
+          sa: 0,
+          da: 255,
+          at_ms: 120,
+          started_at_ms: 100,
+          observable_at_ms: 120,
+          ack_at_ms: 125,
+          first_seq: 10,
+          last_seq: 12,
+          matched_count: 1,
+          signals: [
+            {
+              name: 'EngineSpeed',
+              expected: '>= 1500',
+              actual: '1200',
+              state: 'ok',
+              matched: false,
+            },
+          ],
+        },
+      },
+      'e',
+      true,
+    );
+    expect(rich?.unreadable).toBeUndefined();
+    if (rich?.event === 'scenario_step') {
+      expect(rich.step.failure?.conditions[0]?.actual).toBe(0);
+      expect(rich.step.failure?.conditions[0]?.expected[1]?.value).toBe(false);
+      expect(rich.step.failure?.conditions[0]?.compared?.[0]?.variable).toBe('Engine.speed');
+      expect(rich.step.failure?.conditions[0]?.expected_availability).toBe('active');
+      expect(rich.step.failure?.conditions[0]?.expected_transition).toBe('rising');
+      expect(rich.step.failure?.writes[0]?.expected_apply_ms).toBe(50);
+      expect(rich.step.can_evidence?.pgn).toBe(61444);
+      expect(rich.step.can_evidence?.signals[0]?.matched).toBe(false);
+    }
+
+    // 4. Adversarial inputs: NaN/Infinity, bool-as-number, non-object elements, 10,000-element arrays.
+    const hugeConditions = [
+      'junk',
+      123,
+      { variable: 99 },
+      ...Array.from({ length: 10_000 }, (_, i) => ({
+        variable: `V.x_${i}`,
+        expected: [
+          'bad',
+          { op: 'ge', value: Number.NaN, tolerance: Number.POSITIVE_INFINITY },
+          { op: 'eq', value: true, tolerance: true },
+        ],
+        actual: Number.NEGATIVE_INFINITY,
+        sample_ms: true,
+      })),
+    ];
+    const hugeWrites = [
+      null,
+      { variable: null },
+      ...Array.from({ length: 10_000 }, (_, i) => ({
+        variable: `W.y_${i}`,
+        at_ms: Number.NaN,
+        value: Number.POSITIVE_INFINITY,
+        applied: 1,
+        reason: 'late',
+        expected_apply_ms: true,
+        actual_apply_ms: Number.NEGATIVE_INFINITY,
+      })),
+    ];
+    const hugeSignals = [
+      'junk',
+      { name: 'bad', matched: 1 },
+      ...Array.from({ length: 10_000 }, (_, i) => ({
+        name: `Sig_${i}`,
+        expected: '1',
+        actual: '0',
+        state: 'ok',
+        matched: i % 2 === 0,
+      })),
+    ];
+    const adv = readLauncherEvent(
+      {
+        event: 'scenario_step',
+        seq: 5,
+        t_ms: 40,
+        index: 4,
+        line: 20,
+        kind: 'expect_can',
+        text: 'adv',
+        status: 'failed',
+        start_ms: 0,
+        at_ms: 40,
+        end_ms: 40,
+        code: 'scenario-failed',
+        message: 'adv',
+        failure: {
+          at_ms: Number.NaN,
+          code: 'scenario-failed',
+          conditions: hugeConditions,
+          writes: hugeWrites,
+        },
+        can_evidence: {
+          network: 'CAN1',
+          kind: 'raw',
+          can_id: true,
+          extended: 1,
+          at_ms: Number.POSITIVE_INFINITY,
+          ack_at_ms: 12.5,
+          matched_count: 0,
+          signals: hugeSignals,
+        },
+      },
+      'e',
+      true,
+    );
+    if (adv?.event === 'scenario_step') {
+      expect(adv.step.failure?.at_ms).toBeNull();
+      expect(adv.step.failure?.conditions).toHaveLength(64);
+      expect(adv.step.failure?.writes).toHaveLength(64);
+      expect(adv.step.failure?.conditions[0]?.actual).toBeNull();
+      expect(adv.step.failure?.conditions[0]?.sample_ms).toBeNull();
+      expect(adv.step.failure?.conditions[0]?.expected[0]?.value).toBeNull();
+      expect(adv.step.failure?.conditions[0]?.expected[0]?.tolerance).toBeNull();
+      expect(adv.step.failure?.conditions[0]?.expected[1]?.value).toBe(true);
+      expect(adv.step.failure?.conditions[0]?.expected[1]?.tolerance).toBeNull();
+      expect(adv.step.failure?.writes[0]?.applied).toBeNull();
+      expect(adv.step.can_evidence?.matched_count).toBe(0);
+      expect(adv.step.can_evidence?.can_id).toBeUndefined();
+      expect(adv.step.can_evidence?.extended).toBeUndefined();
+      expect(adv.step.can_evidence?.at_ms).toBeUndefined();
+      expect(adv.step.can_evidence?.ack_at_ms).toBe(12.5);
+      expect(adv.step.can_evidence?.signals).toHaveLength(128);
+    }
+
+    // Bool matched_count or non-object failure/can_evidence is safely dropped.
+    const badTypes = readLauncherEvent(
+      {
+        event: 'scenario_step',
+        seq: 6,
+        t_ms: 50,
+        index: 5,
+        line: 25,
+        kind: 'expect_can',
+        text: 'bad',
+        status: 'failed',
+        start_ms: 0,
+        at_ms: 50,
+        end_ms: 50,
+        code: 'scenario-failed',
+        message: 'bad',
+        failure: 'not-an-object',
+        can_evidence: { network: 'CAN1', kind: 'raw', matched_count: true, signals: [] },
+      },
+      'e',
+      true,
+    );
+    if (badTypes?.event === 'scenario_step') {
+      expect('failure' in badTypes.step).toBe(false);
+      expect('can_evidence' in badTypes.step).toBe(false);
+    }
+  });
 });

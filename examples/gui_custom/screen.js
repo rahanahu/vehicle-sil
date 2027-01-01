@@ -139,6 +139,47 @@ export function copyPublicCanFrame(frame) {
   };
 }
 
+/**
+ * Reads promoted `step.failure` (`conditions`, `writes`) and `step.can_evidence` (`matched_count`,
+ * `signals`) directly from a `ScenarioStep` without parsing `step.message`.
+ * Preserves absent (`null` here) vs present empty arrays (`[]`) and zero matches (`0`).
+ */
+export function summarizeStepFailure(step) {
+  const failure = step?.failure;
+  const canEvidence = step?.can_evidence;
+  return {
+    conditions: failure
+      ? failure.conditions.map((c) => ({
+          variable: c.variable,
+          actual: c.actual,
+          sampleMs: c.sample_ms,
+          expectedCount: c.expected.length,
+        }))
+      : null,
+    writes: failure
+      ? failure.writes.map((w) => ({
+          variable: w.variable,
+          value: w.value,
+          applied: w.applied,
+          reason: w.reason,
+        }))
+      : null,
+    canEvidence: canEvidence
+      ? {
+          network: canEvidence.network,
+          kind: canEvidence.kind,
+          matchedCount: canEvidence.matched_count,
+          signals: canEvidence.signals.map((s) => ({
+            name: s.name,
+            expected: s.expected,
+            actual: s.actual,
+            matched: s.matched,
+          })),
+        }
+      : null,
+  };
+}
+
 function formatMeasured(view) {
   const value = view.current_value;
   if (value === null || value === undefined) return '—';

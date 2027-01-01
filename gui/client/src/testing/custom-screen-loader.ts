@@ -1,5 +1,5 @@
 // Test-only dynamic loader for examples/gui_custom/screen.js. Do not import from production code.
-import type { ActionError, CanFrame, Front, VariableView, watch } from '../index';
+import type { ActionError, CanFrame, Front, ScenarioStep, VariableView, watch } from '../index';
 import type {
   bindActionButton,
   bindMomentary,
@@ -50,6 +50,30 @@ export interface CustomScreenModule {
     canWrite: boolean;
   };
   copyPublicCanFrame(frame: CanFrame): CanFrame;
+  summarizeStepFailure(step: ScenarioStep | null | undefined): {
+    conditions:
+      | {
+          variable: string;
+          actual: boolean | number | null;
+          sampleMs: number | null;
+          expectedCount: number;
+        }[]
+      | null;
+    writes:
+      | {
+          variable: string;
+          value: boolean | number | null;
+          applied: boolean | null;
+          reason: string | null;
+        }[]
+      | null;
+    canEvidence: {
+      network: string;
+      kind: string;
+      matchedCount: number;
+      signals: { name: string; expected: string; actual: string; matched: boolean }[];
+    } | null;
+  };
   buildWaveformSegments(
     points: readonly { sampleMs: number; value: unknown }[],
     breakAfterMs: Iterable<number> | null | undefined,

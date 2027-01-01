@@ -383,6 +383,115 @@ describe('ScenarioPanel', () => {
       expect(getComputedStyle(th).whiteSpace).toBe('nowrap');
     }
   });
+
+  it('renders promoted step failure details and CAN evidence in scenario step rows', async () => {
+    host().scenario.set(
+      scenario({
+        file: 'scenarios/can.yaml',
+        name: 'can check',
+        status: 'failed',
+        steps: [
+          step({
+            index: 1,
+            file: 'scenarios/can.yaml',
+            line: 5,
+            kind: 'expect_can',
+            text: 'expect_can CAN1 0x123',
+            status: 'passed',
+            can_evidence: {
+              network: 'CAN1',
+              kind: 'raw',
+              can_id: 0x123,
+              extended: false,
+              matched_count: 1,
+              signals: [],
+            },
+          }),
+          step({
+            index: 2,
+            file: 'scenarios/can.yaml',
+            line: 10,
+            kind: 'expect',
+            text: 'expect Dashboard.speed ge 1500',
+            status: 'failed',
+            code: 'scenario-failed',
+            message: 'actual 1200',
+            failure: {
+              at_ms: 150,
+              code: 'scenario-failed',
+              conditions: [
+                {
+                  variable: 'Dashboard.speed',
+                  expected: [{ op: 'ge', value: 1500, tolerance: null }],
+                  actual: 1200,
+                  sample_ms: 150,
+                },
+              ],
+              writes: [
+                {
+                  variable: 'Engine.throttle',
+                  at_ms: 50,
+                  value: 50,
+                  applied: false,
+                  reason: 'late',
+                },
+              ],
+            },
+            can_evidence: {
+              network: 'CAN1',
+              kind: 'j1939',
+              message: 'EEC1',
+              pgn: 61444,
+              matched_count: 0,
+              signals: [
+                {
+                  name: 'EngineSpeed',
+                  expected: '>= 1500',
+                  actual: '1200',
+                  state: 'ok',
+                  matched: false,
+                },
+              ],
+            },
+          }),
+        ],
+      }),
+    );
+    await fixture.whenStable();
+
+    const rows = root().querySelectorAll<HTMLTableRowElement>('[data-testid="scenario-step"]');
+    expect(rows.length).toBe(2);
+
+    // Passed expect_can step has collapsed CAN evidence and no failure details
+    expect(rows[0].querySelector('[data-testid="scenario-step-failure-conditions"]')).toBeNull();
+    const passCan = rows[0].querySelector<HTMLDetailsElement>(
+      '[data-testid="scenario-step-can-evidence"]',
+    );
+    expect(passCan).not.toBeNull();
+    expect(passCan?.open).toBe(false);
+    expect(passCan?.textContent).toContain('ID 0x123');
+
+    // Failed step opens failure conditions, writes, and CAN evidence
+    const failConds = rows[1].querySelector<HTMLDetailsElement>(
+      '[data-testid="scenario-step-failure-conditions"]',
+    );
+    expect(failConds?.open).toBe(true);
+    expect(failConds?.textContent).toContain('Dashboard.speed');
+    expect(failConds?.textContent).toContain('>= 1500');
+
+    const failWrites = rows[1].querySelector<HTMLDetailsElement>(
+      '[data-testid="scenario-step-failure-writes"]',
+    );
+    expect(failWrites?.open).toBe(true);
+    expect(failWrites?.textContent).toContain('Engine.throttle = 50 @ 50 ms');
+
+    const failCan = rows[1].querySelector<HTMLDetailsElement>(
+      '[data-testid="scenario-step-can-evidence"]',
+    );
+    expect(failCan?.open).toBe(true);
+    expect(failCan?.textContent).toContain('0');
+    expect(failCan?.textContent).toContain('EngineSpeed: expected >= 1500, actual 1200 (ok)');
+  });
 });
 
 @Component({

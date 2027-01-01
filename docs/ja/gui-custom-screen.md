@@ -501,6 +501,19 @@ for (const network of result?.traffic?.networks ?? []) console.log(network.name,
 const strict = result?.raw?.['strict']; // 型のないキー: unknown
 ```
 
+シナリオ手順の失敗詳細と `expect_can` 証拠は、`step.message` を文字列パースしたり `raw` へ降りたりせず、`front.scenario.get()?.steps` の型付き `step.failure`（`conditions`、`writes`）と `step.can_evidence`（`matched_count`、`signals`）から直接読んでください。未提供時はキー省略（`undefined`）、提供済みの空配列（`conditions: []`、`writes: []`、`signals: []`）と `matched_count: 0` はそのまま保持されます。
+
+```ts
+for (const step of front.scenario.get()?.steps ?? []) {
+  if (step.failure) {
+    console.log(step.index, step.failure.conditions.length, step.failure.writes.length);
+  }
+  if (step.can_evidence) {
+    console.log(step.index, step.can_evidence.network, step.can_evidence.matched_count);
+  }
+}
+```
+
 Run 成功と必要な観測の取得を別々に確認する。スイープの各行（`SweepCaseResult`）では、`row.ok` は実行そのものの成否であり、必要な観測値がすべて取得できたことではありません。`0` と `false` は有効な観測値であり、`null`・`undefined`・キー欠落は欠測です。観測値が合否基準を満たすかどうかの確認も別に行ってください。
 
 ```ts
