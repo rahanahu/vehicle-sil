@@ -445,7 +445,7 @@ def _print_timeline_summary(data: dict[str, Any]) -> None:
         unit = f" {v['unit']}" if v.get("unit") else ""
         na = f" not_applied={v['not_applied_count']}" if v.get("not_applied_count") else ""
         gaps_count = v.get("gaps_count", 0)
-        if gaps_count > 0:
+        if isinstance(gaps_count, int) and not isinstance(gaps_count, bool) and gaps_count > 0:
             gap_reasons = v.get("gap_reasons")
             if isinstance(gap_reasons, Mapping) and gap_reasons:
                 breakdown = ", ".join(f"{k}={c}" for k, c in sorted(gap_reasons.items()))

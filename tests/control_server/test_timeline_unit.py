@@ -5769,7 +5769,7 @@ class TimelineFormat4GapsAndGenerationsTest(unittest.TestCase):
             "time_step_ms": 10.0,
             "scenario": None,
             "variables": {
-                "total": 2,
+                "total": 4,
                 "truncated": False,
                 "items": [
                     {
@@ -5798,6 +5798,32 @@ class TimelineFormat4GapsAndGenerationsTest(unittest.TestCase):
                         "gaps_count": 2,
                         "gap_reasons": {},
                     },
+                    {
+                        "name": "A.none",
+                        "initial": 1,
+                        "final": 1,
+                        "min": 1,
+                        "max": 1,
+                        "changes": 0,
+                        "last_change_ms": None,
+                        "points": 1,
+                        "not_applied_count": 0,
+                        "gaps_count": None,
+                        "gap_reasons": {},
+                    },
+                    {
+                        "name": "A.bool",
+                        "initial": 1,
+                        "final": 1,
+                        "min": 1,
+                        "max": 1,
+                        "changes": 0,
+                        "last_change_ms": None,
+                        "points": 1,
+                        "not_applied_count": 0,
+                        "gaps_count": True,
+                        "gap_reasons": {},
+                    },
                 ],
             },
             "events": {"total": 0, "recording": "disabled"},
@@ -5809,6 +5835,8 @@ class TimelineFormat4GapsAndGenerationsTest(unittest.TestCase):
         synth_lines = buf_synth.getvalue().splitlines()
         self.assertIn("  A.zero\t1 -> 2 [1..2]\tchanges=1 last=10 ms pts=2", synth_lines)
         self.assertIn("  A.noreason\t1 -> 1 [1..1]\tchanges=0 last=- pts=1 not_applied=1 gaps=2", synth_lines)
+        self.assertIn("  A.none\t1 -> 1 [1..1]\tchanges=0 last=- pts=1", synth_lines)
+        self.assertIn("  A.bool\t1 -> 1 [1..1]\tchanges=0 last=- pts=1", synth_lines)
 
         # CLI text + --json via `python -S -m vehicle_sil_control timeline summary` (zero gRPC).
         with tempfile.TemporaryDirectory() as tmp:

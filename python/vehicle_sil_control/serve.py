@@ -767,8 +767,11 @@ class RunHandle:
     """One run inside a resident `Serve` launcher (`run_id` bound).
 
     When running with `allow_scenarios=True`, call `run.wait_for_event("state", phase="running")`
-    before `run.run_scenario()`. With `start_paused=True`, `resume()` is required for dynamic
-    scenarios to advance (calling `step()` leaves step-0 hold but keeps the simulation paused).
+    before `run.run_scenario()`. With `start_paused=True`, the run holds before step 0 in
+    `phase="waiting"`: resume via `c.sim.resume()` (from `run.control()`) or
+    `run.send({"command": "resume"})` **before** `run.wait_for_event("state", phase="running")`
+    so the wait does not hang and the dynamic scenario can advance (calling `step()` leaves
+    step-0 hold but keeps the simulation paused).
     """
 
     def __init__(self, serve: "Serve", run_id: str, run_start_event: dict) -> None:
@@ -868,8 +871,11 @@ class RunHandle:
 
         Call `wait_for_event("state", phase="running")` after starting a run with
         `allow_scenarios=True` before calling `run_scenario()`. With `start_paused=True`,
-        call `resume()` first so the dynamic scenario can advance (calling `step()` leaves
-        step-0 hold but keeps the simulation paused).
+        the run holds before step 0 in `phase="waiting"`: resume via `c.sim.resume()` (from
+        `control()`) or `send({"command": "resume"})` **before**
+        `wait_for_event("state", phase="running")` so the wait does not hang and the dynamic
+        scenario can advance (calling `step()` leaves step-0 hold but keeps the simulation
+        paused).
 
         Returns the `scenario_start` event dict if `wait=False`, or waits for and
         returns the matching `scenario_result` event dict if `wait=True`.
@@ -1868,9 +1874,11 @@ class Serve:
     """`vehicle_sil_launch serve [--once] <config>` as a resident child process (standard library only).
 
     After `runner.start(..., allow_scenarios=True)`, call
-    `run.wait_for_event("state", phase="running")` before `run.run_scenario()`. When starting
-    with `start_paused=True`, `resume()` is required for dynamic scenarios to advance (calling
-    `step()` leaves step-0 hold but keeps the simulation paused).
+    `run.wait_for_event("state", phase="running")` before `run.run_scenario()`. With
+    `start_paused=True`, the run holds before step 0 in `phase="waiting"`: resume via
+    `c.sim.resume()` (from `run.control()`) or `run.send({"command": "resume"})` **before**
+    `run.wait_for_event("state", phase="running")` so the wait does not hang and the dynamic
+    scenario can advance (calling `step()` leaves step-0 hold but keeps the simulation paused).
     """
 
     def __init__(
