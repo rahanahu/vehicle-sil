@@ -813,6 +813,8 @@ def _compute_series_stats(
             "samples": None,
             "not_applied_count": not_applied_count,
             "dropped_gaps": [],
+            "gaps_count": 0,
+            "gap_reasons": {},
         }
 
     n = series.applied_len
@@ -822,6 +824,7 @@ def _compute_series_stats(
         hi = n
         seed_idx = -1
         gaps = [g.to_dict() for g in series.dropped_gaps]
+        unobserved = series.unobserved_gaps
     else:
         lo_t = -math.inf if from_ms is None else from_ms
         hi_t = math.inf if to_ms is None else to_ms
@@ -835,6 +838,12 @@ def _compute_series_stats(
             if seed_idx >= lo:
                 seed_idx = -1
         gaps = series.overlapping_gaps(lo_t, hi_t)
+        unobserved = tuple(g for g in series.unobserved_gaps if g.overlaps(lo_t, hi_t))
+
+    reason_counts: dict[str, int] = {}
+    for g in unobserved:
+        reason_counts[g.kind] = reason_counts.get(g.kind, 0) + 1
+    gap_reasons = dict(sorted(reason_counts.items()))
 
     points_count = hi - lo
     has_initial = False
@@ -902,6 +911,8 @@ def _compute_series_stats(
         "samples": series.samples,
         "not_applied_count": not_applied_count,
         "dropped_gaps": gaps,
+        "gaps_count": len(unobserved),
+        "gap_reasons": gap_reasons,
     }
 
 
