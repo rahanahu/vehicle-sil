@@ -685,3 +685,227 @@ TEST_CASE(scenario_peer_run_file_eligibility_and_planning_enabled)
         CHECK(findings_with_code(ok.findings, "scenario-peer").empty());
     }
 }
+
+TEST_CASE(scenario_peer_check_reports_concrete_mode_rejection_reasons)
+{
+    const FakeFixture f = FakeFixture::create("concrete-reasons");
+    const fs::path stop_scn = f.dir / "stop.yaml";
+    write_text(stop_scn, "vehicle_sil_scenario: 2\nsteps:\n  - at_ms: 20\n    stop: Engine\n");
+
+    const auto mode_finding = [](const Checked& r) {
+        const auto errs = findings_with_code(r.findings, "scenario-peer", Severity::Error);
+        const auto it = std::find_if(errs.begin(), errs.end(), [](const Finding& finding) {
+            return finding.message.find("scenario peer actions are not supported with ") != std::string::npos;
+        });
+        CHECK(it != errs.end());
+        return it != errs.end() ? it->message : std::string{};
+    };
+
+    // 1. Fixed loopback registry_uri in simulation.yaml (explicit port and port 0).
+    for (const std::string& uri : {std::string("silkit://127.0.0.1:18500"), std::string("silkit://127.0.0.1:0")})
+    {
+        const fs::path cfg_path = f.dir / (uri.back() == '0' ? "sim_loopback0.yaml" : "sim_loopback.yaml");
+        write_text(cfg_path,
+                   "vehicle_sil_simulation: 3\n"
+                   "registry_uri: " + uri + "\n"
+                   "networks:\n"
+                   "  - { name: CAN1, kind: can }\n"
+                   "participants:\n"
+                   "  - name: Engine\n"
+                   "    command: [./" + f.exe.filename().string() + ", --out-file, engine.json]\n"
+                   "  - name: Dashboard\n"
+                   "    command: [./" + f.exe.filename().string() + ", --out-file, dashboard.json]\n");
+        RunRequest req = f.request_for(stop_scn);
+        req.host.config = process::utf8_from_path(cfg_path);
+        const Checked r = check_file(req);
+        CHECK(!r.passed());
+        const auto errs = findings_with_code(r.findings, "scenario-peer", Severity::Error);
+        CHECK_EQ(errs.size(), std::size_t{1});
+        CHECK(errs[0].message == "scenario peer actions are not supported with fixed registry_uri in simulation.yaml");
+    }
+
+    // 2. Non-loopback (network) registry_uri in simulation.yaml.
+    {
+        const fs::path cfg_path = f.dir / "sim_net_reg.yaml";
+        write_text(cfg_path,
+                   "vehicle_sil_simulation: 3\n"
+                   "registry_uri: silkit://0.0.0.0:8500\n"
+                   "networks:\n"
+                   "  - { name: CAN1, kind: can }\n"
+                   "participants:\n"
+                   "  - name: Engine\n"
+                   "    command: [./" + f.exe.filename().string() + ", --out-file, engine.json]\n"
+                   "  - name: Dashboard\n"
+                   "    command: [./" + f.exe.filename().string() + ", --out-file, dashboard.json]\n");
+        RunRequest req = f.request_for(stop_scn);
+        req.host.config = process::utf8_from_path(cfg_path);
+        const Checked r = check_file(req);
+        CHECK(!r.passed());
+        const auto errs = findings_with_code(r.findings, "scenario-peer", Severity::Error);
+        CHECK_EQ(errs.size(), std::size_t{1});
+        CHECK(errs[0].message ==
+              "scenario peer actions are not supported with fixed network registry_uri in simulation.yaml");
+    }
+
+    // 3. --external-registry.
+    {
+        RunRequest req = f.request_for(stop_scn);
+        req.host.external_registry_uri = "silkit://127.0.0.1:18500";
+        const Checked r = check_file(req);
+        CHECK(!r.passed());
+        CHECK(mode_finding(r) == "scenario peer actions are not supported with --external-registry");
+    }
+
+    // 4. Connected external bus (!report.outside.empty()) with free time policy (no time lock).
+    {
+        RunRequest req = f.request_for(stop_scn);
+#ifdef _WIN32
+        req.intent.connect.push_back({"CAN1", "virtual:1"});
+#else
+        req.intent.connect.push_back({"CAN1", "vcan0"});
+#endif
+        req.intent.time_policy = TimePolicy::Free;
+        const Checked r = check_file(req);
+        CHECK(!r.passed());
+        CHECK(!r.outside.empty());
+        CHECK(!r.time_lock.locked);
+        CHECK(mode_finding(r) == "scenario peer actions are not supported with connected external buses (--connect)");
+    }
+
+    // 5. --connect present with no resolved outside bus (e.g. CAN1=none).
+    {
+        RunRequest req = f.request_for(stop_scn);
+        req.intent.connect.push_back({"CAN1", "none"});
+        const Checked r = check_file(req);
+        CHECK(!r.passed());
+        CHECK(r.outside.empty());
+        CHECK(mode_finding(r) == "scenario peer actions are not supported with --connect");
+    }
+
+    // 6. Real-time lock alone (enabled role: bridge participant, no --connect).
+    {
+        const FakeFixture bridge_f = FakeFixture::create(
+            "concrete-reasons-bridge",
+            "  - name: ExternalBridge\n    role: bridge\n    describe: false\n    command: [./" +
+                f.exe.filename().string() + "]\n");
+        const fs::path scn = bridge_f.dir / "stop.yaml";
+        write_text(scn, "vehicle_sil_scenario: 2\nsteps:\n  - at_ms: 20\n    stop: Engine\n");
+        const Checked r = check_file(bridge_f.request_for(scn));
+        CHECK(!r.passed());
+        CHECK(r.outside.empty());
+        CHECK(r.time_lock.locked);
+        CHECK(mode_finding(r) == "scenario peer actions are not supported with real-time lock");
+    }
+
+    // 7. --detailed-can.
+    {
+        RunRequest req = f.request_for(stop_scn);
+        req.intent.detailed_can = true;
+        const Checked r = check_file(req);
+        CHECK(!r.passed());
+        CHECK(mode_finding(r) == "scenario peer actions are not supported with detailed CAN simulation (--detailed-can)");
+    }
+
+    // 8. CAN faults in simulation.yaml.
+    {
+        const fs::path cfg_path = f.dir / "sim_faults.yaml";
+        write_text(cfg_path,
+                   "vehicle_sil_simulation: 3\n"
+                   "networks:\n"
+                   "  - { name: CAN1, kind: can }\n"
+                   "faults:\n"
+                   "  - { network: CAN1, participant: Engine, direction: tx, from_ms: 0, until_ms: 10 }\n"
+                   "participants:\n"
+                   "  - name: Engine\n"
+                   "    command: [./" + f.exe.filename().string() + ", --out-file, engine.json]\n"
+                   "  - name: Dashboard\n"
+                   "    command: [./" + f.exe.filename().string() + ", --out-file, dashboard.json]\n");
+        RunRequest req = f.request_for(stop_scn);
+        req.host.config = process::utf8_from_path(cfg_path);
+        const Checked r = check_file(req);
+        CHECK(!r.passed());
+        CHECK(mode_finding(r) == "scenario peer actions are not supported with CAN faults in simulation.yaml");
+    }
+
+    // 9. CAN faults in the scenario.
+    {
+        const fs::path fault_scn = f.dir / "scn_faults.yaml";
+        write_text(fault_scn,
+                   "vehicle_sil_scenario: 2\n"
+                   "faults:\n"
+                   "  - { network: CAN1, participant: Engine, direction: tx, from_ms: 0, until_ms: 10 }\n"
+                   "steps:\n"
+                   "  - at_ms: 20\n"
+                   "    stop: Engine\n");
+        const Checked r = check_file(f.request_for(fault_scn));
+        CHECK(!r.passed());
+        CHECK(mode_finding(r) == "scenario peer actions are not supported with CAN faults in the scenario");
+    }
+
+    // 10. CAN faults in the run request (intent.faults).
+    {
+        RunRequest req = f.request_for(stop_scn);
+        CanFaultConfig fault;
+        fault.network = "CAN1";
+        fault.participant = "Engine";
+        fault.direction = CanFaultDirection::Tx;
+        fault.from_ms = 0;
+        fault.until_ms = 10;
+        req.intent.faults.push_back(fault);
+        const Checked r = check_file(req);
+        CHECK(!r.passed());
+        CHECK(mode_finding(r) == "scenario peer actions are not supported with CAN faults in the run request");
+    }
+
+    // 11. --after-scenario pause.
+    {
+        RunRequest req = f.request_for(stop_scn);
+        req.intent.after_scenario = AfterScenario::Pause;
+        const Checked r = check_file(req);
+        CHECK(!r.passed());
+        CHECK(mode_finding(r) == "scenario peer actions are not supported with --after-scenario pause");
+    }
+
+    // 12. Combined causes list every active reason in one scenario-peer finding.
+    {
+        const fs::path cfg_path = f.dir / "sim_combo.yaml";
+        write_text(cfg_path,
+                   "vehicle_sil_simulation: 3\n"
+                   "registry_uri: silkit://127.0.0.1:18500\n"
+                   "networks:\n"
+                   "  - { name: CAN1, kind: can }\n"
+                   "faults:\n"
+                   "  - { network: CAN1, participant: Engine, direction: tx, from_ms: 0, until_ms: 10 }\n"
+                   "participants:\n"
+                   "  - name: Engine\n"
+                   "    command: [./" + f.exe.filename().string() + ", --out-file, engine.json]\n"
+                   "  - name: Dashboard\n"
+                   "    command: [./" + f.exe.filename().string() + ", --out-file, dashboard.json]\n");
+        const fs::path fault_scn = f.dir / "scn_combo.yaml";
+        write_text(fault_scn,
+                   "vehicle_sil_scenario: 2\n"
+                   "faults:\n"
+                   "  - { network: CAN1, participant: Dashboard, direction: rx, from_ms: 0, until_ms: 10 }\n"
+                   "steps:\n"
+                   "  - at_ms: 20\n"
+                   "    stop: Engine\n");
+        RunRequest req = f.request_for(fault_scn);
+        req.host.config = process::utf8_from_path(cfg_path);
+        req.intent.after_scenario = AfterScenario::Pause;
+        CanFaultConfig fault;
+        fault.network = "CAN1";
+        fault.participant = "Engine";
+        fault.direction = CanFaultDirection::Rx;
+        fault.from_ms = 10;
+        fault.until_ms = 20;
+        req.intent.faults.push_back(fault);
+        const Checked r = check_file(req);
+        CHECK(!r.passed());
+        const auto errs = findings_with_code(r.findings, "scenario-peer", Severity::Error);
+        CHECK_EQ(errs.size(), std::size_t{1});
+        CHECK(errs[0].message ==
+              "scenario peer actions are not supported with fixed registry_uri in simulation.yaml; "
+              "CAN faults in simulation.yaml; CAN faults in the scenario; CAN faults in the run request; "
+              "--after-scenario pause");
+    }
+}

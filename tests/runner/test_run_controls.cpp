@@ -3254,3 +3254,146 @@ TEST_CASE(wait_gate_observer_settled_waits_for_in_flight_observer_and_handles_de
     controls.time().detach("done");
     CHECK(TimeCommandsAccess::wait_gate_observer_settled(controls.time(), scaled_timeout(5s)));
 }
+
+TEST_CASE(peer_op_unsupported_run_includes_disabled_reason_and_start_paused_scenario_guidance)
+{
+    using namespace std::chrono_literals;
+    using vehicle_sil::unit::eventually;
+    using vehicle_sil::unit::InProcessRegistry;
+    using namespace vehicle_sil;
+    using namespace vehicle_sil::runner;
+    using namespace vehicle_sil::runner::detail;
+
+    // 1. Peer stop and mid-run peer start append the configured disabled reason while keeping UnsupportedRun.
+    {
+        Told t(/*start_paused=*/false);
+        InProcessRegistry registry;
+        SimulationControllerOptions options;
+        options.registry_uri = registry.uri;
+        options.required_participants = {"NeverJoins"};
+        options.time_control = vehicle_sil::TimeControlOptions{.step = 10ms, .start_paused = false};
+        SimulationController controller(options);
+        attach_controller(t.controls.time(), controller, 10, std::nullopt);
+        t.controls.set_phase(Phase::Running);
+
+        // Without a disabled reason: baseline generic text.
+        {
+            PeerStopRequest req;
+            req.participant = "Engine";
+            req.connection_id = 1;
+            const PeerStopIntake stop_res = t.controls.request_peer_stop(std::move(req));
+            CHECK(!stop_res.accepted_for_watch);
+            CHECK(stop_res.rejection == PeerStopRejection::UnsupportedRun);
+            CHECK(stop_res.detail == "this run does not accept individual peer stops");
+
+            PeerStartRequest sreq;
+            sreq.participant = "Engine";
+            const PeerStartIntake start_res = t.controls.request_peer_start(std::move(sreq));
+            CHECK(!start_res.accepted_for_watch);
+            CHECK(start_res.rejection == PeerStartRejection::UnsupportedRun);
+            CHECK(start_res.detail == "this run does not accept mid-run individual peer starts");
+        }
+
+        // With a concrete disabled reason (e.g. from RunPlan::peer_control_disabled_reason).
+        RunControlsAccess::set_peer_op_disabled_reason(t.controls, "fixed registry_uri is configured");
+        {
+            std::string stop_decision_detail;
+            std::string stop_complete_detail;
+            PeerStopRequest req;
+            req.participant = "Engine";
+            req.connection_id = 1;
+            req.on_decision = [&](const PeerStopDecision& d) {
+                CHECK(!d.accepted && d.rejection == PeerStopRejection::UnsupportedRun);
+                stop_decision_detail = d.detail;
+            };
+            req.on_complete = [&](const PeerStopOutcome& o) {
+                CHECK(o.completion == PeerStopCompletion::Rejected);
+                stop_complete_detail = o.detail;
+            };
+            const PeerStopIntake stop_res = t.controls.request_peer_stop(std::move(req));
+            CHECK(!stop_res.accepted_for_watch);
+            CHECK(stop_res.rejection == PeerStopRejection::UnsupportedRun);
+            const std::string expected_stop =
+                "this run does not accept individual peer stops: fixed registry_uri is configured";
+            CHECK(stop_res.detail == expected_stop);
+            CHECK(stop_decision_detail == expected_stop);
+            CHECK(stop_complete_detail == expected_stop);
+        }
+        {
+            std::string start_decision_detail;
+            std::string start_complete_detail;
+            PeerStartRequest sreq;
+            sreq.participant = "Engine";
+            sreq.on_decision = [&](const PeerStartDecision& d) {
+                CHECK(!d.accepted && d.rejection == PeerStartRejection::UnsupportedRun);
+                start_decision_detail = d.detail;
+            };
+            sreq.on_complete = [&](const PeerStartOutcome& o) {
+                CHECK(o.completion == PeerStartCompletion::Rejected);
+                start_complete_detail = o.detail;
+            };
+            const PeerStartIntake start_res = t.controls.request_peer_start(std::move(sreq));
+            CHECK(!start_res.accepted_for_watch);
+            CHECK(start_res.rejection == PeerStartRejection::UnsupportedRun);
+            const std::string expected_start =
+                "this run does not accept mid-run individual peer starts: fixed registry_uri is configured";
+            CHECK(start_res.detail == expected_start);
+            CHECK(start_decision_detail == expected_start);
+            CHECK(start_complete_detail == expected_start);
+        }
+
+        // Opening intake clears the disabled reason and accepts peer ops.
+        RunControlsAccess::open_peer_op_intake(t.controls);
+        {
+            PeerStartRequest sreq;
+            sreq.participant = "Engine";
+            CHECK(t.controls.request_peer_start(std::move(sreq)).accepted_for_watch);
+            static_cast<void>(RunControlsAccess::close_peer_op_intake(t.controls));
+        }
+
+        t.controls.time().detach("done");
+    }
+
+    // 2. Dynamic run_scenario while held at step 0 (--start-paused) keeps kNotSetUp and clarifies resume vs step.
+    {
+        StopRequests stops;
+        RunControls controls(stops, /*start_paused=*/true, {}, /*scenario=*/false, /*allow_scenarios=*/true);
+        controls.set_control_server(true);
+        controls.set_time_lock({});
+        InProcessRegistry registry;
+        SimulationControllerOptions options;
+        options.registry_uri = registry.uri;
+        options.required_participants = {"NeverJoins"};
+        options.time_control = vehicle_sil::TimeControlOptions{.step = 10ms, .start_paused = true};
+        SimulationController controller(options);
+        attach_controller(controls.time(), controller, 10, std::nullopt);
+
+        std::atomic<bool> holding_entered{false};
+        std::atomic<bool> release_hold{false};
+        std::jthread holder([&] {
+            static_cast<void>(controls.time().hold_before_start(
+                [&] {
+                    holding_entered.store(true, std::memory_order_release);
+                    return release_hold.load(std::memory_order_acquire) || stops.count() > 0;
+                },
+                5ms));
+        });
+        CHECK(eventually([&] { return holding_entered.load(std::memory_order_acquire) && controls.state().holding; },
+                         5s));
+
+        DynamicScenarioRequest req;
+        req.command_id = 42;
+        req.yaml = "vehicle_sil_scenario: 2\nsteps: []\n";
+        const Command refused = controls.submit_dynamic_scenario(req, "stdin");
+        CHECK(!refused.accepted);
+        CHECK(refused.reason == reason::kNotSetUp);
+        CHECK(refused.message ==
+              "the simulation is held before its first step (--start-paused): resume it first so the "
+              "dynamic scenario can advance (a step leaves step-0 hold but keeps the simulation paused)");
+
+        release_hold.store(true, std::memory_order_release);
+        controls.time().wake_hold();
+        holder.join();
+        controls.time().detach("done");
+    }
+}

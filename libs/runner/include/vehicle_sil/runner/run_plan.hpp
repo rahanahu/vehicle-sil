@@ -218,6 +218,9 @@ struct RunPlan
     /// is a launcher-managed standard virtual-time ECU supporting --autonomous-batch-start.
     /// Shared across controller workflow separation, child startup arguments, watch, and post-reap checks.
     bool autonomous_batch_start = false;
+    /// When `autonomous_batch_start` is false, a concise human-readable summary of why individual
+    /// peer start/stop operations are unavailable in this run (empty when `autonomous_batch_start` is true).
+    std::string peer_control_disabled_reason{};
     /// Valid NetworkKind::Can network names from config.networks, in config order.
     std::vector<std::string> can_networks{};
     /// Merged selective CAN fault rules for this run in deterministic order

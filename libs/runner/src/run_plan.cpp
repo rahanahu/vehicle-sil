@@ -25,35 +25,79 @@ namespace vehicle_sil::runner {
 
 namespace {
 
-bool can_use_autonomous_batch_start(const config::CheckReport& check, const RunPlan& plan)
+std::string autonomous_batch_start_disabled_reason(const config::CheckReport& check, const RunPlan& plan)
 {
-    if (plan.scenario() != nullptr &&
-        (!plan.scenario()->has_peer_actions || plan.detailed_can || !check.outside.empty() || check.time_lock.locked ||
-         plan.after_scenario == config::AfterScenario::Pause))
+    std::vector<std::string> reasons;
+    const auto add = [&reasons](std::string reason) {
+        if (std::find(reasons.begin(), reasons.end(), reason) == reasons.end())
+        {
+            reasons.push_back(std::move(reason));
+        }
+    };
+
+    const bool has_scenario_peer_actions = plan.scenario() != nullptr && plan.scenario()->has_peer_actions;
+    if (plan.scenario() != nullptr)
     {
-        return false;
+        if (!has_scenario_peer_actions)
+        {
+            add("fixed scenario run");
+        }
+        else
+        {
+            if (plan.detailed_can)
+            {
+                add("detailed CAN simulation with scenario peer actions");
+            }
+            if (!check.outside.empty())
+            {
+                add("connected external buses with scenario peer actions");
+            }
+            if (check.time_lock.locked)
+            {
+                add("real-time lock with scenario peer actions");
+            }
+            if (plan.after_scenario == config::AfterScenario::Pause)
+            {
+                add("--after-scenario pause (handover)");
+            }
+        }
     }
-    if (!plan.external_registry_uri.empty() || !plan.faults.empty() || config::registry_on_network(*check.config) ||
-        (check.config->registry_uri.has_value() && !check.config->registry_uri->empty()))
+    if (!plan.external_registry_uri.empty())
     {
-        return false;
+        add("--external-registry is set");
+    }
+    if (!plan.faults.empty())
+    {
+        add("CAN faults are configured");
+    }
+    if (config::registry_on_network(*check.config))
+    {
+        add("fixed network registry_uri is configured");
+    }
+    else if (check.config->registry_uri.has_value() && !check.config->registry_uri->empty())
+    {
+        add("fixed registry_uri is configured");
     }
     if (check.outside.empty())
     {
         if (plan.detailed_can && !can::silkit_supports_netsim_departure())
         {
-            return false;
+            add("detailed CAN simulation requires SIL Kit NetSim departure support");
         }
-        if (check.time_lock.locked)
+        if (check.time_lock.locked && !has_scenario_peer_actions)
         {
-            return false;
+            add("real-time lock is active");
         }
     }
     else
     {
-        if (!check.time_lock.locked || plan.detailed_can)
+        if (!check.time_lock.locked)
         {
-            return false;
+            add("connected external buses without real-time lock (--time-policy free)");
+        }
+        if (plan.detailed_can && !has_scenario_peer_actions)
+        {
+            add("detailed CAN simulation with connected external buses");
         }
         for (const config::NetworkOutside& outside : check.outside)
         {
@@ -63,7 +107,7 @@ bool can_use_autonomous_batch_start(const config::CheckReport& check, const RunP
             if (net == check.config->networks.end() || !net->valid || net->kind != NetworkKind::Can ||
                 !config::is_can_bridge_tool(outside.tool))
             {
-                return false;
+                add("connected external network '" + outside.network + "' is not a CAN bridge");
             }
         }
     }
@@ -81,30 +125,67 @@ bool can_use_autonomous_batch_start(const config::CheckReport& check, const RunP
         {
             any_required = true;
         }
-        else if (!check.outside.empty() || (plan.scenario() != nullptr && plan.scenario()->has_peer_actions))
+        bool participant_incompatible = false;
+        if (!p.required && (!check.outside.empty() || has_scenario_peer_actions))
         {
-            return false;
+            add("enabled participant '" + p.name + "' is optional (required: false)");
+            participant_incompatible = true;
         }
-        if (p.manual || p.role != config::ParticipantRole::Ecu || !p.describe)
+        if (p.manual)
         {
-            return false;
+            add("enabled participant '" + p.name + "' is manual");
+            participant_incompatible = true;
         }
-        if (i >= check.participants.size() || check.participants[i].status != config::ParticipantStatus::Described ||
-            !check.participants[i].ecu)
+        if (p.role != config::ParticipantRole::Ecu)
         {
-            return false;
+            add("enabled participant '" + p.name + "' is not an ECU");
+            participant_incompatible = true;
         }
-        const config::SeenEcu seen(p, *check.participants[i].ecu);
-        if (!seen.step() || *seen.step() <= SimDuration::zero())
+        if (!p.describe)
         {
-            return false;
+            add("enabled participant '" + p.name + "' has describe: false");
+            participant_incompatible = true;
         }
-        if (!seen.takes(ecu_executable::kFeatureAutonomousBatchStart))
+        if (!participant_incompatible)
         {
-            return false;
+            if (i >= check.participants.size() ||
+                check.participants[i].status != config::ParticipantStatus::Described || !check.participants[i].ecu)
+            {
+                add("enabled participant '" + p.name + "' was not described");
+            }
+            else
+            {
+                const config::SeenEcu seen(p, *check.participants[i].ecu);
+                if (!seen.step() || *seen.step() <= SimDuration::zero())
+                {
+                    add("enabled participant '" + p.name + "' has no virtual-time step");
+                }
+                if (!seen.takes(ecu_executable::kFeatureAutonomousBatchStart))
+                {
+                    add("enabled participant '" + p.name + "' does not support autonomous-batch-start");
+                }
+            }
         }
     }
-    return any_enabled && any_required;
+    if (!any_enabled)
+    {
+        add("no enabled participants");
+    }
+    else if (!any_required)
+    {
+        add("no enabled required participants");
+    }
+
+    std::string out;
+    for (std::size_t i = 0; i < reasons.size(); ++i)
+    {
+        if (i > 0)
+        {
+            out += "; ";
+        }
+        out += reasons[i];
+    }
+    return out;
 }
 
 void apply_recording_and_can_choices(RunPlan& plan, const RunChoices& choices,
@@ -432,7 +513,8 @@ RunPlan plan_run(const config::CheckReport& check, const scenario::ScenarioCheck
     plan.strict = choices.strict;
     plan.control_server = control_server;
     plan.holds_before_start = choices.start_paused && control_server;
-    plan.autonomous_batch_start = can_use_autonomous_batch_start(check, plan);
+    plan.peer_control_disabled_reason = autonomous_batch_start_disabled_reason(check, plan);
+    plan.autonomous_batch_start = plan.peer_control_disabled_reason.empty();
     apply_output_and_limit_fields(plan, choices, limits);
     return plan;
 }
@@ -462,7 +544,8 @@ RunPlan plan_individual_initial_run(IndividualInitialStartInput input, const Run
     if (!choices.external_registry_uri.empty() || input.fixed_config.registry_uri.has_value() ||
         config::registry_on_network(input.fixed_config))
     {
-        throw std::invalid_argument("plan_individual_initial_run: external or network registry is not supported");
+        throw std::invalid_argument(
+            "plan_individual_initial_run: fixed registry_uri, --external-registry, or network registry is not supported");
     }
     if (!input.fixed_config.faults.empty() || !choices.faults.empty())
     {
