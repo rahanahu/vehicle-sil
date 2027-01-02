@@ -382,6 +382,63 @@ describe('the buttons', () => {
     );
   });
 
+  it('deep-snapshots nested Ethernet connect overrides on assignment and read', async () => {
+    const part = await mount('vsil-run-controls', front);
+    const start = button(part, 'Start');
+    const eth = { physical: 'eth0', virtual: 'tap:old' };
+    const virtualOnly = { virtual: 'tap:v1' };
+    const emptyEth: { physical?: string; virtual?: string } = {};
+    const protoEth = { physical: 'eth2', virtual: 'tap:proto0' };
+    const protoKey = '__proto__';
+    let inheritedPhys = 'eth3';
+    class InheritedEth {
+      get physical() {
+        return inheritedPhys;
+      }
+    }
+    const connect = Object.fromEntries([
+      ['CAN', 'vcan0'],
+      ['ETH', eth],
+      ['ETH_VIRT', virtualOnly],
+      ['ETH_EMPTY', emptyEth],
+      ['ETH_INH', new InheritedEth()],
+      [protoKey, protoEth],
+    ]) as Record<string, string | { physical?: string; virtual?: string }>;
+
+    part.intent = { connect };
+
+    // Mutate original nested objects and outer dictionary after assignment.
+    eth.physical = 'eth1';
+    virtualOnly.virtual = 'tap:v2';
+    emptyEth.physical = 'eth9';
+    inheritedPhys = 'eth4';
+    protoEth.physical = 'eth8';
+    connect['CAN'] = 'vcan1';
+    connect['ETH_LATE'] = { virtual: 'tap:late' };
+
+    // Mutate nested objects returned by the getter.
+    const readBack = part.intent!;
+    (readBack.connect!['ETH'] as { virtual?: string }).virtual = 'tap:new';
+    (readBack.connect!['ETH_VIRT'] as { physical?: string }).physical = 'ethX';
+    (readBack.connect![protoKey] as { virtual?: string }).virtual = 'tap:proto1';
+
+    await userEvent.click(start);
+    expect(front.spies.start).toHaveBeenCalledTimes(1);
+    const [sentIntent, sentOptions] = front.spies.start.mock.calls[0]!;
+    expect(sentOptions).toEqual({ file: 'simulation.yaml' });
+    const sentConnect = (sentIntent as { connect: Record<string, unknown> }).connect;
+    expect(Object.entries(sentConnect)).toEqual([
+      ['CAN', 'vcan0'],
+      ['ETH', { physical: 'eth0', virtual: 'tap:old' }],
+      ['ETH_EMPTY', {}],
+      ['ETH_INH', { physical: 'eth3' }],
+      ['ETH_VIRT', { virtual: 'tap:v1' }],
+      [protoKey, { physical: 'eth2', virtual: 'tap:proto0' }],
+    ]);
+    expect('physical' in (sentConnect['ETH_VIRT'] as object)).toBe(false);
+    expect(Object.getPrototypeOf(sentConnect)).toBe(Object.prototype);
+  });
+
   it('starts the file that the status names, and refuses when no file is confirmed', async () => {
     front.cells.status.patch({ file: 'other/b.yaml' });
     const part = await mount('vsil-run-controls', front);

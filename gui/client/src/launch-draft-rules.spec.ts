@@ -77,6 +77,20 @@ function baseCtx(
 }
 
 describe('launch-draft-rules (pure core)', () => {
+  it('distinguishes an explicit SIL-only selection named __proto__ from a different network', () => {
+    const state = createInitialLaunchDraftState(undefined, 'sim-a.yaml');
+    const selected = reduceLaunchDraft(state, {
+      type: 'set-connect',
+      network: '__proto__',
+      target: {},
+    }).state;
+    expect(Object.keys(selected.selection.connect)).toEqual(['__proto__']);
+
+    const next = reduceLaunchDraft(selected, { type: 'update', patch: { connect: { ETH2: {} } } });
+    expect(next.changed).toBe(true);
+    expect(next.state.selection.connect).toEqual({ ETH2: {} });
+  });
+
   it('exposes FILE_SCOPED_FIELDS and SCENARIO_SCOPED_FIELDS as single sources of truth', () => {
     expect(FILE_SCOPED_FIELDS).toEqual([
       'variant',

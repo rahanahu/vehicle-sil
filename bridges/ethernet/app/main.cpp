@@ -59,14 +59,17 @@ class EthernetBridgeHooks final : public bridge_runtime::BridgeHooks
 {
 public:
     /// `hint`: null when the link has no promiscuous mode (tap). `nothing_came`: null when the
-    /// link stays in this computer (tap). `share`: the mark on the interface.
+    /// bridge has no physical adapter. `share` marks the primary interface, `host_share` marks
+    /// the second interface in a dual setup.
     EthernetBridgeHooks(EthernetBridge& bridge, PromiscuousHint* hint, std::unique_ptr<bridge_runtime::NothingCameHint> nothing_came,
-                        std::string interface_name, bridge_runtime::DeviceShareWatch& share) :
+                        std::string interface_name, bridge_runtime::DeviceShareWatch& share,
+                        bridge_runtime::DeviceShareWatch* host_share) :
       bridge_(bridge),
       hint_(hint),
       nothing_came_(std::move(nothing_came)),
       interface_name_(std::move(interface_name)),
       share_(share),
+      host_share_(host_share),
       reported_(bridge.health())
     {
     }
@@ -84,8 +87,8 @@ public:
         }
         if (nothing_came_)
         {
-            const auto counts = bridge_.statistics();
-            if (auto hint = nothing_came_->look(counts.silkit_to_ext, counts.ext_from_devices, std::chrono::steady_clock::now()))
+            const auto counts = bridge_.physical_traffic();
+            if (auto hint = nothing_came_->look(counts.sent, counts.received, std::chrono::steady_clock::now()))
             {
                 warnings.push_back(std::move(*hint));
             }
@@ -94,12 +97,23 @@ public:
         {
             warnings.push_back(std::move(warning));
         }
+        if (host_share_)
+        {
+            for (auto& warning : host_share_->take_warnings())
+            {
+                warnings.push_back(std::move(warning));
+            }
+        }
         return warnings;
     }
     std::optional<std::string> link_line() override
     {
         // Once a second: a bridge that started later on the same interface is found here.
         share_.count();
+        if (host_share_)
+        {
+            host_share_->count();
+        }
         return bridge_runtime::format_link_line("link", link_line_value(bridge_.health().link_state)) + share_.link_keys();
     }
     std::string statistics_line() override { return format_statistics(bridge_.statistics()); }
@@ -128,6 +142,7 @@ private:
     const std::unique_ptr<bridge_runtime::NothingCameHint> nothing_came_;
     const std::string interface_name_;
     bridge_runtime::DeviceShareWatch& share_;
+    bridge_runtime::DeviceShareWatch* const host_share_;
     EthernetBridgeHealth reported_;
     bool problems_before_ = false;
 };
@@ -193,23 +208,27 @@ int run(const BridgeOptions& options)
     // participant (which owns the Ethernet controller), then the link (which closes the interface),
     // and the mark last: it is placed once the interface is open and goes after the interface is closed.
     std::optional<bridge_runtime::DeviceShareWatch> share;
+    std::optional<bridge_runtime::DeviceShareWatch> hostShare;
     // Nothing is opened here: a backend that cannot be used on this computer fails before SIL Kit
     // is touched.
-    const std::unique_ptr<eth_link::ExternalLink> link = make_external_link(options);
+    const auto link = options.interface_name.empty() ? nullptr : make_external_link(options);
+    const auto hostLink = options.host_interface_name.empty() ? nullptr : make_host_link(options);
     std::unique_ptr<PromiscuousHint> hint;
-    if (reaches_real_adapters(*options.backend))
+    if (link && reaches_real_adapters(*options.backend))
     {
         // It stays quiet while the link is in promiscuous mode (known once it has started).
         hint = std::make_unique<PromiscuousHint>(*link, options.promiscuous);
     }
-    eth_link::ExternalLink& external = hint ? static_cast<eth_link::ExternalLink&>(*hint) : *link;
+    eth_link::ExternalLink* const physical = hint ? static_cast<eth_link::ExternalLink*>(hint.get()) : link.get();
+    const auto& primary = physical ? *physical : *hostLink;
+    const auto& primaryName = physical ? options.interface_name : options.host_interface_name;
 
     ParticipantRuntimeOptions runtimeOptions{options.participant, options.registry_uri};
     // Bounded so that stopping fits in the time Windows grants a closed console (run_bridge.hpp).
     runtimeOptions.shutdown_timeout = kSilKitShutdownTimeout;
     ParticipantRuntime runtime = connect_to_registry(runtimeOptions);
     auto& controller = *runtime.participant().CreateEthernetController("EthernetBridge", options.network);
-    EthernetBridge bridge(controller, external, options.bridge);
+    EthernetBridge bridge(controller, EthernetBridgeLinks{physical, hostLink.get()}, options.bridge);
 
     // Start forwarding before the lifecycle reaches Running: peers may start sending as soon as
     // they see this participant Running, and the link and the SIL Kit handlers must be ready by
@@ -220,8 +239,14 @@ int run(const BridgeOptions& options)
     // The mark on the interface, once it is open: only then does the link know the device's own
     // name (Npcap's pcap name for a connection name). The first count is in the first link line.
     share.emplace(
-        bridge_runtime::DeviceMark::place(bridge_runtime::kEthernetDevice, device_mark_identity(external.device_identity())),
-        "interface '" + options.interface_name + "'");
+        bridge_runtime::DeviceMark::place(bridge_runtime::kEthernetDevice, device_mark_identity(primary.device_identity())),
+        "interface '" + primaryName + "'");
+    if (physical && hostLink)
+    {
+        hostShare.emplace(
+            bridge_runtime::DeviceMark::place(bridge_runtime::kEthernetDevice, device_mark_identity(hostLink->device_identity())),
+            "host interface '" + options.host_interface_name + "'");
+    }
     // The first link line, before the lifecycle starts (a program that waits for Running has read it).
     const std::string firstLinkLine =
         bridge_runtime::format_link_line("link", link_line_value(bridge.health().link_state)) + share->link_keys();
@@ -242,19 +267,23 @@ int run(const BridgeOptions& options)
 
     bridge_runtime::RunBridgeOptions runOptions;
     runOptions.tag = kTag;
-    runOptions.ready_line = format_start_line(options, external.describe(), external.promiscuous());
+    const std::string linkDescription = physical && hostLink
+                                            ? primary.describe() + " and host " + hostLink->describe()
+                                            : primary.describe();
+    runOptions.ready_line = format_start_line(options, linkDescription, primary.promiscuous());
     runOptions.statistics_interval = options.statistics_interval;
     runOptions.link_line_printed = firstLinkLine;
     std::unique_ptr<bridge_runtime::NothingCameHint> nothingCame;
-    if (reaches_real_adapters(*options.backend))
+    if (hint)
     {
         nothingCame = std::make_unique<bridge_runtime::NothingCameHint>(
-            [&bridge, &external] {
-                return nothing_came_warning(external.describe(), bridge.this_computer_addresses().has_value(),
+            [&bridge, &primary] {
+                return nothing_came_warning(primary.describe(), bridge.this_computer_addresses().has_value(),
                                             bridge_runtime::kNothingCameAfter);
             });
     }
-    EthernetBridgeHooks hooks(bridge, hint.get(), std::move(nothingCame), options.interface_name, *share);
+    const std::string interfaceNames = hostShare ? primaryName + " and " + options.host_interface_name : primaryName;
+    EthernetBridgeHooks hooks(bridge, hint.get(), std::move(nothingCame), interfaceNames, *share, hostShare ? &*hostShare : nullptr);
     return bridge_runtime::run_bridge(runtime, hooks, runOptions);
 }
 

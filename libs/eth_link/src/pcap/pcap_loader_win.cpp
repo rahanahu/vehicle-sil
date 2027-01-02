@@ -18,14 +18,19 @@
 #endif
 // clang-format off
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <iphlpapi.h>
+#include <netioapi.h>
 // clang-format on
 
 #include "pcap_api.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
+#include <cstring>
+#include <string_view>
 
 // Older headers of the toolchain may lack these (Windows has them from 8 on, and 7 with an update).
 #ifndef LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
@@ -47,6 +52,7 @@ static_assert(sizeof(timeval) == 2 * sizeof(long) && offsetof(timeval, tv_usec) 
 /// system directory. Without these flags it would go on to the current directory and PATH. A DLL
 /// that is in the process already is used wherever it came from (Windows does not search then).
 constexpr DWORD kLibrarySearch = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+constexpr wchar_t kNpcapParameters[] = L"SYSTEM\\CurrentControlSet\\Services\\npcap\\Parameters";
 
 /// How long a wait lasts when the library has no event to wait on.
 constexpr DWORD kWaitWithoutEventMs = 10;
@@ -149,6 +155,46 @@ private:
     const HANDLE stop_;
 };
 
+class WindowsAddressWatch final : public PcapAddressWatch
+{
+public:
+    ~WindowsAddressWatch() override
+    {
+        if (addresses_ != nullptr)
+        {
+            CancelMibChangeNotify2(addresses_);
+        }
+        if (interfaces_ != nullptr)
+        {
+            CancelMibChangeNotify2(interfaces_);
+        }
+    }
+
+    bool start() noexcept
+    {
+        return NotifyUnicastIpAddressChange(AF_INET, address_changed, this, FALSE, &addresses_) == NO_ERROR &&
+               NotifyIpInterfaceChange(AF_UNSPEC, interface_changed, this, FALSE, &interfaces_) == NO_ERROR;
+    }
+
+    [[nodiscard]] std::uint64_t generation() const noexcept override { return generation_.load(); }
+
+private:
+    // Windows owns the row. The callbacks only invalidate the snapshot, so cancellation on
+    // the link's thread cannot wait for any lock held by the caller.
+    static void CALLBACK address_changed(PVOID context, PMIB_UNICASTIPADDRESS_ROW, MIB_NOTIFICATION_TYPE) noexcept
+    {
+        ++static_cast<WindowsAddressWatch*>(context)->generation_;
+    }
+    static void CALLBACK interface_changed(PVOID context, PMIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE) noexcept
+    {
+        ++static_cast<WindowsAddressWatch*>(context)->generation_;
+    }
+
+    std::atomic<std::uint64_t> generation_{0};
+    HANDLE addresses_ = nullptr;
+    HANDLE interfaces_ = nullptr;
+};
+
 class WindowsLibrary final : public PcapLibrary
 {
 public:
@@ -173,12 +219,65 @@ public:
 
     [[nodiscard]] std::unique_ptr<PcapInterfaceWatch> make_watch(const std::string&) const override { return nullptr; }
 
-    /// The names Windows shows for the network connections ("Ethernet 2") and their MAC addresses, by
-    /// adapter identifier.
+    [[nodiscard]] std::unique_ptr<PcapAddressWatch> make_address_watch() const override
+    {
+        auto watch = std::make_unique<WindowsAddressWatch>();
+        if (!watch->start())
+        {
+            return nullptr;
+        }
+        return watch;
+    }
+
+    [[nodiscard]] std::string host_delivery_blocker(const std::string& device) const override
+    {
+        // Npcap 1.90 reverses the effect of SENDTORX and SENDTORX_CLEAR for adapters configured
+        // through the legacy driver-wide setting. Never rely on per-handle switching there.
+        DWORD size = 0;
+        constexpr wchar_t setting[] = L"SendToRxAdapters";
+        const auto query = RegGetValueW(HKEY_LOCAL_MACHINE, kNpcapParameters, setting, RRF_RT_REG_SZ, nullptr, nullptr, &size);
+        if (query == ERROR_FILE_NOT_FOUND || query == ERROR_PATH_NOT_FOUND || query == ERROR_UNSUPPORTED_TYPE)
+        {
+            return {};
+        }
+        std::wstring value(size / sizeof(wchar_t) + 1, L'\0');
+        if (query != ERROR_SUCCESS ||
+            RegGetValueW(HKEY_LOCAL_MACHINE, kNpcapParameters, setting, RRF_RT_REG_SZ, nullptr, value.data(), &size) != ERROR_SUCCESS)
+        {
+            return "could not read the Npcap SendToRxAdapters setting";
+        }
+        const auto guid = device.find('{');
+        if (guid == std::string::npos)
+        {
+            return {};
+        }
+        // The setting names adapters as "\Device\{GUID}", with a semicolon between each pair.
+        const auto adapter = widen("\\Device\\" + device.substr(guid));
+        std::wstring_view remaining(value.c_str());
+        while (!remaining.empty())
+        {
+            const auto separator = remaining.find(L';');
+            const auto entry = remaining.substr(0, separator);
+            if (entry.size() == adapter.size() &&
+                CompareStringOrdinal(entry.data(), static_cast<int>(entry.size()), adapter.data(), static_cast<int>(adapter.size()), TRUE) ==
+                    CSTR_EQUAL)
+            {
+                return "the adapter uses the legacy Npcap SendToRxAdapters setting";
+            }
+            if (separator == std::wstring_view::npos)
+            {
+                break;
+            }
+            remaining.remove_prefix(separator + 1);
+        }
+        return {};
+    }
+
+    /// The names and addresses Windows assigns to each adapter, by adapter identifier.
     [[nodiscard]] std::vector<PcapConnectionName> connection_names() const override
     {
         std::vector<PcapConnectionName> names;
-        const ULONG flags = GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+        const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
         ULONG size = 16 * 1024;
         std::vector<ULONG64> buffer; // 8 byte units: the alignment the adapter structures need
         ULONG result = ERROR_BUFFER_OVERFLOW;
@@ -202,6 +301,19 @@ public:
                     MacAddress address;
                     std::copy_n(adapter->PhysicalAddress, address.bytes.size(), address.bytes.begin());
                     name.hardware_address = address;
+                }
+                for (const auto* unicast = adapter->FirstUnicastAddress; unicast != nullptr; unicast = unicast->Next)
+                {
+                    const auto& socket = unicast->Address;
+                    if (socket.lpSockaddr != nullptr && socket.iSockaddrLength >= static_cast<int>(sizeof(sockaddr_in)) &&
+                        socket.lpSockaddr->sa_family == AF_INET &&
+                        (unicast->DadState == IpDadStatePreferred || unicast->DadState == IpDadStateDeprecated))
+                    {
+                        const auto* ipv4 = reinterpret_cast<const sockaddr_in*>(socket.lpSockaddr);
+                        std::array<std::uint8_t, 4> bytes{};
+                        std::memcpy(bytes.data(), &ipv4->sin_addr, bytes.size());
+                        name.ipv4_addresses.push_back(bytes);
+                    }
                 }
                 names.push_back(std::move(name));
             }
@@ -275,7 +387,7 @@ bool npcap_asks_for_elevation() noexcept
     // Npcap's installer writes AdminOnly (1: administrators only) under its service's parameters.
     DWORD adminOnly = 0;
     DWORD size = sizeof(adminOnly);
-    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\npcap\\Parameters", L"AdminOnly",
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, detail::kNpcapParameters, L"AdminOnly",
                      RRF_RT_REG_DWORD, nullptr, &adminOnly, &size) != ERROR_SUCCESS ||
         adminOnly != 1)
     {

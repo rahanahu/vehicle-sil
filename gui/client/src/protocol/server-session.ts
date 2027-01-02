@@ -61,6 +61,7 @@ import {
   readServerAllowed,
   readServerProblem,
 } from './server-common';
+import { readConnectSelection, type ConnectSelection } from './connect';
 
 /**
  * A participant in the session summary (the participant events laid over each other per name; fields not received yet
@@ -325,7 +326,7 @@ export interface SessionIntent {
   stop_at_ms?: number;
   late_tolerance_ms?: number;
   strict?: boolean;
-  connect?: Record<string, string>;
+  connect?: Record<string, ConnectSelection>;
   time_policy?: Open<'realtime' | 'free'>;
 }
 
@@ -371,7 +372,7 @@ const readSessionIntent = (value: unknown, path: string, u: Unreadable): Session
     if (read !== undefined) out.params = read;
   }
   if (f['connect'] !== undefined) {
-    const read = field(f, path, 'connect', soft(partlyRecord(string, u), undefined, u));
+    const read = field(f, path, 'connect', soft(record(readConnectSelection), undefined, u));
     if (read !== undefined) out.connect = read;
   }
   if (f['speed'] !== undefined) {

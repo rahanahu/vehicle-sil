@@ -2,7 +2,7 @@
 
 [English](../ethernet-bridge.md)
 
-`vehicle_sil_ethernet_bridge` は、SIL Kit の Ethernet ネットワークと SIL Kit の外部のインターフェースの間で、イーサネットのフレームを書き換えずに双方向に転送します。実時間で動き、時刻同期には参加しません。このドキュメントには、このブリッジだけのこととして、接続の手順、引数、バックエンドごとの動作、フィルターとループの防止、ライブラリの API、確認した範囲が書いてあります。すべてのブリッジがランチャーと共有すること（ランチャーが渡す引数、`--describe`、終了コード、ブリッジが出す行、デバイスの印）は、[bridge-contract.md](bridge-contract.md) にあります。
+`vehicle_sil_ethernet_bridge` は、SIL Kit の Ethernet ネットワークと SIL Kit の外部のインターフェース（最大 2 つ）の間で、宛先に応じてフレームを転送します。実時間で動き、時刻同期には参加しません。このドキュメントには、このブリッジだけのこととして、接続の手順、引数、バックエンドごとの動作、フィルターとループの防止、ライブラリの API、確認した範囲が書いてあります。すべてのブリッジがランチャーと共有すること（ランチャーが渡す引数、`--describe`、終了コード、ブリッジが出す行、デバイスの印）は、[bridge-contract.md](bridge-contract.md) にあります。
 
 | 接続する相手 | `--backend` | OS | インストールするもの | 確認した範囲 |
 |---|---|---|---|---|
@@ -94,7 +94,7 @@ vehicle_sil_ethernet_bridge --registry-uri silkit://127.0.0.1:8500 --network ETH
 
 ```
 vehicle_sil_ethernet_bridge --list-targets [--backend <backend>] [--json]
-vehicle_sil_ethernet_bridge --registry-uri <silkit://host:port> --network <name> [--backend <tap|packet|npcap|pcap>] --interface <name> [options]
+vehicle_sil_ethernet_bridge --registry-uri <silkit://host:port> --network <name> [--backend <tap|packet|npcap|pcap>] [--interface <name>] [--host-interface <name>] [options]
 vehicle_sil_ethernet_bridge --describe --network <name> [--backend <backend>] --interface <name> [options]
 ```
 
@@ -107,7 +107,8 @@ vehicle_sil_ethernet_bridge --describe --network <name> [--backend <backend>] --
 | `--stats-every-ms <ms>` | 動いている間にも統計の行を出します。最初の間隔で 1 回、その後は数が変わった間隔ごとに出します（100〜3600000）。指定しなければ、止まるときに 1 回だけです（「[統計](#統計)」）。 |
 | `--describe` | ブリッジが何かを JSON で標準出力に書いて終わります（「[設定ファイルから起こす](#設定ファイルから起こす)」を参照）。 |
 | `--backend <tap\|packet\|npcap\|pcap>` | 外部のインターフェースの開き方です（既定は Linux で `packet`、Windows で `npcap`。「[バックエンド](#バックエンド)」）。 |
-| `--interface <name>` | 接続するインターフェースです（必須。「最初に見つかったもの」は選びません）。 |
+| `--interface <name>` | 主回線です。2 つのインターフェースのうち、少なくとも一方を指定します。 |
+| `--host-interface <name>` | ホスト用の回線です（Windows は Npcap、Linux は TAP）。主回線とは別の NIC を選びます。 |
 | `--ethertype <hex>,...` | 通す EtherType です（`0x` で始まる 16 進。繰り返すと追加されます）。 |
 | `--src-mac <mac>,...` | SIL Kit 側の MAC アドレスです（`:` か `-` で区切った 6 バイト。繰り返すと追加されます）。 |
 | `--all-frames` | フィルターをかけません（`--ethertype`、`--src-mac` とは一緒に使えません）。 |
@@ -170,7 +171,7 @@ veth のペアをケーブルの代わりにします。ブリッジが一方の
 | 2 | ブリッジに `CAP_NET_RAW` を与えます（「[`packet`](#packet)」）。 | 何も出ません。 |
 | 3 | 別の端末で、もう一方の端を見ます。 | `tcpdump` が待ちます。 |
 | 4 | 例を速さ 1、`--connect ETH=vsil0` で実行します。 | `outside: ETH -> vsil0 (bridge.ETH)` の行、参加者の表に `stopped (SIGTERM), exit code 0` の `bridge.ETH`、`passed: 0 errors, 0 warnings, 0 notes` が出ます。 |
-| 5 | `tcpdump` の出力を見ます。 | Sensor（`02:00:00:00:00:01`）と Display（`02:00:00:00:00:02`）の間のフレーム（EtherType `0x88b5`）が、例が動く 1 秒間に 20 ほど出ます。 |
+| 5 | 実行結果とキャプチャを確認します。 | Sensor と Display が送受信します。両方の MAC が SIL Kit 側に登録されるため、このユニキャストは回線に出ません。 |
 | 6 | veth のペアと権限を消します。 | 何も出ません。 |
 
 手順 1 と 2 のコマンド:
@@ -196,12 +197,7 @@ cd build/<preset>/examples/ethernet
 PATH="$PWD/../../bridges/ethernet:$PATH" ../../tools/launch/vehicle_sil_launch run simulation.yaml --speed 1 --connect ETH=vsil0
 ```
 
-手順 5 で `tcpdump` が出す最初のフレームは、次のようになります。
-
-```
-02:00:00:00:00:01 > 02:00:00:00:00:02, ethertype Unknown (0x88b5), length 60:
-02:00:00:00:00:02 > 02:00:00:00:00:01, ethertype Unknown (0x88b5), length 60:
-```
+Ctrl+C で `tcpdump` を終了します。Wireshark で送受信を見るには、後述の参加者のトレースを使います。
 
 手順 6 のコマンド:
 
@@ -608,7 +604,7 @@ Windows での DLL の探し方は、次のとおりです。
 
 ブリッジは、「[プロミスキャス](#プロミスキャス)」のとおりにライブラリにプロミスキャスを要求します。プロミスキャスを受け付けないアダプターを、本物の Npcap が開けないエラーにするのか、プロミスキャスなしで何も言わずに開くのかは、**未確認**です。
 
-**チェックサムが未完成のフレームは見分けられません。** pcap のライブラリは、そのフラグを渡さないからです。同じ PC の OS が送信したフレーム（「[同じ PC の OS のネットワークスタックと通信する](#同じ-pc-の-os-のネットワークスタックと通信する)」）は、チェックサムのフィールドが正しくないまま SIL Kit へ渡り、`ext_checksum_incomplete` は 0 のままで、警告も出ません。Linux でこれを知りたいときは `packet` を使います。
+Npcap と libpcap はチェックサムオフロードのフラグを渡しません。送信元の PC でキャプチャすると、NIC が計算を終える前の値が見えることがあります。Windows での処理は下記を参照してください。
 
 #### Linux の `pcap` だけの動作
 
@@ -681,9 +677,27 @@ this user may not open 'va' in promiscuous mode with libpcap (result -11, the re
 
 #### Windows で PC の中だけで接続する
 
-Windows には TAP デバイスに当たるバックエンドがありません。PC の中のソフトどうしを接続するには、Windows に付属する仮想のアダプター「Microsoft KM-TEST Loopback Adapter」をインストールし、ブリッジと相手のソフトの両方が、そのアダプターを Npcap で開きます。同じアダプターを Wireshark で開けば、SIL Kit から出たフレームを見られます。同じアダプターを Npcap で開いたソフトどうしでは、フレームは両方向に通り、VLAN タグも保たれます。
+SIL ECU に固有の MAC と IP を割り当て、その IP に直接届く既設の NIC を選びます。Windows では物理 NIC だけでも同じ PC のソケットから通信できます。ブリッジは OS が送信した要求を取り込み、NIC 宛ての応答を Windows の受信側へ渡します。各 NIC で自己送信を除外した 1 つの Npcap ハンドルを使い、捕捉、通常送信、受信側への注入を行います。別の観測用ハンドルには注入したフレームも見えます。
 
-同じ PC で OS の普通のソケット（UDP、TCP）を使うソフトとは: OS がそのアダプターに送信したフレームはブリッジに届きますが、**ブリッジが送信したフレームは OS に届きません**。ブリッジは、自分の送信を受信しない指定（`PCAP_OPENFLAG_NOCAPTURE_LOCAL`）でアダプターを開きます。このアダプターでは、その指定で開いたハンドルから送信したフレームは OS に届かず、指定なしで開いたハンドルから送信した同じフレームは届きました。
+**Npcap が捕捉した時点で、Windows の要求がすでに物理回線に出ている場合があります。** 計測用には隔離した仮想 NIC を追加し、`Find-NetRoute -RemoteIPAddress <SIL-IP>` で SIL 宛ての経路と送信元を確認します。物理 ECU 宛てが物理 NIC のままであることも確認します。ブリッジは Windows の経路を選択せず、IP、転送設定、ファイアウォールも変更しません。同じ L2 セグメントに両方の NIC をつながないでください。[接続例](simulation-connect.md)も参照してください。
+
+物理 NIC 単独では、その NIC の MAC 宛てと、その NIC の IPv4 アドレスを問い合わせる ARP 要求を受信側に渡します。その他のグループ宛ては通常送信です。Npcap が受信注入をサポートしない場合、物理 NIC 単独なら警告して従来の送信を続け、仮想 NIC の指定がある場合はそのリンクの起動に失敗します。
+
+Windows のアドレスやインターフェースの変更通知を受けると、次の配送判断の前に NIC の情報を読み直します。起動時に変更通知や MAC アドレスを取得できない場合、物理 NIC 単独では警告して従来の通常送信に戻り、ホスト専用リンクでは起動を中止します。
+
+Windows からのオフロードを補う対象は、選択した NIC と送信元 MAC・IPv4 が一致し、長さが整合する非断片化 IPv4/UDP（IP オプションなし）で、未計算のチェックサムの形式に合う場合に限ります。一般の破損フレームを修復する機能ではありません。Npcap は送信元を認証できないため、MAC と IP を重複させず、信頼できる試験回線で使ってください。
+
+### Wireshark で内部の通信を見る
+
+物理 NIC のキャプチャには、転送を抑えたフレームが出ません。ビルド先の `examples/ethernet/simulation.yaml` で Sensor のコマンドだけを次のように変え、通信シナリオを実行します。正常終了後、設定ファイルと同じディレクトリの `ethernet.pcap` を開きます。同梱の `trace.silkit.yaml` はコントローラー `ETH` に SIL Kit の `PcapFile` を設定します。自分の ECU ではコントローラー名を合わせ、参加者ごとに出力ファイルを分けます。
+
+```yaml
+command: [sensor/vehicle_sil_eth_sensor_ecu, --silkit-config, trace.silkit.yaml]
+```
+
+```sh
+vehicle_sil_launch run simulation.yaml --scenario scenarios/exchange.yaml
+```
 
 ### 実行中にインターフェースの状態が変わったとき
 
@@ -769,6 +783,12 @@ SIL Kit は、60 バイトより短いフレームを受信側で 0 で埋めま
 ## ループの防止（`MacSideTable`）
 
 同じ 2 つのネットワーク（SIL Kit の Ethernet ネットワークと外部の回線）の間には、ブリッジを 1 つだけ置きます。2 つ置くのは誤った構成で、フレームが 2 つのブリッジを回り続けることがあります。ブリッジは、フレームの送信元 MAC から、見つけられる場合にこの構成を見つけ、そのアドレスのフレームを止めて警告します。どの場合でも止めるとは保証しません（「[ループが止まらない場合](#ループが止まらない場合)」）。OS の設定には頼りません（`vehicle_sil/eth_link/mac_side_table.hpp`）。ブリッジは、外部から来たフレームにも `start()` から MAC のルールを適用します。SIL Kit のコントローラーを有効にする前も同じです（そのフレームは SIL Kit に渡しません）。まだ準備のできていないブリッジが、別のブリッジが SIL Kit に渡したフレームを外へ送り返し続けることはありません。
+
+### 転送先の決め方
+
+ブリッジはネットワークごとに送信元 MAC を学習します。既知の SIL Kit 宛てのユニキャストは SIL Kit 内にとどまります。SIL Kit から既知の外部宛てに送るときは学習した回線だけに転送します。外部の回線間では直接中継しません。未学習の宛先、ARP 要求などのブロードキャスト、マルチキャストは、フィルターを通れば両方の回線に届くことがあります。学習だけで隔離は保証できません。
+
+動的な登録は、その送信元から実時間で 5 分間通信がないと失効します。同じ側で再起動した ECU は同じアドレスを使えます。登録中に別の側へ移すと競合を検出します。`--src-mac` で登録したアドレスと競合による遮断は失効しません。
 
 ### MAC のルール
 
@@ -970,7 +990,7 @@ packet ソケットと pcap のライブラリは、オプションに `promiscu
 
 | 関数 | 動作 |
 |---|---|
-| `start()` | 外部リンクを開始し、SIL Kit のフレームのハンドラーを RX の向きだけで登録し、送信の確認のハンドラーを登録します。 |
+| `start()` | 指定した外部リンクをすべて開始し、SIL Kit のフレームのハンドラーを RX の向きだけで登録し、送信の確認のハンドラーを登録します。 |
 | `start_controller()` | コントローラーを `Activate()` します。 |
 | `stop()` | SIL Kit のフレームのハンドラーを解除し、外部リンクを止め、送信の確認のハンドラーを解除し、コントローラーを `Deactivate()` します。 |
 | `fault()` | `Fault` の理由を返します。 |

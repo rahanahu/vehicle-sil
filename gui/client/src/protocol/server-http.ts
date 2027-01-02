@@ -1,3 +1,4 @@
+import type { ConnectSelection } from './connect';
 /**
  * HTTP API (`api/*`) request/response shapes and readers decided by the GUI server.
  */
@@ -245,7 +246,7 @@ export interface CheckRequest {
    * other than `none` must be a `value` that the last `POST api/connections` of that network gave with `usable: true`
    * (else 400 target-not-listed); a network that the file lacks is left out by the launcher, with a note.
    */
-  connect?: Record<string, string>;
+  connect?: Record<string, ConnectSelection>;
   /** The time policy of a run connected outside (a name that the launcher takes, e.g. `free`; it decides what it allows). */
   time_policy?: string;
 }

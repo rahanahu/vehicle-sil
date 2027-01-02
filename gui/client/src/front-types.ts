@@ -1,3 +1,4 @@
+import { copyConnectMap, type ConnectSelection } from './protocol/connect';
 import type { AbortSignalLike } from './abort-signal';
 import type { ManualInputs } from './manual-inputs';
 import type { LaunchDraft, LaunchDraftOptions } from './launch-draft';
@@ -402,11 +403,13 @@ export interface Intent {
   late_tolerance_ms?: number;
   strict?: boolean;
   /**
-   * Network name to where it is connected outside the simulation: a `value` that `connections()` gave with `usable`
-   * true, as written there, or `'none'` (SIL Kit only; the same as leaving the network out). The server refuses a value
-   * that its last list of that network did not give (`target-not-listed`).
+   * Network name to where it is connected outside the simulation. Pass a scalar target `value` that `connections()`
+   * gave with `usable` true (or `'none'` for SIL Kit only, the same as leaving the network out), or for Ethernet an
+   * `EthernetConnect` object `{ physical?, virtual? }` selecting physical and/or virtual NICs independently (omitted
+   * sides stay disconnected). The server refuses any target that its last list of that network did not give
+   * (`target-not-listed`).
    */
-  connect?: Record<string, string>;
+  connect?: Record<string, ConnectSelection>;
   /** A run connected outside keeps real time (`realtime`, the launcher's default) unless `free` is chosen. */
   time_policy?: Open<'realtime' | 'free'>;
 }
@@ -456,6 +459,8 @@ export type ConnectEntry = ConnectTarget | ConnectListError;
 export interface Outside {
   network: string;
   target: string | null;
+  /** The explicit host-side Ethernet target, when one was selected. */
+  virtual_target?: string;
   /** The bridge (`bridge.<network>`). */
   participant: string | null;
   /** Ethernet: `up`, `down` or `unknown` (null before the bridge has said). */
@@ -1612,9 +1617,60 @@ export function readStartPaused(value: unknown, fallback: boolean): boolean {
   return value;
 }
 
-// Keep pause intent even for accessor-backed options. Absence and an explicit undefined merge differently.
+const INTENT_KNOWN_KEYS = [
+  'vehicle_sil_run_request',
+  'disable',
+  'enable',
+  'manual',
+  'scenario',
+  'case',
+  'after_scenario',
+  'record',
+  'record_after_fail_ms',
+  'record_events',
+  'record_can',
+  'can_max_bytes',
+  'variant',
+  'params',
+  'speed',
+  'start_paused',
+  'stop_at_ms',
+  'late_tolerance_ms',
+  'strict',
+  'connect',
+  'time_policy',
+] as const;
+
+const INTENT_LIST_KEYS = new Set<string>(['disable', 'enable', 'manual', 'record']);
+
+// Snapshot an Intent once: reads every own enumerable key and every inherited/non-enumerable known Intent key
+// at most once, preserves `'key' in intent` presence semantics (e.g. `start_paused: undefined`), and deep-copies
+// `connect`, list fields, and `params`.
 export function copyLaunchIntent(intent: Intent): Intent {
-  const present = 'start_paused' in Object(intent);
-  const { start_paused, ...rest } = intent;
-  return present || start_paused !== undefined ? { ...rest, start_paused } : rest;
+  const source = Object(intent) as Record<string, unknown>;
+  const entries: [string, unknown][] = [];
+  const seen = new Set<string>();
+  const addKey = (key: string) => {
+    if (seen.has(key)) return;
+    seen.add(key);
+    const value = source[key];
+    if (key === 'connect' && value && typeof value === 'object' && !Array.isArray(value)) {
+      entries.push([key, copyConnectMap(value as Record<string, ConnectSelection>)]);
+    } else if (INTENT_LIST_KEYS.has(key) && Array.isArray(value)) {
+      entries.push([key, [...value]]);
+    } else if (key === 'params' && value && typeof value === 'object' && !Array.isArray(value)) {
+      entries.push([key, Object.fromEntries(Object.entries(value))]);
+    } else {
+      entries.push([key, value]);
+    }
+  };
+  for (const key of Object.keys(source)) {
+    addKey(key);
+  }
+  for (const key of INTENT_KNOWN_KEYS) {
+    if (!seen.has(key) && key in source) {
+      addKey(key);
+    }
+  }
+  return Object.fromEntries(entries) as Intent;
 }

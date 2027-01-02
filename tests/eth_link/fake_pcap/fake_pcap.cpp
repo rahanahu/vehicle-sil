@@ -31,6 +31,7 @@
 //   fake-self        answers every frame sent on it as fake0 does, but from the adapter's own
 //                    address 02:00:00:00:00:f2: what this computer's own OS sends on an adapter
 //                    with no device behind it
+//   fake-host{A}     tests the Npcap host receive path
 //
 // fake0, fake1 and fake-self have a link layer address in the list, as libpcap lists it on Linux
 // (a struct sockaddr_ll of the family AF_PACKET, 17): 02:00:00:00:00:f0, 02:00:00:00:00:f1 and
@@ -167,6 +168,8 @@ struct Device
     long closed = 0;
     long reads = 0;
     long snaplen = -1, promisc = -1, timeout = -1, immediate = -1, nonblock = -1, open_flags = -1;
+    int failing_mode = 0;
+    long host_receives = 0;
     std::vector<Bytes> sent;
     std::vector<PcapHandle*> open;
 };
@@ -220,6 +223,7 @@ std::vector<Device>& devices()
             self.answers_from_itself = true;
             self.own_address = 0xf2;
         }
+        add("fake-host{A}", "Fake Npcap host adapter").echoes = true;
         return made;
     }();
     return list;
@@ -266,6 +270,7 @@ struct vehicle_sil::eth_link::detail::PcapHandle
     int nonblock = 0;
     long open_flags = -1; // what pcap_open() got; -1: made by pcap_create()
     bool own_transmissions = true;
+    bool send_to_rx = false;
     std::deque<Bytes> queue;
     Bytes current;
     PcapPacketHeader header{};
@@ -514,6 +519,19 @@ FAKE_PCAP_EXPORT int pcap_next_ex(PcapHandle* handle, PcapPacketHeader** header,
     return 1;
 }
 
+FAKE_PCAP_EXPORT int pcap_setmode(PcapHandle* handle, int mode)
+{
+    using namespace vehicle_sil::eth_link::detail;
+    const std::lock_guard lock(g_mutex);
+    if (!handle->active || mode == handle->device->failing_mode || (mode != kPcapSendToRx && mode != kPcapSendToWire))
+    {
+        copy_text(handle->error, sizeof(handle->error), "requested send mode is unavailable (fake)");
+        return -1;
+    }
+    handle->send_to_rx = mode == kPcapSendToRx;
+    return 0;
+}
+
 FAKE_PCAP_EXPORT int pcap_sendpacket(PcapHandle* handle, const unsigned char* bytes, int size)
 {
     const std::lock_guard lock(g_mutex);
@@ -539,7 +557,14 @@ FAKE_PCAP_EXPORT int pcap_sendpacket(PcapHandle* handle, const unsigned char* by
         return -1;
     }
     const Bytes frame(bytes, bytes + size);
-    device.sent.push_back(frame);
+    if (handle->send_to_rx)
+    {
+        ++device.host_receives;
+    }
+    else
+    {
+        device.sent.push_back(frame);
+    }
     device.dropped += device.drops_per_send;
     for (PcapHandle* const open : device.open)
     {
@@ -548,7 +573,7 @@ FAKE_PCAP_EXPORT int pcap_sendpacket(PcapHandle* handle, const unsigned char* by
             deliver(*open, frame);
         }
     }
-    if ((device.answers || device.answers_from_itself) && frame.size() >= 14)
+    if (!handle->send_to_rx && (device.answers || device.answers_from_itself) && frame.size() >= 14)
     {
         Bytes answer = frame;
         const std::uint8_t from[6] = {0x02, 0x00, 0x00, 0x00, 0x00,
@@ -656,7 +681,7 @@ FAKE_PCAP_EXPORT int fake_pcap_sent(const char* device, int index, unsigned char
 /// pcap_next_ex on an activated capture), and what the last
 /// capture that was opened asked for: "snaplen", "promisc", "timeout", "immediate", "nonblock"
 /// (-1: never asked), "open_flags" (the flags pcap_open() got; -1: the capture was made by
-/// pcap_create()). -2 for anything else.
+/// pcap_create()), and "host_receives" (Npcap receive-path injections). -2 for anything else.
 FAKE_PCAP_EXPORT long fake_pcap_get(const char* device, const char* what)
 {
     const std::lock_guard lock(g_mutex);
@@ -667,6 +692,7 @@ FAKE_PCAP_EXPORT long fake_pcap_get(const char* device, const char* what)
     }
     const std::string key = what;
     if (key == "sent") return static_cast<long>(found->sent.size());
+    if (key == "host_receives") return found->host_receives;
     if (key == "open") return static_cast<long>(found->open.size());
     if (key == "closed") return found->closed;
     if (key == "reads") return found->reads;
@@ -682,7 +708,8 @@ FAKE_PCAP_EXPORT long fake_pcap_get(const char* device, const char* what)
 /// "read_fails" (1: reading fails from now on), "drops" (adds to the count of dropped frames),
 /// "npcap_text" (1: a failed send has the text that Npcap gives, 0: libpcap's), "refuse_promisc"
 /// (1: opening in promiscuous mode fails, as an adapter that refuses it with an error: pcap_activate()
-/// returns -11, pcap_open() fails with the text; 0: as the device is).
+/// returns -11, pcap_open() fails with the text; 0: as the device is), "failing_mode"
+/// (the pcap_setmode argument to refuse, 0: none).
 /// Returns 0, or -2 for anything else.
 FAKE_PCAP_EXPORT int fake_pcap_set(const char* device, const char* what, long value)
 {
@@ -710,6 +737,11 @@ FAKE_PCAP_EXPORT int fake_pcap_set(const char* device, const char* what, long va
     if (key == "npcap_text")
     {
         found->npcap_text = value != 0;
+        return 0;
+    }
+    if (key == "failing_mode")
+    {
+        found->failing_mode = static_cast<int>(value);
         return 0;
     }
     if (key == "refuse_promisc")

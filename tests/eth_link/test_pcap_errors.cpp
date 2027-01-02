@@ -412,19 +412,19 @@ TEST_CASE(pcap_api_names_every_function_it_does_not_find)
     CHECK(std::find(asked.begin(), asked.end(), "pcap_open") == asked.end());
     CHECK_EQ(asked.size(), std::size_t{17});
 
-    // Npcap is: the link opens its captures with it.
+    // Npcap needs pcap_open and probes for the optional pcap_setmode.
     asked.clear();
-    auto without_open = [&](const char* name) -> void* {
+    auto without_open_or_mode = [&](const char* name) -> void* {
         asked.emplace_back(name);
-        return std::strcmp(name, "pcap_open") == 0 ? nullptr : &something;
+        return std::strcmp(name, "pcap_open") == 0 || std::strcmp(name, "pcap_setmode") == 0 ? nullptr : &something;
     };
-    const auto [npcapApi, npcapMissing] = bind_pcap_api(without_open, PcapWaitKind::Event, PcapFlavor::Npcap);
+    const auto [npcapApi, npcapMissing] = bind_pcap_api(without_open_or_mode, PcapWaitKind::Event, PcapFlavor::Npcap);
     CHECK_EQ(npcapMissing.size(), std::size_t{1});
     CHECK_TEXT(npcapMissing.at(0), "pcap_open");
-    CHECK(npcapApi.open == nullptr && npcapApi.create != nullptr);
-    CHECK_EQ(asked.size(), std::size_t{18});
+    CHECK(npcapApi.open == nullptr && npcapApi.setmode == nullptr && npcapApi.create != nullptr);
+    CHECK_EQ(asked.size(), std::size_t{19});
     const auto [fullApi, fullMissing] = bind_pcap_api([](const char*) -> void* { return &something; }, PcapWaitKind::Event, PcapFlavor::Npcap);
-    CHECK(fullMissing.empty() && fullApi.open != nullptr);
+    CHECK(fullMissing.empty() && fullApi.open != nullptr && fullApi.setmode != nullptr);
 }
 
 #ifdef _WIN32

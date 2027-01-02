@@ -191,7 +191,8 @@ std::string format_run_text(const RunReport& report)
     // --connect: the networks connected to a real bus, each through its bridge (the last rows below).
     for (const runner::RunOutside& o : run.outside)
     {
-        out += "outside: " + o.network + " -> " + o.target + " (" + o.participant + ")";
+        out += "outside: " + o.network + " -> " + config::connect_target_text(o.target, o.virtual_target) + " (" +
+               o.participant + ")";
         if (o.to_outside && o.from_outside)
         {
             out += ": " + std::to_string(*o.to_outside) + (*o.to_outside == 1 ? " frame out, " : " frames out, ") +
@@ -787,6 +788,10 @@ void detail::write_run_json(vehicle_sil::json::JsonWriter& w, std::string_view k
             w.begin_object();
             w.string("network", o.network);
             w.string("target", o.target);
+            if (o.virtual_target)
+            {
+                w.string("virtual_target", *o.virtual_target);
+            }
             w.string("participant", o.participant);
             const auto count = [&w](const char* name, const std::optional<std::uint64_t>& value) {
                 if (value)

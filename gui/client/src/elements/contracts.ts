@@ -414,11 +414,13 @@ export interface VsilElementContracts {
     {
       network?: string | undefined;
       file?: string | undefined;
+      'network-kind'?: 'can' | 'ethernet' | undefined;
     },
     VsilPartProps & {
       draft?: LaunchDraft | null | undefined;
       network?: string | null | undefined;
       file?: string | null | undefined;
+      networkKind?: 'can' | 'ethernet' | null | undefined;
     }
   >;
   'vsil-outside': ElementContract<VsilOutsideElement, Record<never, never>, VsilPartProps>;

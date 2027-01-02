@@ -606,6 +606,16 @@ vehicle_sil_launch run --speed 1 --connect "ETH_EXT=vEthernet (A)" --connect J19
 vehicle_sil_launch run --speed 1 --connect ETH_EXT=tap:vsil0 --connect J1939_CAN1=can0 simulation.yaml   # Linux
 ```
 
+各 Ethernet ネットワークでは、物理と仮想のインターフェースを個別に指定できます。物理側は `--connect`、仮想側は `--connect-virtual` で指定します。どちらか一方でも指定すると、そのネットワークのブリッジが 1 つ起動し、[実行時間の方針](simulation-connect.md#外につながる実行の時間--time-policy)が適用されます。両方を省略すると SIL Kit 内だけで通信します。
+
+```sh
+vehicle_sil_launch run --connect "ETH_EXT=Ethernet 2" --connect-virtual "ETH_EXT=vEthernet (Bench)" simulation.yaml
+vehicle_sil_launch run --connect ETH_EXT=enp3s0 --connect-virtual ETH_EXT=vsil0 simulation.yaml
+vehicle_sil_launch run --connect-virtual ETH_EXT=vsil0 simulation.yaml
+```
+
+仮想側には Linux では TAP デバイス名（`tap:` は省略可）、Windows では Npcap アダプター名（`npcap:` は省略可）を指定します。従来の Linux の指定 `--connect ETH_EXT=tap:vsil0` でも TAP デバイス 1 つにつながります。物理・仮想を明示する場合は、同じネットワーク内でも別のネットワーク間でも、アダプターを重複して指定できません。
+
 先は `none` か `[<backend>:]<selector>` です。backend は、ネットワークをどの方式でつなぐかを言います。付けなければ、OS の既定の方式が selector を受けます。
 
 | 種類 | `<backend>:` | OS | ブリッジ | `<selector>` |
@@ -624,8 +634,8 @@ vehicle_sil_launch run --speed 1 --connect ETH_EXT=tap:vsil0 --connect J1939_CAN
 `vehicle_sil_launch connections <file>` は、この PC での各ネットワークの先を、写して使える `--connect` の行で出します（simulation-connect.md の「[つなげる先の一覧](simulation-connect.md#つなげる先の一覧vehicle_sil_launch-connections)」）。
 
 - 先を `none` にすると SIL Kit の中だけで、そのネットワークに `--connect` を書かないのと同じです（スクリプトで「つながない」と書くため）。`none` という名前のインターフェースは、backend を付けて `packet:none` と書きます。
-- 1 台の PC の先を、毎回打たずにファイルに置くには、要求ファイルの `"connect"` に書いて `--request <file>` を渡します。そのとき `--connect` は、1 つのネットワークの先を置き換えるか外します（[simulation-run.md](simulation-run.md#要求ファイル--request) の「要求ファイル（`--request`）」）。
-- 1 つのネットワークは 1 回だけ書きます。ネットワークの名前は最初の `=` までなので、名前に `=` を含むネットワークはつなげません（名前を変えます）。
+- 接続先を PC ごとに保存するには、要求ファイルの `"connect"` に書いて `--request <file>` を渡します。Ethernet は、従来の接続先文字列に加え、任意の `physical` と `virtual` を持つオブジェクトで指定できます。CLI で接続先を指定したネットワークは、ファイル内の選択をまとめて置き換えます。`--connect <network>=none` だけを指定すると両方を外します。[要求ファイル（`--request`）](simulation-run.md#要求ファイル--request)
+- 各オプションで、同じネットワークは 1 回指定できます。ネットワークの名前は最初の `=` までです。名前に `=` を含む場合は、ネットワーク名を変えてください。
 - 先に空白があるときは、引数全体を引用符で囲みます（`--connect "ETH_EXT=vEthernet (A)"`）。
 - ランチャーは、ブリッジを `vehicle_sil_launch` の隣で探し、次に `PATH` の絶対パスのディレクトリで探します。作業ディレクトリと設定ファイルのディレクトリは見ません。探すのは `--connect` で渡したネットワークのブリッジだけなので、`--connect` のない照合の出力は、どの PC でも同じです。ブリッジ（`--describe`、`connections` の一覧、run）は、ブリッジ自身のディレクトリで起動します。設定ファイルのディレクトリでは起動しません。人から受け取ったフォルダーに置かれた DLL を読み込ませないためです。ファイルの participant は、これまでどおり設定ファイルのディレクトリで起動します。
 - ビルド済みのツールのアーカイブでは、`bin/` の `vehicle_sil_launch` の隣に `vehicle_sil_ethernet_bridge` があり、Linux では `vehicle_sil_socketcan_bridge` もあります。Vector XL の CAN のブリッジは入っていません（ビルドします。[bridges.md](bridges.md) の「ビルド」）。
@@ -638,7 +648,7 @@ vehicle_sil_launch run --speed 1 --connect ETH_EXT=tap:vsil0 --connect J1939_CAN
 
 | 種類 | 引数 |
 |---|---|
-| `ethernet` | `--network <network> --backend <backend> --interface <selector>` と、通すフレーム。`--all-frames`（`all_frames: true`）、`--ethertype`（`ethertypes`）、どちらもなければ `--src-mac` で、そのネットワークの ECU が `--describe` に出力した MAC アドレス。`role: test` と `role: bridge` の participant のものは入れません（出力しない ECU や `describe: false` の participant がいる、または出力した ECU が 1 つもないと、誤り `connect-filter`） |
+| `ethernet` | `--network <network> --backend <backend>`、従来の接続先または物理 NIC には `--interface <selector>`、仮想 NIC を明示した場合は `--host-interface <selector>`。通すフレームは `--all-frames`（`all_frames: true`）、`--ethertype`（`ethertypes`）、またはネットワーク上の ECU が報告した MAC アドレスを使う `--src-mac` で指定します。既定のフィルターには ECU の MAC アドレスが必要です（`connect-filter`）。 |
 | `xl` の `can` | `--network <network> --xl-target <virtual か physical> --xl-channel <n>` と、`bitrate` があれば `--bitrate <bitrate>` |
 | `socketcan` の `can` | `--network <network> --interface <selector>` と、`bitrate` があれば `--bitrate <bitrate>`（ブリッジはインターフェースがこの速さで動いているかを確かめるだけで、設定はしません） |
 

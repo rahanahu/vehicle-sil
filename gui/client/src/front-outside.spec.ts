@@ -284,6 +284,153 @@ describe('the front door: connecting outside', () => {
       await expect(stuckDescribe).rejects.toMatchObject({ code: 'closed', outcome: 'unknown' });
     });
 
+    it('deep-snapshots queued check() connect, params, and lists before deduplicating and dispatching', async () => {
+      const rig = await open();
+      const passed = httpExample('check-connect').response;
+
+      // Keep one check in flight so subsequent check() calls queue behind it.
+      const inFlight = rig.front.check({}, { file: 'a.yaml' });
+      const inFlightReq = rig.http.expectOne('api/check');
+
+      const eth = { virtual: 'tap:old' };
+      const dual = { physical: 'eth0', virtual: 'tap:vsil0' };
+      const emptyEth: { physical?: string; virtual?: string } = {};
+      const protoEth = { physical: 'eth2', virtual: 'tap:proto0' };
+      const protoKey = '__proto__';
+      const disable = ['Aux'];
+      const params: Record<string, string | number | boolean> = { gain: 1 };
+      const connect = Object.fromEntries([
+        ['CAN1', 'vcan0'],
+        ['ETH', eth],
+        ['ETH_DUAL', dual],
+        ['ETH_EMPTY', emptyEth],
+        [protoKey, protoEth],
+      ]) as Record<string, string | { physical?: string; virtual?: string }>;
+
+      const callerB = rig.front.check({ connect, disable, params }, { file: 'b.yaml' });
+
+      // Caller B mutates nested Ethernet objects, outer connect map, params, and disable while queued.
+      eth.virtual = 'tap:new';
+      dual.physical = 'eth1';
+      dual.virtual = 'tap:vsil1';
+      emptyEth.physical = 'eth9';
+      protoEth.physical = 'eth3';
+      connect['CAN1'] = 'vcan1';
+      connect['ETH_LATE'] = { virtual: 'tap:late' };
+      disable.push('Extra');
+      params['gain'] = 99;
+
+      // Caller C asks for the exact original snapshot and coalesces with queued caller B.
+      const callerCConnect = Object.fromEntries([
+        ['CAN1', 'vcan0'],
+        ['ETH', { virtual: 'tap:old' }],
+        ['ETH_DUAL', { physical: 'eth0', virtual: 'tap:vsil0' }],
+        ['ETH_EMPTY', {}],
+        [protoKey, { physical: 'eth2', virtual: 'tap:proto0' }],
+      ]) as Record<string, string | { physical?: string; virtual?: string }>;
+      const callerC = rig.front.check(
+        { connect: callerCConnect, disable: ['Aux'], params: { gain: 1 } },
+        { file: 'b.yaml' },
+      );
+
+      // Caller D asks for the mutated value and must NOT coalesce with caller B/C.
+      const callerD = rig.front.check(
+        { connect: { ETH: { virtual: 'tap:new' } } },
+        { file: 'b.yaml' },
+      );
+
+      inFlightReq.flush(passed);
+      await inFlight;
+
+      const queuedReq = await vi.waitFor(() => rig.http.expectOne('api/check'));
+      const queuedBody = queuedReq.request.body as {
+        file: string;
+        disable: string[];
+        params: Record<string, unknown>;
+        connect: Record<string, unknown>;
+      };
+      expect(queuedBody.file).toBe('b.yaml');
+      expect(queuedBody.disable).toEqual(['Aux']);
+      expect(queuedBody.params).toEqual({ gain: 1 });
+      expect(Object.entries(queuedBody.connect)).toEqual([
+        ['CAN1', 'vcan0'],
+        ['ETH', { virtual: 'tap:old' }],
+        ['ETH_DUAL', { physical: 'eth0', virtual: 'tap:vsil0' }],
+        ['ETH_EMPTY', {}],
+        [protoKey, { physical: 'eth2', virtual: 'tap:proto0' }],
+      ]);
+      expect('physical' in (queuedBody.connect['ETH'] as object)).toBe(false);
+      expect(Object.getPrototypeOf(queuedBody.connect)).toBe(Object.prototype);
+
+      queuedReq.flush(passed);
+      const [resB, resC] = await Promise.all([callerB, callerC]);
+      expect(resB.result).toBe('passed');
+      expect(resC.result).toBe('passed');
+      expect(resB).toBe(resC);
+
+      const reqD = await vi.waitFor(() => rig.http.expectOne('api/check'));
+      expect(reqD.request.body).toEqual({
+        file: 'b.yaml',
+        disable: [],
+        connect: { ETH: { virtual: 'tap:new' } },
+      });
+      reqD.flush(passed);
+      expect((await callerD).result).toBe('passed');
+      rig.http.expectNone('api/check');
+    });
+
+    it('preserves inherited Intent getters (read once) on check() and start()', async () => {
+      const rig = await open();
+      const passed = httpExample('check-connect').response;
+      let connectReads = 0;
+      let disableReads = 0;
+      let paramsReads = 0;
+      const eth = { virtual: 'tap:old' };
+      const disable = ['Aux'];
+      const params = { gain: 2 };
+      class Settings {
+        get connect() {
+          connectReads += 1;
+          return { ETH: eth };
+        }
+        get disable() {
+          disableReads += 1;
+          return disable;
+        }
+        get params() {
+          paramsReads += 1;
+          return params;
+        }
+      }
+      const settings = new Settings();
+
+      // Queue behind an in-flight check, then mutate returned references before dispatch.
+      const head = rig.front.check({}, { file: 'head.yaml' });
+      const headReq = rig.http.expectOne('api/check');
+      const queued = rig.front.check(settings, { file: 'b.yaml' });
+      expect(connectReads).toBe(1);
+      expect(disableReads).toBe(1);
+      expect(paramsReads).toBe(1);
+      eth.virtual = 'tap:mutated';
+      disable.push('Extra');
+      params.gain = 99;
+
+      headReq.flush(passed);
+      await head;
+      const req = await vi.waitFor(() => rig.http.expectOne('api/check'));
+      expect(req.request.body).toEqual({
+        file: 'b.yaml',
+        disable: ['Aux'],
+        params: { gain: 2 },
+        connect: { ETH: { virtual: 'tap:old' } },
+      });
+      req.flush(passed);
+      expect((await queued).result).toBe('passed');
+      expect(connectReads).toBe(1);
+      expect(disableReads).toBe(1);
+      expect(paramsReads).toBe(1);
+    });
+
     it('refuses to check an intent with a field it does not know, without sending', async () => {
       const rig = await open();
       const misspelt = { conect: { ETH_EXT: 'fake0' } } as unknown as Parameters<

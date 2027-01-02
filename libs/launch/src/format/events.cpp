@@ -1418,6 +1418,10 @@ void write_run_state_members(Writer& w, const runner::RunState& state)
         w.begin_object({});
         w.string("network", o.network);
         w.string("target", o.target);
+        if (o.virtual_target)
+        {
+            w.string("virtual_target", *o.virtual_target);
+        }
         w.string("participant", o.participant);
         optional_text(w, "link", o.link);
         optional_text(w, "bus", o.bus);

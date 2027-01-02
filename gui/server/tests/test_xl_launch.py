@@ -166,6 +166,23 @@ def test_single_xl_bridge_not_started_and_an_unrelated_bridge_unconfirmed():
     assert bridge_children_reaped(event, run_id="r1", plan=plan)
 
 
+def test_xl_release_matches_both_endpoints_of_an_ethernet_bridge():
+    event = result_event()
+    outside = event["result"]["outside"][1]
+    outside.update(target="packet:eth0", virtual_target="tap:host0")
+    plan = reserve_xl_bridges(
+        DirectXlOwner(instance="server"),
+        {"A": "virtual:1", "B": {"physical": "packet:eth0", "virtual": "tap:host0"}},
+        {"A": VIRTUAL},
+        {("A", "virtual:1"): ListedTarget("can", "xl", (VIRTUAL,)),
+         ("B", "packet:eth0"): ListedTarget("ethernet", "packet"),
+         ("B", "tap:host0"): ListedTarget("ethernet", "tap")},
+    )
+    assert plan is not None and bridge_children_reaped(event, run_id="r1", plan=plan)
+    outside["virtual_target"] = "tap:another"
+    assert not bridge_children_reaped(event, run_id="r1", plan=plan)
+
+
 @pytest.mark.parametrize("extra", ["virtual:1", "xl:virtual:01", "physical:2", "xl:physical:000000002"])
 def test_unreserved_xl_bridge_cannot_be_ignored_at_release(extra):
     owner = DirectXlOwner(instance="server")

@@ -229,7 +229,35 @@ std::vector<config::ConnectRequest> read_connect_arguments(const cli::Args& args
                                       connect->target + "): connect each network once");
             }
         }
+        connect->physical_option = true;
         out.push_back(std::move(*connect));
+    }
+    for (const std::string& given : args.all("connect-virtual"))
+    {
+        std::optional<config::ConnectRequest> connect = config::parse_connect(given);
+        if (!connect)
+        {
+            throw cli::UsageError("--connect-virtual " + given +
+                                  ": write --connect-virtual <network>=<target>, e.g. --connect-virtual ETH_EXT=tap0");
+        }
+        auto existing = std::find_if(out.begin(), out.end(),
+                                     [&](const auto& link) { return link.network == connect->network; });
+        if (existing == out.end())
+        {
+            existing = out.insert(out.end(), config::ConnectRequest{std::move(connect->network),
+                                                                     std::string(config::kNoTarget)});
+        }
+        if (existing->ethernet_fields)
+        {
+            throw cli::UsageError("--connect-virtual " + existing->network +
+                                  " is given twice: select one virtual interface per network");
+        }
+        existing->ethernet_fields = true;
+        existing->virtual_option = true;
+        if (connect->target != config::kNoTarget)
+        {
+            existing->virtual_target = std::move(connect->target);
+        }
     }
     return out;
 }
@@ -436,7 +464,7 @@ ParsedCheck build_check_request(const cli::Args& args, const RequestEnv& env)
                                       "scenario without a simulation configuration");
             }
         }
-        for (const char* rep : {"disable", "enable", "manual", "record", "connect"})
+        for (const char* rep : {"disable", "enable", "manual", "record", "connect", "connect-virtual"})
         {
             if (!args.all(rep).empty())
             {

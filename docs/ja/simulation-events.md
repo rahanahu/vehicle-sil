@@ -231,16 +231,17 @@ vehicle_sil_launch serve --once simulation.yaml   # 標準入力に {"command":"
 | `handed_over` | シナリオが成功して手動制御へ引き継いだか（`after_scenario: "pause"`） |
 | `scenario_over_at_ms` | シナリオが引き継いだ仮想時刻（ミリ秒。引き継ぎ前や引き継ぎなしでは `null`） |
 | `allowed` | 操作ごとに、いま受け付けるか（下の表） |
-| `outside` | 実物のバスにつないだネットワーク（`--connect`）ごとに 1 つの要素です（ブリッジの順）。`--connect` がなければ空の配列です（下記） |
+| `outside` | 外部につないだネットワークごとに 1 要素です。ブリッジの順に並びます（下記）。 |
 
 `outside[]`（[simulation-connect.md](simulation-connect.md#リンクとバスの状態) の「リンクとバスの状態」）:
 
 | キー | 値 |
 |---|---|
-| `network`、`target`、`participant` | ネットワーク、`--connect` が渡したもの、そのブリッジの名前（`bridge.<network>`） |
+| `network`、`target`、`participant` | ネットワーク、従来の接続先または物理側の接続先、ブリッジ名（`bridge.<network>`）。仮想側だけを明示した場合、`target` は `none` です。 |
+| `virtual_target` | 指定した仮想側の接続先。指定しない場合は省略。 |
 | `link` | ブリッジの link の行が言う `"up"`、`"down"`、`"unknown"`。まだ言っていなければ `null` |
 | `bus` | `"active"`、`"passive"`、`"bus-off"`、`"unknown"`。バスの状態を持たないブリッジ（Ethernet）や、まだ言っていないときは `null` |
-| `nothing_received` | ブリッジがバスへフレームを送り、最初のフレームから 10 秒、そこの機器から何も来ていないとき `true`（注記 `connect-nothing-received` と同じ条件） |
+| `nothing_received` | ブリッジがバスへフレームを送り、最初のフレームから 10 秒、そこの機器から何も来ていないとき `true`（注記 `connect-nothing-received` と同じ条件）。仮想インターフェースを明示した場合は集計値で判定せず `false` となり、物理インターフェースに関する案内はブリッジが別途出します。 |
 | `condition` | `"ok"`、`"interrupted"`（リンクが落ちているか、バスが bus-off。実行は続く）、`"degraded"`（下のそれ以外）。両方なら `"interrupted"` |
 | `reasons` | `condition` が `ok` でない理由（`ok` なら空）。順は `link-down`、`bus-off`、`bus-errors`（バスが error passive）、`frames-dropped`（落としたフレームの数が直近 5 秒に増えた）、`loop-suspected`（止めたループの数が直近 5 秒に増えた）、`device-shared`（この実行のものでないブリッジが同じデバイスを使っている間） |
 

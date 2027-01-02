@@ -256,6 +256,11 @@ Executables executables_for(const RunHost& host, const std::filesystem::path& di
                 interpret_list(NetworkKind::Can, "vehicle_sil_vector_xl_bridge",
                                describe(tool, list_arguments(NetworkKind::Can, "xl"))));
         };
+        bridges.resolve_ethernet_aliases = [describe = bridges.describe](const std::filesystem::path& tool) {
+            return resolve_ethernet_aliases_from_list(
+                interpret_list(NetworkKind::Ethernet, "vehicle_sil_ethernet_bridge",
+                               describe(tool, list_arguments(NetworkKind::Ethernet, "npcap"))));
+        };
         return Executables{describe_by_running(host.describe_timeout, directory), std::move(bridges), {}};
     }
     SavedDescriptions saved = read_saved_descriptions(process::path_from_utf8(host.descriptions));
@@ -807,13 +812,34 @@ std::string scenario_peer_incompatibility_message(const Checked& report, const c
                                                   const RunHost& host)
 {
     std::vector<std::string> reasons;
+    const auto connect_option_label = [&]() -> std::string_view {
+        const bool has_virtual =
+            std::ranges::any_of(report.outside,
+                                [](const config::NetworkOutside& o) { return o.virtual_target.has_value(); }) ||
+            std::ranges::any_of(intent.connect, [](const config::ConnectRequest& r) {
+                return r.virtual_target.has_value() || r.virtual_option;
+            });
+        if (!has_virtual)
+        {
+            return "--connect";
+        }
+        const bool has_physical =
+            std::ranges::any_of(
+                report.outside,
+                [](const config::NetworkOutside& o) { return !o.target.empty() && o.target != config::kNoTarget; }) ||
+            std::ranges::any_of(intent.connect, [](const config::ConnectRequest& r) {
+                return (!r.target.empty() && r.target != config::kNoTarget) || r.physical_option ||
+                       (!r.virtual_target.has_value() && !r.virtual_option);
+            });
+        return has_physical ? "--connect / --connect-virtual" : "--connect-virtual";
+    };
     if (!report.outside.empty())
     {
-        reasons.emplace_back("connected external buses (--connect)");
+        reasons.emplace_back("connected external buses (" + std::string(connect_option_label()) + ")");
     }
     else if (!intent.connect.empty())
     {
-        reasons.emplace_back("--connect");
+        reasons.emplace_back(std::string(connect_option_label()));
     }
     if (report.time_lock.locked)
     {
@@ -1548,7 +1574,7 @@ Checked detail::check_file_with_starts(const RunRequest& request, const CheckOpt
         report.outside = std::move(checked.outside);
     }
     const std::vector<std::string> outside = outside_names(report.outside);
-    auto compared = config::check_participants(*report.config, report.participants, version(), outside);
+    auto compared = config::check_participants(*report.config, report.participants, version(), outside, connect);
     report.findings.insert(report.findings.end(), compared.begin(), compared.end());
     drop_unusable_commands(report);
     report.run_timing = config::detail::plan_time_step(*report.config, report, intent.stop_at_ms);

@@ -55,6 +55,7 @@ from .base import (
     Utf8Str,
     _check_unique_names,
 )
+from .connect import ConnectRequestValue
 from .errors import format_validation_error
 from .responses import CanJ1939MessageStatus, CanJ1939Transport
 
@@ -236,7 +237,7 @@ class CheckFileRequest(PrepareRequest):
     can_max_bytes: OmitCanMaxBytes = None
     params: Annotated[dict[StrictStr, ParamScalar] | None, OmitOnly] = None
     strict: OmitBool = False
-    connect: Annotated[dict[NonEmptyStr, StrictStr] | None, OmitOnly] = None
+    connect: Annotated[dict[NonEmptyStr, ConnectRequestValue] | None, OmitOnly] = None
     time_policy: OmitNonEmptyStr = None
     speed: OmitSpeedValue = None
     start_paused: OmitBool = False

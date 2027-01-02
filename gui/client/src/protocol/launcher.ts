@@ -1778,6 +1778,7 @@ export interface OutsideState extends FromLauncher {
   network: string;
   /** What `--connect` gave for the network. */
   target: string | null;
+  virtual_target?: string;
   /** The bridge (`bridge.<network>`). */
   participant: string | null;
   /** Ethernet: up, down or unknown; null before the bridge has said. */
@@ -1793,9 +1794,11 @@ export interface OutsideState extends FromLauncher {
 
 const readOutsideState = (value: unknown, path: string, u?: Unreadable): OutsideState => {
   const f = object(value, path);
+  const virtual = field(f, path, 'virtual_target', soft(optional(string, undefined), undefined, u));
   return withRaw(f, {
     network: field(f, path, 'network', string),
     target: field(f, path, 'target', soft(nullable(string), null, u)),
+    ...(virtual !== undefined ? { virtual_target: virtual } : {}),
     participant: field(f, path, 'participant', soft(nullable(string), null, u)),
     link: field(f, path, 'link', soft(nullable(string), null, u)),
     bus: field(f, path, 'bus', soft(nullable(string), null, u)),

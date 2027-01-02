@@ -2839,6 +2839,111 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         { name: 'c2', ok: true },
       ]);
 
+      // 1b. Nested Ethernet connect object in sweepOptions.intent is deep-snapshotted at sweep() entry,
+      //     so mutating it while case 1 runs does not leak into case 2.
+      const baseEth = { physical: 'eth0', virtual: 'tap:vsil0' };
+      const connectSweepP = rig.front.sweep([{ name: 'eth1' }, { name: 'eth2' }], {
+        file: 'sim.yaml',
+        intent: { connect: { ETH: baseEth } },
+      });
+      await rig.turn();
+      const ethReq1 = rig.http.expectOne('api/run');
+      expect((ethReq1.request.body as Record<string, unknown>)['connect']).toEqual({
+        ETH: { physical: 'eth0', virtual: 'tap:vsil0' },
+      });
+      baseEth.physical = 'eth1';
+      baseEth.virtual = 'tap:vsil1';
+      ethReq1.flush({ instance: 'x', run_id: '33' });
+      await rig.deliver({ type: 'session', session: summary({ phase: 'running' }, 33) });
+      await rig.deliver(endSession(33, true));
+
+      await rig.turn();
+      const ethReq2 = rig.http.expectOne('api/run');
+      expect((ethReq2.request.body as Record<string, unknown>)['connect']).toEqual({
+        ETH: { physical: 'eth0', virtual: 'tap:vsil0' },
+      });
+      ethReq2.flush({ instance: 'x', run_id: '34' });
+      await rig.deliver({ type: 'session', session: summary({ phase: 'running' }, 34) });
+      await rig.deliver(endSession(34, true));
+      const connectSweepRes = await connectSweepP;
+      expect(connectSweepRes.map((r) => ({ name: r.name, ok: r.ok }))).toEqual([
+        { name: 'eth1', ok: true },
+        { name: 'eth2', ok: true },
+      ]);
+
+      // 1c. Per-case nested Ethernet connect object in cases[1].intent is also deep-snapshotted at sweep() entry,
+      //     so mutating it while case 0 runs does not leak into case 1's POST.
+      const caseEth = { physical: 'eth0', virtual: 'tap:vsil0' };
+      const caseSweepP = rig.front.sweep(
+        [{ name: 'case0' }, { name: 'case1', intent: { connect: { ETH: caseEth } } }],
+        { file: 'sim.yaml' },
+      );
+      await rig.turn();
+      const caseReq0 = rig.http.expectOne('api/run');
+      caseEth.physical = 'eth1';
+      caseEth.virtual = 'tap:vsil1';
+      caseReq0.flush({ instance: 'x', run_id: '35' });
+      await rig.deliver({ type: 'session', session: summary({ phase: 'running' }, 35) });
+      await rig.deliver(endSession(35, true));
+
+      await rig.turn();
+      const caseReq1 = rig.http.expectOne('api/run');
+      expect((caseReq1.request.body as Record<string, unknown>)['connect']).toEqual({
+        ETH: { physical: 'eth0', virtual: 'tap:vsil0' },
+      });
+      caseReq1.flush({ instance: 'x', run_id: '36' });
+      await rig.deliver({ type: 'session', session: summary({ phase: 'running' }, 36) });
+      await rig.deliver(endSession(36, true));
+      const caseSweepRes = await caseSweepP;
+      expect(caseSweepRes.map((r) => ({ name: r.name, ok: r.ok }))).toEqual([
+        { name: 'case0', ok: true },
+        { name: 'case1', ok: true },
+      ]);
+
+      // 1d. Reordering or mutating the caller's cases array inside onCaseDone cannot mismatch
+      //     each case's file/name with its snapshotted Ethernet connect selection.
+      const mutableCases = [
+        { name: 'a', file: 'a.yaml', intent: { connect: { ETH: { virtual: 'tap:a' } } } },
+        { name: 'b', file: 'b.yaml', intent: { connect: { ETH: { virtual: 'tap:b' } } } },
+        { name: 'c', file: 'c.yaml', intent: { connect: { ETH: { virtual: 'tap:c' } } } },
+      ];
+      const reorderSweepP = rig.front.sweep(mutableCases, {
+        onCaseDone: (res) => {
+          if (res.index === 0) {
+            [mutableCases[1], mutableCases[2]] = [mutableCases[2]!, mutableCases[1]!];
+            mutableCases.push({
+              name: 'd',
+              file: 'd.yaml',
+              intent: { connect: { ETH: { virtual: 'tap:d' } } },
+            });
+          }
+        },
+      });
+      const expectedRuns = [
+        { id: 37, file: 'a.yaml', virtual: 'tap:a' },
+        { id: 38, file: 'b.yaml', virtual: 'tap:b' },
+        { id: 39, file: 'c.yaml', virtual: 'tap:c' },
+      ];
+      for (const exp of expectedRuns) {
+        await rig.turn();
+        const req = rig.http.expectOne('api/run');
+        expect(req.request.body).toMatchObject({
+          file: exp.file,
+          disable: [],
+          connect: { ETH: { virtual: exp.virtual } },
+        });
+        req.flush({ instance: 'x', run_id: String(exp.id) });
+        await rig.deliver({ type: 'session', session: summary({ phase: 'running' }, exp.id) });
+        await rig.deliver(endSession(exp.id, true));
+      }
+      const reorderRes = await reorderSweepP;
+      expect(reorderRes.map((r) => ({ name: r.name, ok: r.ok }))).toEqual([
+        { name: 'a', ok: true },
+        { name: 'b', ok: true },
+        { name: 'c', ok: true },
+      ]);
+      rig.http.expectNone('api/run');
+
       // 1b. Invalid sweepOptions.intent.start_paused with valid case override rejects up front (0 POST api/run).
       await expect(
         rig.front.sweep([{ name: 'override-ok', intent: { start_paused: true } }], {

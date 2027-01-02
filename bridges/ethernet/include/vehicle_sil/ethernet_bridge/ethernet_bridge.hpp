@@ -12,6 +12,7 @@
 #include <silkit/services/ethernet/fwd_decl.hpp>
 #include <silkit/util/HandlerId.hpp>
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -29,7 +30,7 @@ struct EthernetBridgeOptions
 {
     /// Which frames pass, in both directions (eth_link::FrameFilter).
     eth_link::FrameFilterOptions filter;
-    /// Drop frames by the source MAC rule of eth_link::MacSideTable. Off: whoever runs the bridge
+    /// Learn where to forward unicast and drop source conflicts using eth_link::MacSideTable. Off: whoever runs the bridge
     /// keeps frames from going around in a loop; and on a link that echoes its transmissions
     /// every frame sent out comes back into SIL Kit (start() warns: only the rule drops those).
     /// On a link that says it does not echo, the bridge warns once when a frame like the last
@@ -41,8 +42,8 @@ struct EthernetBridgeOptions
 
 struct EthernetBridgeStatistics
 {
-    std::uint64_t silkit_to_ext = 0;      ///< Frames from SIL Kit sent to the external link.
-    std::uint64_t ext_to_silkit = 0;      ///< Frames from the external link handed to SIL Kit.
+    std::uint64_t silkit_to_ext = 0;      ///< External transmissions, one per link that accepts a frame.
+    std::uint64_t ext_to_silkit = 0;      ///< Frames from external links handed to SIL Kit.
     /// Frames from the external link that this computer did not send: not marked as sent here
     /// (eth_link::LinkEvent::sent_here), not from an address of this computer's adapters
     /// (eth_link::ExternalLink::this_computer_addresses()), and not from an address of the SIL
@@ -82,6 +83,19 @@ struct EthernetBridgeHealth
     eth_link::LinkState link_state = eth_link::LinkState::Unknown;
 };
 
+struct EthernetBridgeLinks
+{
+    eth_link::ExternalLink* physical = nullptr;
+    eth_link::ExternalLink* host = nullptr;
+};
+
+/// Used by the no-device-response hint on the physical link.
+struct ExternalDeviceTraffic
+{
+    std::uint64_t sent = 0;
+    std::uint64_t received = 0;
+};
+
 /// Whether a problem counter grew from `before` to `now`: loop_suspected, mac_unguarded, oversize,
 /// malformed, ext_overruns, ext_queue_full, ext_tx_failures, silkit_tx_failures, ext_checksum_incomplete.
 /// The forwarded, filtered and own_tx_dropped counts are not problems.
@@ -106,8 +120,10 @@ struct EthernetBridgeHealth
 /// How many addresses on both sides a bridge names in warnings; the rest are only counted.
 inline constexpr std::size_t kMaxNamedConflicts = 8;
 
-/// Forwards Ethernet frames, unchanged, in both directions between a SIL Kit Ethernet controller
-/// and an external link, through the frame filter and the MAC rule (EthernetBridgeOptions).
+/// Forwards Ethernet frames between one SIL Kit Ethernet controller and one or two external
+/// links, through the frame filter and the learning MAC table. Each external link reaches SIL
+/// Kit independently. The MAC table selects an external link for known unicast from SIL Kit
+/// and keeps SIL Kit unicast local. Flooded frames from SIL Kit can reach both links.
 ///
 /// Loop prevention:
 ///  - the SIL Kit frame handler is registered for the RX direction only, so the bridge never sees
@@ -120,16 +136,18 @@ inline constexpr std::size_t kMaxNamedConflicts = 8;
 ///    through two bridges started by a device outside may go on. A second bridge is a
 ///    configuration error the rule finds when it can; it does not promise to stop every loop.
 ///
-/// No queue of its own: SIL Kit -> link runs on SIL Kit's receive thread, link -> SIL Kit on the
-/// link's receive thread. Nothing pushes back; lost frames are counted.
+/// No queue of its own: SIL Kit -> links runs on SIL Kit's receive thread. Link -> SIL Kit runs
+/// on each link's receive thread, with SendFrame calls serialized. Lost frames are counted.
 ///
-/// Ownership: the bridge does not own the controller or the link. Both must outlive it.
+/// Ownership: the controller and supplied links must outlive the bridge.
 class EthernetBridge
 {
 public:
     /// Throws std::invalid_argument for options eth_link::FrameFilter or MacSideTable rejects.
     /// The filter's SIL Kit side MAC addresses are learned as on the SIL Kit side at once.
     EthernetBridge(SilKit::Services::Ethernet::IEthernetController& silkit, eth_link::ExternalLink& external,
+                   EthernetBridgeOptions options = {});
+    EthernetBridge(SilKit::Services::Ethernet::IEthernetController& silkit, EthernetBridgeLinks links,
                    EthernetBridgeOptions options = {});
     ~EthernetBridge();
 
@@ -138,8 +156,8 @@ public:
     EthernetBridge(EthernetBridge&&) = delete;
     EthernetBridge& operator=(EthernetBridge&&) = delete;
 
-    /// Starts the external link and registers the SIL Kit handlers: frames from SIL Kit go to the
-    /// link from here on. Call it before the participant's lifecycle starts. The SIL Kit
+    /// Starts the external links and registers the SIL Kit handlers. Call it before the
+    /// participant's lifecycle starts. The SIL Kit
     /// controller is activated by start_controller(); a start() after start_controller() was
     /// called (a restart) activates the controller as well. Throws on failure (eth_link::LinkError
     /// from the link) and leaves the bridge stopped.
@@ -160,7 +178,7 @@ public:
 
     [[nodiscard]] bool running() const noexcept { return running_.load(); }
     [[nodiscard]] EthernetBridgeStatistics statistics() const noexcept;
-    /// The statistics and the link state the link last reported.
+    /// The statistics and an aggregate of the last reported link states.
     [[nodiscard]] EthernetBridgeHealth health() const;
     /// Set once the link reported eth_link::LinkEventKind::Fault: why it stopped working. The
     /// bridge keeps running; the caller decides to stop. start() clears it.
@@ -171,62 +189,64 @@ public:
     [[nodiscard]] std::vector<std::string> take_warnings();
     [[nodiscard]] std::string last_error() const;
     [[nodiscard]] const eth_link::FrameFilter& filter() const noexcept { return filter_; }
-    /// The addresses of this computer's adapters as start() learned them from the link
+    /// The addresses of this computer's adapters as start() learned them from the primary link
     /// (eth_link::ExternalLink::this_computer_addresses()): frames from them do not count in
     /// ext_from_devices. nullopt: the link cannot tell (then they count). Call it from the thread
     /// that calls start().
-    [[nodiscard]] const std::optional<std::vector<eth_link::MacAddress>>& this_computer_addresses() const noexcept
-    {
-        return this_computer_;
-    }
+    [[nodiscard]] const std::optional<std::vector<eth_link::MacAddress>>& this_computer_addresses() const noexcept;
+    [[nodiscard]] ExternalDeviceTraffic physical_traffic() const noexcept;
 
 private:
+    struct ExternalPort
+    {
+        ExternalPort(eth_link::ExternalLink* endpoint, eth_link::MacSideTable::Side attached_side) :
+          link(endpoint), side(attached_side)
+        {
+        }
+
+        eth_link::ExternalLink* const link;
+        const eth_link::MacSideTable::Side side;
+        bool started = false; // guarded by lifecycle_mutex_
+        bool echoes = false; // set before starting the link
+        std::atomic<std::uint64_t> last_sent_mark{0};
+        std::atomic<bool> sent_frame_came_back{false};
+        std::optional<std::vector<eth_link::MacAddress>> this_computer;
+        std::atomic<std::uint64_t> sent{0};
+        std::atomic<std::uint64_t> received_from_devices{0};
+        eth_link::LinkState state = eth_link::LinkState::Unknown; // guarded by error_mutex_
+    };
+
     void on_silkit_frame(const SilKit::Services::Ethernet::EthernetFrameEvent& event);
     void on_silkit_transmit(const SilKit::Services::Ethernet::EthernetFrameTransmitEvent& event);
-    void on_external_event(const eth_link::LinkEvent& event);
-    void on_external_frame(std::span<const std::uint8_t> frame, bool checksum_incomplete, bool sent_here);
-    /// Whether a frame from the outside whose source is on the SIL Kit side is the bridge's own
-    /// coming back. Today: whether the link echoes its transmissions at all. (A link that echoes
-    /// could keep a record of the frames sent and match them here, to find a second bridge.)
-    [[nodiscard]] bool is_own_frame_coming_back(std::span<const std::uint8_t> frame) const noexcept;
+    void transmit(ExternalPort& port, std::span<const std::uint8_t> frame);
+    void on_external_event(ExternalPort& port, const eth_link::LinkEvent& event);
+    void on_external_frame(ExternalPort& port, const eth_link::LinkEvent& event);
+    [[nodiscard]] std::optional<eth_link::MacSideTable::Side> destination_side(std::span<const std::uint8_t> frame) const;
     /// Whether `source` is one of the SIL Kit side's addresses of the filter (--src-mac).
     [[nodiscard]] bool is_listed_silkit_address(const eth_link::MacAddress& source) const noexcept;
-    /// Whether `source` is one of this_computer_.
-    [[nodiscard]] bool is_this_computer(const eth_link::MacAddress& source) const noexcept;
-    /// Undoes start(): removes the SIL Kit frame handler, stops the link if it was started,
+    /// Undoes start(): removes the SIL Kit frame handler, stops the started links,
     /// removes the transmit handler and deactivates the controller if it was activated.
-    void teardown(bool external_started, bool silkit_activated) noexcept;
+    void teardown(bool silkit_activated) noexcept;
     void set_last_error(std::string_view message, std::string_view detail = {});
     void warn(std::string text);
-    /// `seen_first`, `seen_now`: "the external link" or "SIL Kit". `more`: a sentence for the end, or empty.
+    /// `seen_first`, `seen_now`: the names of the conflicting ports. `more`: a sentence for the end, or empty.
     void warn_conflict(const eth_link::MacAddress& address, std::string_view seen_first, std::string_view seen_now,
                        std::string_view more = {});
     void warn_table_full();
 
     SilKit::Services::Ethernet::IEthernetController& silkit_;
-    eth_link::ExternalLink& external_;
+    std::array<ExternalPort, 2> ports_;
     const eth_link::FrameFilter filter_;
     const std::unique_ptr<eth_link::MacSideTable> table_; // null without the MAC guard
 
     std::mutex lifecycle_mutex_;
+    std::mutex silkit_send_mutex_; // serializes SendFrame on the two link receive threads
     std::optional<SilKit::Util::HandlerId> frame_handler_;
     std::optional<SilKit::Util::HandlerId> transmit_handler_;
     std::atomic<bool> running_{false};
     std::atomic<bool> controller_started_{false}; ///< the controller is activated (until stop())
     bool communication_ready_ = false;            ///< start_controller() was called; guarded by lifecycle_mutex_
-    bool link_echoes_ = false; // set by start() before the link starts
-    /// Without the MAC guard on a link that says it does not echo: the bridge compares what comes
-    /// from the outside with the last frame it sent, to say once that the link echoes after all.
-    bool watch_for_sent_frames_ = false; // set by start() before the link starts
-    std::atomic<std::uint64_t> last_sent_mark_{0}; ///< 0: nothing sent yet
-    std::atomic<bool> sent_frame_came_back_{false};
-    /// Set by start() once the link has started, while controller_started_ is false: the link's
-    /// receive thread reads it only after it saw controller_started_ true (set after it).
-    std::optional<std::vector<eth_link::MacAddress>> this_computer_;
-
-    std::atomic<std::uint64_t> silkit_to_ext_{0};
     std::atomic<std::uint64_t> ext_to_silkit_{0};
-    std::atomic<std::uint64_t> ext_from_devices_{0};
     std::atomic<std::uint64_t> own_tx_dropped_{0};
     std::atomic<std::uint64_t> loop_suspected_{0};
     std::atomic<std::uint64_t> mac_unguarded_{0};
@@ -240,9 +260,8 @@ private:
     std::atomic<std::uint64_t> silkit_tx_failures_{0};
     std::atomic<std::uint64_t> ext_checksum_incomplete_{0};
 
-    mutable std::mutex error_mutex_; // also guards link_state_, fault_, warnings_, named_conflicts_
+    mutable std::mutex error_mutex_; // also guards port states, fault_, warnings_, named_conflicts_
     std::string last_error_;
-    eth_link::LinkState link_state_ = eth_link::LinkState::Unknown;
     std::optional<std::string> fault_;
     std::vector<std::string> warnings_;
     std::size_t named_conflicts_ = 0;

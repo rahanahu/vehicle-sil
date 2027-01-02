@@ -1,0 +1,9 @@
+# Pass to one ECU with --silkit-config. Use a different output file for each participant.
+EthernetControllers:
+  - Name: ETH
+    UseTraceSinks: [Capture]
+Tracing:
+  TraceSinks:
+    - Name: Capture
+      Type: PcapFile
+      OutputPath: ethernet.pcap

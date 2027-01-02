@@ -111,6 +111,151 @@ afterEach(() => {
 });
 
 describe('<vsil-connect>', () => {
+  it('shows an automatic draft check refusal without refreshing or clearing the chosen NIC', async () => {
+    const front = fakeFront();
+    front.spies.connections.mockResolvedValueOnce(LIST).mockResolvedValue([]);
+    front.spies.check.mockRejectedValue(
+      new ActionError('target-not-listed', 'list the target again', 'refused'),
+    );
+    const part = await mount('vsil-connect', front, {
+      network: 'ETH_EXT',
+      'network-kind': 'ethernet',
+    });
+    const draft = front.createLaunchDraft({
+      mode: 'fixed',
+      file: 'simulation.yaml',
+      checkMode: 'auto',
+      checkDelayMs: 10,
+    });
+    part.draft = draft;
+    await settle();
+
+    const physical = part.querySelector<HTMLSelectElement>('[data-nic=physical]')!;
+    await open(physical);
+    choose(physical, 'eth0');
+    await settleCheck();
+
+    expect(physical.value).toBe('eth0');
+    expect(draft.get().selection.connect).toEqual({ ETH_EXT: { physical: 'eth0' } });
+    expect(lines(part, 'vsil-findings')).toEqual(['list the target again']);
+    expect(front.spies.connections).toHaveBeenCalledTimes(1);
+    draft.dispose();
+  });
+
+  it('keeps choices for a network named __proto__ when listing SocketCAN targets again', async () => {
+    const front = fakeFront();
+    const network = '__proto__';
+    front.spies.connections.mockResolvedValue([
+      {
+        backend: 'socketcan',
+        value: 'can0',
+        label: 'can0',
+        detail: '',
+        usable: true,
+        reason: null,
+      },
+    ]);
+    const part = await mount('vsil-connect', front, { network, 'network-kind': 'can' });
+    const select = part.querySelector('select')!;
+    await open(select);
+    choose(select, 'can0');
+    await open(select);
+    await settleCheck();
+
+    const connect = { [network]: 'can0' };
+    expect(select.value).toBe('can0');
+    expect(Object.entries(scope(front).draft.get().selection.connect)).toEqual([[network, 'can0']]);
+    expect(front.spies.check).toHaveBeenCalledWith(
+      expect.objectContaining({ connect }),
+      expect.anything(),
+    );
+  });
+
+  it.each(['ETH_EXT', '__proto__'])(
+    'shows legacy TAP on the virtual side of %s and migrates only when edited',
+    async (network) => {
+      const front = fakeFront();
+      const list: ConnectEntry[] = [
+        LIST[0]!,
+        {
+          backend: 'tap',
+          value: 'tap:local',
+          label: 'local',
+          detail: '',
+          usable: true,
+          reason: null,
+        },
+      ];
+      front.spies.connections.mockResolvedValue(list);
+      const part = await mount('vsil-connect', front, {
+        network,
+        'network-kind': 'ethernet',
+      });
+      const { draft } = scope(front);
+      const physical = part.querySelector<HTMLSelectElement>('[data-nic=physical]')!;
+      const virtual = part.querySelector<HTMLSelectElement>('[data-nic=virtual]')!;
+      draft.setConnect(network, 'tap:local');
+      expect(physical.value).toBe('none');
+      expect(virtual.value).toBe('tap:local');
+      await open(virtual);
+      expect(front.spies.connections).toHaveBeenCalledTimes(1);
+      expect(options(physical).map(([value]) => value)).toEqual(['none', 'eth0']);
+      expect(options(virtual).map(([value]) => value)).toEqual(['none', 'tap:local']);
+      expect(draft.get().selection.connect).toEqual({ [network]: 'tap:local' });
+
+      choose(physical, 'eth0');
+      expect(draft.get().selection.connect).toEqual({
+        [network]: { physical: 'eth0', virtual: 'tap:local' },
+      });
+      expect(part.querySelector('[role=status]')?.textContent).toContain('OS routes');
+      choose(virtual, 'none');
+      expect(draft.get().selection.connect).toEqual({ [network]: { physical: 'eth0' } });
+      expect(part.querySelector<HTMLElement>('[role=status]')?.hidden).toBe(true);
+
+      draft.setConnect(network, { physical: 'eth0', virtual: 'tap:missing' });
+      await open(virtual);
+      expect(draft.get().selection.connect).toEqual({ [network]: { physical: 'eth0' } });
+      expect(lines(part, 'vsil-why')[0]).toContain('cleared the virtual NIC');
+      choose(physical, 'none');
+      expect(draft.get().selection.connect).toEqual({ [network]: {} });
+    },
+  );
+
+  it('offers Npcap adapters for both sides without assigning them by name', async () => {
+    const front = fakeFront();
+    front.spies.connections.mockResolvedValue(
+      ['Lab A', 'Lab B'].map((value) => ({
+        backend: 'npcap',
+        value,
+        label: value,
+        detail: '',
+        usable: true,
+        reason: null,
+      })),
+    );
+    const part = await mount('vsil-connect', front, {
+      network: 'ETH_EXT',
+      'network-kind': 'ethernet',
+    });
+    const { draft } = scope(front);
+    const physical = part.querySelector<HTMLSelectElement>('[data-nic=physical]')!;
+    const virtual = part.querySelector<HTMLSelectElement>('[data-nic=virtual]')!;
+    await open(physical);
+    expect(options(virtual)).toEqual(options(physical));
+
+    choose(physical, 'Lab B');
+    expect(part.querySelector('[role=status]')?.textContent).toContain(
+      'sent on the physical network',
+    );
+    expect(virtual.querySelector<HTMLOptionElement>('option[value="Lab B"]')?.disabled).toBe(true);
+    choose(virtual, 'Lab B');
+    expect(draft.get().selection.connect).toEqual({ ETH_EXT: { physical: 'Lab B' } });
+    choose(virtual, 'Lab A');
+    choose(physical, 'none');
+    expect(draft.get().selection.connect).toEqual({ ETH_EXT: { virtual: 'Lab A' } });
+    expect(part.querySelector<HTMLElement>('[role=status]')?.hidden).toBe(true);
+  });
+
   it('offers SIL Kit only and asks for the list only when the user opens the select', async () => {
     const front = fakeFront();
     front.spies.connections.mockResolvedValue(LIST);

@@ -59,6 +59,26 @@ TEST_CASE(parse_connect_splits_at_the_first_equals_sign)
     CHECK(!parse_connect("").has_value());
 }
 
+TEST_CASE(ethernet_interface_fields_use_one_bridge_and_the_platform_virtual_backend)
+{
+    NetworkExternal external;
+    external.all_frames = true;
+    const auto ethernet = network("ETH", NetworkKind::Ethernet, external);
+    const ConnectRequest linux_dual{"ETH", "packet:enp3s0", {}, "tap:vsil0", true};
+    CHECK(!ethernet_fields_problem(NetworkKind::Ethernet, linux_dual, Os::Linux));
+    check_text(words(bridge_arguments(ethernet, linux_dual, {}, Os::Linux)),
+               "--network ETH --backend packet --interface enp3s0 --host-interface vsil0 --all-frames");
+    const ConnectRequest windows_virtual{"ETH", "none", {}, "npcap:Host Adapter", true};
+    CHECK(!ethernet_fields_problem(NetworkKind::Ethernet, windows_virtual, Os::Windows));
+    check_text(words(bridge_arguments(ethernet, windows_virtual, {}, Os::Windows)),
+               "--network ETH --backend npcap --host-interface Host Adapter --all-frames");
+    const ConnectRequest linux_virtual{"ETH", "none", {}, "vsil0", true};
+    check_text(words(bridge_arguments(ethernet, linux_virtual, {}, Os::Linux)),
+               "--network ETH --backend packet --host-interface vsil0 --all-frames");
+    CHECK(ethernet_fields_problem(NetworkKind::Ethernet, windows_virtual, Os::Linux).has_value());
+    CHECK(ethernet_fields_problem(NetworkKind::Can, linux_virtual, Os::Linux).has_value());
+}
+
 TEST_CASE(the_bridge_of_each_kind)
 {
     CHECK(bridge_tool(NetworkKind::Lin, "xl").empty());

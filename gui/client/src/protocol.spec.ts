@@ -398,6 +398,21 @@ describe('the readers accept every example of gui/protocol', () => {
 });
 
 describe('the readers read summaries and events part by part', () => {
+  it('keeps own keys named __proto__ in a session and its partial records', () => {
+    const name = '__proto__';
+    const selection = { physical: 'eth0', virtual: 'tap:host0' };
+    const counts = { kept: 3, dropped: 1 };
+    const summary = readSessionResponse({
+      session: makeMinimalSummary({
+        intent: { connect: { [name]: selection } },
+        log: { [name]: counts, unreadable: null },
+      }),
+    });
+    expect(Object.entries(summary?.intent.connect ?? {})).toEqual([[name, selection]]);
+    expect(Object.entries(summary?.log ?? {})).toEqual([[name, counts]]);
+    expect(summary?.unreadable).toContain('log.unreadable');
+  });
+
   it('keeps what it can read of a summary, and names the parts it cannot read', () => {
     const ended = buildProtocolExample('session-ended') as {
       response: { session: Record<string, unknown> };

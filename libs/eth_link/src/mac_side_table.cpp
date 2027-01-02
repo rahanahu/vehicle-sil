@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "vehicle_sil/eth_link/mac_side_table.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace vehicle_sil::eth_link {
 namespace {
@@ -29,13 +31,17 @@ std::uint64_t mix(std::uint64_t key) noexcept
 
 } // namespace
 
-MacSideTable::MacSideTable(std::size_t capacity) :
-  capacity_(capacity)
+MacSideTable::MacSideTable(std::size_t capacity, Clock::duration max_age, std::function<Clock::time_point()> now) :
+  capacity_(capacity), max_age_(max_age), now_(std::move(now))
 {
     if (capacity == 0 || capacity > kMaxCapacity)
     {
         throw std::invalid_argument("MacSideTable: capacity must be between 1 and " + std::to_string(kMaxCapacity) +
                                     ", got " + std::to_string(capacity));
+    }
+    if (max_age <= Clock::duration::zero() || !now_)
+    {
+        throw std::invalid_argument("MacSideTable requires a positive maximum age and a clock");
     }
     slots_.resize(slot_count_for(capacity));
 }
@@ -53,6 +59,17 @@ std::size_t MacSideTable::find_index(std::uint64_t key) const noexcept
     while (slots_[index].used && slots_[index].key != key)
     {
         index = (index + 1) & mask;
+    }
+    return index;
+}
+
+std::size_t MacSideTable::find_unexpired(std::uint64_t key, Clock::time_point now) noexcept
+{
+    const auto index = find_index(key);
+    if (slots_[index].used && slots_[index].expiry <= now)
+    {
+        erase(index);
+        return find_index(key);
     }
     return index;
 }
@@ -76,16 +93,42 @@ void MacSideTable::erase(std::size_t index) noexcept
     --size_;
 }
 
-bool MacSideTable::insert(std::uint64_t key, Side side, bool& table_full_now) noexcept
+void MacSideTable::prune_if_due(Clock::time_point now) noexcept
 {
-    if (size_ >= capacity_ && side != Side::External)
+    if (now < next_expiry_)
+    {
+        return;
+    }
+    next_expiry_ = Clock::time_point::max();
+    for (std::size_t i = 0; i < slots_.size(); ++i)
+    {
+        // erase() can move another expired member of the probe chain into this slot.
+        while (slots_[i].used && slots_[i].expiry <= now)
+        {
+            erase(i);
+        }
+        if (slots_[i].used)
+        {
+            next_expiry_ = std::min(next_expiry_, slots_[i].expiry);
+        }
+    }
+}
+
+bool MacSideTable::insert(std::uint64_t key, Side side, Clock::time_point expiry, Clock::time_point now,
+                          bool& table_full_now) noexcept
+{
+    if (size_ >= capacity_)
+    {
+        prune_if_due(now);
+    }
+    if (size_ >= capacity_ && (side == Side::SilKit || side == Side::Both))
     {
         // The SIL Kit side first: give it the place of the oldest address on the outside.
         std::size_t oldest = slots_.size();
         for (std::size_t i = 0; i < slots_.size(); ++i)
         {
-            if (slots_[i].used && slots_[i].side == Side::External &&
-                (oldest == slots_.size() || slots_[i].age < slots_[oldest].age))
+            if (slots_[i].used && (slots_[i].side == Side::External || slots_[i].side == Side::Host) &&
+                (oldest == slots_.size() || slots_[i].last_seen < slots_[oldest].last_seen))
             {
                 oldest = i;
             }
@@ -101,7 +144,8 @@ bool MacSideTable::insert(std::uint64_t key, Side side, bool& table_full_now) no
         reported_full_ = true;
         return false;
     }
-    slots_[find_index(key)] = Slot{key, next_age_++, true, side};
+    slots_[find_index(key)] = Slot{key, next_seen_++, expiry, true, side};
+    next_expiry_ = std::min(next_expiry_, expiry);
     ++size_;
     return true;
 }
@@ -114,23 +158,38 @@ MacSideTable::Result<MacSideTable::FromSilKit> MacSideTable::on_silkit_source(co
     }
     const auto key = source.value();
     const std::lock_guard lock(mutex_);
-    auto& slot = slots_[find_index(key)];
+    const auto now = now_();
+    auto& slot = slots_[find_unexpired(key, now)];
     if (!slot.used)
     {
         Result<FromSilKit> result{FromSilKit::Forward};
-        result.not_learned = !insert(key, Side::SilKit, result.table_full);
+        result.not_learned = !insert(key, Side::SilKit, now + max_age_, now, result.table_full);
         return result;
     }
     switch (slot.side)
     {
-    case Side::SilKit: return {FromSilKit::Forward};
-    case Side::External: slot.side = Side::Both; return {FromSilKit::NewConflict};
+    case Side::SilKit:
+        if (slot.expiry != Clock::time_point::max())
+        {
+            slot.last_seen = next_seen_++;
+            slot.expiry = now + max_age_;
+        }
+        return {FromSilKit::Forward};
+    case Side::External:
+    case Side::Host:
+    {
+        const auto previous = slot.side;
+        slot.side = Side::Both;
+        slot.expiry = Clock::time_point::max();
+        return {FromSilKit::NewConflict, false, false, previous};
+    }
     case Side::Both: break;
     }
     return {FromSilKit::Blocked};
 }
 
-MacSideTable::Result<MacSideTable::FromExternal> MacSideTable::on_external_source(const MacAddress& source, bool learn)
+MacSideTable::Result<MacSideTable::FromExternal> MacSideTable::on_external_source(const MacAddress& source, bool learn,
+                                                                                  Side side, std::optional<bool> echoes)
 {
     if (source.is_group())
     {
@@ -138,23 +197,38 @@ MacSideTable::Result<MacSideTable::FromExternal> MacSideTable::on_external_sourc
     }
     const auto key = source.value();
     const std::lock_guard lock(mutex_);
-    const auto& slot = slots_[find_index(key)];
+    const auto now = now_();
+    auto& slot = slots_[find_unexpired(key, now)];
     if (!slot.used)
     {
         Result<FromExternal> result{FromExternal::Forward};
         if (learn)
         {
-            result.not_learned = !insert(key, Side::External, result.table_full);
+            result.not_learned = !insert(key, side, now + max_age_, now, result.table_full);
         }
         return result;
     }
-    switch (slot.side)
+    if (slot.side == side)
     {
-    case Side::SilKit: return {FromExternal::SilKitSide};
-    case Side::External: return {FromExternal::Forward};
-    case Side::Both: break;
+        if (learn)
+        {
+            slot.last_seen = next_seen_++;
+            slot.expiry = now + max_age_;
+        }
+        return {FromExternal::Forward};
     }
-    return {FromExternal::Blocked};
+    if (slot.side == Side::Both)
+    {
+        return {FromExternal::Blocked};
+    }
+    if (slot.side == Side::SilKit && echoes.value_or(true))
+    {
+        return {FromExternal::SilKitSide};
+    }
+    const auto previous = slot.side;
+    slot.side = Side::Both;
+    slot.expiry = Clock::time_point::max();
+    return {FromExternal::NewConflict, false, false, previous};
 }
 
 bool MacSideTable::add_silkit_address(const MacAddress& address)
@@ -165,32 +239,36 @@ bool MacSideTable::add_silkit_address(const MacAddress& address)
     }
     const auto key = address.value();
     const std::lock_guard lock(mutex_);
-    auto& slot = slots_[find_index(key)];
+    const auto now = now_();
+    auto& slot = slots_[find_unexpired(key, now)];
     if (slot.used)
     {
-        if (slot.side == Side::External)
+        if (slot.side == Side::External || slot.side == Side::Host)
         {
             slot.side = Side::Both;
         }
+        slot.expiry = Clock::time_point::max();
         return true;
     }
     bool full = false;
-    return insert(key, Side::SilKit, full);
+    return insert(key, Side::SilKit, Clock::time_point::max(), now, full);
 }
 
 bool MacSideTable::mark_both_sides(const MacAddress& address)
 {
     const auto key = address.value();
     const std::lock_guard lock(mutex_);
-    auto& slot = slots_[find_index(key)];
+    const auto now = now_();
+    auto& slot = slots_[find_unexpired(key, now)];
     if (slot.used)
     {
         const bool before = slot.side == Side::Both;
         slot.side = Side::Both;
+        slot.expiry = Clock::time_point::max();
         return !before;
     }
     bool full = false;
-    (void)insert(key, Side::Both, full);
+    (void)insert(key, Side::Both, Clock::time_point::max(), now, full);
     return true;
 }
 
@@ -198,7 +276,7 @@ std::optional<MacSideTable::Side> MacSideTable::side_of(const MacAddress& addres
 {
     const std::lock_guard lock(mutex_);
     const auto& slot = slots_[find_index(address.value())];
-    if (!slot.used)
+    if (!slot.used || slot.expiry <= now_())
     {
         return std::nullopt;
     }
@@ -208,7 +286,24 @@ std::optional<MacSideTable::Side> MacSideTable::side_of(const MacAddress& addres
 std::size_t MacSideTable::size() const
 {
     const std::lock_guard lock(mutex_);
-    return size_;
+    const auto now = now_();
+    if (now < next_expiry_)
+    {
+        return size_;
+    }
+    return static_cast<std::size_t>(std::count_if(slots_.begin(), slots_.end(), [now](const Slot& slot) {
+        return slot.used && slot.expiry > now;
+    }));
+}
+
+void MacSideTable::clear()
+{
+    const std::lock_guard lock(mutex_);
+    std::fill(slots_.begin(), slots_.end(), Slot{});
+    size_ = 0;
+    next_seen_ = 0;
+    next_expiry_ = Clock::time_point::max();
+    reported_full_ = false;
 }
 
 } // namespace vehicle_sil::eth_link

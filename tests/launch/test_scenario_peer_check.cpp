@@ -3,10 +3,13 @@
 // Launch-level validation, standby preparation, explicit --disable handling, template provenance,
 // eligibility checks, static last-live-ECU check, and temporary execution refusal for static YAML
 // scenario peer lifecycle actions (start / stop).
+#include "cli_request.hpp"
+#include "cli_spec.hpp"
 #include "launch_test_util.hpp"
 #include "test_harness.hpp"
 #include "usecases/peer_start.hpp"
 
+#include "vehicle_sil/cli/args.hpp"
 #include "vehicle_sil/control/wire.hpp"
 #include "vehicle_sil/ecu/executable.hpp"
 #include "vehicle_sil/launch/checked.hpp"
@@ -770,6 +773,124 @@ TEST_CASE(scenario_peer_check_reports_concrete_mode_rejection_reasons)
         CHECK(!r.outside.empty());
         CHECK(!r.time_lock.locked);
         CHECK(mode_finding(r) == "scenario peer actions are not supported with connected external buses (--connect)");
+    }
+
+    // 4b. Connected Ethernet bus: virtual-only (--connect-virtual) and dual (--connect / --connect-virtual)
+    // under both free and realtime time policies.
+    {
+        const fs::path eth_cfg = f.dir / "sim_eth.yaml";
+        write_text(eth_cfg,
+                   "vehicle_sil_simulation: 3\n"
+                   "networks:\n"
+                   "  - { name: CAN1, kind: can }\n"
+                   "  - name: ETH1\n"
+                   "    kind: ethernet\n"
+                   "    external:\n"
+                   "      all_frames: true\n"
+                   "participants:\n"
+                   "  - name: Engine\n"
+                   "    command: [./" +
+                       f.exe.filename().string() + ", --out-file, engine.json]\n"
+                   "  - name: Dashboard\n"
+                   "    command: [./" +
+                       f.exe.filename().string() + ", --out-file, dashboard.json]\n");
+#ifdef _WIN32
+        const std::string eth_phys = "npcap:phys0";
+        const std::string eth_virt = "npcap:host0";
+#else
+        const std::string eth_phys = "eth0";
+        const std::string eth_virt = "tap:vsil0";
+#endif
+        // Virtual-only with free time policy (no time lock).
+        {
+            RunRequest req = f.request_for(stop_scn);
+            req.host.config = process::utf8_from_path(eth_cfg);
+            req.intent.connect.push_back({"ETH1", std::string(kNoTarget), std::nullopt, eth_virt, true});
+            req.intent.time_policy = TimePolicy::Free;
+            const Checked r = check_file(req);
+            CHECK(!r.passed());
+            CHECK(!r.outside.empty());
+            CHECK(!r.time_lock.locked);
+            CHECK(mode_finding(r) ==
+                  "scenario peer actions are not supported with connected external buses (--connect-virtual)");
+        }
+        // Virtual-only with realtime time policy (time lock active).
+        {
+            RunRequest req = f.request_for(stop_scn);
+            req.host.config = process::utf8_from_path(eth_cfg);
+            req.intent.connect.push_back({"ETH1", std::string(kNoTarget), std::nullopt, eth_virt, true});
+            req.intent.time_policy = TimePolicy::Realtime;
+            const Checked r = check_file(req);
+            CHECK(!r.passed());
+            CHECK(!r.outside.empty());
+            CHECK(r.time_lock.locked);
+            CHECK(mode_finding(r) ==
+                  "scenario peer actions are not supported with connected external buses (--connect-virtual); "
+                  "real-time lock");
+        }
+        // Dual physical + virtual Ethernet with free time policy (no time lock).
+        {
+            RunRequest req = f.request_for(stop_scn);
+            req.host.config = process::utf8_from_path(eth_cfg);
+            req.intent.connect.push_back({"ETH1", eth_phys, std::nullopt, eth_virt, true});
+            req.intent.time_policy = TimePolicy::Free;
+            const Checked r = check_file(req);
+            CHECK(!r.passed());
+            CHECK(!r.outside.empty());
+            CHECK(!r.time_lock.locked);
+            CHECK(mode_finding(r) ==
+                  "scenario peer actions are not supported with connected external buses (--connect / --connect-virtual)");
+        }
+        // Dual physical + virtual Ethernet with realtime time policy (time lock active).
+        {
+            RunRequest req = f.request_for(stop_scn);
+            req.host.config = process::utf8_from_path(eth_cfg);
+            req.intent.connect.push_back({"ETH1", eth_phys, std::nullopt, eth_virt, true});
+            req.intent.time_policy = TimePolicy::Realtime;
+            const Checked r = check_file(req);
+            CHECK(!r.passed());
+            CHECK(!r.outside.empty());
+            CHECK(r.time_lock.locked);
+            CHECK(mode_finding(r) ==
+                  "scenario peer actions are not supported with connected external buses (--connect / --connect-virtual); "
+                  "real-time lock");
+        }
+        // Explicit Ethernet disconnection ({} / none with no virtual target) still rejected cleanly.
+        {
+            RunRequest req = f.request_for(stop_scn);
+            req.host.config = process::utf8_from_path(eth_cfg);
+            req.intent.connect.push_back({"ETH1", std::string(kNoTarget), std::nullopt, std::nullopt, true});
+            const Checked r = check_file(req);
+            CHECK(!r.passed());
+            CHECK(r.outside.empty());
+            CHECK(mode_finding(r) == "scenario peer actions are not supported with --connect");
+        }
+        // CLI --connect-virtual ETH1=none alone attributes the rejection to --connect-virtual.
+        {
+            const launch_cli::CommandSpec spec = launch_cli::command_spec(launch_cli::Subcommand::Check);
+            const cli::Args args(
+                {"--scenario", process::utf8_from_path(stop_scn), "--connect-virtual", "ETH1=none",
+                 process::utf8_from_path(eth_cfg)},
+                spec.value_options, spec.flags, spec.repeatable);
+            const auto built = launch_cli::build_check_request(args);
+            const Checked r = check_file(built.request);
+            CHECK(!r.passed());
+            CHECK(r.outside.empty());
+            CHECK(mode_finding(r) == "scenario peer actions are not supported with --connect-virtual");
+        }
+        // CLI --connect ETH1=none --connect-virtual ETH1=none names both flags.
+        {
+            const launch_cli::CommandSpec spec = launch_cli::command_spec(launch_cli::Subcommand::Check);
+            const cli::Args args(
+                {"--scenario", process::utf8_from_path(stop_scn), "--connect", "ETH1=none", "--connect-virtual",
+                 "ETH1=none", process::utf8_from_path(eth_cfg)},
+                spec.value_options, spec.flags, spec.repeatable);
+            const auto built = launch_cli::build_check_request(args);
+            const Checked r = check_file(built.request);
+            CHECK(!r.passed());
+            CHECK(r.outside.empty());
+            CHECK(mode_finding(r) == "scenario peer actions are not supported with --connect / --connect-virtual");
+        }
     }
 
     // 5. --connect present with no resolved outside bus (e.g. CAN1=none).

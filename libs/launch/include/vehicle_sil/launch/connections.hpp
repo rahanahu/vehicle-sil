@@ -107,6 +107,9 @@ inline constexpr std::size_t kMaxListDepth = 64;
 /// virtual CAN row is missing required metadata, malformed, or inconsistent with `value`. Pure.
 [[nodiscard]] config::XlVirtualResolution resolve_xl_virtual_from_list(const TargetList& list);
 
+/// Maps the usable names in an Npcap listing to the canonical Npcap device keys.
+[[nodiscard]] std::map<std::string, std::string> resolve_ethernet_aliases_from_list(const TargetList& list);
+
 /// Why `--connect <network>=<value>` cannot connect `network` (of `kind`) at `target`, or empty:
 /// the network's name has '=' or starts with "--" (the command line cannot name it), or
 /// target_problem() of its value (on `os`).
@@ -153,6 +156,7 @@ struct RequestedTarget
     std::string reason{}; ///< what is wrong and what to do; "" if usable
     /// true when the target came from --request; false when from CLI --connect.
     bool from_request_file = false;
+    bool virtual_side = false;
 
     friend bool operator==(const RequestedTarget&, const RequestedTarget&) = default;
 };
@@ -161,9 +165,12 @@ struct RequestedTarget
 struct ConnectionsRequest
 {
     std::string file{}; ///< as the user named --request; empty when --request was not used (JSON: null)
-    /// One entry for each effective connected network (not none) that is listed. Empty when
+    /// One entry for each effective requested interface or CAN channel that is listed. Empty when
     /// nothing is connected or with --network for a network that is not connected.
     std::vector<RequestedTarget> connect{};
+    /// Originating CLI option label when `file` is empty ("--connect", "--connect-virtual", or
+    /// "--connect / --connect-virtual").
+    std::string option{"--connect"};
 };
 
 /// What `vehicle_sil_launch connections` found.

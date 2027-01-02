@@ -136,7 +136,7 @@ TEST_CASE(options_missing_required_values)
     CHECK_TEXT(usage_error({"--registry-uri", "silkit://127.0.0.1:8500", "--network", "ETH1", "--interface", "vsil0"}),
                "missing --backend: choose tap, packet, npcap or pcap");
     CHECK_TEXT(usage_error({"--registry-uri", "silkit://127.0.0.1:8500", "--network", "ETH1", "--backend", "tap"}),
-               "missing --interface: name the interface to bridge (run --list-targets to see them)");
+               "give --interface or --host-interface (run --list-targets to see interfaces)");
     CHECK_TEXT(usage_error(with({"--name", ""})), "--name must not be empty");
     CHECK_TEXT(usage_error(with({"--interface"})), "missing value for --interface");
 }
@@ -164,6 +164,33 @@ TEST_CASE(options_bad_values)
                "--max-frame-bytes must be between 60 and 65535, got: 1.5k");
     CHECK_TEXT(usage_error(with({"--mac-table-size", "70000"})),
                "--mac-table-size must be between 16 and 65536, got: 70000");
+}
+
+TEST_CASE(options_selects_host_only_and_dual_interfaces)
+{
+    const Args hostOnly = {"--registry-uri", "silkit://127.0.0.1:8500", "--network", "ETH1", "--host-interface", "vsil0"};
+    const auto linuxHost = parse(hostOnly, Backend::Packet);
+    CHECK(linuxHost.interface_name.empty());
+    CHECK_TEXT(linuxHost.host_interface_name, "vsil0");
+    CHECK(linuxHost.host_backend == Backend::Tap);
+    CHECK_TEXT(usage_error(hostOnly, Backend::Npcap),
+               "--backend npcap sends to a real adapter: say what may pass with --ethertype, --src-mac or --all-frames.");
+    auto windowsArgs = hostOnly;
+    windowsArgs.push_back("--all-frames");
+    CHECK(parse(windowsArgs, Backend::Npcap).host_backend == Backend::Npcap);
+
+    const auto dual = parse(with({"--host-interface", "local0", "--tap-create", "--all-frames"}, "packet"), Backend::Packet);
+    CHECK(dual.backend == Backend::Packet);
+    CHECK(dual.host_backend == Backend::Tap);
+    CHECK_TEXT(dual.interface_name, "vsil0");
+    CHECK_TEXT(dual.host_interface_name, "local0");
+    CHECK(dual.tap_create);
+    CHECK_TEXT(usage_error(with({"--host-interface", "vsil1"})),
+               "--backend tap already selects a host link: give only one TAP interface");
+    auto emptyPrimary = hostOnly;
+    emptyPrimary.insert(emptyPrimary.end(), {"--interface", ""});
+    CHECK_TEXT(usage_error(emptyPrimary, Backend::Packet), "--interface must not be empty");
+    CHECK_TEXT(usage_error(with({"--host-interface", "vsil0"})), "--interface and --host-interface must name distinct interfaces");
 }
 
 TEST_CASE(options_combinations_that_do_not_apply)

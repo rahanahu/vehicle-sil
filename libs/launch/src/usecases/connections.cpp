@@ -1005,10 +1005,11 @@ std::string device_name(NetworkKind kind, std::string_view selector, config::Os 
 }
 
 RequestedTarget check_one(const std::vector<NetworkConnections>& entries, const config::ConnectRequest& request,
-                          config::Os os, bool from_request_file)
+                          config::Os os, bool from_request_file, bool virtual_side = false)
 {
+    const std::string option = virtual_side ? "--connect-virtual" : "--connect";
     const std::string fix_source =
-        from_request_file ? std::string("fix the request file") : "fix --connect " + request.network;
+        from_request_file ? std::string("fix the request file") : "fix " + option + " " + request.network;
     const NetworkConnections& first = entries.front();
     if (!first.kind)
     {
@@ -1018,22 +1019,29 @@ RequestedTarget check_one(const std::vector<NetworkConnections>& entries, const 
                                  "(vehicle_sil_launch check says what is wrong)");
     }
     const NetworkKind kind = *first.kind;
+    if (virtual_side && kind != NetworkKind::Ethernet)
+    {
+        return requested_bad(request, from_request_file, "target-bad",
+                             "virtual interfaces can only be selected for Ethernet networks: " + fix_source);
+    }
     if (const std::optional<std::string> none = config::no_bridge_here(kind, {}, os); none && config::listed_backends(kind, os).empty())
     {
         return requested_bad(request, from_request_file, "target-bad",
                              "no target can be connected for " + request.network + " (" + *none + "): " +
                                  (from_request_file
                                       ? std::string("take it out of the request file, or give none")
-                                      : "leave --connect " + request.network + " out, or give " + request.network + "=none"));
+                                      : "leave " + option + " " + request.network + " out, or give " +
+                                            request.network + "=none"));
     }
     if (const std::optional<std::string> problem = config::target_problem(kind, request.target, os))
     {
         return requested_bad(request, from_request_file, "target-bad",
                              *problem + ": " +
                                  (from_request_file ? "fix the target of " + request.network + " in the request file"
-                                                    : "fix --connect " + request.network));
+                                                    : fix_source));
     }
-    const config::ConnectTarget wanted = config::read_connect_target(kind, request.target, os);
+    const config::ConnectTarget wanted = virtual_side ? config::read_virtual_target(request.target, os)
+                                                       : config::read_connect_target(kind, request.target, os);
     const NetworkConnections* entry = nullptr;
     std::string listed;
     for (const NetworkConnections& one : entries)
@@ -1065,7 +1073,10 @@ RequestedTarget check_one(const std::vector<NetworkConnections>& entries, const 
     for (const ListedTarget& target : list.targets)
     {
         const config::ConnectTarget read = config::read_connect_target(kind, target.value, os);
-        if (read.backend != wanted.backend || device_name(kind, read.selector, os) != name)
+        const bool npcap_alias = wanted.backend == "npcap" && !target.pcap_name.empty() &&
+            config::connect_device_key(kind, target.pcap_name, os) ==
+                config::connect_device_key(kind, request.target, os);
+        if (read.backend != wanted.backend || (device_name(kind, read.selector, os) != name && !npcap_alias))
         {
             continue;
         }
@@ -1094,6 +1105,29 @@ RequestedTarget check_one(const std::vector<NetworkConnections>& entries, const 
 
 } // namespace
 
+std::map<std::string, std::string> resolve_ethernet_aliases_from_list(const TargetList& list)
+{
+    std::map<std::string, std::string> out;
+    if (!list.error_code.empty())
+    {
+        return out;
+    }
+    for (const ListedTarget& target : list.targets)
+    {
+        if (!target.usable || target.pcap_name.empty())
+        {
+            continue;
+        }
+        const auto key = config::connect_device_key(NetworkKind::Ethernet, "npcap:" + target.value, config::Os::Windows);
+        const auto device = config::connect_device_key(NetworkKind::Ethernet, "npcap:" + target.pcap_name, config::Os::Windows);
+        if (!key.empty() && !device.empty() && key != device)
+        {
+            out.emplace(key, device);
+        }
+    }
+    return out;
+}
+
 std::vector<RequestedTarget> check_requested(const std::vector<NetworkConnections>& listed,
                                              std::span<const config::ConnectRequest> requests, config::Os os,
                                              const config::RequestOrigin& origin)
@@ -1101,7 +1135,7 @@ std::vector<RequestedTarget> check_requested(const std::vector<NetworkConnection
     std::vector<RequestedTarget> out;
     for (const config::ConnectRequest& request : requests)
     {
-        if (request.target == config::kNoTarget)
+        if (!request.connects())
         {
             continue;
         }
@@ -1112,7 +1146,28 @@ std::vector<RequestedTarget> check_requested(const std::vector<NetworkConnection
         {
             const bool from_file =
                 std::find(origin.connected.begin(), origin.connected.end(), request.network) != origin.connected.end();
-            out.push_back(check_one(entries, request, os, from_file));
+            const auto fields_problem = [&](const config::ConnectRequest& side) {
+                return entries.front().kind
+                    ? config::ethernet_fields_problem(*entries.front().kind, side, os) : std::nullopt;
+            };
+            if (request.target != config::kNoTarget)
+            {
+                config::ConnectRequest physical = request;
+                physical.virtual_target.reset();
+                const auto problem = fields_problem(physical);
+                out.push_back(problem ? requested_bad(physical, from_file, "target-bad", *problem)
+                                      : check_one(entries, physical, os, from_file));
+            }
+            if (request.virtual_target)
+            {
+                const config::ConnectRequest side{request.network, *request.virtual_target};
+                const auto problem = fields_problem(config::ConnectRequest{
+                    request.network, std::string(config::kNoTarget), {}, request.virtual_target, true});
+                RequestedTarget result = problem ? requested_bad(side, from_file, "target-bad", *problem)
+                                                  : check_one(entries, side, os, from_file, true);
+                result.virtual_side = true;
+                out.push_back(std::move(result));
+            }
         }
     }
     return out;
@@ -1170,7 +1225,7 @@ ConnectionsReport list_connections_for(const config::SimulationConfig& config, c
                 report.findings.push_back(std::move(*unknown));
                 continue;
             }
-            if (r.target == config::kNoTarget)
+            if (!r.connects())
             {
                 continue;
             }
@@ -1191,8 +1246,27 @@ ConnectionsReport list_connections_for(const config::SimulationConfig& config, c
     if (has_request)
     {
         std::erase_if(requested, [&](const config::ConnectRequest& r) { return options.network && r.network != *options.network; });
+        std::string cli_option = "--connect";
+        if (!options.connect.empty())
+        {
+            const bool has_virtual = std::any_of(options.connect.begin(), options.connect.end(),
+                                                 [](const config::ConnectRequest& r) {
+                                                     return r.virtual_target.has_value() || r.virtual_option;
+                                                 });
+            if (has_virtual)
+            {
+                const bool has_physical = std::any_of(options.connect.begin(), options.connect.end(),
+                                                      [](const config::ConnectRequest& r) {
+                                                          return (!r.target.empty() && r.target != config::kNoTarget) ||
+                                                                 r.physical_option ||
+                                                                 (!r.virtual_target.has_value() && !r.virtual_option);
+                                                      });
+                cli_option = has_physical ? "--connect / --connect-virtual" : "--connect-virtual";
+            }
+        }
         report.request = ConnectionsRequest{options.request ? options.request->shown : std::string{},
-                                            check_requested(report.per_network, requested, tools.os, origin)};
+                                            check_requested(report.per_network, requested, tools.os, origin),
+                                            std::move(cli_option)};
     }
     // The file's errors, as check reports them: a network with an error may be missing above.
     for (config::Finding& finding : read_errors)
@@ -1298,7 +1372,8 @@ namespace {
 std::string requested_line(const ConnectionsRequest& request, const RequestedTarget& target)
 {
     const std::string argument = target.network + "=" + target.target;
-    const std::string connect = "--connect " + quoted_for_shells(argument).value_or(quoted_for_sh(argument));
+    const std::string connect = (target.virtual_side ? "--connect-virtual " : "--connect ") +
+        quoted_for_shells(argument).value_or(quoted_for_sh(argument));
     std::string out = (target.from_request_file && !request.file.empty())
                           ? "  requested in " + shown(request.file) + ": " + connect + "  "
                           : "  requested: " + connect + "  ";
@@ -1319,12 +1394,15 @@ std::string format_connections_text(const ConnectionsReport& report)
         (report.per_network.empty()
              ? std::string(report.request
                                ? (report.request->file.empty()
-                                      ? ": --connect connects no network of the file, so there is nothing to list\n"
+                                      ? ": " +
+                                            (report.request->option.empty() ? std::string("--connect")
+                                                                            : report.request->option) +
+                                            " connects no network of the file, so there is nothing to list\n"
                                       : ": the request connects no network of the file, so there is nothing to list\n")
                                : ": the file has no networks, so there is nothing to connect\n")
              : std::string(": where each network can be connected on this computer\n"));
     std::vector<std::string> told;
-    // The request's line goes once, under the first heading of its network.
+    // The request's selections go under the first heading of their network.
     const auto request_line = [&](const std::string& name) {
         std::string line;
         if (report.request && std::find(told.begin(), told.end(), name) == told.end())
@@ -1409,6 +1487,10 @@ std::string format_connections_json(const ConnectionsReport& report)
             w.begin_object();
             w.string("network", target.network);
             w.string("target", target.target);
+            if (target.virtual_side)
+            {
+                w.string("side", "virtual");
+            }
             w.boolean("usable", target.usable);
             optional_text("code", target.code);
             optional_text("reason", target.reason);

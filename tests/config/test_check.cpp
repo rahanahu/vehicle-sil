@@ -1790,6 +1790,18 @@ TEST_CASE(check_connections_takes_the_backend_of_a_target_and_refuses_one_the_os
                "E 5 connect-tool-missing: network 'CAN1': --connect needs vehicle_sil_socketcan_bridge, which is neither "
                "next to vehicle_sil_launch (/opt/vsil/bin) nor on PATH: build it on Linux (docs/socketcan-bridge.md) and put "
                "it next to vehicle_sil_launch, or its directory on PATH\n");
+    fake.missing = {"vehicle_sil_ethernet_bridge"};
+    check_text(
+        connect_lines(s, {{"ETH", "none", std::nullopt, std::string("tap:zzfake"), true, false, true}}, fake),
+        "E 3 connect-tool-missing: network 'ETH': --connect-virtual needs vehicle_sil_ethernet_bridge, which is neither "
+        "next to vehicle_sil_launch (/opt/vsil/bin) nor on PATH: build it (docs/ethernet-bridge.md) and put it next to "
+        "vehicle_sil_launch, or its directory on PATH\n");
+    check_text(
+        connect_lines(s, {{"ETH", "eth0", std::nullopt, std::string("tap:zzfake"), true, true, true}}, fake),
+        "E 3 connect-tool-missing: network 'ETH': --connect / --connect-virtual needs vehicle_sil_ethernet_bridge, which "
+        "is neither next to vehicle_sil_launch (/opt/vsil/bin) nor on PATH: build it (docs/ethernet-bridge.md) and put "
+        "it next to vehicle_sil_launch, or its directory on PATH\n");
+    fake.missing = {"vehicle_sil_socketcan_bridge"};
     // A backend that this OS does not have: connect-backend, and nothing is looked for.
     check_text(connect_lines(s, {{"ETH", "npcap:vEthernet (A)"}}, fake),
                "E 3 connect-backend: network 'ETH': --connect ETH=npcap:vEthernet (A): the backend 'npcap' is not for Linux: "
@@ -1850,6 +1862,13 @@ TEST_CASE(check_connections_names_what_is_wrong_with_a_request)
     check_text(connect_lines(empty, {{"ETH", "eth0"}}, fake),
                "E 0 connect-network: --connect names the network 'ETH', which the file does not have: the file has no "
                "networks\n");
+    // --connect-virtual ETH2=none attributes unknown-network diagnostics to --connect-virtual.
+    check_text(connect_lines(s, {{"ETH2", "none", std::nullopt, std::nullopt, true, false, true}}, fake),
+               "E 0 connect-network: --connect-virtual names the network 'ETH2', which the file does not have: did you "
+               "mean 'ETH'? (the networks: ETH, CAN1, BODY, A=B)\n");
+    check_text(connect_lines(s, {{"ETH2", "none", std::nullopt, std::nullopt, true, true, true}}, fake),
+               "E 0 connect-network: --connect / --connect-virtual names the network 'ETH2', which the file does not "
+               "have: did you mean 'ETH'? (the networks: ETH, CAN1, BODY, A=B)\n");
 }
 
 TEST_CASE(check_connections_needs_a_filter_for_every_participant_on_an_ethernet_network)
@@ -2229,6 +2248,38 @@ TEST_CASE(connect_target_shared_warns_when_two_networks_use_one_device)
     CHECK(unknownVirtual.find("Vector Virtual CAN channels") != std::string::npos);
     CHECK(unknownVirtual.find("unknown without querying the XL driver") != std::string::npos);
     check_text(shared_lines(c, {{"C1", "virtual:1"}, {"C2", "physical:1"}}), "");
+}
+
+TEST_CASE(explicit_ethernet_interfaces_refuse_duplicate_selectors_on_both_sides)
+{
+    const Setup setup = two_ethernets();
+    ConnectTools tools;
+    tools.os = Os::Linux;
+    const auto same_network = check_connections(setup.config, {}, {{"A", "packet:vsil0", {}, "tap:vsil0", true}}, &tools);
+    CHECK(same_network.findings.size() == 1);
+    CHECK(same_network.findings[0].severity == Severity::Error && same_network.findings[0].code == "connect-target-shared");
+    CHECK(same_network.outside.size() == 1 && !same_network.outside[0].arguments);
+
+    CHECK(shared_lines(setup, {{"A", "eth0", {}, "vsil0", true}, {"B", "none", {}, "tap:vsil0", true}}, Os::Linux)
+              .rfind("E connect-target-shared: ", 0) == 0);
+    CHECK(shared_lines(setup, {{"A", "none", {}, "vsil0", true}, {"B", "packet:vsil0"}}, Os::Linux)
+              .rfind("E connect-target-shared: ", 0) == 0);
+    CHECK(shared_lines(setup, {{"A", "none", {}, "vsil0", true}, {"B", "packet:eth0"}}, Os::Linux).empty());
+
+    tools.os = Os::Windows;
+    tools.find = [](std::string_view) { return std::optional<std::filesystem::path>("bridge.exe"); };
+    int alias_queries = 0;
+    tools.resolve_ethernet_aliases = [&](const std::filesystem::path&) {
+        ++alias_queries;
+        return std::map<std::string, std::string>{{"host adapter", "{00112233-4455-6677-8899-aabbccddeeff}"}};
+    };
+    const auto alias = check_connections(setup.config, {},
+        {{"A", "Host Adapter", {}, R"(\Device\NPF_{00112233-4455-6677-8899-AABBCCDDEEFF})", true}}, &tools);
+    CHECK(alias_queries == 1);
+    CHECK(alias.findings.size() == 1 && alias.findings[0].code == "connect-target-shared");
+    CHECK(alias.outside.size() == 1 && !alias.outside[0].arguments);
+    CHECK(connect_device_key(NetworkKind::Ethernet, "00112233-4455-6677-8899-AABBCCDDEEFF", Os::Windows) ==
+          "{00112233-4455-6677-8899-aabbccddeeff}");
 }
 
 TEST_CASE(connect_target_shared_compares_the_name_without_the_backend)
@@ -2639,6 +2690,23 @@ TEST_CASE(a_role_bridge_participant_on_a_connected_network_is_a_loop)
                      "bus, and --connect connects the network too: frames would go round between the two bridges: leave "
                      "one of the two bridges out (--disable EthBridge, or leave --connect ETH out)\n",
                      0) == 0);
+    // Virtual-only and dual Ethernet selections attribute connect-loop accurately.
+    const std::vector<ConnectRequest> virtual_only{
+        {"ETH", "none", std::nullopt, std::string("tap:zzfake"), true, false, true}};
+    const std::vector<ConnectRequest> dual_eth{
+        {"ETH", "eth0", std::nullopt, std::string("tap:zzfake"), true, true, true}};
+    CHECK(lines(check_participants(s.config, s.results, "1.0.0", outside, virtual_only))
+              .rfind("E 16 connect-loop: participant 'EthBridge': it has role: bridge and carries network 'ETH' to a real "
+                     "bus, and --connect-virtual connects the network too: frames would go round between the two "
+                     "bridges: leave one of the two bridges out (--disable EthBridge, or leave --connect-virtual ETH "
+                     "out)\n",
+                     0) == 0);
+    CHECK(lines(check_participants(s.config, s.results, "1.0.0", outside, dual_eth))
+              .rfind("E 16 connect-loop: participant 'EthBridge': it has role: bridge and carries network 'ETH' to a real "
+                     "bus, and --connect / --connect-virtual connects the network too: frames would go round between the "
+                     "two bridges: leave one of the two bridges out (--disable EthBridge, or leave --connect / "
+                     "--connect-virtual ETH out)\n",
+                     0) == 0);
     // On another network: no loop.
     const std::vector<std::string> can{"CAN1"};
     CHECK(lines(check_participants(s.config, s.results, "1.0.0", can)).find("connect-") == std::string::npos);
@@ -2663,6 +2731,16 @@ TEST_CASE(a_role_bridge_participant_on_a_connected_network_is_a_loop)
                "remove it; if it talks only to equipment outside, connect it outside to run it (external says what passes)\n"
                "N 7 unused-network: network 'BODY': no participant uses it (participants with describe: false are not "
                "counted): remove it, or check the network names in the ECUs\n");
+    CHECK(lines(check_participants(maybe.config, maybe.results, "1.0.0", outside, virtual_only))
+              .find("W 16 connect-maybe-loop: participant 'Gateway': it has role: bridge and describe: false, so the "
+                    "check cannot see whether it carries network 'ETH', which --connect-virtual connects to a real bus: "
+                    "if it does, frames go round between the two bridges: leave one of the two bridges out (--disable "
+                    "Gateway, or leave --connect-virtual ETH out)\n") != std::string::npos);
+    CHECK(lines(check_participants(maybe.config, maybe.results, "1.0.0", outside, dual_eth))
+              .find("W 16 connect-maybe-loop: participant 'Gateway': it has role: bridge and describe: false, so the "
+                    "check cannot see whether it carries network 'ETH', which --connect / --connect-virtual connects to "
+                    "a real bus: if it does, frames go round between the two bridges: leave one of the two bridges out "
+                    "(--disable Gateway, or leave --connect / --connect-virtual ETH out)\n") != std::string::npos);
 }
 
 TEST_CASE(check_connections_says_when_windows_does_not_start_a_bridge_for_a_dll)

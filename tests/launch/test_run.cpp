@@ -1264,6 +1264,15 @@ TEST_CASE(a_bridge_that_sent_and_got_nothing_from_a_device_is_a_note)
     CHECK(assess_run(counted(0, 0)).empty());
     CHECK(assess_run(counted(std::nullopt, std::nullopt)).empty());
     CHECK(assess_run(counted(152, std::nullopt)).empty());
+    o = counted(152, 0);
+    o.outside[0].target = "none";
+    o.outside[0].virtual_target = "tap0";
+    CHECK(assess_run(o).empty());
+    const auto virtual_report = report_of(o);
+    CHECK(format_run_json(virtual_report).find("\"virtual_target\": \"tap0\"") != std::string::npos);
+    CHECK(format_run_text(virtual_report).find("outside: ETH -> virtual tap0") != std::string::npos);
+    o.outside[0].target = "eth0";
+    CHECK(assess_run(o).empty());
     // The simulation did not start.
     o = counted(152, 0);
     o.end.simulation = SimulationEnd::NotStarted;

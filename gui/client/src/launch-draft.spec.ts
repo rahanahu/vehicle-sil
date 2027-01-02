@@ -3,7 +3,12 @@ import { BATCH_MS } from './connection';
 import { connectWithTransport } from './front';
 import { ActionError, type AbortSignalLike } from './front-types';
 import { HttpError } from './http';
-import { createLaunchDraft, type LaunchDraft, type LaunchDraftStartOptions } from './launch-draft';
+import {
+  createLaunchDraft,
+  type LaunchDraft,
+  type LaunchDraftSnapshot,
+  type LaunchDraftStartOptions,
+} from './launch-draft';
 import { createSpeedPreference } from './speed-preference';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
@@ -127,15 +132,25 @@ describe('createLaunchDraft', () => {
     draft.dispose();
   });
 
-  it.each([false, true])(
-    'resets the same run after a fresh check and observed end (start paused: %s)',
-    async (paused) => {
+  it.each([
+    { paused: false },
+    { paused: true },
+    { paused: false, connect: { ETH1: { physical: 'eth0', virtual: 'tap:host0' }, ETH2: {} } },
+    { paused: false, connect: { ['__proto__']: { virtual: 'tap:host0' } } },
+  ])(
+    'resets the same run after a fresh check and observed end (%j)',
+    async ({ paused, connect }) => {
       const rig = await harness.open();
       await rig.deliver(
         helloMsg({
           session: summary({
             file: 'registered.yaml',
-            intent: { variant: 'registered', speed: 4, start_paused: !paused },
+            intent: {
+              variant: 'registered',
+              speed: 4,
+              start_paused: !paused,
+              ...(connect ? { connect } : {}),
+            },
             launcher_state: stateEvent(1, { speed: 3 }),
           }),
           allowed: serverAllowed(1, alreadyRunning),
@@ -150,11 +165,12 @@ describe('createLaunchDraft', () => {
       const expected = {
         file: 'registered.yaml',
         variant: 'registered',
-        speed: 3,
+        ...(connect ? { connect } : { speed: 3 }),
         ...(paused ? { start_paused: true } : {}),
       };
       const check = rig.http.expectOne('api/check');
       expect(check.request.body).toMatchObject(expected);
+      if (connect) expect(check.request.body).not.toHaveProperty('speed');
       if (!paused) expect(check.request.body).not.toHaveProperty('start_paused');
       rig.http.expectNone('api/stop-session');
       check.flush(makeCheckResponse('registered.yaml'));
@@ -184,6 +200,93 @@ describe('createLaunchDraft', () => {
       pref.dispose();
     },
   );
+
+  it.each(['ethernet', 'can'] as const)(
+    'reconciles a refused Check after a network changes from %s and preserves other selections',
+    async (oldKind) => {
+      const rig = await harness.open();
+      await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
+      const file = 'sim-a.yaml';
+      const name = '__proto__';
+      const draft = createLaunchDraft(rig.front, { mode: 'fixed', file, checkMode: 'on-demand' });
+      const target = oldKind === 'can' ? 'can0' : { physical: 'eth0', virtual: 'tap:host0' };
+      const retained = { OTHER: 'can1' };
+      const initial = { ...retained, [name]: target };
+      draft.update({ connect: initial });
+
+      const report = (kind: string) =>
+        makeCheckResponse(file, {
+          networks: [
+            { name, kind, participants: [] },
+            { name: 'OTHER', kind: 'can', participants: [] },
+          ],
+        });
+      const before = draft.check();
+      rig.http.expectOne('api/check').flush(report(oldKind));
+      await before;
+
+      const current = report(oldKind === 'can' ? 'ethernet' : 'can');
+      const refusal = (network: string) =>
+        new HttpError(400, 'Bad Request', {
+          code: 'target-not-listed',
+          message: 'list the target again',
+          detail: { network, check: current['check'] },
+        });
+      const oldCheck = draft.check({ fresh: true }).catch((error: unknown) => error);
+      const older = rig.http.expectOne('api/check');
+      const after = draft.check({ fresh: true }).catch((error: unknown) => error);
+      older.fail(refusal(name));
+      await expect(oldCheck).resolves.toMatchObject({ code: 'aborted' });
+      await rig.turn();
+      expect(draft.get().selection.connect).toEqual(initial);
+      expect(draft.get().check.result?.networks[0]?.kind).toBe(oldKind);
+
+      const stale = rig.http.expectOne('api/check');
+      expect(stale.request.body).toMatchObject({ connect: initial });
+      stale.fail(refusal(name));
+      await rig.turn();
+      expect(draft.get().selection.connect).toEqual(retained);
+      expect(draft.get().check.result?.networks[0]?.kind).toBe(
+        oldKind === 'can' ? 'ethernet' : 'can',
+      );
+      expect(draft.get().check.matchesCurrent).toBe(false);
+
+      const recheck = rig.http.expectOne('api/check');
+      expect((recheck.request.body as { connect: unknown }).connect).toEqual(retained);
+      // A same-kind target refusal on the follow-up preserves its selection and remains a refusal.
+      recheck.fail(refusal('OTHER'));
+      await expect(after).resolves.toMatchObject({ code: 'target-not-listed' });
+      expect(draft.get().selection.connect).toEqual(retained);
+      expect(draft.get().check.status).toBe('error');
+      expect(draft.get().check.matchesCurrent).toBe(false);
+      await expect(draft.start({ requirePassingCheck: true })).rejects.toMatchObject({
+        code: 'check-stale',
+      });
+      rig.http.expectNone('api/check');
+      rig.http.expectNone('api/run');
+      draft.dispose();
+    },
+  );
+
+  it('refuses to reset a run whose Ethernet selection could only be read in part', async () => {
+    const rig = await harness.open();
+    await rig.deliver(
+      helloMsg({
+        session: summary({ intent: { connect: { ETH1: { physical: 'eth0', virtual: null } } } }),
+        allowed: serverAllowed(1, alreadyRunning),
+      }),
+      { type: 'synced', run_id: '1', last_seq: 11 },
+    );
+    const draft = createLaunchDraft(rig.front, fixedDraft);
+    await expect(draft.resetRun({ instance: 'x', run_id: '1' })).rejects.toMatchObject({
+      code: 'invalid-argument',
+      outcome: 'refused',
+    });
+    rig.http.expectNone('api/check');
+    rig.http.expectNone('api/stop-session');
+    rig.http.expectNone('api/run');
+    draft.dispose();
+  });
 
   it('reads the speed at reset entry and aborts if limits change before Stop transport', async () => {
     const rig = await harness.running(stateEvent(1, { speed: 2 }));
@@ -2312,7 +2415,7 @@ describe('createLaunchDraft', () => {
       file: string | null;
       scenario: string | null;
       variant: string | null;
-      connect: Readonly<Record<string, string>>;
+      connect: LaunchDraftSnapshot['selection']['connect'];
     }[] = [];
     let startedInSub = false;
     let immediateStartPromise: Promise<unknown> | null = null;

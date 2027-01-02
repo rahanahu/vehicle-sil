@@ -6,7 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 
-from .common import fault_of, peer_variables, version
+from .common import external_network_kind, fault_of, peer_variables, version
 
 _SCENARIO_TOP_KEYS = frozenset({
     "vehicle_sil_scenario", "name", "samples", "only", "params", "cases",
@@ -680,9 +680,19 @@ def inspect_config(
     has_eth = name == "connect.yaml" or "ETH_EXT" in text
     net_parts = [pt["name"] for pt in participants if pt["enabled"] and pt["name"] in ("Engine", "Dashboard", "-name")]
     networks: list[dict] = [{"name": "J1939_CAN", "kind": "can", "participants": net_parts, "outside": None}]
-    if has_eth:
+    outside = None
+    if has_eth and external_network_kind(text) == "can":
+        networks.append({"name": "ETH_EXT", "kind": "can", "participants": net_parts, "outside": None})
+    elif has_eth:
         eth_target = connect.get("ETH_EXT")
-        outside = {"target": eth_target, "backend": "packet"} if eth_target and eth_target != "none" else None
+        if isinstance(eth_target, dict):
+            if eth_target:
+                outside = {"target": eth_target.get("physical", "none"),
+                           "backend": "packet" if "physical" in eth_target else "tap"}
+                if "virtual" in eth_target:
+                    outside["virtual_target"] = eth_target["virtual"]
+        elif eth_target and eth_target != "none":
+            outside = {"target": eth_target, "backend": "tap" if eth_target.startswith("tap:") else "packet"}
         networks.append({"name": "ETH_EXT", "kind": "ethernet", "participants": net_parts, "outside": outside})
     known_net_names = {n["name"] for n in networks}
     for net_name, target in connect.items():
@@ -694,9 +704,7 @@ def inspect_config(
                 "message": f"connect names {net_name!r}, which the configuration does not have",
             })
     if (
-        has_eth
-        and connect.get("ETH_EXT")
-        and connect.get("ETH_EXT") != "none"
+        outside is not None
         and time_policy != "free"
         and req.get("speed") is None
     ):
@@ -780,7 +788,7 @@ def inspect_config(
         "file_sha256": sha,
         "hot_eligibility": elig,
     }
-    if has_eth and connect.get("ETH_EXT") and connect.get("ETH_EXT") != "none":
+    if outside is not None:
         doc["time_lock"] = {"locked": time_policy != "free", "because": ["ETH_EXT"]}
     else:
         doc["time_lock"] = {"locked": False, "because": []}

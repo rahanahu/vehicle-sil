@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import stat
 
+from .contracts.connect import ConnectValue, connect_endpoints
 from .direct_xl import DirectXlOwner, DirectXlRow
 from .launcher import _stat_identity
 from .refusal import Refused
@@ -85,11 +86,11 @@ class XlBridgePlan:
     """Keep one attempt's network classification with its exact channel reservation."""
     networks: tuple[str, ...]
     batch: BridgeReservation
-    other_targets: frozenset[tuple[str, str]] = frozenset()
+    other_targets: frozenset[tuple[str, str, str | None]] = frozenset()
 
 
 def reserve_xl_bridges(
-    owner: DirectXlOwner, connect: Mapping[str, str], selected: Mapping[str, DirectXlSelection],
+    owner: DirectXlOwner, connect: Mapping[str, ConnectValue], selected: Mapping[str, DirectXlSelection],
     routes: Mapping[tuple[str, str], ListedTarget],
 ) -> XlBridgePlan | None:
     """Check the original selections against the current server lists and reserve every XL link.
@@ -99,19 +100,19 @@ def reserve_xl_bridges(
     """
     pins: dict[str, DirectXlSelection] = {}
     selectors: set[str] = set()
-    other_targets: set[tuple[str, str]] = set()
+    other_networks: set[str] = set()
     try:
-        for network, target in connect.items():
+        for network, side, target in connect_endpoints(connect):
             if not isinstance(network, str) or not network or not isinstance(target, str) or not target:
                 raise ValueError("invalid network or target")
-            if target == "none":
-                continue
             route = routes.get((network, target))
             if route is None or not route.accepts(target):
                 raise ValueError("missing verified connection target")
             if route.backend != "xl":
-                other_targets.add((network, target))
+                other_networks.add(network)
                 continue
+            if side is not None:
+                raise ValueError("Vector XL requires a CAN target")
             selector = _xl_selector(target)
             choice = selected.get(network)
             if (not isinstance(choice, DirectXlSelection) or selector != choice.value
@@ -126,6 +127,12 @@ def reserve_xl_bridges(
         raise Refused(409, "selection-stale", f"select Vector XL channels again: {exc}", {"mutated": False}) from None
     if not pins:
         return None
+    other_targets = set()
+    for network in other_networks:
+        value = connect[network]
+        physical, virtual = (value, None) if isinstance(value, str) else (value.get("physical", "none"),
+                                                                         value.get("virtual"))
+        other_targets.add((network, physical, virtual))
     try:
         return XlBridgePlan(tuple(pins), owner.reserve_bridge(pins.values()), frozenset(other_targets))
     except Refused as exc:
@@ -171,17 +178,23 @@ def bridge_children_reaped(event: object, *, run_id: str, plan: XlBridgePlan) ->
         target = link.get("target")
         if not isinstance(target, str) or not target:
             return False
+        virtual_target = link.get("virtual_target")
         if network in expected:
+            if "virtual_target" in link:
+                return False
             try:
                 if _xl_selector(target) != expected[network].value:
                     return False
             except ValueError:
                 return False
-        elif (network, target) not in plan.other_targets:
-            return False
+        else:
+            if "virtual_target" in link and not isinstance(virtual_target, str):
+                return False
+            if (network, target, virtual_target) not in plan.other_targets:
+                return False
         names[network] = name
         bridges.add(name)
-    if expected.keys() | {network for network, _ in plan.other_targets} != names.keys():
+    if expected.keys() | {network for network, _, _ in plan.other_targets} != names.keys():
         return False
 
     seen: set[str] = set()

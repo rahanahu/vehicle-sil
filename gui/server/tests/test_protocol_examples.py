@@ -916,7 +916,7 @@ SEMANTIC_CHECKS = {
     "error-scenario-not-listed": _assert_http_error(400, "scenario-not-listed", detail_is_none=True),
     "error-scenario-running": _assert_http_error(409, "scenario-running", detail_is_none=True),
     "error-session-changed": _assert_http_error(409, "session-changed", detail_is_none=True),
-    "error-target-not-listed": _assert_http_error(400, "target-not-listed", detail_keys={"network", "target"}),
+    "error-target-not-listed": _assert_http_error(400, "target-not-listed", detail_keys={"network", "target", "check"}),
     # 24 WS scenarios
     "ws-pass": _assert_ws_pass,
     "ws-scenario": _assert_ws_scenario,

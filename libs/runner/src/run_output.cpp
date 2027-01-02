@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "run_output.hpp"
 
+#include "vehicle_sil/config/connect.hpp"
 #include "vehicle_sil/runner/detail/run_words.hpp"
 
 #include "vehicle_sil/process/paths.hpp"
@@ -313,6 +314,11 @@ void RunOutput::tell_outside(std::chrono::steady_clock::time_point now)
         RunState::Outside one = states_[i].facts(now);
         one.network = outside->network;
         one.target = outside->target;
+        one.virtual_target = outside->virtual_target;
+        if (one.virtual_target)
+        {
+            one.nothing_received = false;
+        }
         one.participant = outside->participant;
         all.push_back(std::move(one));
     }
@@ -330,7 +336,8 @@ void RunOutput::say_link_change(std::size_t index, const std::string& what, std:
     const config::NetworkOutside& outside = *outside_of(index);
     char seconds[32];
     std::snprintf(seconds, sizeof seconds, "%.2f", std::chrono::duration<double>(now - began_).count());
-    say_held("outside: " + outside.network + " -> " + outside.target + ": " + what + " at " + seconds + " s");
+    say_held("outside: " + outside.network + " -> " + config::connect_target_text(outside.target, outside.virtual_target) +
+             ": " + what + " at " + seconds + " s");
 }
 
 void RunOutput::say_outside_shared(std::size_t index, const OutsideForeign& foreign, std::chrono::steady_clock::time_point now)

@@ -6,6 +6,7 @@
 export { connect, createFront, until, watch } from './front-public';
 export type { ConnectOptions, UntilOptions } from './front-public';
 export { ActionError } from './front-types';
+export type { ConnectSelection, EthernetConnect } from './protocol/connect';
 
 export type {
   AbortSignalLike,

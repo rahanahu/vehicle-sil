@@ -298,7 +298,8 @@ std::vector<Finding> check_participants_scoped(const SimulationConfig& config,
                                                const std::vector<ParticipantResult>& results,
                                                std::string_view launcher_version, std::span<const std::string> outside,
                                                ParticipantCheckScope scope, std::size_t target_index,
-                                               std::vector<std::string>* finding_keys)
+                                               std::vector<std::string>* finding_keys,
+                                               std::span<const ConnectRequest> connect)
 {
     std::vector<Finding> out;
     std::map<std::string, const NetworkConfig*> networks;
@@ -321,6 +322,13 @@ std::vector<Finding> check_participants_scoped(const SimulationConfig& config,
     Rules rules{config, results, out};
     rules.launcher_version = std::string(launcher_version);
     rules.outside.insert(outside.begin(), outside.end());
+    for (const ConnectRequest& req : connect)
+    {
+        const bool has_virtual = req.virtual_target.has_value() || req.virtual_option;
+        const bool has_physical = (!req.target.empty() && req.target != kNoTarget) || req.physical_option;
+        rules.outside_options[req.network] =
+            !has_virtual ? "--connect" : (has_physical ? "--connect / --connect-virtual" : "--connect-virtual");
+    }
     rules.finding_keys = finding_keys;
     rules.seen.resize(config.participants.size());
     for (std::size_t i = 0; i < config.participants.size() && i < results.size(); ++i)
@@ -389,10 +397,11 @@ std::vector<Finding> check_participants_scoped(const SimulationConfig& config,
 } // namespace check_rules
 
 std::vector<Finding> check_participants(const SimulationConfig& config, const std::vector<ParticipantResult>& results,
-                                        std::string_view launcher_version, std::span<const std::string> outside)
+                                        std::string_view launcher_version, std::span<const std::string> outside,
+                                        std::span<const ConnectRequest> connect)
 {
     return check_rules::check_participants_scoped(config, results, launcher_version, outside,
-                                                  check_rules::ParticipantCheckScope::All);
+                                                  check_rules::ParticipantCheckScope::All, 0, nullptr, connect);
 }
 
 } // namespace vehicle_sil::config

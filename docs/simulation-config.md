@@ -608,6 +608,16 @@ vehicle_sil_launch run --speed 1 --connect "ETH_EXT=vEthernet (A)" --connect J19
 vehicle_sil_launch run --speed 1 --connect ETH_EXT=tap:vsil0 --connect J1939_CAN1=can0 simulation.yaml   # Linux
 ```
 
+An Ethernet network has optional physical and virtual interface selections. Give the physical interface with `--connect` and the virtual interface with `--connect-virtual`. Either selection starts the network's one Ethernet bridge and applies the [time policy](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy). With both selections omitted, the network stays on SIL Kit.
+
+```sh
+vehicle_sil_launch run --connect "ETH_EXT=Ethernet 2" --connect-virtual "ETH_EXT=vEthernet (Bench)" simulation.yaml
+vehicle_sil_launch run --connect ETH_EXT=enp3s0 --connect-virtual ETH_EXT=vsil0 simulation.yaml
+vehicle_sil_launch run --connect-virtual ETH_EXT=vsil0 simulation.yaml
+```
+
+The virtual selection accepts a TAP device name on Linux (`tap:` is optional) and an Npcap adapter name on Windows (`npcap:` is optional). The existing Linux shorthand `--connect ETH_EXT=tap:vsil0` still connects one TAP device. Explicit interface selections must use distinct adapters within and across Ethernet networks.
+
 A target is `none` or `[<backend>:]<selector>`. The backend says which way the network is connected; without it, the default of the OS takes the selector:
 
 | Kind | `<backend>:` | OS | Bridge | `<selector>` |
@@ -626,8 +636,8 @@ A target is `none` or `[<backend>:]<selector>`. The backend says which way the n
 `vehicle_sil_launch connections <file>` lists the targets of each network on this computer, as `--connect` lines to copy (see "[Where a network can be connected](simulation-connect.md#where-a-network-can-be-connected-vehicle_sil_launch-connections)" in simulation-connect.md).
 
 - `none` as the target: SIL Kit only, the same as no `--connect` for that network (for a script that says so outright). Give an interface named `none` with its backend: `packet:none`.
-- To keep the targets of one computer in a file instead of typing them, write them in a request file (`"connect"`) and pass `--request <file>`; `--connect` then replaces or removes the target of one network (see "Request files (`--request`)" in [simulation-run.md](simulation-run.md#request-files---request)).
-- Give each network once. The network's name ends at the first `=`, so a network whose name has `=` cannot be connected (rename it).
+- Store the targets of one computer in a request file (`"connect"`) and pass `--request <file>`. Use a target string or an object with optional `physical` and `virtual` fields for Ethernet. CLI selections for a network replace its complete saved selection. `--connect <network>=none` alone clears both fields. [Request files](simulation-run.md#request-files---request)
+- Give each network once per option. The network's name ends at the first `=`, so a network whose name has `=` cannot be connected (rename it).
 - Quote the whole argument when the target has spaces: `--connect "ETH_EXT=vEthernet (A)"`.
 - The launcher looks for the bridge next to `vehicle_sil_launch`, then in the absolute directories of `PATH`. It never looks in the working directory or in the directory of the configuration file. It looks only for the bridges of the networks given with `--connect`, so a check without `--connect` writes the same on every computer. It starts a bridge (its `--describe`, its list for `connections`, its run) in the bridge's own directory, never in the directory of the configuration file, so that a DLL put into a folder received from someone is not loaded. The participants of the file start in the directory of the configuration file, as before.
 - The prebuilt tools archive has `vehicle_sil_ethernet_bridge` next to `vehicle_sil_launch` in `bin/`, and on Linux `vehicle_sil_socketcan_bridge`; the Vector XL CAN Bridge is not in it (build it, see "[Build](bridges.md#build)" in bridges.md).
@@ -640,7 +650,7 @@ The arguments that the launcher gives the bridge:
 
 | Kind | Arguments |
 |---|---|
-| `ethernet` | `--network <network> --backend <backend> --interface <selector>`, and the frames that pass: `--all-frames` (`all_frames: true`), `--ethertype` (`ethertypes`), or else `--src-mac` with the MAC addresses that the ECUs on the network report in their `--describe` output, not those of participants with `role: test` or `role: bridge` (if an ECU reports none, one has `describe: false`, or no ECU reports one, the error is `connect-filter`) |
+| `ethernet` | `--network <network> --backend <backend>`, `--interface <selector>` for an existing single target or explicit physical NIC, and `--host-interface <selector>` when a virtual NIC is selected explicitly. The frame filter is `--all-frames` (`all_frames: true`), `--ethertype` (`ethertypes`), or `--src-mac` with the addresses reported by ECUs on the network. The default filter requires reported ECU MAC addresses (`connect-filter`). |
 | `can` with `xl` | `--network <network> --xl-target <virtual or physical> --xl-channel <n>`, and `--bitrate <bitrate>` with `bitrate` |
 | `can` with `socketcan` | `--network <network> --interface <selector>`, and `--bitrate <bitrate>` with `bitrate` (the bridge only checks that the interface runs at this rate; it never sets it) |
 

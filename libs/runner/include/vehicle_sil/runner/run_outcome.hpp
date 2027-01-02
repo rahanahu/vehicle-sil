@@ -293,6 +293,7 @@ struct RunOutside
     std::string resolved_device{};
     /// What was read of its link line and its counts, and made of them (see OutsideLink).
     OutsideLink link{};
+    std::optional<std::string> virtual_target{};
 };
 
 /// Whether `run` is a participant that stops the run when it ends: a bridge that run started for

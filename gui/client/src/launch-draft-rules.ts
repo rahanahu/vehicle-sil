@@ -2,6 +2,8 @@
 // Owns atomic field invalidation, file/scenario confirmation, free-run exclusion, mutual-exclusion rules,
 // real-time lock derivation, and canonical check/start request synthesis.
 import { parseXlTargetValue, sameXlExpectation, validateXlExpectation } from './front-outside';
+import { sameData } from './front-compose';
+import { hasConnectTarget, readConnectSelection, type ConnectSelection } from './protocol/connect';
 import { assertParameterMeta, parameterMetaFromCheck, parseStagedParameters } from './front-staged';
 import {
   ActionError,
@@ -91,7 +93,7 @@ export interface LaunchDraftSelection {
   readonly stop_at_ms: number | null;
   readonly late_tolerance_ms: number | null;
   readonly strict: boolean;
-  readonly connect: Readonly<Record<string, string>>;
+  readonly connect: Readonly<Record<string, ConnectSelection>>;
   /** Explicit Vector XL 4-tuple pins bound to `connect` entries on the active file (omitted from `POST api/check`). */
   readonly expect_xl: Readonly<Record<string, XlExpectation>>;
   readonly time_policy: Open<'realtime' | 'free'> | null;
@@ -136,7 +138,7 @@ export interface LaunchDraftPatch {
   readonly stop_at_ms?: number | null | undefined;
   readonly late_tolerance_ms?: number | null | undefined;
   readonly strict?: boolean | undefined;
-  readonly connect?: Readonly<Record<string, string>> | undefined;
+  readonly connect?: Readonly<Record<string, ConnectSelection>> | undefined;
   readonly expect_xl?: Readonly<Record<string, XlExpectation>> | undefined;
   readonly time_policy?: Open<'realtime' | 'free'> | null | undefined;
   readonly freeRun?: boolean | undefined;
@@ -157,7 +159,7 @@ export type LaunchDraftAction =
   | {
       readonly type: 'set-connect';
       readonly network: string;
-      readonly target: string | 'none';
+      readonly target: ConnectSelection;
       readonly expect_xl?: XlExpectation | null | undefined;
     }
   | { readonly type: 'stage-parameters'; readonly writes: StagedParameterInput }
@@ -269,7 +271,7 @@ export interface CanonicalLaunchBuildContext {
   readonly checkResult?: CheckResult | null | undefined;
   /** Scenario path that produced `checkResult` (when known), preventing stale cross-scenario case validation. */
   readonly checkResultScenario?: string | null | undefined;
-  readonly lastCheckedConnect?: Readonly<Record<string, string>> | undefined;
+  readonly lastCheckedConnect?: Readonly<Record<string, ConnectSelection>> | undefined;
 }
 
 /** Result of `buildCanonicalLaunchRequest()`. */
@@ -395,31 +397,33 @@ function normalizeParams(
 }
 
 function normalizeConnect(
-  connect: Readonly<Record<string, string>>,
-): Readonly<Record<string, string>> {
-  const keys = Object.keys(connect).sort();
-  const out: Record<string, string> = {};
-  let count = 0;
-  for (const key of keys) {
+  connect: Readonly<Record<string, ConnectSelection>>,
+): Readonly<Record<string, ConnectSelection>> {
+  const entries: [string, ConnectSelection][] = [];
+  for (const key of Object.keys(connect).sort()) {
     const target = connect[key];
-    if (typeof target !== 'string' || target.length === 0 || target === 'none') continue;
-    out[key] = target;
-    count += 1;
+    if (target === undefined || target === '' || target === 'none') continue;
+    try {
+      const value = readConnectSelection(target, `connect[${JSON.stringify(key)}]`);
+      entries.push([key, typeof value === 'string' ? value : Object.freeze(value)]);
+    } catch (error) {
+      throw new ActionError('invalid-argument', String(error), 'refused');
+    }
   }
-  return count === 0 ? DEFAULT_LAUNCH_DRAFT_SELECTION.connect : Object.freeze(out);
+  return entries.length === 0
+    ? DEFAULT_LAUNCH_DRAFT_SELECTION.connect
+    : Object.freeze(Object.fromEntries(entries));
 }
 
 function normalizeExpectXl(
   raw: Readonly<Record<string, XlExpectation>>,
-  connect: Readonly<Record<string, string>>,
+  connect: Readonly<Record<string, ConnectSelection>>,
 ): Readonly<Record<string, XlExpectation>> {
   if (!isObject(raw)) {
     throw new ActionError('invalid-argument', 'expect_xl must be an object', 'refused');
   }
-  const keys = Object.keys(raw).sort();
-  const out: Record<string, XlExpectation> = {};
-  let count = 0;
-  for (const key of keys) {
+  const entries: [string, XlExpectation][] = [];
+  for (const key of Object.keys(raw).sort()) {
     if (key.length === 0) {
       throw new ActionError(
         'invalid-argument',
@@ -435,12 +439,13 @@ function normalizeExpectXl(
         'refused',
       );
     }
-    const target = connect[key];
-    if (target === undefined || parseXlTargetValue(target) === null) continue;
-    out[key] = validated;
-    count += 1;
+    if (Object.hasOwn(connect, key) && parseXlTargetValue(connect[key]) !== null) {
+      entries.push([key, validated]);
+    }
   }
-  return count === 0 ? DEFAULT_LAUNCH_DRAFT_SELECTION.expect_xl : Object.freeze(out);
+  return entries.length === 0
+    ? DEFAULT_LAUNCH_DRAFT_SELECTION.expect_xl
+    : Object.freeze(Object.fromEntries(entries));
 }
 
 function sameExpectXlMap(
@@ -505,7 +510,7 @@ function sameSelection(a: LaunchDraftSelection, b: LaunchDraftSelection): boolea
     Object.is(a.stop_at_ms, b.stop_at_ms) &&
     Object.is(a.late_tolerance_ms, b.late_tolerance_ms) &&
     a.strict === b.strict &&
-    sameRecord(a.connect, b.connect) &&
+    sameData(a.connect, b.connect) &&
     sameExpectXlMap(a.expect_xl, b.expect_xl) &&
     a.time_policy === b.time_policy &&
     a.freeRun === b.freeRun &&
@@ -647,13 +652,12 @@ export function reduceLaunchDraft(
       if (typeof action.network !== 'string' || action.network.length === 0) {
         throw new ActionError('invalid-argument', 'network must be a non-empty string', 'refused');
       }
-      const copy: Record<string, string> = { ...prevSelection.connect };
-      const expectCopy: Record<string, XlExpectation> = { ...prevSelection.expect_xl };
-      if (action.target === 'none' || action.target.length === 0) {
+      const copy = { ...prevSelection.connect, [action.network]: action.target };
+      let expectCopy = { ...prevSelection.expect_xl };
+      if (action.target === 'none' || action.target === '') {
         delete copy[action.network];
         delete expectCopy[action.network];
       } else {
-        copy[action.network] = action.target;
         if (action.expect_xl !== undefined && action.expect_xl !== null) {
           if (parseXlTargetValue(action.target) === null) {
             throw new ActionError(
@@ -670,7 +674,7 @@ export function reduceLaunchDraft(
               'refused',
             );
           }
-          expectCopy[action.network] = validated;
+          expectCopy = { ...expectCopy, [action.network]: validated };
         } else {
           // Changing or rewriting a target without an explicit new XL pin must never retain an old pin.
           delete expectCopy[action.network];
@@ -679,7 +683,7 @@ export function reduceLaunchDraft(
       const normalized = normalizeConnect(copy);
       const normalizedExpect = normalizeExpectXl(expectCopy, normalized);
       if (
-        sameRecord(prevSelection.connect, normalized) &&
+        sameData(prevSelection.connect, normalized) &&
         sameExpectXlMap(prevSelection.expect_xl, normalizedExpect)
       ) {
         return { state, changed: false, fileChanged: false };
@@ -859,16 +863,11 @@ export function reduceLaunchDraft(
           return normalizeExpectXl(patch.expect_xl, nextConnect);
         }
         if ('connect' in patch && patch.connect !== undefined) {
-          const retained: Record<string, XlExpectation> = {};
-          for (const [net, pin] of Object.entries(prevSelection.expect_xl)) {
-            if (
-              Object.hasOwn(nextConnect, net) &&
-              nextConnect[net] === prevSelection.connect[net]
-            ) {
-              retained[net] = pin;
-            }
-          }
-          return normalizeExpectXl(retained, nextConnect);
+          const retained = Object.entries(prevSelection.expect_xl).filter(
+            ([net]) =>
+              Object.hasOwn(nextConnect, net) && nextConnect[net] === prevSelection.connect[net],
+          );
+          return normalizeExpectXl(Object.fromEntries(retained), nextConnect);
         }
         return prevSelection.expect_xl;
       })();
@@ -1110,12 +1109,16 @@ export function extractTimeLock(check: CheckResult | null | undefined): RealTime
 export function resolveEffectiveTimeLock(
   selection: Pick<LaunchDraftSelection, 'connect' | 'time_policy'>,
   checkResult: CheckResult | null | undefined,
-  lastCheckedConnect: Readonly<Record<string, string>> = {},
+  lastCheckedConnect: Readonly<Record<string, ConnectSelection>> = {},
 ): RealTimeLockInfo | null {
   const checkLock = extractTimeLock(checkResult);
-  const activeConnectNetworks = Object.keys(selection.connect).sort();
+  const active = (connect: Readonly<Record<string, ConnectSelection>>) =>
+    Object.keys(connect).filter((net) => hasConnectTarget(connect[net]));
+  const activeConnectNetworks = active(selection.connect).sort();
   const removedConnect = new Set(
-    Object.keys(lastCheckedConnect).filter((net) => !Object.hasOwn(selection.connect, net)),
+    active(lastCheckedConnect).filter(
+      (net) => !Object.hasOwn(selection.connect, net) || !hasConnectTarget(selection.connect[net]),
+    ),
   );
   // Under realtime/default policy, any remaining external lock cause from check.raw.time_lock.because
   // (including a role: bridge observed under a prior time_policy: 'free' check) re-locks immediately.

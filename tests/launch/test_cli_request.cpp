@@ -185,6 +185,44 @@ TEST_CASE(cli_request_check_maps_all_fields_and_merges_request_file)
     }
 }
 
+TEST_CASE(cli_request_ethernet_interfaces_replace_one_networks_complete_selection)
+{
+    const auto env = fake_env(true, {{"bench.json", R"({"vehicle_sil_run_request": 1,
+        "connect": {"ETH": {"physical": "eth3", "virtual": "tap1"}, "CAN": "can0"}})"}});
+    const auto parsed = build_run_request(
+        parse_args(Subcommand::Run, {"--request", "bench.json", "--connect-virtual", "ETH=tap9", "sim.yaml"}), env);
+    const auto& links = parsed.request.intent.connect;
+    CHECK_EQ(links.size(), std::size_t{2});
+    CHECK(links[0].network == "ETH" && links[0].target == "none" && links[0].virtual_target == "tap9");
+    CHECK(links[1].network == "CAN" && links[1].target == "can0");
+    const auto dual = build_connections_request(parse_args(Subcommand::Connections,
+        {"--connect-virtual=ETH=tap9", "--connect=ETH=eth7", "sim.yaml"}), env);
+    CHECK_EQ(dual.options.connect.size(), std::size_t{1});
+    CHECK(dual.options.connect[0].target == "eth7" && dual.options.connect[0].virtual_target == "tap9");
+    CHECK(contains(expect_usage_error([&] {
+        static_cast<void>(build_run_request(parse_args(Subcommand::Run,
+            {"--connect-virtual", "ETH=none", "--connect-virtual", "ETH=tap9", "sim.yaml"}), env));
+    }), "--connect-virtual ETH is given twice"));
+
+    const auto virtual_none = build_check_request(
+        parse_args(Subcommand::Check, {"--connect-virtual", "ETH=none", "sim.yaml"}), env);
+    CHECK_EQ(virtual_none.request.intent.connect.size(), std::size_t{1});
+    CHECK(virtual_none.request.intent.connect[0].target == "none" &&
+          !virtual_none.request.intent.connect[0].virtual_target &&
+          virtual_none.request.intent.connect[0].ethernet_fields &&
+          !virtual_none.request.intent.connect[0].physical_option &&
+          virtual_none.request.intent.connect[0].virtual_option);
+
+    const auto both_none = build_check_request(
+        parse_args(Subcommand::Check, {"--connect", "ETH=none", "--connect-virtual", "ETH=none", "sim.yaml"}), env);
+    CHECK_EQ(both_none.request.intent.connect.size(), std::size_t{1});
+    CHECK(both_none.request.intent.connect[0].target == "none" &&
+          !both_none.request.intent.connect[0].virtual_target &&
+          both_none.request.intent.connect[0].ethernet_fields &&
+          both_none.request.intent.connect[0].physical_option &&
+          both_none.request.intent.connect[0].virtual_option);
+}
+
 TEST_CASE(cli_request_run_maps_host_options_control_and_diagnostics)
 {
     const RequestEnv env_with_control = fake_env(
@@ -878,6 +916,7 @@ TEST_CASE(cli_request_check_scenario_only_options_and_rejections)
         {"--scenario-only", "--enable", "Engine", "s.yaml"},
         {"--scenario-only", "--manual", "Engine", "s.yaml"},
         {"--scenario-only", "--connect", "CAN1=vcan0", "s.yaml"},
+        {"--scenario-only", "--connect-virtual", "ETH1=vsil0", "s.yaml"},
         {"--scenario-only", "--time-policy", "free", "s.yaml"},
         {"--scenario-only", "--speed", "2", "s.yaml"},
         {"--scenario-only", "--stop-at-ms", "100", "s.yaml"},

@@ -6,6 +6,9 @@ import { isRunBusy } from './front-staged';
 // Owns config/scenario list loading, revision-guarded async checks, running-edit deferred checks,
 // and pre-send vs post-send abort-safe start / disconnectMonitorAndStart orchestration.
 import { parseXlTargetValue } from './front-outside';
+import type { ConnectSelection } from './protocol/connect';
+import { readCheckResult } from './protocol/launcher';
+import { ProtocolError } from './protocol/read';
 import { bindLaunchOwner, launchStartGuard, type LaunchStartGuard } from './launch-owner';
 import { actionError } from './front-actions';
 import { until } from './front-wait';
@@ -174,7 +177,7 @@ export interface LaunchDraft extends Readable<LaunchDraftSnapshot> {
   // Tight mutation surface (all via reduceLaunchDraft with atomic commit before notify)
   update(patch: LaunchDraftPatch): void;
   setFreeRun(enabled: boolean): void;
-  setConnect(network: string, target: string | 'none', options?: SetConnectOptions): void;
+  setConnect(network: string, target: ConnectSelection, options?: SetConnectOptions): void;
   /** Rejects the whole edit if the selected file identifies a non-parameter. */
   stageParameters(writes: StagedParameterInput): void;
   clearStagedParameters(targets?: readonly (string | VariableRef)[]): void;
@@ -301,7 +304,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
   let checkResult: CheckResult | null = null;
   let checkResultKey: string | null = null;
   let checkResultScenario: string | null = null;
-  let lastCheckedConnect: Readonly<Record<string, string>> = {};
+  let lastCheckedConnect: Readonly<Record<string, ConnectSelection>> = {};
   let checkError: ActionError | null = null;
   let checkErrorKey: string | null = null;
   // The controller already identifies a request across every async boundary.
@@ -541,6 +544,21 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
     const next = buildProjection();
     snapshotWritable.set(next);
     return next.snapshot;
+  };
+
+  const refusedTargetCheck = (error: ActionError, file: string): CheckResult | null => {
+    if (error.code !== 'target-not-listed' || typeof error.detail !== 'object' || !error.detail) {
+      return null;
+    }
+    const detail = error.detail as { check?: unknown };
+    if (!Object.hasOwn(detail, 'check')) return null;
+    try {
+      const result = readCheckResult(detail.check, 'error.detail.check');
+      return result.file === file ? result : null;
+    } catch (error) {
+      if (error instanceof ProtocolError) return null;
+      throw error;
+    }
   };
 
   const runCheckInternal = (opts: {
@@ -785,6 +803,38 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
         (error: unknown) => {
           if (!acceptCompletion()) return;
           const err = actionError(error);
+          const report = refusedTargetCheck(err, req.file);
+          if (report !== null) {
+            const previousKinds = new Map(
+              checkResult?.networks.map(({ name, kind }) => [name, kind]),
+            );
+            const changed = new Set(
+              report.networks.flatMap(({ name, kind }) => {
+                const previous = previousKinds.get(name);
+                return name !== null && kind !== null && previous != null && previous !== kind
+                  ? [name]
+                  : [];
+              }),
+            );
+            // Publish the current topology without using the refused Check to authorize Start.
+            checkResult = report;
+            checkResultKey = null;
+            checkResultScenario = reqScenario;
+            lastCheckedConnect = reqConnect;
+
+            const retained = Object.entries(reqConnect).filter(([name]) => !changed.has(name));
+            if (retained.length < Object.keys(reqConnect).length) {
+              applyAction({ type: 'update', patch: { connect: Object.fromEntries(retained) } });
+              // Auto mode already schedules the edited draft. An explicit Check can complete
+              // with its recheck, provided no subscriber superseded it during the edit.
+              if (!opts.auto && !disposed && revision === entryRevision + 1 && checking === null) {
+                resolve(runCheckInternal({ ...opts, fresh: true }));
+              } else {
+                reject(err);
+              }
+              return;
+            }
+          }
           checkError = err;
           checkErrorKey = req.key;
           commit();
@@ -1537,7 +1587,7 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
 
     setConnect: (
       network: string,
-      target: string | 'none',
+      target: ConnectSelection,
       connectOptions?: SetConnectOptions,
     ): void => {
       applyAction({
@@ -1705,6 +1755,17 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
           'refused',
         );
       }
+      if (
+        session.unreadable.some(
+          (field) => field === 'intent.connect' || field.startsWith('intent.connect.'),
+        )
+      ) {
+        throw new ActionError(
+          'invalid-argument',
+          'the registered network selections are unreadable',
+          'refused',
+        );
+      }
       const waitUntil = resetOptions?.waitUntil;
       const timeoutMs = resetOptions?.timeoutMs;
       if (waitUntil !== undefined && waitUntil !== 'accepted' && waitUntil !== 'ready') {
@@ -1751,11 +1812,8 @@ export function createLaunchDraft(front: Front, options?: LaunchDraftOptions): L
 
       const makeIntent = (checked: CheckResult | null): Intent => {
         const intent: Intent = { ...session.intent };
-        const connect = Object.fromEntries(
-          Object.entries(intent.connect ?? {}).filter(([, value]) => value !== 'none'),
-        );
         const lock = resolveEffectiveTimeLock(
-          { connect, time_policy: intent.time_policy ?? null },
+          { connect: intent.connect ?? {}, time_policy: intent.time_policy ?? null },
           checked,
         );
         delete intent.speed;

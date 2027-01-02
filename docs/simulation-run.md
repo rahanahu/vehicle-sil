@@ -399,7 +399,7 @@ vehicle_sil_launch run --request bench.json --connect CAN1=none simulation.yaml 
 | `disable` | A list of participant names | `--disable` |
 | `enable` | A list of participant names | `--enable` |
 | `manual` | A list of participant names | `--manual` |
-| `connect` | A mapping of network names to targets. A target is written as `--connect` takes it; `"none"` is the same as not writing the network. | `--connect` |
+| `connect` | Maps a network name to its target string or, for Ethernet, an object with optional `physical` and `virtual` target strings. Use `"none"` for SIL Kit only. | `--connect`, `--connect-virtual` |
 | `expect_xl` | Optional mapping of every Vector XL network in `connect` to the selected channel's `[hw_type, hw_index, serial, hw_channel]` (four unsigned 32-bit integers, including serial 0). Each network must exist and use a distinct channel. The bridge checks this identity before opening the port. With this mapping, `--connect` cannot replace a pinned target or add another XL target. | — |
 | `time_policy` | `"realtime"` or `"free"` | `--time-policy` |
 | `speed` | A number from 0.000001 to 1000000, or `"max"` | `--speed` |
@@ -423,7 +423,7 @@ An argument wins over the file, field by field (including bidirectional override
 |---|---|
 | `variant`, `scenario`, `case`, `speed`, `time_policy`, `stop_at_ms`, `after_scenario`, `record_after_fail_ms`, `can_max_bytes` | The argument replaces the file's value (for example, `--after-scenario stop` overrides `"after_scenario": "pause"` and `--time-policy realtime` overrides `"time_policy": "free"`). |
 | `start_paused`, `strict`, `record_events`, `record_can`, `allow_scenarios` | Bidirectional override: `--<flag>` or `--<flag>=true` turns it on, and `--<flag>=false` turns it off even if the request file sets `true` (for example, `--strict=false`, `--start-paused=false`, `--record-events=false`, `--record-can=false`, `--allow-scenarios=false`). |
-| `connect` | By network: `--connect <network>=<target>` replaces the file's target of that network, and `--connect <network>=none` takes it away for this run. The other networks of the file stay. |
+| `connect` | The CLI options `--connect` and `--connect-virtual` replace the complete saved selection for the named network. `--connect <network>=none` alone clears both interfaces for this run. |
 | `params` | By name: `--param <name>=<value>` replaces the file's value of that parameter. The others stay; their `from` in the check JSON is `request_file`. |
 | `disable`, `enable`, `manual` | The names of the file and of the arguments add up. Where they disagree about a name (the file's `disable` and `--enable`, the file's `enable` or `manual` and `--disable`, the file's `disable` and `--manual`), the argument wins. |
 | `record` | The variable names of the file come first, followed by `--record` arguments, deduplicated while preserving first-seen order. |
@@ -816,7 +816,7 @@ Because the `traffic:` table counts J1939 counters only, raw CAN networks show `
 | `connect-lost` | Error | The bridge of `--connect` ended while the simulation was running, and the simulation was aborted; or it had ended when the simulation ended; or its link or bus was down for 30 s (see [The state of the link and the bus](simulation-connect.md#the-state-of-the-link-and-the-bus)) |
 | `outside-time-changed` | Note | In a run that is connected outside with `--time-policy free`, a command paused or stepped the simulation, or set a speed other than 1, while what is connected went on (one for the run, about the first such command; see [Time of a run that is connected outside](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)) |
 | `unsynchronized-time-changed` | Note | In a run with a participant that runs in real time (no step), a command paused or stepped the simulation, or set a speed other than 1, while that participant went on (one for the run, about the first such command) |
-| `connect-nothing-received` | Note | With `--connect`, the bridge of a network sent frames to the real bus, and none came from a device there (one for each such network; see [Counting the frames to and from the bus](simulation-connect.md#counting-the-frames-to-and-from-the-bus)) |
+| `connect-nothing-received` | Note | The bridge sent frames to the real bus, and none came from a device there. With an explicit virtual NIC, the bridge reports any physical-interface advisory directly. [Counting the frames to and from the bus](simulation-connect.md#counting-the-frames-to-and-from-the-bus) |
 | `outside-link-down`, `outside-bus-off` | Warning | The link or the bus of a connected network was down while the simulation ran, and the bridge went on: how many times and how long in all (see [The state of the link and the bus](simulation-connect.md#the-state-of-the-link-and-the-bus)) |
 | `outside-bus-errors`, `outside-frames-dropped`, `outside-loop-suspected` | Warning | The bridge of a connected network was error passive, dropped frames (even one), or stopped a loop of MAC addresses (the same section) |
 | `outside-device-shared` | Warning (error where `--strict` stopped or did not start the run) | The device of a connected network was also used by a vehicle-sil bridge that is not part of this run: the process IDs, and when it was first seen (see [A device that another run uses too](simulation-connect.md#a-device-that-another-run-uses-too)) |
@@ -952,7 +952,7 @@ One JSON object. The rules (key order, `null`, indentation, line breaks, how ver
 | `registry_uri` | Where the run's registry listened, as the participants got it: with port 0 in the file, the port it took (`registry_uri` of `check` is as written). `null` if no registry was started |
 | `timing` | How time progressed (see the table below). `null` if nothing was started |
 | `participants[]` | Result per participant (see the table below), in configuration file order, including disabled participants; then the bridges of `--connect` |
-| `outside[]` | The networks that `--connect` connected to a real bus (see the table below), in the order of the networks in the file. Empty without `--connect` |
+| `outside[]` | Networks with an external connection (see the table below), in configuration order. |
 | `traffic` | The traffic on each network (see [Network traffic](#network-traffic-traffic) and the table below). `null` if the simulation did not start |
 | `findings[]` | Run findings (same form as `findings[]` of the check) |
 | `check` | The check result: the object of `check --json` without `participants` and `networks` (see below) |
@@ -1000,7 +1000,8 @@ Keys of `outside[]` (see [Connecting a bus outside](simulation-connect.md)):
 | Key | Value |
 |---|---|
 | `network` | The network |
-| `target` | Where it is connected, as `--connect` gave it |
+| `target` | The legacy or physical target as given. `none` for an explicit virtual-only connection. |
+| `virtual_target` | The explicit virtual target as given. Omitted when unset. |
 | `participant` | The bridge's name in `participants[]` (`bridge.<network>`) |
 | `to_outside` | The frames that the bridge sent to the bus (`silkit_to_ext` in both), or `null` if no statistics line of the bridge could be read |
 | `from_outside` | The frames that came from a device on the bus (`ext_from_devices` in both), or `null` as `to_outside` (see [Counting the frames to and from the bus](simulation-connect.md#counting-the-frames-to-and-from-the-bus)) |
@@ -1383,7 +1384,7 @@ Every run is `skipped`, for example, when the variants selected with `--variant`
 | `--case <name>` | Runs only matching cases in file order (repeatable; skips caseless scenarios; usage error if no scenario defines `<name>`). |
 | `--param <name>=<value>` | Applied only to scenarios that declare or use that parameter (overrides `params` in `--request` by name). |
 | `--request <file>` | Loads shared execution settings (`variant`, `params`, `disable`, `enable`, `connect`, `time_policy`, `speed`, `strict`, `stop_at_ms`, `late_tolerance_ms`) and harmless defaults (`start_paused: false`, `after_scenario: "stop"`, `allow_scenarios: false`, `record: []`, `record_events: false`, `record_can: false`, `manual: []`); rejects batch-incompatible settings (`scenario`, `case`, `allow_scenarios: true`, `samples`, non-empty `manual`, `start_paused: true`, `after_scenario: "pause"`, non-empty `record`, `record_after_fail_ms`, `record_events: true`, `record_can: true`). |
-| `--speed`, `--connect`, `--log-dir`, `--stdin-commands`, `--control`, `--manual`, `--timeline`, `--record`, `--record-after-fail-ms`, `--record-events`, `--record-can`, `--can-max-bytes`, `--after-scenario`, `--allow-scenarios` | Usage error on the `test` CLI (`speed` and `connect` may be set in `--request`). |
+| `--speed`, `--connect`, `--connect-virtual`, `--log-dir`, `--stdin-commands`, `--control`, `--manual`, `--timeline`, `--record`, `--record-after-fail-ms`, `--record-events`, `--record-can`, `--can-max-bytes`, `--after-scenario`, `--allow-scenarios` | Usage error on the `test` CLI (`speed` and `connect` may be set in `--request`). |
 | `--scenario`, `--scenarios` | Usage error (pass scenarios positionally after `<config>`). |
 
 If no scenario has the name given to CLI `--param`, it is a usage error (nothing runs). This keeps a typo from being silently ignored. Unused parameters originating from `--request` emit a `request-params-unused` note instead of failing.
@@ -1532,7 +1533,7 @@ vehicle_sil_launch serve [--once] [--external-registry <uri>] [--log-dir <dir>] 
 ```
 
 - `serve` always writes NDJSON events to stdout and reads commands from stdin (see "Resident launcher (`serve`)" in [simulation-events.md](simulation-events.md#resident-launcher-serve)). Passing `--events`, `--stdin-commands`, or `--file-only` is a usage error.
-- Per-run options (`--scenario`, `--case`, `--variant`, `--param`, `--after-scenario`, `--allow-scenarios`, `--speed`, `--strict`, `--start-paused`, `--stop-at-ms`, `--disable`, `--enable`, `--manual`, `--record`, `--record-after-fail-ms`, `--record-events`, `--record-can`, `--can-max-bytes`, `--connect`, `--time-policy`, `--request`, `--timeline`) are not accepted on the command line; pass them in the `"request"` file or inline `"intent"` object (and `"timeline"` path) of each `{"command":"run"}` command. Runs started with `"allow_scenarios": true` also accept `{"command":"run_scenario",...}` while running.
+- Per-run options (`--scenario`, `--case`, `--variant`, `--param`, `--after-scenario`, `--allow-scenarios`, `--speed`, `--strict`, `--start-paused`, `--stop-at-ms`, `--disable`, `--enable`, `--manual`, `--record`, `--record-after-fail-ms`, `--record-events`, `--record-can`, `--can-max-bytes`, `--connect`, `--connect-virtual`, `--time-policy`, `--request`, `--timeline`) are not accepted on the command line; pass them in the `"request"` file or inline `"intent"` object (and `"timeline"` path) of each `{"command":"run"}` command. Runs started with `"allow_scenarios": true` also accept `{"command":"run_scenario",...}` while running.
 - `{"command":"prepare"}` re-validates the bound `<file>` (`--file-only` semantics, optional `"variant"`, `"disable"`, `"enable"`, `"manual"` arrays) and replies with `prepare`; `{"command":"status"}` replies with `status`.
 - With `--log-dir <dir>`, each run writes its participant logs under `<dir>/<run ID>/`.
 - With `--control-credentials <file>`, the credentials file is read again before each run so callers can rotate tokens per run.

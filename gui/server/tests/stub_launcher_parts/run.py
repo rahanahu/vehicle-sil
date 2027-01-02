@@ -80,7 +80,7 @@ class _RunContext:
     ctrl_server: Any
     started_parts: list[dict]
     dashboard_running: bool
-    has_outside_eth: bool
+    outside_eth: dict | None
     outside_locked: bool
     is_control_trouble: bool
     trouble: str | None
@@ -168,7 +168,7 @@ class _RunContext:
         outside_rows = (
             [{
                 "network": "ETH_EXT",
-                "target": "fake0",
+                **self.outside_eth,
                 "participant": "bridge.ETH_EXT",
                 "link": "unknown",
                 "bus": None,
@@ -176,7 +176,7 @@ class _RunContext:
                 "condition": "ok",
                 "reasons": [],
             }]
-            if self.has_outside_eth and phase_name in ("starting", "waiting", "running", "stopping")
+            if self.outside_eth and phase_name in ("starting", "waiting", "running", "stopping")
             else []
         )
         paused_at_ms = (0 if self.holding else self.sim_ms) if (self.paused and phase_name in ("waiting", "running")) else None
@@ -930,8 +930,8 @@ def execute_run(
     use_sleepers = os.environ.get("REPLAY_NO_SLEEPERS", "1") == "0"
     trouble = os.environ.get("REPLAY_CONTROL")
     availability_mode = os.environ.get("REPLAY_AVAILABILITY") == "1"
-    has_outside_eth = req_dict.get("connect", {}).get("ETH_EXT") == "fake0"
-    outside_locked = has_outside_eth and req_dict.get("time_policy") != "free"
+    outside_eth = next((net["outside"] for net in chk_doc.get("networks", []) if net["name"] == "ETH_EXT"), None)
+    outside_locked = outside_eth is not None and req_dict.get("time_policy") != "free"
     is_control_trouble = fault == "control-trouble" or name == "control-trouble.yaml"
 
     if fault == "ignore-stop":
@@ -980,7 +980,7 @@ def execute_run(
         next_ev=next_ev,
     )
 
-    if has_outside_eth:
+    if outside_eth:
         emit(next_ev("outside", run=run_id, network="ETH_EXT", to_outside=1, from_outside=1))
 
     if dashboard_running and fault not in ("flood", "participant-crash"):
@@ -1003,7 +1003,7 @@ def execute_run(
         ctrl_server=ctrl_server,
         started_parts=started_parts,
         dashboard_running=dashboard_running,
-        has_outside_eth=has_outside_eth,
+        outside_eth=outside_eth,
         outside_locked=outside_locked,
         is_control_trouble=is_control_trouble,
         trouble=trouble,

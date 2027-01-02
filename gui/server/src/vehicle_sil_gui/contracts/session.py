@@ -40,6 +40,7 @@ from .base import (
     CautionInfo,
     _check_unique_names,
 )
+from .connect import ConnectRequestValue
 from .responses import (
     CheckObject,
     CheckScenarioParam,
@@ -401,7 +402,7 @@ class SessionIntentSummary(ContractModel):
     can_max_bytes: OmitCanMaxBytes = None
     params: Annotated[dict[StrictStr, ParamScalar] | None, OmitOnly] = None
     strict: OmitOptionalBool = None
-    connect: Annotated[dict[NonEmptyStr, StrictStr] | None, OmitOnly] = None
+    connect: Annotated[dict[NonEmptyStr, ConnectRequestValue] | None, OmitOnly] = None
     time_policy: OmitNonEmptyStr = None
     speed: OmitSpeedValue = None
     start_paused: OmitOptionalBool = None

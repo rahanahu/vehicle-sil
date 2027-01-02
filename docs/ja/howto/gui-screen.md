@@ -311,13 +311,15 @@ rm token.header
 構成ファイルの `can` か `ethernet` のネットワークは、ランチャーのブリッジを通して実機のバスにつなげます（[simulation-connect.md](../simulation-connect.md)）。部品 2 つで行います。
 
 ```html
-<label>ETH_EXT <vsil-connect network="ETH_EXT"></vsil-connect></label>
+<div role="group" aria-label="ETH_EXT">
+  <vsil-connect network="ETH_EXT" network-kind="ethernet"></vsil-connect>
+</div>
 <vsil-outside></vsil-outside>
 ```
 
 | 要素 | 表示や動き |
 |---|---|
-| `<vsil-connect network="...">` | 次の実行でネットワークをつなぐ先。最初は `SIL Kit only (not connected)` です。先の一覧は、開いたときにだけ取ります。一覧は GUI サーバーが動いている PC のもので、ブラウザーの PC のものではありません。選ぶと、その選択について check が言うことを、ランチャーの文のまま出します（たとえば、実行が実時間を保つこと）。`<vsil-run-controls>` の「Start」は、この選択で開始します。 |
+| `<vsil-connect network="...">` | 次の実行でネットワークをつなぐ先。Ethernet では `network-kind="ethernet"` を付けると、初期値が **None** の **Physical NIC** と **Virtual NIC** が表示されます。CAN では 1 つの選択欄を使い、初期値は **SIL Kit only (not connected)** です。先の一覧は、開いたときにだけ取ります。一覧は GUI サーバーが動いている PC のもので、ブラウザーの PC のものではありません。選ぶと、その選択について check が言うことを、ランチャーの文のまま出します（たとえば、実行が実時間を保つこと）。`<vsil-run-controls>` の「Start」は、この選択で開始します。 |
 | `<vsil-outside>` | 実行中、つないだネットワークごとに 1 行: リンクかバス、状態、フレームの数。なければ何も出しません。 |
 
 外につないだ実行は実時間を保つので、一時停止とステップは使えません。それでも使うときは、つないだ先が実時間でないメッセージを受けても困らないときだけ、自分のスクリプトで時間の方針を決めます: `owner.draft.update({ time_policy: 'free' })`。

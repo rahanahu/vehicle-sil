@@ -425,7 +425,7 @@ std::vector<config::ConnectRequest> merge_connect(std::span<const config::Connec
     {
         const bool given = std::any_of(arguments.begin(), arguments.end(),
                                        [&](const config::ConnectRequest& a) { return a.network == written.network; });
-        if (given || written.target == config::kNoTarget)
+        if (given || !written.connects())
         {
             continue;
         }

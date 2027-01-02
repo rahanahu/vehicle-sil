@@ -22,12 +22,24 @@ namespace vehicle_sil::config {
 /// Selected XL channel, in --expect-xl order: hw_type, hw_index, serial, hw_channel.
 using XlExpectation = std::array<std::uint32_t, 4>;
 
-/// One --connect <network>=<target>.
+/// The target that connects nothing: the network runs on SIL Kit only, as without --connect.
+inline constexpr std::string_view kNoTarget = "none";
+
+/// One network's connection from the CLI or a request file.
 struct ConnectRequest
 {
     std::string network;
     std::string target;
     std::optional<XlExpectation> expect_xl{};
+    std::optional<std::string> virtual_target{};
+    /// The request used Ethernet-specific fields, even if both were unset.
+    bool ethernet_fields = false;
+    /// True when `--connect` explicitly named this network on the CLI (even with `none`).
+    bool physical_option = false;
+    /// True when `--connect-virtual` explicitly named this network on the CLI (even with `none`).
+    bool virtual_option = false;
+
+    [[nodiscard]] bool connects() const { return target != kNoTarget || virtual_target.has_value(); }
 
     friend bool operator==(const ConnectRequest&, const ConnectRequest&) = default;
 };
@@ -36,9 +48,6 @@ struct ConnectRequest
 /// the target may have one). Empty if there is no '=' or nothing before it; the target may be
 /// empty (target_problem() says so).
 [[nodiscard]] std::optional<ConnectRequest> parse_connect(std::string_view text);
-
-/// The target that connects nothing: the network runs on SIL Kit only, as without --connect.
-inline constexpr std::string_view kNoTarget = "none";
 
 /// The longest target, in bytes.
 inline constexpr std::size_t kMaxTargetBytes = 256;
@@ -97,6 +106,15 @@ struct ConnectTarget
 /// socketcan on Linux and xl on Windows. The result views into `target`.
 [[nodiscard]] ConnectTarget read_connect_target(NetworkKind kind, std::string_view target, Os os = kThisOs);
 
+/// An explicit virtual Ethernet target defaults to TAP on Linux and Npcap on Windows.
+[[nodiscard]] ConnectTarget read_virtual_target(std::string_view target, Os os = kThisOs);
+
+/// Checks the kind and role of explicit Ethernet fields and validates the virtual target.
+[[nodiscard]] std::optional<std::string> ethernet_fields_problem(NetworkKind kind, const ConnectRequest& request,
+                                                                Os os = kThisOs);
+[[nodiscard]] std::string connect_target_text(std::string_view target,
+                                               const std::optional<std::string>& virtual_target);
+
 /// The executable of `backend` for `kind` ("" if the table has none), as in the table.
 [[nodiscard]] std::string_view bridge_tool(NetworkKind kind, std::string_view backend);
 
@@ -137,6 +155,8 @@ struct ConnectTarget
 /// once; none if `macs` is empty). can with xl: --network, --xl-target, --xl-channel and --bitrate
 /// (external); with socketcan: --network, --interface and --bitrate (external).
 [[nodiscard]] std::vector<std::string> bridge_arguments(const NetworkConfig& network, std::string_view target,
+                                                        const std::vector<eth::MacAddress>& macs, Os os = kThisOs);
+[[nodiscard]] std::vector<std::string> bridge_arguments(const NetworkConfig& network, const ConnectRequest& request,
                                                         const std::vector<eth::MacAddress>& macs, Os os = kThisOs);
 
 /// If `target` for a network of `kind` on `os` is a valid Vector XL virtual CAN target

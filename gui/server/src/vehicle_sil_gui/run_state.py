@@ -20,8 +20,8 @@ from .contracts import (
     parse_time_command_request,
     parse_time_command_request_with_options,
 )
+from .contracts.connect import ConnectValue, connect_endpoints
 from .launcher import (
-    NO_CONNECTION,
     SPEED_MAX,
     SPEED_MIN,
     STEP_MS_MAX,
@@ -235,8 +235,8 @@ def no_timeline_refusal(run_id: str, kept: int) -> Refused:
     )
 
 
-def needs_run_metadata(disable: list[str], manual: list[str], connect: dict) -> bool:
-    has_external_connect = any(target != NO_CONNECTION for target in connect.values())
+def needs_run_metadata(disable: list[str], manual: list[str], connect: dict[str, ConnectValue]) -> bool:
+    has_external_connect = next(connect_endpoints(connect), None) is not None
     return bool(disable or manual or has_external_connect)
 
 

@@ -191,6 +191,8 @@ The Npcap behavior the implementation relies on (verified by hand against the re
 
 The pcap interface opens adapters with this flag and declares that it does not echo its own transmissions. vehicle-sil declares the flag values passed to `pcap_open` (promiscuous, no capture of the handle's own transmissions, immediate delivery) itself.
 
+Local delivery additionally uses `pcap_setmode` with `MODE_SENDTORX`. Sharing a physical adapter also requires switching back to normal transmission with `MODE_SENDTORX_CLEAR`. The bridge probes support at startup. It disables host delivery for an adapter listed in the legacy driver setting `SendToRxAdapters` because the requested direction may be reversed.
+
 These 2 assumptions are not verified:
 
 - That the number of dropped frames in `pcap_stats` is cumulative since the handle was opened.

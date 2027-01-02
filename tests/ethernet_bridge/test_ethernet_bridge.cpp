@@ -111,6 +111,128 @@ TEST_CASE(bridge_carries_frames_both_ways_unchanged)
     CHECK_EQ(s.own_tx_dropped, std::uint64_t{0});
 }
 
+TEST_CASE(bridge_learns_unicast_per_link_and_isolates_external_networks)
+{
+    FakeSegment wire;
+    FakeSegment hostNetwork;
+    FakeLink physical(wire, "wire");
+    FakeLink host(hostNetwork, "host");
+    FakeEthernetController silkit;
+    EthernetBridge bridge(silkit, EthernetBridgeLinks{&physical, &host});
+    bridge.start();
+    bridge.start_controller();
+
+    constexpr std::uint16_t kArp = 0x0806;
+    const char* const hostMac = "02:00:00:00:00:77";
+    const char* const ecu2 = "02:00:00:00:00:02";
+    const char* const multicast = "01:00:5e:00:00:01";
+    const auto arpRequest = make_frame(kBroadcast, kEcu, kArp);
+    const auto unknown = make_frame(ecu2, kEcu, kExperimental);
+    const auto multicastFrame = make_frame(multicast, kEcu, kExperimental);
+    silkit.deliver(arpRequest);
+    silkit.deliver(unknown);
+    silkit.deliver(multicastFrame);
+    CHECK(wire.transmitted() == (std::vector<Bytes>{arpRequest, unknown, multicastFrame}));
+    CHECK(hostNetwork.transmitted() == wire.transmitted());
+
+    const auto fromWire = make_frame(kEcu, kOutside, kArp);
+    const auto fromHost = make_frame(kBroadcast, hostMac, kArp);
+    wire.send(fromWire);
+    hostNetwork.send(fromHost);
+    CHECK(eventually([&] { return wire.idle() && hostNetwork.idle(); }, 5000ms));
+    const auto received = silkit.sent();
+    CHECK_EQ(received.size(), std::size_t{2});
+    CHECK(std::find(received.begin(), received.end(), fromWire) != received.end());
+    CHECK(std::find(received.begin(), received.end(), fromHost) != received.end());
+
+    const auto toWire = make_frame(kOutside, kEcu, kExperimental);
+    const auto toHost = make_frame(hostMac, kEcu, kArp);
+    silkit.deliver(toWire);
+    silkit.deliver(toHost);
+    silkit.deliver(make_frame(kEcu, ecu2, kExperimental)); // SIL Kit already delivered it.
+    wire.send(make_frame(hostMac, kOutside, kExperimental));
+    hostNetwork.send(make_frame(kOutside, hostMac, kExperimental));
+    CHECK(eventually([&] { return wire.idle() && hostNetwork.idle(); }, 5000ms));
+    CHECK(wire.transmitted() == (std::vector<Bytes>{arpRequest, unknown, multicastFrame, toWire}));
+    CHECK(hostNetwork.transmitted() == (std::vector<Bytes>{arpRequest, unknown, multicastFrame, toHost}));
+    CHECK_EQ(silkit.sent_count(), std::size_t{2});
+    CHECK_EQ(bridge.statistics().silkit_to_ext, std::uint64_t{8});
+    CHECK_EQ(bridge.physical_traffic().sent, std::uint64_t{4});
+}
+
+TEST_CASE(bridge_supports_host_only_with_the_same_learning_and_filter)
+{
+    FakeSegment hostNetwork;
+    FakeLink host(hostNetwork, "host");
+    FakeEthernetController silkit;
+    EthernetBridgeOptions options;
+    options.filter.ether_types = {kExperimental};
+    EthernetBridge bridge(silkit, EthernetBridgeLinks{nullptr, &host}, options);
+    bridge.start();
+    bridge.start_controller();
+    const auto sent = make_frame(kOutside, kEcu, kExperimental);
+    const auto reply = make_frame(kEcu, kOutside, kExperimental);
+    silkit.deliver(sent);
+    silkit.deliver(make_frame(kBroadcast, kEcu, 0x0806));
+    host.receive(reply);
+    host.receive(make_frame(kBroadcast, kOutside, 0x0806));
+    CHECK(eventually([&] { return hostNetwork.idle(); }, 5000ms));
+    CHECK(hostNetwork.transmitted() == std::vector<Bytes>{sent});
+    CHECK(silkit.sent() == std::vector<Bytes>{reply});
+    CHECK_EQ(bridge.statistics().filtered_to_ext, std::uint64_t{1});
+    CHECK_EQ(bridge.statistics().filtered_from_ext, std::uint64_t{1});
+}
+
+TEST_CASE(bridge_reports_faults_and_conflicts_from_the_second_link)
+{
+    FakeSegment wire;
+    FakeSegment hostNetwork;
+    FakeLink physical(wire, "wire");
+    FakeLink host(hostNetwork, "host");
+    FakeEthernetController silkit;
+    EthernetBridge bridge(silkit, EthernetBridgeLinks{&physical, &host});
+    bridge.start();
+    bridge.start_controller();
+    physical.report_link_state(LinkState::Up);
+    host.report_link_state(LinkState::Down);
+    physical.receive(make_frame(kBroadcast, kOutside, kExperimental));
+    CHECK(eventually([&] { return wire.idle() && hostNetwork.idle(); }, 5000ms));
+    CHECK(bridge.health().link_state == LinkState::Down);
+    host.receive(make_frame(kBroadcast, kOutside, kExperimental));
+    host.report_fault("host interface vanished");
+    CHECK(eventually([&] { return hostNetwork.idle(); }, 5000ms));
+    CHECK(bridge.fault() == std::optional<std::string>("host interface vanished"));
+    CHECK_EQ(bridge.statistics().loop_suspected, std::uint64_t{1});
+    CHECK_EQ(silkit.sent_count(), std::size_t{1});
+    const auto warnings = bridge.take_warnings();
+    CHECK_EQ(warnings.size(), std::size_t{1});
+    CHECK(warnings.front().find("now come from the host link") != std::string::npos);
+    bridge.stop();
+    CHECK(!physical.started());
+    CHECK(!host.started());
+}
+
+TEST_CASE(bridge_rolls_back_after_host_start_failure_or_duplicate_device_identity)
+{
+    FakeSegment wire;
+    FakeSegment hostNetwork;
+    FakeLink physical(wire, "same-device");
+    FakeLink host(hostNetwork, "host");
+    host.fail_start(LinkErrorKind::PermissionDenied, "cannot open host");
+    FakeEthernetController silkit;
+    EthernetBridge bridge(silkit, EthernetBridgeLinks{&physical, &host});
+    CHECK(vehicle_sil::unit::throws_with<LinkError>([&] { bridge.start(); }, "cannot open host"));
+    CHECK(!physical.started());
+    CHECK(!bridge.running());
+    CHECK_EQ(silkit.frame_handler_count(), std::size_t{0});
+
+    FakeLink aliasedHost(hostNetwork, "same-device");
+    EthernetBridge alias(silkit, EthernetBridgeLinks{&physical, &aliasedHost});
+    CHECK(vehicle_sil::unit::throws_with<std::invalid_argument>([&] { alias.start(); }, "resolve to the same Ethernet interface"));
+    CHECK(!physical.started());
+    CHECK(!aliasedHost.started());
+}
+
 TEST_CASE(bridge_drops_its_own_frames_when_the_link_delivers_them_back)
 {
     Fixture f({}, true);

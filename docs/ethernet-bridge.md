@@ -2,7 +2,7 @@
 
 [日本語](ja/ethernet-bridge.md)
 
-`vehicle_sil_ethernet_bridge` forwards Ethernet frames, unchanged, in both directions between a SIL Kit Ethernet network and an interface outside SIL Kit. It runs in real time and does not take part in time synchronization. This page covers what is particular to this bridge: the connection steps, arguments, the behavior of each backend, filtering and loop prevention, the library API and what is verified. What all bridges share with the launcher (the arguments it passes, `--describe`, the exit codes, the lines a bridge prints and the mark on a device) is in [bridge-contract.md](bridge-contract.md).
+`vehicle_sil_ethernet_bridge` forwards Ethernet frames between a SIL Kit Ethernet network and up to two interfaces. It runs in real time and does not take part in time synchronization. This page covers what is particular to this bridge: the connection steps, arguments, the behavior of each backend, filtering and loop prevention, the library API and what is verified. What all bridges share with the launcher (the arguments it passes, `--describe`, the exit codes, the lines a bridge prints and the mark on a device) is in [bridge-contract.md](bridge-contract.md).
 
 | Connects to | `--backend` | OS | What to install | Verified |
 |---|---|---|---|---|
@@ -94,7 +94,7 @@ vehicle_sil_ethernet_bridge --registry-uri silkit://127.0.0.1:8500 --network ETH
 
 ```
 vehicle_sil_ethernet_bridge --list-targets [--backend <backend>] [--json]
-vehicle_sil_ethernet_bridge --registry-uri <silkit://host:port> --network <name> [--backend <tap|packet|npcap|pcap>] --interface <name> [options]
+vehicle_sil_ethernet_bridge --registry-uri <silkit://host:port> --network <name> [--backend <tap|packet|npcap|pcap>] [--interface <name>] [--host-interface <name>] [options]
 vehicle_sil_ethernet_bridge --describe --network <name> [--backend <backend>] --interface <name> [options]
 ```
 
@@ -107,7 +107,8 @@ vehicle_sil_ethernet_bridge --describe --network <name> [--backend <backend>] --
 | `--stats-every-ms <ms>` | Also prints the statistics line while the bridge runs: at the first interval, then at each interval where a count changed (100–3600000). Without it, the line comes once, when the bridge stops (see "[Statistics](#statistics)"). |
 | `--describe` | Writes what the bridge is as JSON to stdout and exits (see "[Starting from a configuration file](#starting-from-a-configuration-file)"). |
 | `--backend <tap\|packet\|npcap\|pcap>` | How the external interface is opened (default: `packet` on Linux, `npcap` on Windows; see "[Backends](#backends)"). |
-| `--interface <name>` | The interface to connect to (required; the bridge never picks "the first one found"). |
+| `--interface <name>` | Primary link. Supply at least one of the two interfaces. |
+| `--host-interface <name>` | Separate host link (Windows Npcap or Linux TAP). Choose a different adapter from the primary link. |
 | `--ethertype <hex>,...` | EtherTypes that may pass (hexadecimal starting with `0x`; repeating the option adds more). |
 | `--src-mac <mac>,...` | MAC addresses of the SIL Kit side (6 bytes separated by `:` or `-`; repeating the option adds more). |
 | `--all-frames` | No filtering (cannot be combined with `--ethertype` or `--src-mac`). |
@@ -170,7 +171,7 @@ A veth pair stands in for the cable: the bridge opens one end (`vsil0`), and `tc
 | 2 | Give the bridge `CAP_NET_RAW` (see "[`packet`](#packet)"). | Nothing. |
 | 3 | In another terminal, watch the other end. | `tcpdump` waits. |
 | 4 | Run the example at speed 1 with `--connect ETH=vsil0`. | The line `outside: ETH -> vsil0 (bridge.ETH)`, `bridge.ETH` in the participant table with `stopped (SIGTERM), exit code 0`, and `passed: 0 errors, 0 warnings, 0 notes`. |
-| 5 | Look at what `tcpdump` printed. | The frames between Sensor (`02:00:00:00:00:01`) and Display (`02:00:00:00:00:02`), EtherType `0x88b5`, about 20 in the second the example runs. |
+| 5 | Check the run report and the capture. | Sensor and Display exchange frames. Both MAC addresses are registered on SIL Kit, so their unicast traffic stays off the cable. |
 | 6 | Remove the veth pair and the capability. | Nothing. |
 
 The commands for steps 1 and 2:
@@ -196,12 +197,7 @@ cd build/<preset>/examples/ethernet
 PATH="$PWD/../../bridges/ethernet:$PATH" ../../tools/launch/vehicle_sil_launch run simulation.yaml --speed 1 --connect ETH=vsil0
 ```
 
-The first frames that `tcpdump` prints in step 5 look like this:
-
-```
-02:00:00:00:00:01 > 02:00:00:00:00:02, ethertype Unknown (0x88b5), length 60:
-02:00:00:00:00:02 > 02:00:00:00:00:01, ethertype Unknown (0x88b5), length 60:
-```
+Stop `tcpdump` with Ctrl+C. To see the exchange in Wireshark, use the participant trace below.
 
 The commands for step 6:
 
@@ -608,7 +604,7 @@ The tests load a fake library, but the means to do so exists only in a separate 
 
 The bridge asks the library for promiscuous mode as "[Promiscuous mode](#promiscuous-mode)" says. Whether `npcap` fails to open an adapter that does not accept promiscuous mode, or opens it without the mode and says nothing, is **not verified** with the real Npcap.
 
-**Frames with incomplete checksums cannot be told apart.** The pcap library does not pass that flag on. Frames sent by the OS of the same computer (see "[Talking to the network stack of the same computer](#talking-to-the-network-stack-of-the-same-computer)") reach SIL Kit with an incorrect checksum field, `ext_checksum_incomplete` stays 0, and no warning appears. On Linux, use `packet` if you need to know.
+Npcap and libpcap do not expose the checksum-offload flag. A capture on the sending computer may show an incomplete checksum before the NIC finishes it. See the Windows host delivery rules below.
 
 #### Behavior of `pcap` on Linux only
 
@@ -681,9 +677,27 @@ this user may not open 'va' in promiscuous mode with libpcap (result -11, the re
 
 #### Connecting within one computer on Windows
 
-Windows has no backend that corresponds to a TAP device. To connect programs within one computer, install the virtual adapter that comes with Windows, "Microsoft KM-TEST Loopback Adapter", and have both the bridge and the other program open that adapter with Npcap. If you open the same adapter in Wireshark, you can see the frames that come out of SIL Kit. Between programs that open the same adapter with Npcap, frames pass in both directions and VLAN tags are kept.
+Give the SIL ECU its own MAC and IP address. Select an existing Ethernet adapter that has an on-link route to that IP. On Windows, a physical adapter alone also carries local socket traffic. The bridge captures outgoing requests and delivers replies addressed to the adapter to the Windows receive path. It uses one Npcap handle per adapter for capture, normal transmission and receive injection, with self-capture disabled. A separate passive capture can still see an injection.
 
-Programs that use ordinary OS sockets (UDP, TCP) on the same computer: frames that the OS sends on the adapter reach the bridge, but **frames that the bridge sends do not reach the OS**. The bridge opens the adapter with the option not to receive its own transmissions (`PCAP_OPENFLAG_NOCAPTURE_LOCAL`), and on this adapter a frame sent through a capture opened with that option did not reach the OS, while the same frame sent through a capture opened without it did.
+**Windows may already have sent the request on the wire** when Npcap captures it. For measurements, select a separate isolated virtual adapter and verify the source address and route to the SIL IP with `Find-NetRoute -RemoteIPAddress <SIL-IP>`. Check that the physical ECU still uses the physical adapter. The bridge neither chooses the Windows route nor configures addresses, forwarding or firewall rules. Do not connect both ports to the same Layer 2 segment. See [connection examples](simulation-connect.md).
+
+With a physical adapter alone, the receive path handles unicast to its MAC and ARP requests for its IPv4 addresses. Other group traffic uses the wire. If Npcap lacks receive injection, a physical-only link warns and retains normal transmission. An explicitly requested host link fails to start without injection support.
+
+Windows address and interface notifications invalidate the adapter information before the next forwarding decision. If notifications or the adapter MAC are unavailable at startup, a physical-only link warns and retains ordinary wire transmission. A dedicated host link refuses to start.
+
+Windows offload completion is limited to unfragmented IPv4 UDP without IP options, consistent lengths, the selected adapter's source MAC and IPv4 address, and recognizable unfinished checksum fields. The bridge does not generally repair damaged frames. Npcap cannot authenticate the sender. Use a trusted test segment with unique IP and MAC addresses.
+
+### Capture internal frames in Wireshark
+
+A capture on the physical adapter omits suppressed traffic. To record the Sensor controller in the built `examples/ethernet/simulation.yaml`, change just its command to the following and run the exchange scenario. Open `ethernet.pcap` from the configuration directory after a clean stop. The accompanying `trace.silkit.yaml` attaches a SIL Kit `PcapFile` sink to controller `ETH`. Use a distinct file per participant and match the controller name in your own ECU.
+
+```yaml
+command: [sensor/vehicle_sil_eth_sensor_ecu, --silkit-config, trace.silkit.yaml]
+```
+
+```sh
+vehicle_sil_launch run simulation.yaml --scenario scenarios/exchange.yaml
+```
 
 ### When the interface state changes while running
 
@@ -769,6 +783,12 @@ SIL Kit pads frames shorter than 60 bytes with zeros on the receiving side (see 
 ## Loop prevention (`MacSideTable`)
 
 Put only one bridge between the same 2 networks (the SIL Kit Ethernet network and the external wire). A second bridge makes a wrong setup in which frames can keep circling through both bridges. When it can, the bridge detects this setup from the source MAC addresses of frames, stops the frames from that address and warns. It does not guarantee to stop every case (see "[When a loop is not stopped](#when-a-loop-is-not-stopped)"). It does not rely on OS settings (`vehicle_sil/eth_link/mac_side_table.hpp`). The bridge applies the MAC rules to frames from the outside from `start()` on, also before the SIL Kit controller is activated (those frames are not passed into SIL Kit), so a bridge that is not yet ready does not keep sending back what another bridge passed in.
+
+### Where a frame goes
+
+Each bridge learns source MAC addresses on its own network. A unicast to a known SIL Kit address stays in SIL Kit. A unicast from SIL Kit to a learned external destination goes only to that link. The bridge does not relay frames directly between external links. Unknown destinations, broadcasts (including ARP requests) and multicast can reach both links if the filters allow them. Learning limits traffic but cannot guarantee isolation.
+
+Dynamic entries expire after five minutes of source inactivity in wall time. A restarted ECU can reuse its address on the same side. Moving a live address to a different side triggers the conflict guard. Addresses registered with `--src-mac` and blocked conflicts do not age out.
 
 ### MAC rules
 
@@ -970,7 +990,7 @@ The fake external link for tests is `tests/eth_link/fake_link` (`FakeLink`, and 
 
 | Function | Behavior |
 |---|---|
-| `start()` | Starts the external link, registers the SIL Kit frame handler for the RX direction only, and registers the transmit acknowledgement handler. |
+| `start()` | Starts the configured links, registers the SIL Kit frame handler for the RX direction only, and registers the transmit acknowledgement handler. |
 | `start_controller()` | Calls `Activate()` on the controller. |
 | `stop()` | Removes the SIL Kit frame handler, stops the external link, removes the transmit acknowledgement handler and calls `Deactivate()` on the controller. |
 | `fault()` | Returns the reason of a `Fault`. |

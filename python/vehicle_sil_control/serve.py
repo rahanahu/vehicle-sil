@@ -190,6 +190,32 @@ def _validate_params_require_scenario(
         )
 
 
+ConnectSelection = Union[str, Mapping[str, str]]
+
+
+def _connect_intent(connect: Mapping[str, ConnectSelection]) -> dict[str, str | dict[str, str]]:
+    if not isinstance(connect, Mapping):
+        raise TypeError("connect must be a mapping")
+    out: dict[str, str | dict[str, str]] = {}
+    for network, selection in connect.items():
+        if not isinstance(network, str) or not network:
+            raise ValueError("each connect network must be a non-empty string")
+        if isinstance(selection, str):
+            out[network] = selection
+        elif isinstance(selection, Mapping):
+            fields = dict(selection)
+            if any(side not in ("physical", "virtual") for side in fields):
+                raise ValueError(f"connect[{network!r}] accepts physical and virtual fields")
+            if any(not isinstance(target, str) for target in fields.values()):
+                raise TypeError(f"connect[{network!r}] interface targets must be strings")
+            if any(not target or target == "none" for target in fields.values()):
+                raise ValueError(f"connect[{network!r}] must omit the field for an unconnected NIC")
+            out[network] = fields
+        else:
+            raise TypeError(f"connect[{network!r}] must be a string or a mapping")
+    return out
+
+
 def _build_run_intent(
     *,
     request: Optional[Union[str, os.PathLike]] = None,
@@ -206,7 +232,7 @@ def _build_run_intent(
     record_events: Optional[bool] = None,
     record_can: Optional[bool] = None,
     can_max_bytes: Optional[int] = None,
-    connect: Optional[Mapping[str, str]] = None,
+    connect: Optional[Mapping[str, ConnectSelection]] = None,
     time_policy: Optional[str] = None,
     speed: Optional[Union[float, int, str]] = None,
     start_paused: Optional[bool] = None,
@@ -269,6 +295,8 @@ def _build_run_intent(
         )
         if "samples" in intent_dict:
             intent_dict["samples"] = validate_samples(intent_dict["samples"], "samples")
+        if "connect" in intent_dict:
+            intent_dict["connect"] = _connect_intent(intent_dict["connect"])
         return intent_dict
     if not has_kwargs:
         return None
@@ -312,9 +340,7 @@ def _build_run_intent(
             )
         intent_dict["can_max_bytes"] = can_max_bytes
     if connect is not None:
-        if not isinstance(connect, Mapping):
-            raise TypeError("connect must be a mapping")
-        intent_dict["connect"] = dict(connect)
+        intent_dict["connect"] = _connect_intent(connect)
     if time_policy is not None:
         intent_dict["time_policy"] = time_policy
     if speed is not None:
@@ -2971,7 +2997,7 @@ class Serve:
         record_events: Optional[bool] = None,
         record_can: Optional[bool] = None,
         can_max_bytes: Optional[int] = None,
-        connect: Optional[Mapping[str, str]] = None,
+        connect: Optional[Mapping[str, ConnectSelection]] = None,
         time_policy: Optional[str] = None,
         speed: Optional[Union[float, int, str]] = None,
         start_paused: Optional[bool] = None,

@@ -51,6 +51,30 @@ constexpr long kMaxResponsiveness = 16;
 
 const char* const kEcu = "02:00:00:00:00:01";
 const char* const kOutside = "02:00:00:00:00:99";
+const char* const kHost = "02:00:00:00:00:aa";
+const char* const kHostDevice = "fake-host{A}";
+
+Bytes arp_request(std::uint8_t target)
+{
+    auto frame = make_frame("ff:ff:ff:ff:ff:ff", kEcu, 0x0806, 28);
+    const Bytes payload{0, 1, 0x08, 0, 6, 4, 0, 1,
+                        2, 0, 0, 0, 0, 1, 192, 0, 2, 20,
+                        0, 0, 0, 0, 0, 0, 192, 0, 2, target};
+    std::copy(payload.begin(), payload.end(), frame.begin() + 14);
+    return frame;
+}
+
+Bytes offloaded_udp_from(std::uint8_t source)
+{
+    // UDP ports 1234 -> 5555, payload "abcde". IPv4 length 33, UDP length 13.
+    const unsigned pseudo = 0x8433u + source;
+    const Bytes ip_udp{0x45, 0, 0, 33, 0, 1, 0x40, 0, 64, 17, 0, 0, 192, 0, 2, source, 192, 0, 2, 20,
+                       0x04, 0xd2, 0x15, 0xb3, 0, 13, static_cast<std::uint8_t>(pseudo >> 8),
+                       static_cast<std::uint8_t>(pseudo), 'a', 'b', 'c', 'd', 'e'};
+    auto frame = make_frame(kEcu, kHost, 0x0800, 46, 0xd0);
+    std::copy(ip_udp.begin(), ip_udp.end(), frame.begin() + 14);
+    return frame;
+}
 
 /// The fake library, loaded as the link loads it, and its controls.
 struct Fake
@@ -93,6 +117,80 @@ struct Fake
     {
         return make_pcap_link(library, {name, promiscuous, kFake});
     }
+};
+
+/// The same fake Npcap DLL with a simulated adapter address from Windows.
+class HostFakeLibrary final : public PcapLibrary
+{
+    class Watch final : public PcapAddressWatch
+    {
+    public:
+        Watch(const std::atomic<std::uint64_t>& generation, std::atomic<unsigned>& watches) : generation_(generation), watches_(watches)
+        {
+            ++watches_;
+        }
+        ~Watch() override { --watches_; }
+        [[nodiscard]] std::uint64_t generation() const noexcept override { return generation_.load(); }
+
+    private:
+        const std::atomic<std::uint64_t>& generation_;
+        std::atomic<unsigned>& watches_;
+    };
+
+public:
+    explicit HostFakeLibrary(std::shared_ptr<PcapLibrary> backing, MacAddress mac = *parse_mac_address(kHost)) :
+      PcapLibrary(PcapFlavor::Npcap, backing->path()), backing_(std::move(backing)), mac_(mac)
+    {
+#ifdef _WIN32
+        bind(PcapWaitKind::Event);
+#else
+        bind(PcapWaitKind::Descriptor);
+#endif
+    }
+    [[nodiscard]] std::unique_ptr<PcapWaiter> make_waiter(PcapHandle* handle) const override
+    {
+        return backing_->make_waiter(handle);
+    }
+    [[nodiscard]] std::unique_ptr<PcapInterfaceWatch> make_watch(const std::string&) const override { return nullptr; }
+    [[nodiscard]] std::vector<PcapConnectionName> connection_names() const override
+    {
+        const std::lock_guard lock(address_mutex_);
+        ++queries_;
+        if (!ipv4_octet_)
+        {
+            return {};
+        }
+        return {{"{a}", "Fake Windows adapter", mac_, {{192, 0, 2, *ipv4_octet_}}}};
+    }
+    [[nodiscard]] std::unique_ptr<PcapAddressWatch> make_address_watch() const override
+    {
+        return std::make_unique<Watch>(generation_, watches_);
+    }
+    void set_address(std::optional<std::uint8_t> last_octet)
+    {
+        const std::lock_guard lock(address_mutex_);
+        ipv4_octet_ = last_octet;
+        ++generation_;
+    }
+    unsigned restore_without_notification(std::uint8_t last_octet)
+    {
+        const std::lock_guard lock(address_mutex_);
+        ipv4_octet_ = last_octet;
+        return queries_.load();
+    }
+    [[nodiscard]] unsigned address_queries() const noexcept { return queries_.load(); }
+    [[nodiscard]] unsigned active_watches() const noexcept { return watches_.load(); }
+    [[nodiscard]] void* symbol(const char* name) const noexcept override { return backing_->symbol(name); }
+    [[nodiscard]] std::string executable_path() const override { return backing_->executable_path(); }
+
+private:
+    std::shared_ptr<PcapLibrary> backing_;
+    MacAddress mac_;
+    mutable std::mutex address_mutex_;
+    std::optional<std::uint8_t> ipv4_octet_{10};
+    std::atomic<std::uint64_t> generation_{0};
+    mutable std::atomic<unsigned> watches_{0};
+    mutable std::atomic<unsigned> queries_{0};
 };
 
 /// What a handler received.
@@ -173,7 +271,7 @@ TEST_CASE(pcap_library_is_loaded_by_its_path_and_lists_its_devices)
                std::string("vehicle_sil_fake_pcap") + kSuffix);
     CHECK_TEXT(fake.library->version(), "fake pcap version 1.0 (TEST ONLY)");
     const auto devices = pcap_devices(*fake.library);
-    CHECK_EQ(devices.size(), std::size_t{15});
+    CHECK_EQ(devices.size(), std::size_t{16});
     CHECK_TEXT(devices.at(0).name, "fake0");
     CHECK_TEXT(devices.at(0).description, "Fake Ethernet adapter with a device that answers");
     CHECK_EQ(devices.at(0).flags, kPcapIfUp | kPcapIfRunning | kPcapIfConnected);
@@ -367,6 +465,243 @@ TEST_CASE(pcap_link_on_npcap_does_not_get_what_it_sent_and_gets_what_other_captu
     plain->stop();
     const std::lock_guard lock(atPlain.mutex);
     CHECK(atPlain.frames.at(0) == fromA);
+}
+
+TEST_CASE(pcap_combined_mode_routes_host_unicast_and_arp_on_one_capture)
+{
+    const Fake fake(PcapFlavor::Npcap);
+    Recorder recorder;
+    auto library = std::make_shared<HostFakeLibrary>(fake.library);
+    const auto link = make_pcap_link(library, {"Fake Windows adapter", Promiscuous::Off, kFake, PcapHostMode::Combined});
+    link->start(recorder.handler());
+    CHECK_EQ(fake.get(kHostDevice, "open"), 1L);
+    CHECK_EQ(fake.get(kHostDevice, "open_flags"), kNoCaptureLocal | kMaxResponsiveness);
+    const long wire = fake.get(kHostDevice, "sent");
+    const long host = fake.get(kHostDevice, "host_receives");
+
+    const auto unicast = make_frame(kHost, kEcu, 0x0800);
+    CHECK(link->transmit(unicast) == TransmitResult::Ok);
+    const auto external = make_frame(kOutside, kEcu, 0x0800);
+    CHECK(link->transmit(external) == TransmitResult::Ok);
+    CHECK(link->transmit(arp_request(10)) == TransmitResult::Ok);
+    const auto arp = arp_request(99); // an address other than the selected adapter's
+    CHECK(link->transmit(arp) == TransmitResult::Ok);
+    CHECK_EQ(fake.get(kHostDevice, "host_receives"), host + 2);
+    CHECK_EQ(fake.get(kHostDevice, "sent"), wire + 2);
+    CHECK(fake.sent(kHostDevice, wire) == external);
+    CHECK(fake.sent(kHostDevice, wire + 1) == arp);
+
+    // A failed mode change must not emit a local frame on the wire. A later send can retry.
+    fake.set(kHostDevice, "failing_mode", kPcapSendToRx);
+    CHECK(link->transmit(unicast) == TransmitResult::Failed);
+    fake.set(kHostDevice, "failing_mode", 0);
+    CHECK_EQ(fake.get(kHostDevice, "sent"), wire + 2);
+    CHECK(link->transmit(unicast) == TransmitResult::Ok);
+    CHECK_EQ(fake.get(kHostDevice, "host_receives"), host + 3);
+
+    // No echo of either send path. A matching frame really received from outside is still
+    // observable, so the bridge can detect a genuine source conflict.
+    CHECK_EQ(fake.inject(kHostDevice, unicast), 1);
+    CHECK(eventually([&] { return recorder.frame_count() >= 1; }, 10000ms));
+    link->stop();
+    CHECK(recorder.frames == std::vector<Bytes>{unicast});
+}
+
+TEST_CASE(pcap_host_only_mode_uses_receive_path_and_requires_driver_support)
+{
+    const Fake fake(PcapFlavor::Npcap);
+    Recorder recorder;
+    auto library = std::make_shared<HostFakeLibrary>(fake.library);
+    const auto link = make_pcap_link(library, {kHostDevice, Promiscuous::Off, kFake, PcapHostMode::HostOnly});
+    const long wire = fake.get(kHostDevice, "sent");
+    const long host = fake.get(kHostDevice, "host_receives");
+    fake.set(kHostDevice, "failing_mode", kPcapSendToRx);
+    const auto error = error_of([&] { link->start(recorder.handler()); }, LinkErrorKind::Other);
+    fake.set(kHostDevice, "failing_mode", 0);
+    CHECK(error.find("Host delivery requires Npcap 1.83 or newer") != std::string::npos);
+    CHECK_EQ(fake.get(kHostDevice, "open"), 0L);
+
+    link->start(recorder.handler());
+    CHECK(link->transmit(make_frame("ff:ff:ff:ff:ff:ff", kEcu, 0x86dd)) == TransmitResult::Ok);
+    CHECK_EQ(fake.get(kHostDevice, "sent"), wire);
+    CHECK_EQ(fake.get(kHostDevice, "host_receives"), host + 1);
+    link->stop();
+    CHECK(recorder.frames.empty());
+}
+
+TEST_CASE(pcap_combined_mode_keeps_wire_sends_when_host_delivery_is_unavailable)
+{
+    const Fake fake(PcapFlavor::Npcap);
+    Recorder recorder;
+    auto library = std::make_shared<HostFakeLibrary>(fake.library);
+    const auto link = make_pcap_link(library, {kHostDevice, Promiscuous::Off, kFake, PcapHostMode::Combined});
+    const long wire = fake.get(kHostDevice, "sent");
+    fake.set(kHostDevice, "failing_mode", kPcapSendToWire);
+    link->start(recorder.handler());
+    fake.set(kHostDevice, "failing_mode", 0);
+    // On older Npcap the bridge keeps the previous transmit behavior for every destination.
+    CHECK(link->transmit(make_frame(kHost, kEcu, 0x0800)) == TransmitResult::Ok);
+    CHECK(link->transmit(make_frame(kOutside, kEcu, 0x0800)) == TransmitResult::Ok);
+    CHECK_EQ(fake.get(kHostDevice, "sent"), wire + 2);
+    link->stop();
+    CHECK_EQ(recorder.warnings.size(), std::size_t{1});
+}
+
+TEST_CASE(pcap_completes_only_recognized_local_ipv4_udp_offload_placeholders)
+{
+    const Fake fake(PcapFlavor::Npcap);
+    Recorder recorder;
+    auto library = std::make_shared<HostFakeLibrary>(fake.library);
+    const auto link = make_pcap_link(library, {kHostDevice, Promiscuous::Off, kFake, PcapHostMode::Combined});
+    link->start(recorder.handler());
+    const auto offloaded = offloaded_udp_from(10);
+    auto complete = offloaded;
+    complete[24] = 0xb6;
+    complete[25] = 0xac;
+    complete[40] = 0x37;
+    complete[41] = 0x69;
+    auto external = offloaded;
+    external[11] = 0x99; // different MAC even though the IP and placeholder fields match
+    const auto wrong_ip = offloaded_udp_from(11); // different IP even though the MAC and placeholder fields match
+    auto bad_checksum = offloaded;
+    bad_checksum[41] ^= 1;
+    auto fragment = offloaded;
+    fragment[20] = 0x20; // more fragments
+    auto truncated = offloaded;
+    truncated.resize(46); // one missing byte of IPv4 payload
+    auto optional_udp_checksum = complete;
+    optional_udp_checksum[40] = optional_udp_checksum[41] = 0;
+
+    const std::vector frames{offloaded, complete, external, wrong_ip, bad_checksum, fragment, truncated, optional_udp_checksum};
+    for (const auto& frame : frames)
+    {
+        CHECK_EQ(fake.inject(kHostDevice, frame), 1);
+    }
+    CHECK(eventually([&] { return recorder.frame_count() == frames.size(); }, 10000ms));
+    link->stop();
+    auto expected = frames;
+    expected[0] = complete;
+    CHECK(recorder.frames == expected);
+}
+
+TEST_CASE(pcap_host_delivery_follows_windows_ipv4_changes_and_releases_its_watch)
+{
+    const Fake fake(PcapFlavor::Npcap);
+    Recorder recorder;
+    auto library = std::make_shared<HostFakeLibrary>(fake.library);
+    const auto link = make_pcap_link(library, {kHostDevice, Promiscuous::Off, kFake, PcapHostMode::Combined});
+    link->start(recorder.handler());
+    CHECK_EQ(library->active_watches(), 1u);
+    const long wire = fake.get(kHostDevice, "sent");
+    const long host = fake.get(kHostDevice, "host_receives");
+    const unsigned queries = library->address_queries();
+
+    CHECK(link->transmit(arp_request(10)) == TransmitResult::Ok);
+    CHECK(link->transmit(arp_request(11)) == TransmitResult::Ok);
+    CHECK_EQ(fake.get(kHostDevice, "host_receives"), host + 1);
+    CHECK_EQ(fake.get(kHostDevice, "sent"), wire + 1);
+    CHECK(fake.sent(kHostDevice, wire) == arp_request(11));
+    CHECK_EQ(library->address_queries(), queries);
+
+    library->set_address(11);
+    CHECK(link->transmit(arp_request(10)) == TransmitResult::Ok);
+    CHECK(link->transmit(arp_request(11)) == TransmitResult::Ok);
+    CHECK_EQ(fake.get(kHostDevice, "host_receives"), host + 2);
+    CHECK_EQ(fake.get(kHostDevice, "sent"), wire + 2);
+    CHECK(fake.sent(kHostDevice, wire + 1) == arp_request(10));
+
+    const auto old_ip = offloaded_udp_from(10);
+    const auto new_ip = offloaded_udp_from(11);
+    CHECK_EQ(fake.inject(kHostDevice, old_ip), 1);
+    CHECK_EQ(fake.inject(kHostDevice, new_ip), 1);
+    CHECK(eventually([&] { return recorder.frame_count() == 2; }, 10000ms));
+    link->stop();
+    CHECK_EQ(library->address_queries(), queries + 1);
+    CHECK_EQ(library->active_watches(), 0u);
+    auto completed = new_ip;
+    completed[24] = 0xb6;
+    completed[25] = 0xab;
+    completed[40] = 0x37;
+    completed[41] = 0x68;
+    CHECK(recorder.frames == (std::vector<Bytes>{old_ip, completed}));
+
+    library->set_address(10);
+    link->start(recorder.handler());
+    CHECK_EQ(library->active_watches(), 1u);
+    CHECK(link->transmit(arp_request(10)) == TransmitResult::Ok);
+    CHECK_EQ(fake.get(kHostDevice, "host_receives"), host + 3);
+    link->stop();
+    CHECK_EQ(library->active_watches(), 0u);
+}
+
+TEST_CASE(pcap_requires_windows_adapter_identity_for_host_delivery)
+{
+    const Fake fake(PcapFlavor::Npcap);
+    Recorder recorder;
+    auto library = std::make_shared<HostFakeLibrary>(fake.library);
+    library->set_address(std::nullopt);
+    const auto combined = make_pcap_link(library, {kHostDevice, Promiscuous::Off, kFake, PcapHostMode::Combined});
+    combined->start(recorder.handler());
+    const long wire = fake.get(kHostDevice, "sent");
+    const long host = fake.get(kHostDevice, "host_receives");
+    const auto unicast = make_frame(kHost, kEcu, 0x0800);
+    CHECK(combined->transmit(unicast) == TransmitResult::Ok);
+    CHECK_EQ(fake.get(kHostDevice, "sent"), wire + 1);
+    CHECK_EQ(fake.get(kHostDevice, "host_receives"), host);
+    combined->stop();
+    CHECK_EQ(library->active_watches(), 0u);
+    CHECK_EQ(recorder.warnings.size(), std::size_t{1});
+    CHECK(recorder.warnings.at(0).find("Windows did not report the adapter's MAC address") != std::string::npos);
+
+    const auto host_only = make_pcap_link(library, {kHostDevice, Promiscuous::Off, kFake, PcapHostMode::HostOnly});
+    const auto error = error_of([&] { host_only->start(recorder.handler()); }, LinkErrorKind::Other);
+    CHECK(error.find("Windows did not report the adapter's MAC address") != std::string::npos);
+    CHECK_EQ(library->active_watches(), 0u);
+    CHECK_EQ(fake.get(kHostDevice, "open"), 0L);
+
+    for (const auto* address : {"00:00:00:00:00:00", "01:00:00:00:00:01"})
+    {
+        auto invalid = std::make_shared<HostFakeLibrary>(fake.library, *parse_mac_address(address));
+        const auto link = make_pcap_link(invalid, {kHostDevice, Promiscuous::Off, kFake, PcapHostMode::HostOnly});
+        error_of([&] { link->start(recorder.handler()); }, LinkErrorKind::Other);
+        CHECK_EQ(invalid->active_watches(), 0u);
+        CHECK_EQ(fake.get(kHostDevice, "open"), 0L);
+    }
+
+    library->set_address(10);
+    host_only->start(recorder.handler());
+    library->set_address(std::nullopt);
+    CHECK(host_only->transmit(unicast) == TransmitResult::Failed);
+    CHECK(eventually([&] { return recorder.fault_count() == 1; }, 10000ms));
+    CHECK_EQ(fake.get(kHostDevice, "sent"), wire + 1);
+    CHECK_EQ(fake.get(kHostDevice, "host_receives"), host);
+    host_only->stop();
+    CHECK_EQ(library->active_watches(), 0u);
+}
+
+TEST_CASE(pcap_combined_mode_explicitly_restores_wire_delivery_after_host_identity_loss)
+{
+    const Fake fake(PcapFlavor::Npcap);
+    Recorder recorder;
+    auto library = std::make_shared<HostFakeLibrary>(fake.library);
+    const auto link = make_pcap_link(library, {kHostDevice, Promiscuous::Off, kFake, PcapHostMode::Combined});
+    link->start(recorder.handler());
+    const long wire = fake.get(kHostDevice, "sent");
+    const long host = fake.get(kHostDevice, "host_receives");
+    CHECK(link->transmit(arp_request(10)) == TransmitResult::Ok);
+    library->set_address(std::nullopt);
+    CHECK(link->transmit(arp_request(10)) == TransmitResult::Ok);
+    CHECK_EQ(fake.get(kHostDevice, "host_receives"), host + 1);
+    CHECK_EQ(fake.get(kHostDevice, "sent"), wire + 1);
+    CHECK(eventually([&] { return recorder.warning_count() == 1; }, 10000ms));
+
+    const auto failed_queries = library->restore_without_notification(11);
+    CHECK(eventually([&] { return library->address_queries() > failed_queries; }, 10000ms));
+    CHECK(link->transmit(arp_request(11)) == TransmitResult::Ok);
+    CHECK_EQ(fake.get(kHostDevice, "host_receives"), host + 2);
+    CHECK_EQ(fake.get(kHostDevice, "sent"), wire + 1);
+    link->stop();
+    CHECK(recorder.faults.empty());
 }
 
 TEST_CASE(pcap_link_delivers_received_frames_unchanged_in_order_from_its_own_thread)

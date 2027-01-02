@@ -28,6 +28,39 @@ namespace {
 using detail::and_list;
 using detail::join;
 
+enum class ConnectOptionKind
+{
+    PhysicalOnly,
+    VirtualOnly,
+    Both,
+};
+
+ConnectOptionKind connect_option_kind(const ConnectRequest& request)
+{
+    const bool has_virtual = request.virtual_target.has_value() || request.virtual_option;
+    if (!has_virtual)
+    {
+        return ConnectOptionKind::PhysicalOnly;
+    }
+    const bool has_physical =
+        (!request.target.empty() && request.target != kNoTarget) || request.physical_option;
+    return has_physical ? ConnectOptionKind::Both : ConnectOptionKind::VirtualOnly;
+}
+
+std::string connect_option_name(const ConnectRequest& request)
+{
+    switch (connect_option_kind(request))
+    {
+    case ConnectOptionKind::PhysicalOnly:
+        return "--connect";
+    case ConnectOptionKind::VirtualOnly:
+        return "--connect-virtual";
+    case ConnectOptionKind::Both:
+        return "--connect / --connect-virtual";
+    }
+    return "--connect";
+}
+
 /// `target` for a message: control characters, and any byte above 0x7F if it is not UTF-8, as
 /// \xNN; cut after 80 bytes.
 std::string shown_target(std::string_view target)
@@ -152,7 +185,8 @@ MacsOnNetwork macs_on(const SimulationConfig& config, const std::vector<Particip
 
 /// The error connect-filter for `network`, or empty: the default filter (--src-mac with the ECUs'
 /// MAC addresses) lets the frames of every ECU on it pass.
-std::optional<std::string> filter_problem(const NetworkConfig& network, const MacsOnNetwork& macs)
+std::optional<std::string> filter_problem(const NetworkConfig& network, const MacsOnNetwork& macs,
+                                          std::string_view option)
 {
     std::vector<std::string> why;
     if (!macs.without.empty())
@@ -175,9 +209,10 @@ std::optional<std::string> filter_problem(const NetworkConfig& network, const Ma
     {
         return std::nullopt;
     }
-    return "network '" + network.name +
-           "': without external.ethertypes or external.all_frames, the bridge of --connect passes only the frames of "
-           "the MAC addresses that the ECUs on the network report (not those of participants with role: test), and " +
+    return "network '" + network.name + "': without external.ethertypes or external.all_frames, the bridge of " +
+           std::string(option) +
+           " passes only the frames of the MAC addresses that the ECUs on the network report (not those of "
+           "participants with role: test), and " +
            and_list(why) +
            ": write external: { ethertypes: [0x88b5] } (the EtherTypes to pass, also for participants with role: test) "
            "or external: { all_frames: true } for the network" +
@@ -187,7 +222,7 @@ std::optional<std::string> filter_problem(const NetworkConfig& network, const Ma
 /// The error connect-tool-failed for one run of the bridge's --describe, or empty if the bridge
 /// described itself as `participant` on `network` of its kind.
 std::optional<std::string> describe_problem(const NetworkConfig& network, const std::string& participant,
-                                            const DescribeRun& run)
+                                            const DescribeRun& run, std::string_view option)
 {
     const std::string prefix = "network '" + network.name + "': ";
     const std::string fix = "use the bridge built with the vehicle-sil of vehicle_sil_launch";
@@ -205,7 +240,8 @@ std::optional<std::string> describe_problem(const NetworkConfig& network, const 
     {
         // Windows did not start it; its standard error is empty.
         return prefix + run.command_text + " " + dll + ": " + detail::bridge_dll_fix(network.kind) +
-               "; to check without the real bus on this computer, leave --connect " + network.name + " out";
+               "; to check without the real bus on this computer, leave " + std::string(option) + " " + network.name +
+               " out";
     }
     if (*run.exit_code != 0 || run.signal)
     {
@@ -213,8 +249,8 @@ std::optional<std::string> describe_problem(const NetworkConfig& network, const 
         return prefix + run.command_text +
                (run.signal ? " was ended by signal " + std::to_string(*run.signal) : " ended with exit code " + std::to_string(*run.exit_code)) +
                (line.empty() ? std::string(" and wrote nothing on stderr") : ": " + line) +
-               ": the bridge does not take what --connect gives it; correct the target or external of the network as the "
-               "line says, or " + fix;
+               ": the bridge does not take what " + std::string(option) +
+               " gives it; correct the target or external of the network as the line says, or " + fix;
     }
     std::string described;
     try
@@ -306,12 +342,38 @@ bool same_xl_tuple(const XlVirtualChannelIdentity& a, const XlVirtualChannelIden
            std::tie(b.hw_type, b.hw_index, b.serial, b.hw_channel);
 }
 
+using AdapterAliases = std::map<std::string, std::string>;
+
+std::string adapter_key(std::string_view target, Os os, const AdapterAliases& aliases)
+{
+    std::string key = connect_device_key(NetworkKind::Ethernet, target, os);
+    const auto alias = aliases.find(key);
+    return alias == aliases.end() ? std::move(key) : alias->second;
+}
+
+std::optional<std::string_view> shared_ethernet_target(const ConnectRequest& first, const ConnectRequest& second,
+                                                      Os os, const AdapterAliases& aliases)
+{
+    const std::string_view virtual_target = first.virtual_target ? std::string_view(*first.virtual_target) : kNoTarget;
+    for (const std::string_view target : {std::string_view(first.target), virtual_target})
+    {
+        const std::string key = adapter_key(target, os, aliases);
+        if (!key.empty() &&
+            (key == adapter_key(second.target, os, aliases) ||
+             (second.virtual_target && key == adapter_key(*second.virtual_target, os, aliases))))
+        {
+            return target;
+        }
+    }
+    return std::nullopt;
+}
+
 /// connect-target-shared and connect-shared-loop: two networks of `requests` (valid, connected)
 /// whose targets are the same device or share a local Vector Virtual CAN bus scope. Where the two
 /// networks are joined through participants, only the loop is reported.
 void check_shared_targets(const SimulationConfig& config, const std::vector<ParticipantResult>& results,
                           const std::vector<std::pair<const NetworkConfig*, const ConnectRequest*>>& known,
-                          Os os, XlVirtualScopeState xl_scope_state,
+                          Os os, const AdapterAliases& aliases, XlVirtualScopeState xl_scope_state,
                           const std::map<std::uint32_t, XlVirtualChannelIdentity>& xl_virtual_by_number,
                           ConnectCheck& out)
 {
@@ -325,15 +387,40 @@ void check_shared_targets(const SimulationConfig& config, const std::vector<Part
         const std::string key_i = first.valid ? connect_device_key(first.kind, known[i].second->target, os) : "";
         const std::uint32_t v_i =
             first.valid ? xl_virtual_channel_number(first.kind, known[i].second->target, os).value_or(0) : 0;
-        for (std::size_t j = i + 1; !key_i.empty() && j < known.size(); ++j)
+        for (std::size_t j = i + 1; j < known.size(); ++j)
         {
             const NetworkConfig& second = *known[j].first;
-            if (!second.valid || second.kind != first.kind)
+            if (!first.valid || !second.valid || second.kind != first.kind)
             {
                 continue;
             }
+            const ConnectRequest& a = *known[i].second;
+            const ConnectRequest& b = *known[j].second;
+            if (first.kind == NetworkKind::Ethernet &&
+                (a.ethernet_fields || b.ethernet_fields || a.virtual_target || b.virtual_target))
+            {
+                if (!ethernet_fields_problem(first.kind, a, os) && !ethernet_fields_problem(second.kind, b, os))
+                {
+                    if (const auto shared = shared_ethernet_target(a, b, os, aliases))
+                    {
+                        out.findings.push_back(Finding{
+                            Severity::Error, "connect-target-shared",
+                            "networks '" + first.name + "' and '" + second.name + "' use the same Ethernet adapter '" +
+                                shown_target(*shared) + "': select a different interface for each network",
+                            first.line, "", first.name});
+                        for (NetworkOutside& outside : out.outside)
+                        {
+                            if (outside.network == first.name || outside.network == second.name)
+                            {
+                                outside.arguments.reset();
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             const std::string key_j = connect_device_key(second.kind, known[j].second->target, os);
-            if (key_j.empty())
+            if (key_i.empty() || key_j.empty())
             {
                 continue;
             }
@@ -436,15 +523,31 @@ std::optional<Finding> unknown_connect_network(const SimulationConfig& config, c
         names.push_back(network.name);
     }
     // A name with '=' cannot be given: the request is split at the first '='.
-    const std::string given = request.network + "=" + request.target;
+    const ConnectOptionKind option_kind = connect_option_kind(request);
+    const std::string option = connect_option_name(request);
     const auto split = std::find_if(config.networks.begin(), config.networks.end(), [&](const NetworkConfig& n) {
-        return n.name.find('=') != std::string::npos && given.rfind(n.name + "=", 0) == 0;
+        if (n.name.find('=') == std::string::npos)
+        {
+            return false;
+        }
+        const std::string prefix = n.name + "=";
+        if (option_kind != ConnectOptionKind::VirtualOnly &&
+            (request.network + "=" + request.target).rfind(prefix, 0) == 0)
+        {
+            return true;
+        }
+        if (request.virtual_target &&
+            (request.network + "=" + *request.virtual_target).rfind(prefix, 0) == 0)
+        {
+            return true;
+        }
+        return false;
     });
-    std::string message = "--connect names the network '" + request.network + "', which the file does not have";
+    std::string message = option + " names the network '" + request.network + "', which the file does not have";
     if (split != config.networks.end())
     {
         message += ": the network '" + split->name +
-                   "' has '=' in its name, and --connect takes the network's name up to the first '=': rename the "
+                   "' has '=' in its name, and " + option + " takes the network's name up to the first '=': rename the "
                    "network (a name without '=')";
     }
     else if (const std::string close = detail::closest(request.network, names); !close.empty())
@@ -518,6 +621,28 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
     }
     std::stable_sort(known.begin(), known.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
 
+    AdapterAliases aliases;
+    if (os == Os::Windows && tools != nullptr && tools->find && tools->resolve_ethernet_aliases)
+    {
+        std::size_t endpoints = 0;
+        bool ethernet_fields = false;
+        for (const auto& [network, request] : known)
+        {
+            if (network->valid && network->kind == NetworkKind::Ethernet && request->connects())
+            {
+                endpoints += (request->target != kNoTarget ? 1 : 0) + (request->virtual_target ? 1 : 0);
+                ethernet_fields = ethernet_fields || request->ethernet_fields || request->virtual_target.has_value();
+            }
+        }
+        if (ethernet_fields && endpoints > 1)
+        {
+            if (const auto tool = tools->find(bridge_tool(NetworkKind::Ethernet, "npcap")))
+            {
+                aliases = tools->resolve_ethernet_aliases(*tool);
+            }
+        }
+    }
+
     struct XlVirtualEntry
     {
         const NetworkConfig* network = nullptr;
@@ -535,7 +660,17 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
     {
         const std::string prefix = "network '" + network->name + "': ";
         // Its kind could not be read: its own error says so, and there is no bridge to choose.
-        if (!network->valid || request->target == kNoTarget)
+        if (!network->valid)
+        {
+            continue;
+        }
+        if (network->kind != NetworkKind::Ethernet && (request->ethernet_fields || request->virtual_target))
+        {
+            add(Severity::Error, "connect-kind", network->line,
+                prefix + *ethernet_fields_problem(network->kind, *request, os), "", network->name);
+            continue;
+        }
+        if (!request->connects())
         {
             continue;
         }
@@ -550,9 +685,12 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
         const std::size_t before = out.findings.size();
         NetworkOutside outside;
         outside.network = network->name;
-        const ConnectTarget read = read_connect_target(network->kind, request->target, os);
+        const ConnectTarget read = request->target == kNoTarget
+                                       ? read_virtual_target(*request->virtual_target, os)
+                                       : read_connect_target(network->kind, request->target, os);
         outside.tool = std::string(bridge_tool(network->kind, read.backend));
         outside.target = request->target;
+        outside.virtual_target = request->virtual_target;
         outside.participant = bridge_participant(network->name);
         const std::uint32_t xl_virtual_num =
             xl_virtual_channel_number(network->kind, request->target, os).value_or(0);
@@ -571,12 +709,27 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
                     target_hint(network->kind, os),
                 "", network->name);
         }
+        if (auto problem = ethernet_fields_problem(network->kind, *request, os))
+        {
+            add(Severity::Error, "connect-target", network->line, prefix + *problem, "", network->name);
+        }
+        if (request->virtual_target && request->target != kNoTarget)
+        {
+            const std::string physical = adapter_key(request->target, os, aliases);
+            if (!physical.empty() && physical == adapter_key(*request->virtual_target, os, aliases))
+            {
+                add(Severity::Error, "connect-target-shared", network->line,
+                    prefix + "the physical and virtual targets name the same Ethernet adapter: select different interfaces",
+                    "", network->name);
+            }
+        }
+        const std::string option = connect_option_name(*request);
         for (const ParticipantConfig& p : config.participants)
         {
             if (p.name == outside.participant)
             {
                 add(Severity::Error, "connect-name-taken", p.line,
-                    "participant '" + p.name + "' has the name that --connect " + network->name +
+                    "participant '" + p.name + "' has the name that " + option + " " + network->name +
                         " gives the bridge of the network: rename the participant",
                     p.name, network->name);
             }
@@ -597,14 +750,14 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
             passKnown = !on.incomplete;
             if (passKnown)
             {
-                if (auto problem = filter_problem(*network, on))
+                if (auto problem = filter_problem(*network, on, option))
                 {
                     add(Severity::Error, "connect-filter", network->line, std::move(*problem), "", network->name);
                 }
             }
             macs = std::move(on.macs);
         }
-        const std::vector<std::string> bridgeArguments = bridge_arguments(*network, request->target, macs, os);
+        const std::vector<std::string> bridgeArguments = bridge_arguments(*network, *request, macs, os);
         if (tools != nullptr && tools->find)
         {
             if (auto found = tools->find(outside.tool))
@@ -623,11 +776,11 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
                 }
                 const std::optional<std::string> none = no_bridge_here(network->kind, read.backend, os);
                 add(Severity::Error, "connect-tool-missing", network->line,
-                    none ? prefix + "--connect needs " + outside.tool + ", and " + *none +
-                               ": on this computer the network runs on SIL Kit only: leave --connect " + network->name +
-                               " out (or give " + network->name + "=none)"
-                         : prefix + "--connect needs " + outside.tool + ", which is " + tool_not_found(tools->launcher_dir) +
-                               ": " + tool_missing_fix(outside.tool),
+                    none ? prefix + option + " needs " + outside.tool + ", and " + *none +
+                               ": on this computer the network runs on SIL Kit only: leave " + option + " " +
+                               network->name + " out (or give " + network->name + "=none)"
+                         : prefix + option + " needs " + outside.tool + ", which is " +
+                               tool_not_found(tools->launcher_dir) + ": " + tool_missing_fix(outside.tool),
                     "", network->name);
             }
         }
@@ -635,7 +788,8 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
         {
             std::vector<std::string> arguments = bridgeArguments;
             arguments.insert(arguments.end(), {"--describe", "--name", outside.participant});
-            if (auto problem = describe_problem(*network, outside.participant, tools->describe(outside.tool_path, arguments)))
+            if (auto problem =
+                    describe_problem(*network, outside.participant, tools->describe(outside.tool_path, arguments), option))
             {
                 if (xl_virtual_num != 0)
                 {
@@ -810,7 +964,7 @@ ConnectCheck check_connections(const SimulationConfig& config, const std::vector
             }
         }
     }
-    check_shared_targets(config, results, known, os, xl_scope_state, xl_virtual_by_number, out);
+    check_shared_targets(config, results, known, os, aliases, xl_scope_state, xl_virtual_by_number, out);
 
     return out;
 }

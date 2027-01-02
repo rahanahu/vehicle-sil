@@ -1,4 +1,5 @@
-import type { Intent } from '../index';
+import type { ConnectSelection, Intent } from '../index';
+import { copyConnectMap } from '../front-low';
 
 const INTENT_KEYS = [
   'disable',
@@ -25,7 +26,7 @@ const INTENT_KEYS = [
 ] as const;
 
 // Read each supported property once, including inherited accessors. Intent lists
-// and dictionaries have scalar entries, and may be reactive framework proxies.
+// and dictionaries (including nested Ethernet connect objects) may be reactive framework proxies.
 export function copyIntent(value: Intent | null): Intent | null {
   if (value == null) return null;
   const copy: Record<string, unknown> = {};
@@ -33,8 +34,11 @@ export function copyIntent(value: Intent | null): Intent | null {
     if (!(key in value)) continue;
     const item = value[key];
     if (Array.isArray(item)) copy[key] = [...item];
-    else if (item && typeof item === 'object') copy[key] = { ...item };
-    else copy[key] = item;
+    else if (key === 'connect' && item && typeof item === 'object') {
+      copy[key] = copyConnectMap(item as Record<string, ConnectSelection>);
+    } else if (item && typeof item === 'object') {
+      copy[key] = Object.fromEntries(Object.entries(item));
+    } else copy[key] = item;
   }
   return copy as Intent;
 }

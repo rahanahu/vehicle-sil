@@ -165,45 +165,46 @@ export function reconcileConnectChoice(
   chosen: string,
   pinned: XlExpectation | null,
   entries: readonly ConnectEntry[],
+  fallback = 'back to SIL Kit only',
 ): ConnectReconcileDecision {
   if (chosen === 'none' || chosen === '') return { action: 'keep' };
   const matches = entries.filter((e): e is ConnectTarget => !('error' in e) && e.value === chosen);
   if (matches.length === 0) {
     return {
       action: 'revert',
-      reason: `'${chosen}' is not in the list of this computer: back to SIL Kit only`,
+      reason: `'${chosen}' is not in the list of this computer: ${fallback}`,
     };
   }
   if (matches.length > 1) {
     return {
       action: 'revert',
-      reason: `'${chosen}' is ambiguous in the list of this computer: back to SIL Kit only`,
+      reason: `'${chosen}' is ambiguous in the list of this computer: ${fallback}`,
     };
   }
   const offered = matches[0]!;
   if (!offered.usable) {
     return {
       action: 'revert',
-      reason: `'${chosen}' cannot be used${offered.reason ? ` (${offered.reason})` : ''}: back to SIL Kit only`,
+      reason: `'${chosen}' cannot be used${offered.reason ? ` (${offered.reason})` : ''}: ${fallback}`,
     };
   }
   if (offered.backend === 'xl') {
     if (!offered.xl || offered.value !== `${offered.xl.target}:${offered.xl.number}`) {
       return {
         action: 'revert',
-        reason: `'${chosen}' has no verified Vector XL channel identity: back to SIL Kit only`,
+        reason: `'${chosen}' has no verified Vector XL channel identity: ${fallback}`,
       };
     }
     if (pinned === null) {
       return {
         action: 'revert',
-        reason: `'${chosen}' requires explicit Vector XL channel selection: back to SIL Kit only`,
+        reason: `'${chosen}' requires explicit Vector XL channel selection: ${fallback}`,
       };
     }
     if (!sameXlExpectation(pinned, offered.xl.expect_xl)) {
       return {
         action: 'revert',
-        reason: `'${chosen}' changed to a different Vector XL channel: back to SIL Kit only`,
+        reason: `'${chosen}' changed to a different Vector XL channel: ${fallback}`,
       };
     }
     return { action: 'keep' };
@@ -211,7 +212,7 @@ export function reconcileConnectChoice(
   if (pinned !== null) {
     return {
       action: 'revert',
-      reason: `'${chosen}' is no longer a Vector XL channel: back to SIL Kit only`,
+      reason: `'${chosen}' is no longer a Vector XL channel: ${fallback}`,
     };
   }
   return { action: 'keep' };
@@ -230,28 +231,29 @@ export type ExplicitConnectSelection =
 export function selectConnectChoice(
   value: string,
   offered: ConnectTarget | undefined,
-  options?: { readonly ambiguous?: boolean | undefined },
+  options?: { readonly ambiguous?: boolean | undefined; readonly fallback?: string | undefined },
 ): ExplicitConnectSelection {
   if (value === 'none' || value === '') return { target: 'none', expect_xl: null };
+  const fallback = options?.fallback ?? 'back to SIL Kit only';
   if (options?.ambiguous === true) {
     return {
-      revert: `'${value}' is ambiguous in the list of this computer: back to SIL Kit only`,
+      revert: `'${value}' is ambiguous in the list of this computer: ${fallback}`,
     };
   }
   if (!offered || offered.value !== value) {
     return {
-      revert: `'${value}' is not in the list of this computer: back to SIL Kit only`,
+      revert: `'${value}' is not in the list of this computer: ${fallback}`,
     };
   }
   if (!offered.usable) {
     return {
-      revert: `'${value}' cannot be used${offered.reason ? ` (${offered.reason})` : ''}: back to SIL Kit only`,
+      revert: `'${value}' cannot be used${offered.reason ? ` (${offered.reason})` : ''}: ${fallback}`,
     };
   }
   if (offered.backend === 'xl') {
     if (!offered.xl || offered.value !== `${offered.xl.target}:${offered.xl.number}`) {
       return {
-        revert: `'${value}' has no verified Vector XL channel identity: back to SIL Kit only`,
+        revert: `'${value}' has no verified Vector XL channel identity: ${fallback}`,
       };
     }
     return { target: value, expect_xl: offered.xl.expect_xl };
@@ -383,6 +385,7 @@ export function outsideRows(
         return {
           network: row.network,
           target: row.target,
+          ...(row.virtual_target !== undefined ? { virtual_target: row.virtual_target } : {}),
           participant: row.participant,
           link: row.link,
           bus: row.bus,

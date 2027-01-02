@@ -2388,6 +2388,167 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
       return next;
     };
 
+    it('deep-snapshots nested Ethernet connect selections while awaiting synced and aborts with 0 POSTs if the target changes', async () => {
+      // 1. Start while connecting, mutate nested Ethernet physical/virtual fields and outer map
+      // before hello+synced: the single POST carries the original snapshot and if_current.
+      {
+        const ctx = await openRaw();
+        expect(ctx.front.status.get().link).toBe('connecting');
+
+        const dual = { physical: 'eth0', virtual: 'tap:vsil0' };
+        const virtualOnly = { virtual: 'tap:host0' };
+        const emptyEth: { physical?: string; virtual?: string } = {};
+        const protoEth = { physical: 'eth2', virtual: 'tap:proto0' };
+        const protoKey = '__proto__';
+        const connect = Object.fromEntries([
+          ['CAN1', 'vcan0'],
+          ['ETH_DUAL', dual],
+          ['ETH_VIRT', virtualOnly],
+          ['ETH_EMPTY', emptyEth],
+          [protoKey, protoEth],
+        ]) as Record<string, string | { physical?: string; virtual?: string }>;
+
+        const pending = ctx.front.run.start(
+          { connect },
+          { file: 'sim.yaml', waitUntil: 'accepted' },
+        );
+
+        // Mutate nested fields and outer entries before hello+synced arrives.
+        dual.physical = 'eth1';
+        dual.virtual = 'tap:vsil1';
+        virtualOnly.virtual = 'tap:host1';
+        emptyEth.physical = 'eth9';
+        protoEth.physical = 'eth3';
+        protoEth.virtual = 'tap:proto1';
+        connect['CAN1'] = 'vcan1';
+        connect['ETH_ADDED'] = { virtual: 'tap:late0' };
+
+        await ctx.deliver(
+          helloMsg({
+            instance: 'inst-1',
+            session: null,
+            allowed: serverAllowed(1, startOk, notRunning),
+          }),
+          { type: 'synced', run_id: null, last_seq: null },
+        );
+
+        const req = ctx.http.expectOne('api/run');
+        const body = req.request.body as {
+          file: string;
+          connect: Record<string, unknown>;
+          if_current: { instance: string; run_id: string | null };
+        };
+        expect(body.file).toBe('sim.yaml');
+        expect(body.if_current).toEqual({ instance: 'inst-1', run_id: null });
+        expect(Object.entries(body.connect)).toEqual([
+          ['CAN1', 'vcan0'],
+          ['ETH_DUAL', { physical: 'eth0', virtual: 'tap:vsil0' }],
+          ['ETH_VIRT', { virtual: 'tap:host0' }],
+          ['ETH_EMPTY', {}],
+          [protoKey, { physical: 'eth2', virtual: 'tap:proto0' }],
+        ]);
+        expect('physical' in (body.connect['ETH_VIRT'] as object)).toBe(false);
+        expect(Object.getPrototypeOf(body.connect)).toBe(Object.prototype);
+
+        req.flush({ ok: true, instance: 'inst-1', run_id: 'r1' });
+        await ctx.deliver({
+          type: 'session',
+          session: summary({ phase: 'starting', launcher_state: stateEvent(1) }, 'r1'),
+        });
+        const handle = await pending;
+        expect(handle.target).toEqual({ instance: 'inst-1', run_id: 'r1' });
+        ctx.front.close();
+      }
+
+      // 2. Changed Run target across reconnect with nested Ethernet connect -> 0 POSTs.
+      {
+        const ctx = await openRaw();
+        await ctx.deliver(
+          helloMsg({
+            instance: 'inst-x',
+            session: endSessionMsg('rA').session,
+            allowed: serverAllowed(10, startOk, notRunning),
+          }),
+          { type: 'synced', run_id: 'rA', last_seq: 1 },
+        );
+        await reconnectSocket(ctx.fake);
+        expect(ctx.front.status.get().link).toBe('connecting');
+
+        const dual = { physical: 'eth0', virtual: 'tap:vsil0' };
+        const pending = ctx.front.run
+          .start({ connect: { ETH: dual } }, { file: 'sim.yaml', waitUntil: 'accepted' })
+          .catch((e: unknown) => e as ActionError);
+
+        dual.physical = 'eth9';
+        dual.virtual = 'tap:vsil9';
+
+        await ctx.deliver(
+          helloMsg({
+            instance: 'inst-x',
+            session: summary({ phase: 'running', launcher_state: stateEvent(1) }, 'rB'),
+            allowed: serverAllowed(1, alreadyRunning, ok),
+          }),
+          { type: 'synced', run_id: 'rB', last_seq: 1 },
+        );
+        ctx.http.expectNone('api/run');
+        expect(await pending).toMatchObject({ code: 'session-changed', outcome: 'refused' });
+        ctx.front.close();
+      }
+
+      // 3. Inherited getters on Intent class instance are preserved and invoked once on start().
+      {
+        const ctx = await openRaw();
+        let connectReads = 0;
+        let disableReads = 0;
+        const eth = { physical: 'eth0', virtual: 'tap:old' };
+        const disable = ['Aux'];
+        class Settings {
+          get connect() {
+            connectReads += 1;
+            return { ETH: eth };
+          }
+          get disable() {
+            disableReads += 1;
+            return disable;
+          }
+        }
+        const pending = ctx.front.run.start(new Settings(), {
+          file: 'sim.yaml',
+          waitUntil: 'accepted',
+        });
+        expect(connectReads).toBe(1);
+        expect(disableReads).toBe(1);
+        eth.physical = 'eth9';
+        eth.virtual = 'tap:new';
+        disable.push('Extra');
+
+        await ctx.deliver(
+          helloMsg({
+            instance: 'inst-2',
+            session: null,
+            allowed: serverAllowed(1, startOk, notRunning),
+          }),
+          { type: 'synced', run_id: null, last_seq: null },
+        );
+        const req = ctx.http.expectOne('api/run');
+        expect(req.request.body).toEqual({
+          file: 'sim.yaml',
+          disable: ['Aux'],
+          connect: { ETH: { physical: 'eth0', virtual: 'tap:old' } },
+          if_current: { instance: 'inst-2', run_id: null },
+        });
+        req.flush({ ok: true, instance: 'inst-2', run_id: 'r2' });
+        await ctx.deliver({
+          type: 'session',
+          session: summary({ phase: 'starting', launcher_state: stateEvent(1) }, 'r2'),
+        });
+        expect((await pending).target).toEqual({ instance: 'inst-2', run_id: 'r2' });
+        expect(connectReads).toBe(1);
+        expect(disableReads).toBe(1);
+        ctx.front.close();
+      }
+    });
+
     it('EXT-1: start() refuses with session-changed/refused and 0 HTTP across all reconnect target/instance switches, while preserving initial connect, same-target recovery and error precedence', async () => {
       interface ReconnectMismatchCase {
         name: string;
