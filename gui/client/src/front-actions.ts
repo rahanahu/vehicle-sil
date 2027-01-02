@@ -23,7 +23,7 @@ import type {
   StepWindow,
   TimeActionOptions,
 } from './front-types';
-import { ActionError, readStartPaused } from './front-types';
+import { ActionError, copyLaunchIntent, readStartPaused } from './front-types';
 import type { Snapshot } from './front-compose';
 import type { StopCapture } from './run';
 import {
@@ -1136,42 +1136,49 @@ export class FrontActions {
     if (file === null) return noFileError();
     const fieldError = this.validateIntentFields(intent);
     if (fieldError) return fieldError;
+    const snap = copyLaunchIntent(intent);
     let paused: boolean;
     try {
-      paused = readStartPaused(intent.start_paused, false);
+      paused = readStartPaused(snap.start_paused, false);
     } catch (e) {
       return actionError(e);
     }
+    const copyList = <T>(list: readonly T[]): T[] =>
+      Array.isArray(list) ? [...list] : (list as unknown as T[]);
+    const copyRecord = <T extends Record<string, unknown>>(obj: T): T =>
+      typeof obj === 'object' && obj !== null && !Array.isArray(obj)
+        ? (Object.fromEntries(Object.entries(obj)) as T)
+        : obj;
     // The server takes the intent as the request file has it: a choice that is not made is not sent (no null)
     return {
       file,
-      disable: intent.disable ?? [],
-      ...(intent.vehicle_sil_run_request
-        ? { vehicle_sil_run_request: intent.vehicle_sil_run_request }
+      disable: snap.disable ? copyList(snap.disable) : [],
+      ...(snap.vehicle_sil_run_request
+        ? { vehicle_sil_run_request: snap.vehicle_sil_run_request }
         : {}),
-      ...(intent.enable ? { enable: intent.enable } : {}),
-      ...(intent.manual ? { manual: intent.manual } : {}),
-      ...(intent.scenario !== undefined ? { scenario: intent.scenario } : {}),
-      ...(intent.case !== undefined ? { case: intent.case } : {}),
-      ...(intent.after_scenario !== undefined ? { after_scenario: intent.after_scenario } : {}),
-      ...(intent.record ? { record: intent.record } : {}),
-      ...(intent.record_after_fail_ms !== undefined
-        ? { record_after_fail_ms: intent.record_after_fail_ms }
+      ...(snap.enable ? { enable: copyList(snap.enable) } : {}),
+      ...(snap.manual ? { manual: copyList(snap.manual) } : {}),
+      ...(snap.scenario !== undefined ? { scenario: snap.scenario } : {}),
+      ...(snap.case !== undefined ? { case: snap.case } : {}),
+      ...(snap.after_scenario !== undefined ? { after_scenario: snap.after_scenario } : {}),
+      ...(snap.record ? { record: copyList(snap.record) } : {}),
+      ...(snap.record_after_fail_ms !== undefined
+        ? { record_after_fail_ms: snap.record_after_fail_ms }
         : {}),
-      ...(intent.record_events ? { record_events: true } : {}),
-      ...(intent.record_can ? { record_can: true } : {}),
-      ...(intent.can_max_bytes !== undefined ? { can_max_bytes: intent.can_max_bytes } : {}),
-      ...(intent.variant !== undefined ? { variant: intent.variant } : {}),
-      ...(intent.params ? { params: intent.params } : {}),
-      ...(intent.speed !== undefined ? { speed: intent.speed } : {}),
+      ...(snap.record_events ? { record_events: true } : {}),
+      ...(snap.record_can ? { record_can: true } : {}),
+      ...(snap.can_max_bytes !== undefined ? { can_max_bytes: snap.can_max_bytes } : {}),
+      ...(snap.variant !== undefined ? { variant: snap.variant } : {}),
+      ...(snap.params ? { params: copyRecord(snap.params) } : {}),
+      ...(snap.speed !== undefined ? { speed: snap.speed } : {}),
       ...(paused ? { start_paused: true } : {}),
-      ...(intent.stop_at_ms !== undefined ? { stop_at_ms: intent.stop_at_ms } : {}),
-      ...(intent.late_tolerance_ms !== undefined
-        ? { late_tolerance_ms: intent.late_tolerance_ms }
+      ...(snap.stop_at_ms !== undefined ? { stop_at_ms: snap.stop_at_ms } : {}),
+      ...(snap.late_tolerance_ms !== undefined
+        ? { late_tolerance_ms: snap.late_tolerance_ms }
         : {}),
-      ...(intent.strict ? { strict: true } : {}),
-      ...(intent.connect ? { connect: intent.connect } : {}),
-      ...(intent.time_policy !== undefined ? { time_policy: intent.time_policy } : {}),
+      ...(snap.strict ? { strict: true } : {}),
+      ...(snap.connect ? { connect: snap.connect } : {}),
+      ...(snap.time_policy !== undefined ? { time_policy: snap.time_policy } : {}),
     };
   }
 
