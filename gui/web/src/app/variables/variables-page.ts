@@ -823,7 +823,7 @@ export class VariablesPage {
 
   /** ダッシュボードのファイルを探す構成ファイル: 実行中または終了後に選択中の構成ファイル、なければ起動時のファイル。 */
   protected readonly configFile = computed(
-    () => this.variables.activeConfigFile() ?? this.info.initialFile() ?? null,
+    () => this.variables.activeConfigFile() || this.info.initialFile() || null,
   );
   /** 現在の実行の識別子（instance・run_id・切替世代。同一実行内の状態変化では変えない）。 */
   private readonly dashboardSession = computed(() => {
@@ -890,11 +890,11 @@ export class VariablesPage {
   });
   /** 現在の構成ファイルのダッシュボード定義が未確定（初回読み込み・ファイル切替・実行切替の待ち中）か。 */
   protected readonly dashboardPending = computed(
-    () => this.configFile() !== null && !this.auth.rejected() && this.loaded() === null,
+    () => Boolean(this.configFile()) && !this.auth.rejected() && this.loaded() === null,
   );
   /** 現在のダッシュボード定義が確定しており、表示中グラフを背景保持へ登録してよいか。 */
   readonly retentionAllowed = computed(() => {
-    if (this.configFile() === null) return true;
+    if (!this.configFile()) return true;
     const loaded = this.loaded();
     return loaded !== null && loaded.error === null && loaded.value !== null;
   });

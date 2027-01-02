@@ -3351,6 +3351,93 @@ describe('VariablesPage', () => {
         await renderDefers();
         expect(retention.retainedCount()).toBe(32);
       });
+
+      it('renders autoDashboard and enables retention immediately when an active session omits file and initial_file is null', async () => {
+        const viewport = createTopViewport(4);
+        vi.useFakeTimers();
+        streamSeq = 1;
+        sessionStorage.setItem('vehicle-sil-gui-token', 'secret');
+        fake = new FakeWebSockets();
+        await TestBed.configureTestingModule({
+          imports: [VariablesPage],
+          deferBlockBehavior: DeferBlockBehavior.Manual,
+          providers: [
+            provideRouter([]),
+            provideHttpClient(withInterceptors([authInterceptor])),
+            provideHttpClientTesting(),
+            { provide: SOCKET_FACTORY, useValue: fake.factory },
+            { provide: Visibility, useValue: viewport.visibility },
+          ],
+        }).compileComponents();
+        http = TestBed.inject(HttpTestingController);
+        fixture = TestBed.createComponent(VariablesPage);
+        TestBed.tick();
+        http.expectOne('api/app').flush({ ...app, initial_file: null });
+        fake.last().open();
+
+        // Session summary without `file` is normalized to `""` by readSessionSummary.
+        const msg = hello({
+          peers: [
+            peerOf(
+              'Engine',
+              output('sig.val_00', { min: 0, max: 5000, unit: 'rpm' }),
+              output('sig.val_01', { min: 0, max: 5000, unit: 'rpm' }),
+            ),
+          ],
+        });
+        const sessionWithoutFile = { ...msg.session };
+        delete (sessionWithoutFile as Record<string, unknown>)['file'];
+        send({ ...msg, session: sessionWithoutFile });
+        send(synced('1'));
+        await flush(0);
+        await renderDefers();
+
+        const ecuVariables = TestBed.inject(EcuVariables);
+        const retention = TestBed.inject(WaveformHistoryRetention);
+        expect(ecuVariables.activeConfigFile()).toBeNull();
+        http.expectNone((r) => r.url.startsWith('api/dashboard'));
+        expect(q(tid('dashboard-file'))).toBeNull();
+        expect(q('app-dashboard-view')).not.toBeNull();
+        expect(q('[data-variable="Engine/sig.val_00"]')).not.toBeNull();
+        expect(fixture.componentInstance.retentionAllowed()).toBe(true);
+        expect(retention.isRetained({ peer: 'Engine', name: 'sig.val_00' })).toBe(true);
+        expect(retention.isRetained({ peer: 'Engine', name: 'sig.val_01' })).toBe(true);
+
+        // When initial_file is set and an active session omits `file`, fall back to initial_file
+        // and settle cleanly instead of staying pending.
+        TestBed.resetTestingModule();
+        viewport.reset();
+        streamSeq = 1;
+        fake = new FakeWebSockets();
+        await TestBed.configureTestingModule({
+          imports: [VariablesPage],
+          deferBlockBehavior: DeferBlockBehavior.Manual,
+          providers: [
+            provideRouter([]),
+            provideHttpClient(withInterceptors([authInterceptor])),
+            provideHttpClientTesting(),
+            { provide: SOCKET_FACTORY, useValue: fake.factory },
+            { provide: Visibility, useValue: viewport.visibility },
+          ],
+        }).compileComponents();
+        http = TestBed.inject(HttpTestingController);
+        fixture = TestBed.createComponent(VariablesPage);
+        TestBed.tick();
+        http.expectOne('api/app').flush({ ...app, initial_file: 'simulation.yaml' });
+        fake.last().open();
+        send({ ...msg, session: sessionWithoutFile });
+        send(synced('1'));
+        await flush(0);
+
+        const req = http.expectOne((r) => r.url.startsWith('api/dashboard'));
+        expect(req.request.url).toBe('api/dashboard?file=simulation.yaml');
+        expect(q('app-dashboard-view')).toBeNull();
+        req.flush(noDashboard);
+        await flush(0);
+        await renderDefers();
+        expect(q('app-dashboard-view')).not.toBeNull();
+        expect(fixture.componentInstance.retentionAllowed()).toBe(true);
+      });
     });
   });
 });
