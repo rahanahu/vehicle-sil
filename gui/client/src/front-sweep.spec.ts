@@ -2900,6 +2900,50 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         { name: 'case1', ok: true },
       ]);
 
+      // 1d. Reordering or mutating the caller's cases array inside onCaseDone cannot mismatch
+      //     each case's file/name with its snapshotted Ethernet connect selection.
+      const mutableCases = [
+        { name: 'a', file: 'a.yaml', intent: { connect: { ETH: { virtual: 'tap:a' } } } },
+        { name: 'b', file: 'b.yaml', intent: { connect: { ETH: { virtual: 'tap:b' } } } },
+        { name: 'c', file: 'c.yaml', intent: { connect: { ETH: { virtual: 'tap:c' } } } },
+      ];
+      const reorderSweepP = rig.front.sweep(mutableCases, {
+        onCaseDone: (res) => {
+          if (res.index === 0) {
+            [mutableCases[1], mutableCases[2]] = [mutableCases[2]!, mutableCases[1]!];
+            mutableCases.push({
+              name: 'd',
+              file: 'd.yaml',
+              intent: { connect: { ETH: { virtual: 'tap:d' } } },
+            });
+          }
+        },
+      });
+      const expectedRuns = [
+        { id: 37, file: 'a.yaml', virtual: 'tap:a' },
+        { id: 38, file: 'b.yaml', virtual: 'tap:b' },
+        { id: 39, file: 'c.yaml', virtual: 'tap:c' },
+      ];
+      for (const exp of expectedRuns) {
+        await rig.turn();
+        const req = rig.http.expectOne('api/run');
+        expect(req.request.body).toMatchObject({
+          file: exp.file,
+          disable: [],
+          connect: { ETH: { virtual: exp.virtual } },
+        });
+        req.flush({ instance: 'x', run_id: String(exp.id) });
+        await rig.deliver({ type: 'session', session: summary({ phase: 'running' }, exp.id) });
+        await rig.deliver(endSession(exp.id, true));
+      }
+      const reorderRes = await reorderSweepP;
+      expect(reorderRes.map((r) => ({ name: r.name, ok: r.ok }))).toEqual([
+        { name: 'a', ok: true },
+        { name: 'b', ok: true },
+        { name: 'c', ok: true },
+      ]);
+      rig.http.expectNone('api/run');
+
       // 1b. Invalid sweepOptions.intent.start_paused with valid case override rejects up front (0 POST api/run).
       await expect(
         rig.front.sweep([{ name: 'override-ok', intent: { start_paused: true } }], {

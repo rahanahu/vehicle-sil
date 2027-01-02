@@ -421,23 +421,25 @@ export async function runFrontSweep<T = unknown>(
   type CaseIntentSnapshot =
     | { readonly ok: true; readonly intent: Intent }
     | { readonly ok: false; readonly error: unknown };
-  const caseIntents: CaseIntentSnapshot[] = cases.map((item) => {
+  const plannedCases = Array.from(cases, (item) => {
+    let intentSnap: CaseIntentSnapshot;
     try {
-      return { ok: true, intent: copyLaunchIntent(item.intent ?? {}) };
+      intentSnap = { ok: true, intent: copyLaunchIntent(item.intent ?? {}) };
     } catch (error: unknown) {
-      return { ok: false, error };
+      intentSnap = { ok: false, error };
     }
+    return { item, intentSnap };
   });
 
   const { front, low, makeCloseHook } = ctx;
   const measureCloseHook = makeCloseHook('the client was closed during sweep', 'unknown');
   const results: SweepCaseResult<T>[] = [];
 
-  for (let index = 0; index < cases.length; index++) {
+  for (let index = 0; index < plannedCases.length; index++) {
     if (signal?.aborted) {
       throw new ActionError('aborted', 'the sweep was aborted', 'unknown');
     }
-    const item = cases[index]!;
+    const { item, intentSnap } = plannedCases[index]!;
     const name = item.name ?? `case-${index}`;
     const caseFile = item.file ?? sweepOptions?.file;
     let run: RunHandle | null = null;
@@ -476,13 +478,12 @@ export async function runFrontSweep<T = unknown>(
           preWatchUnsubs.push(front.variable(ref).subscribe(() => undefined));
         }
       }
-      const caseIntentSnap = caseIntents[index]!;
-      if (!caseIntentSnap.ok) {
-        throw caseIntentSnap.error;
+      if (!intentSnap.ok) {
+        throw intentSnap.error;
       }
       const mergedIntent: Intent = {
         ...baseIntent,
-        ...caseIntentSnap.intent,
+        ...intentSnap.intent,
       };
       const waitOpts = {
         ...(signal !== undefined ? { signal } : {}),
