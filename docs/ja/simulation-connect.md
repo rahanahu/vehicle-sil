@@ -79,7 +79,7 @@ Linux の仮想 NIC には既存の TAP を使います（例 `--connect-virtual
 
 次のどちらかに当てはまる実行は、シミュレーションの外につながっています。
 
-- `--connect` でネットワークをつなぐ（先が `none` でないもの）。
+- `--connect` または `--connect-virtual` でネットワークをつなぐ（先が `none` でないもの）。
 - ファイルに、有効な `role: bridge` の participant がいる（`describe: false` でも）。無効にした participant（`enabled: false`、`--disable`）は数えません。
 
 外につながる相手は仮想時間を待たないので、こういう実行は、既定で実時間を保ちます。`--time-policy` で選びます。

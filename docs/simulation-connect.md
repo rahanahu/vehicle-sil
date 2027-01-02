@@ -79,7 +79,7 @@ The run request below connects a second independent network. A CLI selection for
 
 A run is connected outside the simulation if at least one of these holds:
 
-- `--connect` connects a network (a target other than `none`).
+- `--connect` or `--connect-virtual` connects a network (a target other than `none`).
 - The file has an enabled participant with `role: bridge` (also one with `describe: false`). A participant that is disabled (`enabled: false`, `--disable`) does not count.
 
 What is connected there does not wait for the virtual time, so by default such a run keeps real time. `--time-policy` chooses:
