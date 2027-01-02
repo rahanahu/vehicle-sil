@@ -1653,19 +1653,6 @@ export function createFrontPublic(urlOrOptions?: unknown, ...rest: unknown[]): F
 }
 
 /**
- * Synchronously creates a `Front` handle for apps that need to render UI before the server answers or while offline.
- * By default (`autoConnect: true`), it starts the WebSocket connection and loads `/api/app` in the background (retrying
- * `/api/app` on reconnect if still unloaded). Pass `{ autoConnect: false }` to defer connection, and pass `{ signal }`
- * to close the `Front` automatically when aborted. Rejects `http`/`socket` transport injection (use
- * `createFrontWithTransport()` from `@vehicle-sil/gui-client/low`).
- * For scripts that want to await `/api/app` (or initial sync), use `await connect()`.
- */
-export function createFront(urlOrOptions?: string | CreateFrontOptions): Front;
-export function createFront(urlOrOptions?: string | CreateFrontOptions, ...rest: unknown[]): Front {
-  return createFrontInternal(urlOrOptions, false, ...rest);
-}
-
-/**
  * Synchronously creates a `Front` handle with optional custom `http` / `socket` transports (`@vehicle-sil/gui-client/low`).
  * Preserves the same `autoConnect` (`true` default; `false` starts no transport) and owner `signal` close semantics as `createFront()`.
  */
@@ -1816,29 +1803,6 @@ function connectInternal(
 export function connectPublic(
   optionsOrUrl: unknown,
   extraOptions: unknown,
-  ...rest: unknown[]
-): Promise<Front> {
-  return connectInternal(optionsOrUrl, extraOptions, false, ...rest);
-}
-
-/**
- * Connects to the GUI server and returns the front door. Without options (in the browser) it connects once and returns
- * the same connection to each caller and standalone displays and writes. Use session.front for a session.
- * With options or a server URL string it makes a
- * connection of its own (close it with `close()`). A failure to connect is not remembered: the next call connects again.
- */
-export function connect(): Promise<Front>;
-export function connect(
-  serverUrl: string,
-  options?: Omit<ConnectOptions, 'baseUrl'> & { readonly baseUrl?: never },
-): Promise<Front>;
-export function connect(options: ConnectOptions): Promise<Front>;
-export function connect(
-  options: Omit<ConnectOptions, 'baseUrl'> & { baseUrl?: string | undefined },
-): Promise<Front>;
-export function connect(
-  optionsOrUrl?: (Omit<ConnectOptions, 'baseUrl'> & { baseUrl?: string | undefined }) | string,
-  extraOptions?: Omit<ConnectOptions, 'baseUrl'> & { readonly baseUrl?: never },
   ...rest: unknown[]
 ): Promise<Front> {
   return connectInternal(optionsOrUrl, extraOptions, false, ...rest);

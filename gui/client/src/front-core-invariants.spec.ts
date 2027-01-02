@@ -1,7 +1,8 @@
 import { getLowClient } from './front-low';
 import { createClient } from './client';
 import { BATCH_MS } from './connection';
-import { connect, connectWithTransport } from './front';
+import { connect } from './index';
+import { connectWithTransport } from './front';
 import { actionError } from './front-actions';
 import { ActionError } from './front-types';
 import { HttpError, HttpRequest, HttpTransport } from './http';
