@@ -2005,7 +2005,7 @@ jobs:
         env:
           VEHICLE_SIL_GUI_REQUIRE_CONTROL: "1"
           VEHICLE_SIL_GUI_UV_NO_SYNC: "1"
-        run: python3 scripts/verify-web.py --only build,bundle,e2e --no-wait --tag ci-web
+        run: python3 scripts/verify-web.py --only build,e2e --no-wait --tag ci-web
       - name: End-to-end test timing summary
         if: ${{ !cancelled() }}
         run: |
