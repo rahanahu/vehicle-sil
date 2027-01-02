@@ -772,6 +772,98 @@ TEST_CASE(scenario_peer_check_reports_concrete_mode_rejection_reasons)
         CHECK(mode_finding(r) == "scenario peer actions are not supported with connected external buses (--connect)");
     }
 
+    // 4b. Connected Ethernet bus: virtual-only (--connect-virtual) and dual (--connect / --connect-virtual)
+    // under both free and realtime time policies.
+    {
+        const fs::path eth_cfg = f.dir / "sim_eth.yaml";
+        write_text(eth_cfg,
+                   "vehicle_sil_simulation: 3\n"
+                   "networks:\n"
+                   "  - { name: CAN1, kind: can }\n"
+                   "  - name: ETH1\n"
+                   "    kind: ethernet\n"
+                   "    external:\n"
+                   "      all_frames: true\n"
+                   "participants:\n"
+                   "  - name: Engine\n"
+                   "    command: [./" +
+                       f.exe.filename().string() + ", --out-file, engine.json]\n"
+                   "  - name: Dashboard\n"
+                   "    command: [./" +
+                       f.exe.filename().string() + ", --out-file, dashboard.json]\n");
+#ifdef _WIN32
+        const std::string eth_phys = "npcap:phys0";
+        const std::string eth_virt = "npcap:host0";
+#else
+        const std::string eth_phys = "eth0";
+        const std::string eth_virt = "tap:vsil0";
+#endif
+        // Virtual-only with free time policy (no time lock).
+        {
+            RunRequest req = f.request_for(stop_scn);
+            req.host.config = process::utf8_from_path(eth_cfg);
+            req.intent.connect.push_back({"ETH1", std::string(kNoTarget), std::nullopt, eth_virt, true});
+            req.intent.time_policy = TimePolicy::Free;
+            const Checked r = check_file(req);
+            CHECK(!r.passed());
+            CHECK(!r.outside.empty());
+            CHECK(!r.time_lock.locked);
+            CHECK(mode_finding(r) ==
+                  "scenario peer actions are not supported with connected external buses (--connect-virtual)");
+        }
+        // Virtual-only with realtime time policy (time lock active).
+        {
+            RunRequest req = f.request_for(stop_scn);
+            req.host.config = process::utf8_from_path(eth_cfg);
+            req.intent.connect.push_back({"ETH1", std::string(kNoTarget), std::nullopt, eth_virt, true});
+            req.intent.time_policy = TimePolicy::Realtime;
+            const Checked r = check_file(req);
+            CHECK(!r.passed());
+            CHECK(!r.outside.empty());
+            CHECK(r.time_lock.locked);
+            CHECK(mode_finding(r) ==
+                  "scenario peer actions are not supported with connected external buses (--connect-virtual); "
+                  "real-time lock");
+        }
+        // Dual physical + virtual Ethernet with free time policy (no time lock).
+        {
+            RunRequest req = f.request_for(stop_scn);
+            req.host.config = process::utf8_from_path(eth_cfg);
+            req.intent.connect.push_back({"ETH1", eth_phys, std::nullopt, eth_virt, true});
+            req.intent.time_policy = TimePolicy::Free;
+            const Checked r = check_file(req);
+            CHECK(!r.passed());
+            CHECK(!r.outside.empty());
+            CHECK(!r.time_lock.locked);
+            CHECK(mode_finding(r) ==
+                  "scenario peer actions are not supported with connected external buses (--connect / --connect-virtual)");
+        }
+        // Dual physical + virtual Ethernet with realtime time policy (time lock active).
+        {
+            RunRequest req = f.request_for(stop_scn);
+            req.host.config = process::utf8_from_path(eth_cfg);
+            req.intent.connect.push_back({"ETH1", eth_phys, std::nullopt, eth_virt, true});
+            req.intent.time_policy = TimePolicy::Realtime;
+            const Checked r = check_file(req);
+            CHECK(!r.passed());
+            CHECK(!r.outside.empty());
+            CHECK(r.time_lock.locked);
+            CHECK(mode_finding(r) ==
+                  "scenario peer actions are not supported with connected external buses (--connect / --connect-virtual); "
+                  "real-time lock");
+        }
+        // Explicit Ethernet disconnection ({} / none with no virtual target) still rejected cleanly.
+        {
+            RunRequest req = f.request_for(stop_scn);
+            req.host.config = process::utf8_from_path(eth_cfg);
+            req.intent.connect.push_back({"ETH1", std::string(kNoTarget), std::nullopt, std::nullopt, true});
+            const Checked r = check_file(req);
+            CHECK(!r.passed());
+            CHECK(r.outside.empty());
+            CHECK(mode_finding(r) == "scenario peer actions are not supported with --connect");
+        }
+    }
+
     // 5. --connect present with no resolved outside bus (e.g. CAN1=none).
     {
         RunRequest req = f.request_for(stop_scn);

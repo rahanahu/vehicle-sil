@@ -812,13 +812,32 @@ std::string scenario_peer_incompatibility_message(const Checked& report, const c
                                                   const RunHost& host)
 {
     std::vector<std::string> reasons;
+    const auto connect_option_label = [&]() -> std::string_view {
+        const bool has_virtual =
+            std::ranges::any_of(report.outside,
+                                [](const config::NetworkOutside& o) { return o.virtual_target.has_value(); }) ||
+            std::ranges::any_of(intent.connect,
+                                [](const config::ConnectRequest& r) { return r.virtual_target.has_value(); });
+        if (!has_virtual)
+        {
+            return "--connect";
+        }
+        const bool has_physical =
+            std::ranges::any_of(
+                report.outside,
+                [](const config::NetworkOutside& o) { return !o.target.empty() && o.target != config::kNoTarget; }) ||
+            std::ranges::any_of(
+                intent.connect,
+                [](const config::ConnectRequest& r) { return !r.target.empty() && r.target != config::kNoTarget; });
+        return has_physical ? "--connect / --connect-virtual" : "--connect-virtual";
+    };
     if (!report.outside.empty())
     {
-        reasons.emplace_back("connected external buses (--connect)");
+        reasons.emplace_back("connected external buses (" + std::string(connect_option_label()) + ")");
     }
     else if (!intent.connect.empty())
     {
-        reasons.emplace_back("--connect");
+        reasons.emplace_back(std::string(connect_option_label()));
     }
     if (report.time_lock.locked)
     {
