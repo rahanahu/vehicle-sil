@@ -11,7 +11,7 @@ Covers:
    before `Z` across reconnect) contrasting bounce, same-incarnation reconnect, and `remove/readd`
    plus next normal updates (distinct from standard Runner's lifetime 256-name `HubTransport`).
 4. Schema-less intermediate notifications (`PeerInfo.schema_included=False`) preserving existing
-   `Variables` schema, `StartCatalog`, `Limits.peers` slot release, `values` discard / `pure_sim_state`,
+   `Variables` schema, `StartCatalog`, `Limits.peers` slot release,
    and reconnect / `close()` buffer cleanup (`Watch` start failure, `_stop_flag`, zero carryover).
 """
 
@@ -159,8 +159,6 @@ def _buffer_lengths(src: control.GrpcSource) -> dict[str, int]:
             "peers": len(src._peers),
             "peer_transitions": len(src._peer_transitions),
             "removed": len(src._removed),
-            "peer_states": len(src._peer_states),
-            "values": len(src._values),
             "operations": len(src._operations),
             "availability": len(src._availability),
             "initial_catalogs": len(src._initial_catalogs),
@@ -559,8 +557,7 @@ def test_synthetic_high_cardinality_and_map_order_reconnect_contrasts(control_en
 
 def test_schema_less_intermediates_preserve_catalog_limits_and_cleanup(control_env: dict) -> None:
     """Verify schema-less intermediate transitions preserve `StartCatalog`, `Limits.peers` slot
-    release, `Variables` schema/omitted counts, `values`/`pure_sim_state`, `Watch` start-failure
-    `_peer_states` cleanup, `close()` release, and reconnect notification ordering."""
+    release, `Variables` schema/omitted counts, `close()` release, and reconnect notification ordering."""
     lib = control.load()
     pb = lib.pb
 
@@ -630,43 +627,7 @@ def test_schema_less_intermediates_preserve_catalog_limits_and_cleanup(control_e
         assert v_cat_dead.summary()["initial"]["code"] == "connection-changed"
         await src_cat_dead.close()
 
-        # 2b) Values discard on reconnect/bounce vs preservation on pure simulation_state change
-        v_val = Variables("r-val", emit=lambda _: None, ending=lambda: False)
-        spy_val = _SpySink(v_val)
-        src_val = _attach_source(lib, spy_val)
-        val_batches = [
-            [_peer_update(pb, "E", "A", 1, sim_state="Running"), pb.Update(initial_done=True)],
-            [
-                pb.Update(values=pb.PeerValues(
-                    peer="E", incarnation="A", snapshot=pb.Snapshot(time_ns=1_000_000, sequence=10, values=[pb.Value(d=1.0), pb.Value(i=0)])
-                )),
-                _peer_update(pb, "E", "A", 1, sim_state="Paused"),
-            ],
-            [
-                pb.Update(values=pb.PeerValues(
-                    peer="E", incarnation="A", snapshot=pb.Snapshot(time_ns=2_000_000, sequence=11, values=[pb.Value(d=2.0), pb.Value(i=1)])
-                )),
-                _peer_update(pb, "E", "B", 2, sim_state="Paused"),
-                _peer_update(pb, "E", "A", 3, sim_state="Paused"),
-            ],
-        ]
-        batch_samples: list[list[dict[str, int]]] = []
-
-        def val_stream():
-            for batch in val_batches:
-                yield from batch
-                spy_val.events.clear()
-                spy_val.record_events = True
-                src_val._take()
-                spy_val.record_events = False
-                batch_samples.append([e[1] for e in spy_val.events if e[0] == "samples"])
-
-        src_val._follow(val_stream(), _WATCHDOG)
-        assert batch_samples[1] == [{"E": 10}]  # pure_sim_state preserved buffered sample
-        assert batch_samples[2] == []  # incarnation bounce discarded stale pre-bounce sample
-        await src_val.close()
-
-        # 3) close() clears all 8 buffered Watch collections immediately and _follow() stops on _stop_flag
+        # 3) close() clears the Watch buffers immediately and _follow() stops on _stop_flag
         v_cl = Variables("r-close", emit=lambda _: None, ending=lambda: False)
         spy_cl = _SpySink(v_cl)
         spy_cl.record_events = True
@@ -679,9 +640,6 @@ def test_schema_less_intermediates_preserve_catalog_limits_and_cleanup(control_e
                 pb.Update(operation=pb.Operation(seq=1, done=False)),
                 pb.Update(availability=pb.PeerAvailability(peer="E", incarnation="B", states=[pb.AVAILABILITY_ACTIVE])),
                 pb.Update(initial=pb.StartCatalog(rows=[pb.StartCatalog.Row(peer="E", connection=2, reason="")])),
-                pb.Update(values=pb.PeerValues(
-                    peer="E", incarnation="B", snapshot=pb.Snapshot(time_ns=1_000_000, sequence=1, values=[pb.Value(d=1.0)])
-                )),
             ]),
             _WATCHDOG,
         )
@@ -695,7 +653,7 @@ def test_schema_less_intermediates_preserve_catalog_limits_and_cleanup(control_e
         assert spy_cl.events == []
 
         # 4) Real in-memory _read_loop(): Stream-1 notifications drain before on_lost(), Stream-2
-        #    Watch() fatal start failure clears _peer_states immediately with zero carryover.
+        #    Stream-2 starts with empty buffers even when Watch() fails immediately.
         v_rl = Variables("r-rl", emit=lambda _: None, ending=lambda: False)
         spy_rl = _SpySink(v_rl)
         spy_rl.record_events = True
@@ -755,7 +713,6 @@ def test_schema_less_intermediates_preserve_catalog_limits_and_cleanup(control_e
         assert src_rl._thread_done is not None
         await asyncio.wait_for(src_rl._thread_done.wait(), timeout=scaled(5.0))
         assert watch_calls == 2
-        assert s2_bufs_at_watch["peer_states"] == 0
         assert all(count == 0 for count in s2_bufs_at_watch.values())
         kinds = [e[0] for e in spy_rl.events]
         assert kinds.index("peers") < kinds.index("time") < kinds.index("synced") < kinds.index("lost")

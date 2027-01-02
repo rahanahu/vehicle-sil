@@ -755,9 +755,8 @@ def test_grpc_source_can_query_methods_unimplemented_and_normalized(fake) -> Non
         can_srv.stop(grace=0)
 
 
-def test_grpc_source_coalesced_reconnect_and_stale_values_guard(control_env) -> None:
-    """B2 + OCD-1: GrpcSource delivers coalesced F->T disconnects, drops stale pre-reconnect values,
-    and preserves values on pure SIL Kit simulation_state updates."""
+def test_grpc_source_ignores_unsolicited_watch_values_across_reconnect(control_env) -> None:
+    """Watch delivers peer transitions and time while GetSnapshot supplies values."""
     from concurrent import futures
     import queue
     from vehicle_sil_gui.variables import Variables, Watch
@@ -766,20 +765,20 @@ def test_grpc_source_coalesced_reconnect_and_stale_values_guard(control_env) -> 
     grpc_mod, pb, rpc = lib.grpc, lib.pb, lib.rpc
     schema = [pb.VariableInfo(name="rpm", type=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT)]
 
-    def make_peer(connected: bool, *, sim_state: str = "Running", inc: str = "a"):
+    def make_peer(connected: bool, *, sim_state: str = "Running"):
         return pb.PeerInfo(
             participant="Engine",
-            incarnation=inc,
+            incarnation="a",
             connected=connected,
             simulation_state=sim_state,
             schema=schema,
         )
 
-    def make_values(seq: int, rpm: int, *, inc: str = "a", t_ms: int = 90):
+    def make_values(seq: int, rpm: int):
         return pb.PeerValues(
             peer="Engine",
-            incarnation=inc,
-            snapshot=pb.Snapshot(time_ns=t_ms * MS, sequence=seq, values=[pb.Value(i=rpm)]),
+            incarnation="a",
+            snapshot=pb.Snapshot(time_ns=90 * MS, sequence=seq, values=[pb.Value(i=rpm)]),
         )
 
     # 1. Deterministic multi-batch single-stream _follow() + _take() checks (no scheduling jitter).
@@ -789,29 +788,31 @@ def test_grpc_source_coalesced_reconnect_and_stale_values_guard(control_env) -> 
             pb.Update(peer=make_peer(True, sim_state="Running")),
             pb.Update(initial_done=True),
         ],
-        # Batch 1 (a): coalesced pre-disconnect values + F -> T (even with sim_state change!):
-        #              delivers connected=False before connected=True and drops stale pre-disconnect values.
+        # Coalesced disconnect and reconnect with a simulation state change.
         [
             pb.Update(values=make_values(10, 1250)),
             pb.Update(peer=make_peer(False, sim_state="Running")),
             pb.Update(peer=make_peer(True, sim_state="Paused")),
         ],
-        # Batch 2 (b): unchanged-state T -> T Hub link replacement with buffered pre-reconnect values drops stale values.
+        # Repeated peer announcement.
         [
             pb.Update(values=make_values(11, 1300)),
             pb.Update(peer=make_peer(True, sim_state="Paused")),
         ],
-        # Batch 3 (c): pure SIL Kit simulation_state change (Paused -> Running) preserves buffered values.
+        # Simulation state change on the same connection.
         [
             pb.Update(values=make_values(12, 1350)),
             pb.Update(peer=make_peer(True, sim_state="Running")),
         ],
-        # Batch 4 (d): post-reconnect values arriving AFTER peer(True) in the same batch ARE delivered.
+        # Unsolicited values after the reconnect.
         [
             pb.Update(peer=make_peer(False, sim_state="Running")),
             pb.Update(peer=make_peer(True, sim_state="Running")),
             pb.Update(values=make_values(13, 1400)),
         ],
+        [pb.Update(values=make_values(14, 1450))],
+        # The envelope can report losses on other parts of the stream.
+        [pb.Update(values=make_values(15, 1500), dropped=1)],
     ]
 
     batch_events: list[list[tuple]] = []
@@ -836,7 +837,7 @@ def test_grpc_source_coalesced_reconnect_and_stale_values_guard(control_env) -> 
             current_events.append(("synced",))
 
         def on_dropped(self):
-            pass
+            current_events.append(("dropped",))
 
         def on_availability(self, peer, incarnation, states):
             pass
@@ -870,15 +871,13 @@ def test_grpc_source_coalesced_reconnect_and_stale_values_guard(control_env) -> 
         ("peers", [("Engine", "a", True, "Paused")], []),
     ]
     assert batch_events[2] == [("peers", [("Engine", "a", True, "Paused")], [])]
-    assert batch_events[3] == [
-        ("peers", [("Engine", "a", True, "Running")], []),
-        ("samples", {"Engine": 12}),
-    ]
+    assert batch_events[3] == [("peers", [("Engine", "a", True, "Running")], [])]
     assert batch_events[4] == [
         ("peers", [("Engine", "a", False, "Running")], []),
         ("peers", [("Engine", "a", True, "Running")], []),
-        ("samples", {"Engine": 13}),
     ]
+    assert batch_events[5] == []
+    assert batch_events[6] == [("dropped",)]
 
     # 2. Loopback gRPC server + real GrpcSource + Variables end-to-end check across back-to-back F->T + stale values.
     q: queue.Queue[object | None] = queue.Queue()
@@ -887,6 +886,7 @@ def test_grpc_source_coalesced_reconnect_and_stale_values_guard(control_env) -> 
 
     class StreamServicer(rpc.ControlServiceServicer):
         def Watch(self, request, context):
+            assert request.values is False
             yield pb.Update(peer=make_peer(True, sim_state="Running"))
             yield pb.Update(time=pb.TimeState(now_ns=90 * MS, paused=True, running=True, ended=False))
             yield pb.Update(initial_done=True)
@@ -931,18 +931,19 @@ def test_grpc_source_coalesced_reconnect_and_stale_values_guard(control_env) -> 
             m0 = v.values_message(watch)
             assert (m0["paused"], m0["peers"]["Engine"]["values"]["rpm"]) == (True, 1200)
 
-            # Back-to-back stale values + F -> T reconnect while Hub omits GetSnapshot (has_live_sample=false).
+            # GetSnapshot omits the sample while the peer reconnects.
             snapshot_omit["Engine"] = True
             q.put(pb.Update(values=make_values(10, 1250)))
             q.put(pb.Update(peer=make_peer(False, sim_state="Running")))
             q.put(pb.Update(peer=make_peer(True, sim_state="Paused")))
+            q.put(pb.Update(values=make_values(13, 1400)))
             q.put(pb.Update(time=pb.TimeState(now_ns=100 * MS, paused=True, running=True, ended=False)))
-            for _ in range(100):
-                if "Engine" in v._awaiting_live_sample and v.peers["Engine"].simulation_state == "Paused":
-                    break
-                await asyncio.sleep(0.01)
+            async with asyncio.timeout(scaled(1)):
+                while v.time is None or v.time.now_ns != 100 * MS:
+                    await asyncio.sleep(0.01)
             assert "Engine" in v._awaiting_live_sample
             assert v.peers["Engine"].connected is True
+            assert v.peers["Engine"].simulation_state == "Paused"
 
             snapshot_calls["count"] = 0
             for _ in range(6):
@@ -950,7 +951,7 @@ def test_grpc_source_coalesced_reconnect_and_stale_values_guard(control_env) -> 
                 await asyncio.sleep(0.01)
             m1 = v.values_message(watch)
             assert (m1["paused"], m1["sim_ms"]) == (True, 100)
-            assert m1["peers"]["Engine"]["values"]["rpm"] in (1200, 1250)
+            assert m1["peers"]["Engine"]["values"]["rpm"] == 1200
             assert snapshot_calls["count"] == 1
         finally:
             q.put(None)
