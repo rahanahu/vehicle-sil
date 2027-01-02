@@ -104,6 +104,55 @@ describe('VariablesFeed and WatchRegistry upstream waveform continuity', () => {
     vi.useRealTimers();
   });
 
+  it('preserves stored and pending peer-change gaps when replacing a history demand', async () => {
+    const { client, front, sockets, deliver, activeWatchId } = makeRig();
+    const speed = { peer: 'Engine', name: 'engine.speed' };
+    const temp = { peer: 'Engine', name: 'engine.temp' };
+    try {
+      const variables = (connection: number) =>
+        makePeersSummary([
+          { name: 'Engine', incarnation: `inc-${connection}`, connection_id: connection },
+        ]);
+      await deliver(makeVarHello(makeVarSession(1, { variables: variables(1) })), makeSynced(1));
+      const large = client.variables.watch([speed], { history: 2000 });
+      const other = client.variables.watch([temp], { history: 600 });
+      await vi.advanceTimersByTimeAsync(0);
+      const id = activeWatchId();
+      const sample = (at: number, connection: number) =>
+        makeValuesMsg(id, at, false, {
+          Engine: {
+            sample_ms: at,
+            sample_connection_id: connection,
+            values: { 'engine.speed': 1000, 'engine.temp': 20 },
+          },
+        });
+      await deliver(sample(100, 1), sample(200, 2));
+      await deliver({ type: 'variables', run_id: '1', variables: variables(3) });
+
+      const sent = sockets.last().sent.length;
+      const reduced = client.variables.watch([speed], { history: 50 });
+      large.close();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sockets.last().sent).toHaveLength(sent);
+      await deliver(sample(300, 2), sample(400, 3));
+      expect(reduced.history(speed)).toEqual([
+        { sampleMs: 100, value: 1000 },
+        { sampleMs: 200, value: 1000, gapBefore: true, gapKind: 'peer-change' },
+        { sampleMs: 300, value: 1000 },
+        { sampleMs: 400, value: 1000, gapBefore: true, gapKind: 'peer-change' },
+      ]);
+      expect(other.history(temp)).toHaveLength(4);
+      reduced.close();
+      const reopened = client.variables.watch([speed], { history: 2000 });
+      expect(reopened.history(speed)).toEqual([]);
+      expect(other.history(temp)).toHaveLength(4);
+      reopened.close();
+      other.close();
+    } finally {
+      front.close();
+    }
+  });
+
   it('breaks on same-value ECU restart even when values with new connection_id arrive before variables', async () => {
     const { front, deliver, activeWatchId } = makeRig();
     try {

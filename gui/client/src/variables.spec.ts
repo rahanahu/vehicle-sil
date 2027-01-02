@@ -1053,6 +1053,57 @@ describe('variables: what the review found', () => {
     expect(store.last(keys[0], HISTORY_MAX)).toEqual([]);
   });
 
+  it('shares one history per signal and releases its reservation when the last demand closes', () => {
+    const registry = new WatchRegistry({
+      send: () => undefined,
+      onError: (error) => {
+        throw error;
+      },
+      limits: () => ({}),
+      defaultWatchPeriodMs: 100,
+      clearProblem: () => undefined,
+    });
+    const store = (registry as unknown as { histories: HistoryStore }).histories;
+    const reserved = () => (store as unknown as { historyReserved: number }).historyReserved;
+    const key = ({ peer, name }: typeof ENGINE) => `${peer}\0${name}`;
+    const fill = (ref: typeof ENGINE, count: number) => {
+      const signalKey = key(ref);
+      for (let i = 1; i <= count; i++) store.record(signalKey, i, i);
+    };
+
+    const refs = Array.from({ length: 31 }, (_, i) => ({ peer: 'Engine', name: `small${i}` }));
+    const small = registry.watch(refs, { history: 600 });
+    const large = registry.watch([ENGINE], { history: HISTORY_MAX });
+    for (const ref of refs) fill(ref, 600);
+    fill(ENGINE, HISTORY_MAX);
+    expect(reserved()).toBe(118_600);
+
+    const extras = Array.from({ length: 19 }, (_, i) => ({ peer: 'Engine', name: `extra${i}` }));
+    const pressure = registry.watch(extras, { history: HISTORY_MAX });
+    for (const ref of extras) fill(ref, HISTORY_MAX);
+    const last = extras[18];
+    expect(reserved()).toBe(1_984_136);
+    expect(reserved()).toBeLessThanOrEqual(HISTORY_TOTAL_MAX);
+    expect(small.history(refs[0])).toHaveLength(600);
+    expect(large.history(ENGINE)).toHaveLength(HISTORY_MAX);
+    expect(pressure.history(last)).toHaveLength(65_536);
+
+    const reduced = registry.watch([ENGINE], { history: 600 });
+    large.close();
+    expect(reduced.history(ENGINE)).toHaveLength(600);
+    expect(store.last(key(ENGINE), HISTORY_MAX)).toHaveLength(HISTORY_MAX);
+    expect(reserved()).toBe(1_984_136);
+
+    reduced.close();
+    expect(store.last(key(ENGINE), HISTORY_MAX)).toEqual([]);
+    expect(reserved()).toBe(1_884_136);
+    store.record(key(last), HISTORY_MAX + 1, 0);
+    expect(reserved()).toBe(1_918_600);
+    small.close();
+    pressure.close();
+    expect(reserved()).toBe(0);
+  });
+
   it('widens a small history when a watch of everything asks for more, and takes odd sizes as none', async () => {
     const { client, deliver } = setup();
     await deliver(hello(1, ready()));

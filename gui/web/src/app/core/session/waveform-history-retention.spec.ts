@@ -2,11 +2,12 @@ import { provideHttpClient, withInterceptors } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
 import type { VariableRef } from '@vehicle-sil/gui-client';
-import { BATCH_MS, type VariableWatch } from '@vehicle-sil/gui-client/low';
+import { BATCH_MS, HISTORY_MAX, type VariableWatch } from '@vehicle-sil/gui-client/low';
 import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
 import { authInterceptor } from '../auth/auth-interceptor';
-import { provideVisibleNow } from '../../testing/visible-now';
+import { provideVisibleNow, type VisibleNow } from '../../testing/visible-now';
 import { GraphWidget } from '../../widgets/graph-widget';
+import { Visibility } from '../../widgets/visibility';
 import { GUI_CLIENT, SOCKET_FACTORY } from './gui-client';
 import { ServerConnection } from './server-connection';
 import { WaveformHistoryRetention } from './waveform-history-retention';
@@ -119,6 +120,40 @@ function sigRef(index: number): VariableRef {
   return { peer: 'Engine', name: `sig.val_${index}` };
 }
 
+function trackRetentionWatches() {
+  const client = TestBed.inject(GUI_CLIENT);
+  const active = new Map<VariableWatch, { refs: readonly VariableRef[]; points: number }>();
+  const events: string[] = [];
+  const valuesSubscribed = vi.fn();
+  const watch = client.variables.watch.bind(client.variables);
+  const open: typeof watch = (refs, options) => {
+    if (refs === 'all') throw new Error('Expected a named retention watch');
+    const real = watch(refs, options);
+    const points = options?.history ?? 0;
+    const memberList = `${points}:${refs.map(({ name }) => name).join(',')}`;
+    const handle: VariableWatch = {
+      ...real,
+      values: {
+        get: () => real.values.get(),
+        subscribe: (...args) => {
+          valuesSubscribed();
+          return real.values.subscribe(...args);
+        },
+      },
+      close: () => {
+        active.delete(handle);
+        events.push(`close:${memberList}`);
+        real.close();
+      },
+    };
+    events.push(`open:${memberList}`);
+    active.set(handle, { refs, points });
+    return handle;
+  };
+  const spy = vi.spyOn(client.variables, 'watch').mockImplementation(open);
+  return { active, events, open, spy, valuesSubscribed };
+}
+
 describe('WaveformHistoryRetention', () => {
   let fake: FakeWebSockets;
   let streamSeq = 1;
@@ -143,6 +178,7 @@ describe('WaveformHistoryRetention', () => {
 
   afterEach(() => {
     TestBed.resetTestingModule();
+    vi.restoreAllMocks();
     vi.useRealTimers();
     sessionStorage.clear();
   });
@@ -194,6 +230,65 @@ describe('WaveformHistoryRetention', () => {
       })),
     );
   };
+
+  it('retains 100,000 points for one signal and 600 for each of 31 other signals', async () => {
+    const retention = TestBed.inject(WaveformHistoryRetention);
+    const client = TestBed.inject(GUI_CLIENT);
+    await deliver(makeHello(), { type: 'synced', run_id: '1', last_seq: 1 });
+
+    const watch = client.variables.watch.bind(client.variables);
+    const { active, valuesSubscribed } = trackRetentionWatches();
+
+    const refs = Array.from({ length: 32 }, (_, i) => sigRef(i));
+    refs.forEach((ref, i) => retention.retain(ref, i === 0 ? 100_000 : 600));
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    expect(activeWatchIds()).toHaveLength(1);
+    const [id] = activeWatchIds();
+    const socket = fake.last();
+    const allValues = Object.fromEntries(refs.map(({ name }) => [name, 1]));
+    for (let i = 1; i <= 100_000; i++) {
+      socket.send({
+        type: 'values',
+        watch_id: id,
+        run_id: '1',
+        sim_ms: i,
+        sim_ns: i * 1_000_000,
+        paused: false,
+        peers: {
+          Engine: {
+            sample_ms: i,
+            sample_ns: i * 1_000_000,
+            sample_connection_id: 1,
+            values: i <= 65_537 ? allValues : { [refs[0].name]: 1 },
+          },
+        },
+      });
+      if (i % 1000 === 0) await vi.advanceTimersByTimeAsync(BATCH_MS);
+    }
+
+    let requested = 0;
+    const lengths = new Map<string, number>();
+    for (const [handle, { refs, points }] of active) {
+      requested += refs.length * points;
+      for (const ref of refs) lengths.set(ref.name, handle.history(ref).length);
+    }
+    expect.soft(requested, 'total requested history points').toBe(118_600);
+    expect.soft(lengths.get(refs[0].name), 'large signal history').toBe(100_000);
+    expect.soft([...lengths.values()].reduce((sum, count) => sum + count, 0)).toBe(118_600);
+    expect(Math.max(...refs.slice(1).map(({ name }) => lengths.get(name) ?? Infinity))).toBe(600);
+    expect(valuesSubscribed).not.toHaveBeenCalled();
+
+    // Evict the oldest signal. Reopening it must allocate a fresh history.
+    retention.retain(sigRef(32));
+    expect(retention.isRetained(refs[0])).toBe(false);
+    expect(active.size).toBe(1);
+    const [[small, bucket]] = active;
+    expect(bucket.points).toBe(600);
+    expect(refs.slice(1).map((ref) => small.history(ref).length)).toEqual(Array(31).fill(600));
+    const evicted = watch([refs[0]], { history: HISTORY_MAX });
+    expect(evicted.history(refs[0])).toEqual([]);
+    evicted.close();
+  }, 30_000);
 
   it('automatically retains up to 32 signals in LRU order, evicts the least-recently used on the 33rd, and avoids lockout across 72 signals', async () => {
     const retention = TestBed.inject(WaveformHistoryRetention);
@@ -303,61 +398,153 @@ describe('WaveformHistoryRetention', () => {
     expect(svg.dataset['gaps']).toBe('0');
   });
 
-  it('uses direct client.variables.watch with zero values subscriptions, creates replacement before closing old watch, and avoids redundant watch churn', async () => {
-    const client = TestBed.inject(GUI_CLIENT);
+  it('opens both changed buckets before closing either, preserving points, gaps and the wire watch', async () => {
     const retention = TestBed.inject(WaveformHistoryRetention);
-    await deliver(makeHello({ varCount: 4 }), { type: 'synced', run_id: '1', last_seq: 1 });
+    await deliver(makeHello(), { type: 'synced', run_id: '1', last_seq: 1 });
+    const { active, events, valuesSubscribed } = trackRetentionWatches();
 
-    const events: string[] = [];
-    let valuesSubscribeCalls = 0;
-    const origWatch = client.variables.watch.bind(client.variables);
-    const watchSpy = vi
-      .spyOn(client.variables, 'watch')
-      .mockImplementation((vars, opts): VariableWatch => {
-        const index = events.filter((e) => e.startsWith('open:')).length + 1;
-        events.push(`open:${index}:history=${opts?.history ?? 0}`);
-        const real = origWatch(vars, opts);
-        return {
-          values: {
-            get: () => real.values.get(),
-            subscribe: (...args) => {
-              valuesSubscribeCalls += 1;
-              return real.values.subscribe(...args);
-            },
-          },
-          value: (r) => real.value(r),
-          history: (r) => real.history(r),
-          close: () => {
-            events.push(`close:${index}`);
-            real.close();
-          },
-        };
-      });
-
-    // Small custom points (50) should not inflate watch history to 600.
-    expect(retention.retain(sigRef(0), 50)).toBe(true);
+    retention.retain(sigRef(0), 50);
+    retention.retain(sigRef(1), 50);
+    retention.retain(sigRef(2), 1200);
+    retention.retain(sigRef(3));
     await sendSample(100, { 'sig.val_0': 100 });
-    await sendSample(200, { 'sig.val_0': 200 });
+    await sendSample(200, { 'sig.val_0': 200 }, '1', 2);
+    const before = fake.last().sent.length;
+    events.length = 0;
 
-    // Re-touching sig 0 with <= points must NOT open a replacement watch.
-    expect(retention.retain(sigRef(0), 50)).toBe(true);
-    expect(events).toEqual(['open:1:history=50']);
+    retention.retain(sigRef(0), 50);
+    retention.retain(sigRef(1), 20);
+    expect(events).toEqual([]);
 
-    // Adding sig 1 with 1200 points must open watch #2 BEFORE closing watch #1.
+    retention.retain(sigRef(0), 1200);
+    expect(events).toEqual([
+      'open:1200:sig.val_2,sig.val_0',
+      'open:50:sig.val_1',
+      'close:50:sig.val_0,sig.val_1',
+      'close:1200:sig.val_2',
+    ]);
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    expect(fake.last().sent).toHaveLength(before);
+    expect(activeWatchIds()).toHaveLength(1);
+    const migrated = [...active].find(([, { points }]) => points === 1200)?.[0];
+    expect(migrated?.history(sigRef(0))).toEqual([
+      { sampleMs: 100, value: 100 },
+      { sampleMs: 200, value: 200, gapBefore: true, gapKind: 'peer-change' },
+    ]);
+    expect(valuesSubscribed).not.toHaveBeenCalled();
+  });
+
+  it('closes only newly opened handles when building a replacement bucket fails', async () => {
+    const retention = TestBed.inject(WaveformHistoryRetention);
+    await deliver(makeHello(), { type: 'synced', run_id: '1', last_seq: 1 });
+    const { active, events, open, spy } = trackRetentionWatches();
+
+    retention.retain(sigRef(0), 50);
+    retention.retain(sigRef(1), 50);
+    retention.retain(sigRef(2), 1200);
+    const previous = [...active.keys()];
+    events.length = 0;
+    spy.mockImplementation((refs, options) => {
+      if (options?.history === 1200) throw new Error('watch creation failed');
+      return open(refs, options);
+    });
+
+    expect(() => retention.retain(sigRef(1), 1200)).toThrow('watch creation failed');
+    expect(events).toEqual(['open:50:sig.val_0', 'close:50:sig.val_0']);
+    expect([...active.keys()]).toEqual(previous);
+    expect(retention.retainedCount()).toBe(3);
+
+    spy.mockImplementation(open);
     expect(retention.retain(sigRef(1), 1200)).toBe(true);
-    expect(events).toEqual(['open:1:history=50', 'open:2:history=1200', 'close:1']);
-    expect(valuesSubscribeCalls).toBe(0);
+    expect(
+      [...active.values()].map(({ refs, points }) => [points, refs.map(({ name }) => name)]),
+    ).toEqual([
+      [50, ['sig.val_0']],
+      [1200, ['sig.val_1', 'sig.val_2']],
+    ]);
+  });
 
-    // Verify sig 0's history survived the watch swap untouched.
-    watchSpy.mockRestore();
-    const probe = client.variables.watch([sigRef(0)], { history: 600 });
-    expect(probe.history(sigRef(0))).toHaveLength(2);
-    probe.close();
+  it('uses the largest visible card demand and retains the last effective length off-screen', async () => {
+    const retention = TestBed.inject(WaveformHistoryRetention);
+    const visibility = TestBed.inject(Visibility) as unknown as VisibleNow;
+    await deliver(makeHello(), { type: 'synced', run_id: '1', last_seq: 1 });
+    const { active } = trackRetentionWatches();
+    const length = () => [...active.values()].map(({ points }) => points);
+    const mount = (points: number) => {
+      const fixture = TestBed.createComponent(GraphWidget);
+      fixture.componentRef.setInput('ref', sigRef(0));
+      fixture.componentRef.setInput('options', { points });
+      TestBed.tick();
+      return fixture;
+    };
+
+    const small = mount(50);
+    expect(length()).toEqual([50]);
+    const medium = mount(600);
+    expect(length()).toEqual([600]);
+    const large = mount(2000);
+    const max = mount(100_000);
+    expect(length()).toEqual([100_000]);
+
+    max.destroy();
+    expect(length()).toEqual([2000]);
+    medium.destroy();
+    expect(length()).toEqual([2000]);
+    large.destroy();
+    expect(length()).toEqual([50]);
+    visibility.tell(false);
+    TestBed.tick();
+    expect(length()).toEqual([50]);
+
+    small.componentRef.setInput('options', { points: 600 });
+    TestBed.tick();
+    expect(length()).toEqual([50]);
+    visibility.tell(true);
+    TestBed.tick();
+    expect(length()).toEqual([600]);
+    retention.clearAll();
+    small.destroy();
+    expect(length()).toEqual([]);
+    expect(retention.retainedCount()).toBe(0);
+  });
+
+  it('coalesces 32 distinct point counts and ignores cleanup from an evicted entry', async () => {
+    const retention = TestBed.inject(WaveformHistoryRetention);
+    await deliver(makeHello(), { type: 'synced', run_id: '1', last_seq: 1 });
+    const { active, events, valuesSubscribed } = trackRetentionWatches();
+
+    const evicted = retention.registerDemand(sigRef(0), HISTORY_MAX * 2)!;
+    expect([...active.values()].map(({ points }) => points)).toEqual([HISTORY_MAX]);
+    for (let i = 1; i < 32; i++) retention.retain(sigRef(i), 600 + i);
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    expect(active.size).toBe(32);
+    expect(activeWatchIds()).toHaveLength(1);
+    expect(valuesSubscribed).not.toHaveBeenCalled();
+
+    retention.retain(sigRef(32), 632);
+    expect(retention.isRetained(sigRef(0))).toBe(false);
+    const eventCount = events.length;
+    evicted();
+    expect(events).toHaveLength(eventCount);
+    expect(retention.isRetained(sigRef(0))).toBe(false);
+
+    const low = retention.registerDemand(sigRef(0), 50)!;
+    const high = retention.registerDemand(sigRef(0), 2000)!;
+    evicted();
+    expect([...active.values()].find(({ refs }) => refs[0].name === sigRef(0).name)?.points).toBe(
+      2000,
+    );
+    retention.clearAll();
+    low();
+    high();
+    expect(active.size).toBe(0);
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    expect(activeWatchIds()).toHaveLength(0);
   });
 
   it('preserves history on ended Run, clears on Run switch/server restart/Reset without watch leaks, and blocks retention while idle', async () => {
     const retention = TestBed.inject(WaveformHistoryRetention);
-    const client = TestBed.inject(GUI_CLIENT);
+    const { active } = trackRetentionWatches();
 
     // Idle (session === null): hasRun is false and retain() is a no-op.
     await deliver(makeHello({ runId: null }), { type: 'synced', run_id: null, last_seq: 0 });
@@ -374,8 +561,18 @@ describe('WaveformHistoryRetention', () => {
     });
     expect(retention.hasRun()).toBe(true);
     expect(retention.retain(sigRef(0))).toBe(true);
+    expect(retention.retain(sigRef(1), 1200)).toBe(true);
     await sendSample(100, { 'sig.val_0': 500 });
     await sendSample(200, { 'sig.val_0': 600 });
+
+    // Resync in the same Run keeps both background handles.
+    const handles = [...active.keys()];
+    const revBeforeResync = retention.runRevision();
+    await deliver({ type: 'resync', message: 'slow-client' });
+    await deliver(makeHello(), { type: 'synced', run_id: '1', last_seq: 2 });
+    expect([...active.keys()]).toEqual(handles);
+    expect(retention.runRevision()).toBe(revBeforeResync);
+    expect(activeWatchIds()).toHaveLength(1);
 
     // Transition Run 1 to ended (same instance + run_id): retained entry & history must survive.
     await deliver(makeHello({ runId: '1', instance: 'inst-1', state: 'ended', connected: false }), {
@@ -384,11 +581,10 @@ describe('WaveformHistoryRetention', () => {
       last_seq: 2,
     });
     expect(retention.hasRun()).toBe(true);
-    expect(retention.retainedCount()).toBe(1);
+    expect(retention.retainedCount()).toBe(2);
     expect(retention.isRetained(sigRef(0))).toBe(true);
-    const probeEnded = client.variables.watch([sigRef(0)], { history: 600 });
-    expect(probeEnded.history(sigRef(0))).toHaveLength(2);
-    probeEnded.close();
+    expect([...active.keys()]).toEqual(handles);
+    expect(handles[0].history(sigRef(0))).toHaveLength(2);
 
     // Run switch to Run 2: clears retained map, closes watch, increments runRevision.
     const revBeforeRun2 = retention.runRevision();
@@ -399,17 +595,20 @@ describe('WaveformHistoryRetention', () => {
     });
     expect(retention.retainedCount()).toBe(0);
     expect(retention.runRevision()).toBe(revBeforeRun2 + 1);
+    expect(active.size).toBe(0);
     expect(activeWatchIds()).toHaveLength(0);
 
     // Server restart with new instance but same run_id '2': clears retained map.
     expect(retention.retain(sigRef(0))).toBe(true);
-    expect(retention.retainedCount()).toBe(1);
+    expect(retention.retain(sigRef(1), 1200)).toBe(true);
+    expect(retention.retainedCount()).toBe(2);
     await deliver(makeHello({ runId: '2', instance: 'inst-2' }), {
       type: 'synced',
       run_id: '2',
       last_seq: 1,
     });
     expect(retention.retainedCount()).toBe(0);
+    expect(active.size).toBe(0);
     expect(activeWatchIds()).toHaveLength(0);
 
     // 17 repeated Run -> Reset (hello(session: null)) cycles must leak 0 server watches.
@@ -421,6 +620,8 @@ describe('WaveformHistoryRetention', () => {
         last_seq: 1,
       });
       expect(retention.retain(sigRef(0))).toBe(true);
+      expect(retention.retain(sigRef(1), 1200)).toBe(true);
+      expect(active.size).toBe(2);
       await vi.advanceTimersByTimeAsync(BATCH_MS);
       expect(activeWatchIds().length).toBeGreaterThan(0);
 
@@ -431,8 +632,22 @@ describe('WaveformHistoryRetention', () => {
       });
       expect(retention.hasRun()).toBe(false);
       expect(retention.retainedCount()).toBe(0);
+      expect(active.size).toBe(0);
       expect(activeWatchIds()).toHaveLength(0);
     }
+  });
+
+  it('closes every retention bucket when the service is destroyed', async () => {
+    const retention = TestBed.inject(WaveformHistoryRetention);
+    const { active } = trackRetentionWatches();
+    await deliver(makeHello(), { type: 'synced', run_id: '1', last_seq: 1 });
+    const cleanup = retention.registerDemand(sigRef(0), 50)!;
+    retention.retain(sigRef(1));
+    expect(active.size).toBe(2);
+    TestBed.resetTestingModule();
+    cleanup();
+    expect(active.size).toBe(0);
+    expect(retention.retain(sigRef(0))).toBe(false);
   });
 
   it('clearAll() releases retained entries without triggering a reactive re-add loop on mounted GraphWidgets', async () => {
