@@ -46,7 +46,7 @@ export const DEFAULT_UI_TEXT = {
   'dual-nic-routes':
     'Configure IP addresses and OS routes so local apps reach SIL ECUs through the virtual NIC.',
   'bridge-role': 'role: bridge',
-  'real-time-locked': 'real-time locked',
+  'real-time-locked': 'pause and step unavailable',
   'free-time-policy': 'free time policy',
   'bus-connected': 'Connected',
   'bus-rx-cut': 'Cut RX (TX safe)',

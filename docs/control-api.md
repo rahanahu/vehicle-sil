@@ -146,15 +146,15 @@ The scenario writes as the client `scenario`: its operations have `client` `scen
 
 ### In a run that is connected outside
 
-A run that is connected outside the simulation (`--connect`, or an enabled `role: bridge` participant) keeps real time unless it was started with `--time-policy free` (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-connect.md](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)).
+An external connection (`--connect` or an enabled `role: bridge`) activates pause and step restrictions under the default `realtime` policy. [External time policy](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy).
 
-| Call | In a run that keeps real time |
+| Call | External run under `realtime` |
 |---|---|
-| `Pause`, `Step`, `RunUntil`, `SetSpeed` with a speed other than 1 | Rejected with `FAILED_PRECONDITION`; `vehicle-sil-reason` in the trailing metadata is `outside-real-time`. A wrong argument (a step of 0, a speed out of range) gets this answer too, not `INVALID_ARGUMENT`. |
-| `Resume`, `SetSpeed` with the speed 1, `Stop` | Work as usual. |
+| `Pause`, `Step`, `RunUntil` | Rejected with `FAILED_PRECONDITION` and trailing metadata `vehicle-sil-reason: outside-real-time`. The restriction also applies to invalid arguments for these commands. |
+| `SetSpeed`, `Resume`, `Stop` | The usual rules apply. `SetSpeed` accepts any supported speed, including max, and checks the normal range. |
 | Read, wait and write calls | Work as usual (the rule is about time only). |
 
-With `--time-policy free` every call works as usual, and the run ends with the note `outside-time-changed` after the first call that pauses, steps or changes the speed.
+With `--time-policy free`, Pause, Step and RunUntil follow their normal rules. Under either policy the first accepted command that pauses, steps or sets a speed other than 1 is reported as `outside-time-changed` at the end of the run.
 
 ### Write before the start (`--start-paused`)
 
@@ -580,7 +580,7 @@ Notes for `StartPeer` and `StopPeer` (see [Starting and replacing SIL ECUs mid-r
 
 - **External transmission and no automatic retry**: Prepare external buses for safe transmission before calling `StartPeer`. Once the operation begins, the ECU may transmit frames externally before `StartPeer` reports completion, and a failed or timed-out `StartPeer` cannot undo frames already sent. `StartPeer` is never retried automatically; inspect the target Run, the ECU name, generation, and state, the cleanup result (reuse is refused on `peer-start-reap-unconfirmed`), and external bus reception or behavior.
 - **Wait/standby slots and post-join behavior**: Wait/standby slots control start timing only. Once joined, abnormal exit or failure of any SIL ECU (including a diagnostic ECU over SIL Kit) stops the entire Run; long or heavy initialization after joining synchronization delays existing ECUs and communication on other buses, so finish heavy initialization before connecting and choose initial startup when needed.
-- **Real-time locked runs and wiring responsibility**: Stopping the last live virtual ECU via `StopPeer` in a real-time locked run closes intake for individual peer operations and dynamic scenarios and ends the run (requires `admin`; `operator` is refused with `admin-required`), while pure-SIL runs keep 0-ECU pause and rejoin. The validity of special wiring, shared physical buses, and bus-to-bus forwarding is your responsibility; different channel numbers or the absence of config warnings do not guarantee the absence of loops.
+- **The `realtime` policy and wiring responsibility**: Stopping the last live virtual ECU via `StopPeer` in an external run under the `realtime` policy closes intake for individual peer operations and dynamic scenarios and ends the run (requires `admin`; `operator` is refused with `admin-required`), while pure-SIL runs keep 0-ECU pause and rejoin. The validity of special wiring, shared physical buses, and bus-to-bus forwarding is your responsibility; different channel numbers or the absence of config warnings do not guarantee the absence of loops.
 
 ## Python
 
@@ -1251,7 +1251,7 @@ A failed call returns a gRPC status code. In Python, it raises the exception `Co
 | Status code | Returned when |
 |---|---|
 | `INVALID_ARGUMENT` | An argument is wrong (a speed out of range, a step of 0 or less, more than 1024 names for `snapshot()`, or invalid CAN/J1939 filter/cursor/`max_keys`/`first_seq` arguments in `QueryCanFrames` / `GetCanBuckets` / `GetCanLatest` / `QueryCanJ1939Messages` / `GetCanJ1939MessageDetail`). |
-| `FAILED_PRECONDITION` | The call is not possible now (`step` while not paused, `Stop` after the end, writes during a scenario before handover, a pause or another speed in a run that is connected outside and keeps real time), or it is for another run than the server's (`run-changed`) or names no run where the server requires one (`run-required`). The Python client also raises it for a server of another vehicle-sil release. |
+| `FAILED_PRECONDITION` | The call is not possible now (`step` while not paused, `Stop` after the end, writes during a scenario before handover, a pause in an externally connected run under `realtime`), or it is for another run than the server's (`run-changed`) or names no run where the server requires one (`run-required`). The Python client also raises it for a server of another vehicle-sil release. |
 | `UNAUTHENTICATED` / `PERMISSION_DENIED` | Missing/invalid bearer token (`UNAUTHENTICATED`) or insufficient role (`PERMISSION_DENIED`) when `--control-credentials` is enabled. |
 | `CANCELLED` | The server closed while the call was waiting (`WaitPaused`, which is otherwise refused with `FAILED_PRECONDITION` and `not-running` once the simulation is over). |
 | `DEADLINE_EXCEEDED` | The call's wall-clock deadline expired (for example `Control.watch(..., timeout=...)` or a slow RPC). |

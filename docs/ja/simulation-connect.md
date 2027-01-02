@@ -79,33 +79,31 @@ Linux の仮想 NIC には既存の TAP を使います（例 `--connect-virtual
 
 次のどちらかに当てはまる実行は、シミュレーションの外につながっています。
 
-- `--connect` または `--connect-virtual` でネットワークをつなぐ（先が `none` でないもの）。
+- 要求ファイル、`--connect`、`--connect-virtual` のいずれかでネットワークを外につなぐ。Ethernet の物理 NIC が `none` でも、仮想 NIC だけで外部接続になります。
 - ファイルに、有効な `role: bridge` の participant がいる（`describe: false` でも）。無効にした participant（`enabled: false`、`--disable`）は数えません。
 
-外につながる相手は仮想時間を待たないので、こういう実行は、既定で実時間を保ちます。`--time-policy` で選びます。
+外部機器は実時間で動き続けます。どちらの方針でも、`--speed` や実行要求の `speed` で `0.5`、`2`、`10`、`max` などを指定できます。速さ 1 以外では注記 `outside-not-real-time` が出ます。ブリッジは両方向にフレームを運び続けるため、選んだ速さでメッセージのタイミングや通信量に外部機器とバスが対応できるか確認してください。
 
-| `--time-policy` | 実行の速さ | 1 以外の `--speed`、`--start-paused`、`--after-scenario pause` |
+| `--time-policy` | 速さを省略したとき | `--start-paused`、`--after-scenario pause` |
 |---|---|---|
-| `realtime`（既定） | 1 です。既定の最速から変更するときは、注記 `outside-speed-set` が知らせます。 | 照合のエラー `outside-real-time` です。何も起動しません（`--start-paused` は `--control` か `--stdin-commands` と一緒に使います。単独では、この照合より先に使い方の誤りで、終了コードは 4 です。`run` の `--after-scenario pause` / `after_scenario: "pause"` も同様です）。 |
-| `free` | ほかの実行と同じです。`--speed`、なければ実行要求の `speed`、それもなければ最速です。 | 受け付けます。注記 `outside-not-real-time` が、実時間でないことを知らせます。 |
+| `realtime`（既定） | 速さ 1 です。通常の既定値から変わる場合は注記 `outside-speed-set` が出ます。 | 照合でエラー `outside-real-time` になります。どちらも `run` では `--control` か `--stdin-commands` が必要です。 |
+| `free` | 起動元の通常の既定値を使います。CLI と Python は `max`、GUI は速さ 1 です。 | 通常の条件を満たせば受け付けます。照合で注記 `outside-not-real-time` が出ます。 |
 
-- 外につながっていない実行では、`--time-policy` は何もしません。
-- `check`、`run`、`test` で使えます。`check` と `run` は実行要求とコマンドラインの引数を使います。`check --json` の `time_lock` に、この判断があります（[simulation-check.md](simulation-check.md#json--json)）。
-- `test` は各シナリオを最速で実行しますが、ファイルに有効な `role: bridge` の participant がいるときは速さ 1 で実行します（注記 `outside-speed-set`）。このとき `test` の表の後に、注記 `test-speed-set` を全体で 1 回書きます。それでも最速で実行するなら、`--time-policy free` を付けるか、ブリッジを `--disable` します。
-- `free` が変えるのは、時間を操作できるかどうかだけです。ブリッジは両方向にフレームを運び続けます。シミュレーションが止まっている間、外から来たフレームは溜まり、ECU がそれまでに送ったものは送られたままです。
-- 注記は、`--strict` でも実行を失敗にしません。
-- 自分で作った実時間の participant（ステップのない ECU や `role: test` の participant）は、実行を実時間に固定しません。
+- `--time-policy` は `check`、`run`、`test` で使え、外部接続がある実行に適用されます。`check --json` の `time_lock` に一時停止・ステップ送りの制限とその理由が出ます。[照合の JSON](simulation-check.md#json--json)
+- `test` では `--request` の `speed` で速さを指定できます。省略時は、外部接続があり方針が `realtime` なら速さ 1、それ以外は `max` です。速さ 1 の既定値が適用された組は `test-speed-set` がまとめて知らせます。
+- `free` でシミュレーションを一時停止している間もブリッジはフレームを転送するため、外から届いたフレームが溜まることがあります。
+- 注記は `--strict` でも実行を失敗にしません。時刻同期に参加しない ECU やテスト用 participant だけでは、この制限は適用されません。
 
-実行中のコマンド（標準入力、Control Server のクライアント、GUI）も、同じ選択に従います。
+標準入力、Control Server、GUI のどこから操作しても同じ制限が適用されます。
 
 | コマンド | `realtime`（既定） | `free` |
 |---|---|---|
-| `pause`、`step`、`run_until`、1 以外の `speed`（`max` も） | 理由 `outside-real-time` で断ります。何も変わりません。 | 受け付けます。実行は、注記 `outside-time-changed` を付けて終わります。 |
-| `resume`、`speed` 1 | 受け付けます（何も変わりません）。 | 受け付けます。 |
-| `stop` | 受け付けます。 | 受け付けます。 |
+| `pause`、`step`、`run_until` | 理由 `outside-real-time` で断ります。 | 通常の条件を満たせば受け付けます。 |
+| `speed` | 0.000001 から 1000000、または `max` を受け付けます。 | 同じ範囲です。 |
+| `resume`、`stop` | 通常の条件を満たせば受け付けます。 | 同じ条件です。 |
 
-- 答えは、シナリオがあってもなくても、どの入口からでも同じです。`serve [--once]` の `command` イベントは `accepted: false` と `reason: "outside-real-time"` になり、Control Server のクライアントには、その理由の付いた `FAILED_PRECONDITION` が返ります（[control-api.md](control-api.md) の「外につながる実行」）。`run --stdin-commands` では、断った標準入力の行は標準エラーの 1 行になります。メッセージに、どうすればよいかがあります（`--time-policy free` で始め直すか、外につながずに実行する）。
-- 送る前に、`state` イベントで分かります。`realtime` では、`allowed.pause`、`allowed.step`、`allowed.run_until` が、この理由の `ok: false` になり、`allowed.speed` の `min` と `max` が 1 になります。`free` では `ok: true` で、コード `outside-not-real-time` の `caution` が付きます（[simulation-events.md](simulation-events.md) の「`state` のイベント」）。
+- 拒否すると、`serve [--once]` の `command` イベントに `accepted: false` と `reason: "outside-real-time"` が出ます。Control Server は理由付きの `FAILED_PRECONDITION` を返し、`run --stdin-commands` は標準エラーに理由を出します。[Control API](control-api.md#外につながる実行)
+- `state` イベントは各操作の可否を示します。どちらの方針でも通常の速度範囲と `outside-not-real-time` の注意を `allowed.speed` に出します。`free` では一時停止、ステップ送り、指定時刻までの実行にも、受け付け可能なときに同じ注意が付きます。[シミュレーションのイベント](simulation-events.md)
 - シナリオつきの実行（`--scenario`）も、標準入力のコマンドと Control Server のクライアントのどちらについても、この表に従います。シナリオを理由に拒否するのは、クライアントの書き込みだけです（理由 `scenario-running`。[control-api.md](control-api.md) の「シナリオの実行中」）。
 - ランチャーが構成ファイルを読む前に届いたコマンドは待たされ、ファイルを読んだ後に答えが出ます。早く送っても、この規則をすり抜けません（[simulation-events.md](simulation-events.md) の「時間のコマンドを受け付ける条件」）。
 - `outside-time-changed` は、実行の終わりに 1 回書きます。受け付けたコマンドのうち、シミュレーションを止めるかステップで進めるか、1 以外の速さにした最初の 1 つについて、コマンドの名前と、どこから来たかと、来たときの仮想時間を書きます（コマンドはどれも `command` イベントにあります）。`resume`、速さ 1、`--start-paused` そのものは数えません。
@@ -118,11 +116,11 @@ Linux の仮想 NIC には既存の TAP を使います（例 `--connect-virtual
 
 | 項目 | 対象範囲と動作 |
 |---|---|
-| 実行モード | 静的シナリオなし（かつ動的シナリオの実行中でない）の手動実行、ローカル Registry（外部・ネットワーク Registry を除く）、`--time-policy realtime`（既定、実時間固定）、簡易 CAN（詳細 CAN、`faults:` による選択故障、LIN / Ethernet の外部ブリッジを除く）、ランチャー管理下で `--describe` された仮想時刻 ECU（`"autonomous-batch-start"` 対応の `ecu_main`）が対象です。`--time-policy free` ではこの方式を使えません。 |
+| 実行モード | 静的シナリオなし（かつ動的シナリオの実行中でない）の手動実行、ローカル Registry（外部・ネットワーク Registry を除く）、`--time-policy realtime`（既定）、簡易 CAN（詳細 CAN、`faults:` による選択故障、LIN / Ethernet の外部ブリッジを除く）、ランチャー管理下で `--describe` された仮想時刻 ECU（`"autonomous-batch-start"` 対応の `ecu_main`）が対象です。`--time-policy free` ではこの方式を使えません。 |
 | 接続中のバス | 接続する CAN バスの本数は固定しません。全バス参加、一部参加、別々のバスへの分担、外部 CAN と仮想 CAN の混在に対応します。生成されたブリッジ（`bridge.<network>`）は仮想時刻同期の外で運転を続け、ECU の起動・停止・再起動中も維持されます。実行中にブリッジを追加・個別停止・交換することはありません。実行中に生成ブリッジが終了すると（終了コード 0 でも）、`connect-lost` で Run 全体を中断します。 |
 | 割当と検証 | 独立した別バスでの同一 CAN ID は全体一律に競合扱いせず、各バスの実効割当で確認します。途中起動では準備時と子プロセス生成直前の両方で、生成ブリッジの由来、稼働中の参加者、実効割当を再確認し、生成元不明・対象不一致・未知の稼働者は子を起動せずに拒否します。 |
 | 参加成立と再起動 | 参加成立は、ランチャーが Running・ready・新しい接続と世代・Hub との一致・生存と監視義務の確定を確認した時点であり、外部での初受信・初回演算・画面応答からは推定しません。同名再起動は同世代の再接続と区別される新しい世代（`incarnation` / `connection_id`）を割り当て、旧世代向けの書き込みや停止要求は新世代へ渡さず拒否します。`initial_inputs` は一度だけ適用します。前のプロセスの回収が未確認の間は再使用を拒否します（`peer-start-reap-unconfirmed`）。 |
-| 最後の仮想 ECU の停止 | 実時間固定の実行では、最後の仮想 ECU を停止すると個別操作と動的シナリオの新規受付を閉じて Run を終了します（`StopPeer` では `admin` ロールが必要で、`operator` は `admin-required` で拒否されます）。外部時間固定のない純 SIL 実行では、0 台の一時停止と再参加を維持します。 |
+| 最後の仮想 ECU の停止 | 外部接続のある `realtime` 方針の実行では、最後の仮想 ECU を停止すると個別操作と動的シナリオの新規受付を閉じて Run を終了します（`StopPeer` では `admin` ロールが必要で、`operator` は `admin-required` で拒否されます）。純 SIL 実行では、0 台の一時停止と再参加を維持します。 |
 
 > [!WARNING]
 > **Startの前に外部へ送信できる状態を整えてください。** 操作を開始すると、完了を確認する前にECUから外部へ送信されることがあります。起動失敗やタイムアウト時にも、既に送信された信号は取り消せません。Startは自動再送しません。対象のRun、ECUの世代と状態、回収結果、接続先での受信や動作を確認してください。

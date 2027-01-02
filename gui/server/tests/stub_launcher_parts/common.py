@@ -171,6 +171,13 @@ def emit(obj: dict) -> None:
     sys.stdout.flush()
 
 
+def outside_time_refusal(command: str) -> str:
+    return (
+        "this run is connected outside the simulation and uses --time-policy realtime: "
+        f"{command} is refused because external devices continue while virtual time stands still"
+    )
+
+
 def allowed_map(
     paused: bool,
     running: bool = True,
@@ -178,6 +185,7 @@ def allowed_map(
     has_control: bool = True,
     outside_locked: bool = False,
     handed_over: bool = False,
+    outside_connected: bool = False,
 ) -> dict:
     if not running:
         nr = {"ok": False, "reason": "not-running", "message": "the simulation is not running", "caution": None}
@@ -203,30 +211,43 @@ def allowed_map(
         }
     else:
         wr = ok
+    speed = {**ok, "min": 1e-6, "max": 1000000.0}
+    if outside_connected:
+        speed["caution"] = {
+            "code": "outside-not-real-time",
+            "message": "External devices stay on wall-clock time when the simulation runs at another speed.",
+        }
     if outside_locked:
-        out_msg = (
-            "this run is connected outside the simulation and keeps to real time: {cmd} is refused, "
-            "because what is connected does not wait while the virtual time stands still, jumps or "
-            "goes at another speed (a resume, a speed of 1 and a stop are taken)"
-        )
+        def refusal(command: str) -> dict:
+            return {**ok, "ok": False, "reason": "outside-real-time", "message": outside_time_refusal(command)}
+
         return {
-            "pause": {"ok": False, "reason": "outside-real-time", "message": out_msg.format(cmd="pause"), "caution": None},
+            "pause": refusal("pause"),
             "resume": ok,
-            "step": {
-                "ok": False, "reason": "outside-real-time", "message": out_msg.format(cmd="step"),
-                "caution": None, "min_ms": 1, "max_ms": 1000000000000,
-            },
-            "speed": {"ok": True, "reason": None, "message": None, "caution": None, "min": 1, "max": 1},
-            "run_until": {"ok": False, "reason": "outside-real-time", "message": out_msg.format(cmd="run_until"), "caution": None},
+            "step": {**refusal("step"), "min_ms": 1, "max_ms": 1000000000000},
+            "speed": speed,
+            "run_until": refusal("run_until"),
             "stop": ok,
             "write": wr,
         }
+
+    def with_outside_caution(command: str, allowed: dict) -> dict:
+        if not outside_connected or not allowed["ok"]:
+            return allowed
+        return {**allowed, "caution": {
+            "code": "outside-not-real-time",
+            "message": "this run is connected outside the simulation and its time is left to you: "
+                       f"{command} is taken, but what is connected does not wait for the virtual time and its bridge still carries "
+                       "frames both ways (frames from outside pile up while the simulation stands still); the run then ends "
+                       "with the note outside-time-changed",
+        }}
+
     return {
-        "pause": ok,
+        "pause": with_outside_caution("pause", ok),
         "resume": ok,
-        "step": ok_step if paused else not_paused_step,
-        "speed": {"ok": True, "reason": None, "message": None, "caution": None, "min": 1e-6, "max": 1000000.0},
-        "run_until": ok,
+        "step": with_outside_caution("step", ok_step if paused else not_paused_step),
+        "speed": speed,
+        "run_until": with_outside_caution("run_until", ok),
         "stop": ok,
         "write": wr,
     }

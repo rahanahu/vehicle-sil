@@ -68,8 +68,7 @@ struct TimingValues
 /// --time-policy: what a run does about time when it is connected outside the simulation.
 enum class TimePolicy
 {
-    /// It starts at speed 1 and not paused: the check refuses another --speed and --start-paused
-    /// (time_lock_findings()).
+    /// Defaults to speed 1 and disallows pausing (time_lock_findings()).
     Realtime,
     /// The time is the user's to change, as in a run that is not connected outside.
     Free,
@@ -93,7 +92,7 @@ enum class AfterScenario
 /// Whether a run keeps real time, and what connects it outside the simulation (time_lock()).
 struct TimeLock
 {
-    /// The run starts at speed 1 and not paused: the policy is TimePolicy::Realtime and
+    /// Pause and step are restricted and the default speed is 1: the policy is TimePolicy::Realtime and
     /// `connected` or `bridges` has a name.
     bool locked = false;
     /// The networks with a physical or virtual connection, in the order given.
@@ -119,19 +118,18 @@ struct TimeLock
 /// still. Needs no --describe output: the file and the request decide.
 [[nodiscard]] TimeLock time_lock(const SimulationConfig& config, std::span<const ConnectRequest> connect, TimePolicy policy);
 
-/// The speed a run starts at: 1 with `lock.locked`; else `asked` (--speed; the inner empty: max)
-/// if it is set, else `otherwise` (the caller's default; empty: as fast as possible).
+/// The requested starting speed (`asked`; inner empty: max). When omitted, use 1 with
+/// `lock.locked` or `otherwise` (the caller's default; empty: as fast as possible).
 [[nodiscard]] std::optional<double> planned_speed(const TimeLock& lock, const std::optional<std::optional<double>>& asked,
                                                   const std::optional<double>& otherwise);
 
 /// What the check says about the time of a run that is connected outside (none if `lock` names
 /// nothing). `asked`, `otherwise`: as for planned_speed(); `start_paused`: run --start-paused;
 /// `after_scenario`: run after_scenario.
-/// - With `lock.locked`: the error outside-real-time for an `asked` speed other than 1, and one
-///   for `start_paused` / `after_scenario == AfterScenario::Pause`; the note outside-speed-set if
-///   no speed is asked for and `otherwise` is not 1 (the run goes at 1 instead).
-/// - Not locked (TimePolicy::Free): the note outside-not-real-time if the run's speed is not 1,
-///   and one for `start_paused` / `after_scenario == AfterScenario::Pause`.
+/// - Either policy: the note outside-not-real-time if the starting speed differs from 1.
+/// - With `lock.locked`: outside-real-time for `start_paused` or `AfterScenario::Pause`, and
+///   outside-speed-set if the lock selects 1 instead of the caller's fallback speed.
+/// - With TimePolicy::Free: outside-not-real-time for `start_paused` or `AfterScenario::Pause`.
 /// `origin` (RunRequest::origin; RequestOrigin{} for a request of the command line alone): the
 /// speed, the paused start, the after_scenario and the policy that a request file gave ("speed",
 /// "start_paused", "after_scenario", "time_policy") are named by their key and the file, not as

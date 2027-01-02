@@ -100,7 +100,7 @@
     },
     "time_policy": {
       "enum": ["realtime", "free"],
-      "description": "The time of a run that is connected outside the simulation (--time-policy). realtime (the default): it goes at speed 1. free: the speed and the time can be changed; everyone who uses this file then runs without that guard, and the notes of such a run name this file."
+      "description": "Time policy for external connections (--time-policy). realtime (default) starts at speed 1 when speed is omitted and disallows pausing and stepping. free allows those operations and uses the ordinary speed default. Explicit speeds are accepted with either policy."
     },
     "speed": {
       "oneOf": [

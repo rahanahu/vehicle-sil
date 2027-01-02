@@ -146,15 +146,15 @@ gRPC のチャネルは、そのアドレスで待ち受けているサーバー
 
 ### 外につながる実行
 
-シミュレーションの外につながる実行（`--connect`、または有効な `role: bridge` の participant）は、`--time-policy free` で始めなければ、実時間を保ちます（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。
+外部接続（`--connect` または有効な `role: bridge`）があると、既定の `realtime` 方針では一時停止とステップ送りが制限されます。[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)
 
-| 呼び出し | 実時間を保つ実行 |
+| 呼び出し | 外部接続がある `realtime` の実行 |
 |---|---|
-| `Pause`、`Step`、`RunUntil`、1 以外の速度の `SetSpeed` | `FAILED_PRECONDITION` で拒否します。trailing metadata の `vehicle-sil-reason` は `outside-real-time` です。引数の誤り（0 のステップ、範囲外の速度）も、`INVALID_ARGUMENT` でなく、この答えになります。 |
-| `Resume`、速度 1 の `SetSpeed`、`Stop` | いつもどおりです。 |
+| `Pause`、`Step`、`RunUntil` | `FAILED_PRECONDITION` で拒否します。trailing metadata の `vehicle-sil-reason` は `outside-real-time` です。これらのコマンドでは引数が無効でも同じ理由になります。 |
+| `SetSpeed`、`Resume`、`Stop` | 通常の受付条件が適用されます。`SetSpeed` では通常の速度範囲と最速を指定できます。 |
 | 読む・待つ・書く呼び出し | いつもどおりです（この規則は時刻だけのものです）。 |
 
-`--time-policy free` では、どの呼び出しもいつもどおりです。止める、ステップで進める、速度を変える最初の呼び出しの後、実行は注記 `outside-time-changed` を付けて終わります。
+`--time-policy free` では Pause、Step、RunUntil に通常の条件が適用されます。どちらの方針でも、最初に一時停止、ステップ送り、または速さ 1 以外を設定したコマンドを、実行終了時に `outside-time-changed` で報告します。
 
 ### 始まる前に書く（`--start-paused`）
 
@@ -577,7 +577,7 @@ accepted_local_definitions（control.proto 参照）と照合して、送信し�
 
 - **外部送信と自動再送禁止**: `StartPeer` の前に外部へ送信できる状態を整えてください。操作を開始すると、完了が返る前に ECU から外部へ送信されることがあります。起動失敗やタイムアウト時にも、既に送信された信号は取り消せません。`StartPeer` は自動再送せず、対象の Run、ECU の名前・世代・状態、回収結果（`peer-start-reap-unconfirmed` 中は再使用拒否）、接続先での受信や動作を確認してください。
 - **待機スロットと参加後の動作**: 待機は起動時期の指定です。待機から起動した診断器（SIL Kit 上の診断 ECU）を含むすべての SIL ECU は、参加成立後に異常終了すると Run 全体が停止します。同期に参加した後の長い初期化は既存 ECU とほかのバスの通信も遅らせるため、重い準備は接続前に終え、必要に応じて初期起動を選んでください。
-- **実時間固定の実行と配線設計の責任**: 実時間固定の実行で最後の仮想 ECU を `StopPeer` で停止すると、個別操作と動的シナリオの新規受付を閉じて Run を終了します（`admin` ロールが必要で、`operator` は `admin-required` で拒否されます）。純 SIL 実行では 0 台の一時停止と再参加を維持します。特殊な配線、物理バスの共有、機器間の転送設計の妥当性は利用者の責任です。異なるチャンネル番号や警告が出ていないことだけでは、配線や転送経路にループがないことは保証されません。
+- **`realtime` 方針と配線設計の責任**: 外部接続のある `realtime` 方針の実行で最後の仮想 ECU を `StopPeer` で停止すると、個別操作と動的シナリオの新規受付を閉じて Run を終了します（`admin` ロールが必要で、`operator` は `admin-required` で拒否されます）。純 SIL 実行では 0 台の一時停止と再参加を維持します。特殊な配線、物理バスの共有、機器間の転送設計の妥当性は利用者の責任です。異なるチャンネル番号や警告が出ていないことだけでは、配線や転送経路にループがないことは保証されません。
 
 ## Python
 
@@ -1248,7 +1248,7 @@ python -S -m vehicle_sil_control timeline diff before.timeline.json after.timeli
 | 状態コード | 返るとき |
 |---|---|
 | `INVALID_ARGUMENT` | 引数のエラーです（範囲の外の速度、0 以下のステップ、`snapshot()` の名前が 1024 個を超える、または `QueryCanFrames` / `GetCanBuckets` / `GetCanLatest` / `QueryCanJ1939Messages` / `GetCanJ1939MessageDetail` の不正なフィルター・カーソル・`max_keys`・`first_seq` 引数）。 |
-| `FAILED_PRECONDITION` | 今はできない呼び出しです（一時停止していないときの `step`、終わった後の `Stop`、引き継ぎ前のシナリオの実行中の書き込み、外につながっていて実時間を保つ実行での一時停止や速度の変更）か、サーバーと別の実行宛ての呼び出し（`run-changed`）や、実行が必須のサーバーへの実行を名乗らない呼び出し（`run-required`）です。Python のクライアントは、別の vehicle-sil のリリースのサーバーにも出します。 |
+| `FAILED_PRECONDITION` | 今はできない呼び出しです（一時停止していないときの `step`、終わった後の `Stop`、引き継ぎ前のシナリオの実行中の書き込み、外部接続がある `realtime` の実行での一時停止）か、サーバーと別の実行宛ての呼び出し（`run-changed`）や、実行が必須のサーバーへの実行を名乗らない呼び出し（`run-required`）です。Python のクライアントは、別の vehicle-sil のリリースのサーバーにも出します。 |
 | `UNAUTHENTICATED` / `PERMISSION_DENIED` | `--control-credentials` が有効なときに、Bearer トークンが欠落・不正（`UNAUTHENTICATED`）またはロールが不足（`PERMISSION_DENIED`）しています。 |
 | `CANCELLED` | 待っている間に、サーバーが閉じました（`WaitPaused`。シミュレーションが終わったときは、ふつう `FAILED_PRECONDITION` と `not-running` で断られます）。 |
 | `DEADLINE_EXCEEDED` | 呼び出しの実時間期限が切れました（`Control.watch(..., timeout=...)` や応答遅延など）。 |

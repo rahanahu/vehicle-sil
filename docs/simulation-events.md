@@ -283,7 +283,7 @@ How late the run is, and how fast it actually goes, are `late_ms`, `slipped_ms` 
 
 `pause`, `resume`, `step`, `run_until`, `speed` and `stop` are answered as for a stdin command. `write` (writing a variable) exists only for Control Server clients, so it is answered as for a client. In a run without a Control Server (no `--control`) nothing can send a write, so `write` has `ok` `false` with the reason `no-control-server` for the whole run. A client's time call gets the same answer as the stdin command, also during a scenario; `write` is refused while a static or dynamic scenario is running (`scenario-running`), and unlocks (`ok: true`) only if a static scenario passes with `after_scenario: "pause"` (`handed_over: true`), or automatically once a dynamic scenario finishes and emits `scenario_result` while free-run continues (with `handed_over` remaining `false`).
 
-In a run that is connected outside the simulation and keeps real time (`--time-policy realtime`, the default), `pause`, `step` and `run_until` have `ok` `false` with the reason `outside-real-time`, and `speed` has `min` and `max` 1 (only a speed of 1 is accepted). With `--time-policy free` the usual admission rules apply and accepted operations carry the `caution` `outside-not-real-time`. What connects the run outside is `time_lock.because` of the `check` event.
+With external connections under the default `realtime` policy, `pause`, `step` and `run_until` report `ok: false` and `outside-real-time`. Under either policy `speed` has the ordinary range and an `outside-not-real-time` caution. With `free`, the other accepted time operations that can pause also carry that caution.
 
 When `state` is written:
 
@@ -344,7 +344,7 @@ The `reason` of a `command` event that was not accepted, and of `allowed` in `st
 | `scenario-busy` | `run_scenario` sent while another dynamic scenario is already running (nothing is queued) |
 | `scenario-check-failed` | `run_scenario` failed scenario reading, validation (errors, or warnings when `--strict` / `strict: true` is set, including parameter writes or unsupported `samples`), or the virtual-time overflow check at the aligned start time |
 | `no-control-server` | Only in `allowed` of `state`: the run has no Control Server (`--control`), and only a Control Server client can send the operation (`write`) |
-| `outside-real-time` | The run is connected outside the simulation (`--connect`, or an enabled `role: bridge` participant) and keeps real time (`--time-policy realtime`, the default): `pause`, `step`, `run_until` and a `speed` other than 1 are refused. `resume`, a `speed` of 1 and `stop` are accepted. To move time, start the run with `--time-policy free` (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-connect.md](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)) |
+| `outside-real-time` | An external connection uses the default `realtime` policy. `pause`, `step`, and `run_until` are refused. Use `--time-policy free` to enable them. |
 | `out-of-range` | An argument is out of range (a client's speed, step or time) |
 | `epoch-mismatch` | `step` or `run_until` specified `if_time_epoch`, and the run's current `time_epoch` did not match |
 | `future-pause` | `step` (with or without `if_time_epoch`, from stdin or Control Server) was sent while paused with a future pause target (`pause_target > now`) already scheduled; leaves virtual time, the existing pause target, and `time_epoch` unchanged (`epoch-mismatch` takes precedence if `if_time_epoch` is stale, and `not-paused` takes precedence while not actually paused) |
@@ -361,7 +361,7 @@ The `code` of `caution` in `allowed` of `state`. Codes can be added; the meaning
 
 | Code | Meaning |
 |---|---|
-| `outside-not-real-time` | The run is connected outside the simulation and was started with `--time-policy free`: `pause`, `step`, `run_until` and `speed` are accepted, but what is connected does not wait for virtual time, and its bridge still carries frames both ways (frames from outside pile up while the simulation is paused). After the first such command, the run ends with the note `outside-time-changed` |
+| `outside-not-real-time` | External devices keep running on wall-clock time while the simulation runs at another speed or, under `free`, pauses or steps. The bridge continues forwarding frames. The first such command is reported at the end of the run as `outside-time-changed`. |
 
 ### The `state` of `participant`
 
@@ -689,13 +689,13 @@ For a time command (`pause`, `resume`, `step`, `run_until`, `speed`), the thread
 | Plain `pause` while paused, `resume` while running | When accepted, each increments `time_epoch` and clears any future pause target. |
 | `pause`, `resume` or `speed` received before the controller exists (during the check, for example) | Kept, and handed to the controller when it exists. |
 | Any time command received before the launcher has read the configuration file | Waits, undecided. Answered once the file is read (see below). |
-| `pause`, `step` or a `speed` other than 1 in a run that is connected outside and keeps real time | Not accepted (`outside-real-time`). |
+| `pause`, `step` or `run_until` with external connections under `realtime` | Refused with `outside-real-time`. |
 
 The reason for not accepting goes into `message` (a sentence) and `reason` (a code; see [Reason codes](#reason-codes)). `allowed` of the `state` event says the same before a command is sent. A `pause` received before the controller exists pauses at 0, as `--start-paused` does.
 
 A pause leaves `phase` at `running`. The `paused` of `state` reports the pause.
 
-Whether a run keeps real time (`--connect`, a `role: bridge` participant, `--time-policy`) is known only once the launcher has read the configuration file, so a time command that arrives earlier is not decided when it arrives:
+The launcher determines the external time policy and its restrictions after reading the configuration. Earlier time commands wait for that decision:
 
 - It waits. Its `command` event is written when the file has been read, with the answer of that moment. The commands that waited are answered in the order in which they arrived, before any command that arrives later, so the order of the `command` events is still the order in which the commands took effect.
 - `stop` does not wait: it is accepted at once, whatever waits.
@@ -860,7 +860,7 @@ These rules hold for every JSON form above (`check --json`, `run --json`, `test 
 | `connections` | `vehicle_sil_launch connections`: where each network can be connected on this computer (see "Where a network can be connected (`vehicle_sil_launch connections`)" in [simulation-connect.md](simulation-connect.md#where-a-network-can-be-connected-vehicle_sil_launch-connections)) |
 | `connect-counts` | The frames that a connected network sent to the real bus and got from a device there (see "Counting the frames to and from the bus" in [simulation-connect.md](simulation-connect.md#counting-the-frames-to-and-from-the-bus)) |
 | `state` | The event `state`: where the run stands and what it accepts now (see [The `state` event](#the-state-event)) |
-| `time-policy` | `--time-policy` of `check`, `run` and `test`: a run that is connected outside the simulation keeps real time unless `free` is chosen (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-connect.md](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)) |
+| `time-policy` | `--time-policy` of `check`, `run` and `test`. The default `realtime` policy uses 1x when speed is omitted and restricts pausing and stepping with external connections. See [external time policy](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy). |
 | `stdin-run-until` | `run_until` on stdin (see [Stdin commands](#stdin-commands-run---stdin-commands)) |
 | `request` | `--request <file>` of `check` and `run`: what to run, from a request file (see "Request files (`--request`)" in [simulation-run.md](simulation-run.md#request-files---request)) |
 | `scenario-samples` | The top-level key `samples` of a scenario, and a sample of every ECU step for the ECUs whose values a scenario reads (see "How often the ECUs send their values" in [scenario.md](scenario.md#how-often-the-ecus-send-their-values-samples)) |

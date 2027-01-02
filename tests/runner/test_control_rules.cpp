@@ -347,28 +347,29 @@ TEST_CASE(control_rules_row_not_a_time_command_refuses_other_names)
                   "'' is no time command: the time commands are pause, resume, step, run_until and speed");
 }
 
-TEST_CASE(control_rules_row_outside_real_time_refuses_what_moves_the_time_away_from_real_time)
+TEST_CASE(control_rules_row_outside_real_time_refuses_pause_step_and_run_until)
 {
     for (const Entry entry : kEntries)
     {
         for (const ControlStage stage : {ControlStage::SettingUp, ControlStage::Attached})
         {
             const ControlSituation s = situation(stage, true, false, true);
-            for (const Operation o : {Operation::Pause, Operation::Step, Operation::RunUntil, Operation::Speed})
+            for (const Operation o : {Operation::Pause, Operation::Step, Operation::RunUntil})
             {
-                const Command c = command(o); // the speed: 2
+                const Command c = command(o);
                 check_refused(decide_command(s, entry, c), "outside-real-time",
-                              "this run is connected outside the simulation and keeps to real time: " +
-                                  *c.name + (o == Operation::Speed ? " other than 1" : "") +
-                                  " is refused, because what is connected does not wait while the virtual time stands "
-                                  "still, jumps or goes at another speed (a resume, a speed of 1 and a stop are taken)");
+                              "this run is connected outside the simulation and uses --time-policy realtime: " +
+                                  *c.name + " is refused because external devices continue while virtual time stands still");
             }
-            // A speed of max is refused, a speed of 1 is taken; so are a resume and a stop.
             Command speed = command(Operation::Speed);
-            speed.speed.reset();
-            CHECK(decide_command(s, entry, speed).reason == "outside-real-time");
-            speed.speed = 1.0;
-            CHECK(decide_command(s, entry, speed).ok);
+            for (const auto& value : {std::optional<double>{}, std::optional{0.5}, std::optional{1.0},
+                                      std::optional{2.0}, std::optional{10.0}})
+            {
+                speed.speed = value;
+                CHECK(decide_command(s, entry, speed).ok);
+            }
+            speed.speed = kMaxSpeed * 2;
+            CHECK(decide_command(s, entry, speed).reason == "out-of-range");
             const Command resume = command(Operation::Resume);
             CHECK(decide_command(s, entry, resume).ok);
             const Command stop = command(Operation::Stop);
@@ -558,13 +559,13 @@ TEST_CASE(control_rules_allowed_answers_without_arguments_and_gives_the_ranges)
                                   "have been started");
         CHECK(allowed(situation(ControlStage::SettingUp), entry, Operation::Pause).ok);
         check_text(allowed(situation(ControlStage::SettingUp), entry, Operation::Step).reason, "not-set-up");
-        // Locked: the speed is taken, at 1 only; what stops the time is not.
+        // Locked: speed retains the ordinary range. Pausing and stepping are refused.
         const ControlSituation locked = situation(ControlStage::Attached, true, false, true);
-        const Allowed one = allowed(locked, entry, Operation::Speed);
-        CHECK(one.ok);
-        CHECK(one.range.has_value());
-        CHECK_EQ(one.range->min, 1.0);
-        CHECK_EQ(one.range->max, 1.0);
+        const Allowed locked_speed = allowed(locked, entry, Operation::Speed);
+        CHECK(locked_speed.ok);
+        CHECK(locked_speed.range.has_value());
+        CHECK_EQ(locked_speed.range->min, kMinSpeed);
+        CHECK_EQ(locked_speed.range->max, kMaxSpeed);
         for (const Operation o : {Operation::Pause, Operation::Step, Operation::RunUntil})
         {
             const Allowed a = allowed(locked, entry, o);
@@ -574,11 +575,11 @@ TEST_CASE(control_rules_allowed_answers_without_arguments_and_gives_the_ranges)
         }
         CHECK(allowed(locked, entry, Operation::Resume).ok);
         CHECK(allowed(locked, entry, Operation::Stop).ok);
-        CHECK(!one.caution && !allowed(locked, entry, Operation::Pause).caution);
-        // Connected outside with the time left to the user: what the lock would refuse is taken
-        // with a caution; what it would take has none. The ranges are those without a lock.
+        CHECK(locked_speed.caution && locked_speed.caution->code == "outside-not-real-time");
+        CHECK(!allowed(locked, entry, Operation::Pause).caution);
+        // The free policy also advertises cautions for operations that can pause the simulation.
         const ControlSituation free = situation(ControlStage::Attached, true, false, false, true);
-        for (const Operation o : {Operation::Pause, Operation::Step, Operation::RunUntil, Operation::Speed})
+        for (const Operation o : {Operation::Pause, Operation::Step, Operation::RunUntil})
         {
             const Allowed a = allowed(free, entry, o);
             CHECK(a.ok);
@@ -586,12 +587,12 @@ TEST_CASE(control_rules_allowed_answers_without_arguments_and_gives_the_ranges)
             check_text(a.caution->code, "outside-not-real-time");
             check_text(a.caution->message,
                        std::string("this run is connected outside the simulation and its time is left to you: ") +
-                           operation_name(o) + (o == Operation::Speed ? " other than 1" : "") +
+                           operation_name(o) +
                            " is taken, but what is connected does not wait for the virtual time and its bridge still "
                            "carries frames both ways (frames from outside pile up while the simulation stands still); the "
                            "run then ends with the note outside-time-changed");
         }
-        CHECK_EQ(allowed(free, entry, Operation::Speed).range->max, kMaxSpeed);
+        CHECK(allowed(free, entry, Operation::Speed) == locked_speed);
         CHECK(!allowed(free, entry, Operation::Resume).caution);
         CHECK(!allowed(free, entry, Operation::Stop).caution);
         // A refusal has no caution: the reason says what there is to know.
@@ -745,7 +746,7 @@ TEST_CASE(control_rules_allowed_and_apply_agree_in_every_state_of_the_time_comma
                         CHECK_EQ(asked.range.has_value(), by_the_rules.range.has_value());
                         CHECK(asked.caution == by_the_rules.caution);
                         CHECK(asked.range == by_the_rules.range);
-                        // A speed of 1: the one that is in range under the lock too.
+                        // Use speed 1 so this probe leaves the startup pacing unchanged.
                         Command c = command(o);
                         if (o == Operation::Speed)
                         {
@@ -793,8 +794,7 @@ TEST_CASE(time_commands_take_a_stop_of_stdin_after_the_run_and_refuse_under_the_
     CHECK(over.apply(stop, "api").accepted);
     CHECK(!over.apply(stop, "control_server").accepted);
 
-    // The time lock: what moves the time away from real time is refused with its event, and
-    // nothing of it is kept for the controller.
+    // The time lock refuses a pause and accepts speed changes.
     std::vector<std::string> events;
     TimeCommands commands(false, [&events](const Command& c, std::string_view source) {
         events.push_back(*c.name + " " + std::string(source) + (c.accepted ? " accepted" : " refused: " + c.message));
@@ -809,13 +809,13 @@ TEST_CASE(time_commands_take_a_stop_of_stdin_after_the_run_and_refuse_under_the_
     CHECK(!done.accepted);
     check_text(done.message, asked.message);
     Command speed = command(Operation::Speed);
-    CHECK(!commands.apply(speed, "control_server").accepted);
+    CHECK(commands.apply(speed, "control_server").accepted);
     speed.speed = 1.0;
     CHECK(commands.apply(speed, "control_server").accepted);
     CHECK(events.size() == 3);
     check_text(events[0], "pause stdin refused: " + asked.message);
     check_text(events[2], "speed control_server accepted");
-    CHECK(!commands.first_time_change()); // nothing changed how the time goes
+    CHECK(commands.first_time_change() && commands.first_time_change()->speed == 2.0);
     CHECK(commands.hold_before_start([] { return true; }, std::chrono::milliseconds(1)) == TimeCommands::Hold::None);
 }
 
@@ -852,7 +852,7 @@ Command speed_of(std::optional<double> value)
 
 } // namespace
 
-TEST_CASE(time_commands_before_the_time_lock_wait_and_are_refused_by_it_in_their_order)
+TEST_CASE(time_commands_before_the_time_lock_wait_and_are_decided_in_their_order)
 {
     Told told;
     TimeCommands commands(false, told.writer());
@@ -888,22 +888,22 @@ TEST_CASE(time_commands_before_the_time_lock_wait_and_are_refused_by_it_in_their
     if (lines.size() == 9)
     {
         check_text(lines[0], "pause stdin outside-real-time");
-        check_text(lines[1], "speed stdin outside-real-time");
+        check_text(lines[1], "speed stdin accepted");
         check_text(lines[2], "resume control_server accepted");
         check_text(lines[3], "speed stdin accepted");
         check_text(lines[4], "step stdin outside-real-time");
         check_text(lines[5], "run_until control_server outside-real-time");
-        check_text(lines[6], "speed stdin outside-real-time");
+        check_text(lines[6], "speed stdin accepted");
         check_text(lines[7], "jump stdin not-a-time-command");
         check_text(lines[8], "pause elsewhere unknown-source");
     }
-    // Nothing of what was refused is kept: the simulation would go on at speed 1 from the start.
-    CHECK(!commands.first_time_change());
+    // The last accepted speed is max. The first change to report is the request for 5x.
+    CHECK(commands.first_time_change() && commands.first_time_change()->speed == 5.0);
     commands.look([](const TimeFacts& facts) {
         CHECK(!facts.standing);
         CHECK(facts.situation.time_locked);
         CHECK(!facts.situation.time_free);
-        CHECK(facts.speed == std::optional<std::optional<double>>(std::optional<double>(1.0)));
+        CHECK(facts.speed.has_value() && !facts.speed->has_value());
     });
     CHECK(commands.hold_before_start([] { return true; }, std::chrono::milliseconds(1)) == TimeCommands::Hold::None);
     // From now on a command is decided when it comes.
@@ -1263,7 +1263,7 @@ TEST_CASE(time_commands_from_several_threads_never_pass_the_time_lock_that_comes
                     Command c = i % 2 == 0 ? command(Operation::Pause) : speed_of(5.0);
                     c.id = t * 1000 + i;
                     const Command done = commands.apply(c, t % 2 == 0 ? "stdin" : "control_server");
-                    if (done.accepted)
+                    if (i % 2 == 0 && done.accepted)
                     {
                         ++slipped;
                     }
@@ -1295,12 +1295,12 @@ TEST_CASE(time_commands_from_several_threads_never_pass_the_time_lock_that_comes
             const int thread = id / 1000;
             CHECK_EQ(id % 1000, next[static_cast<std::size_t>(thread)]);
             ++next[static_cast<std::size_t>(thread)];
-            CHECK(line.find("outside-real-time") != std::string::npos);
+            CHECK(line.ends_with(id % 2 == 0 ? "outside-real-time" : "accepted"));
         }
-        CHECK(!commands.first_time_change());
+        CHECK(commands.first_time_change() && commands.first_time_change()->speed == 5.0);
         commands.look([](const TimeFacts& facts) {
             CHECK(!facts.standing);
-            CHECK(!facts.speed);
+            CHECK(facts.speed && *facts.speed == 5.0);
         });
         CHECK(!controls.state().allowed.pause.ok);
         CHECK(states.load() >= 1);

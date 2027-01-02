@@ -181,8 +181,7 @@ std::optional<config::Finding> bridge_failure(const RunOutcome& outcome, const P
 
 /// What a time command that changed how the time goes (the first such command of the run) means
 /// for what does not follow the virtual time; none without such a command:
-/// - the note outside-time-changed, in a run that is connected outside the simulation (it took
-///   the command, so its --time-policy is free);
+/// - the note outside-time-changed, in a run that is connected outside the simulation;
 /// - the note unsynchronized-time-changed, in a run with participants that run in real time.
 std::vector<config::Finding> time_changed_findings(const RunOutcome& outcome)
 {
@@ -221,13 +220,13 @@ std::vector<config::Finding> time_changed_findings(const RunOutcome& outcome)
     if (!outside.empty())
     {
         out.push_back(config::Finding{config::Severity::Note, "outside-time-changed",
-                              outside + ", which does not wait for the virtual time, and with --time-policy free " + took +
+                              outside + ", which does not wait for the virtual time, and " + took +
                                   ": " + effect +
                                   " while what is connected there went on in real time, so from then on it got the messages "
                                   "at the wrong times, and the bridge carried frames both ways all the while (frames from "
                                   "outside pile up while the simulation stands still). " +
-                                  first + ". To keep the run to real time, leave --time-policy free out; to pause, step or "
-                                          "change the speed with nothing outside, run " +
+                                  first + ". To pace the simulation in real time, use speed 1 and keep it running; to "
+                                          "pause, step or change the speed with nothing outside, run " +
                                   config::detail::not_connected(outcome.time_lock),
                               0, "", ""});
     }
@@ -812,7 +811,7 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
         if (aborted_by_participant)
         {
             add(config::Severity::Warning, "behind-real-time",
-                "the simulation fell behind real time before it aborted (" + std::to_string(t.late_steps) + " of " +
+                "the simulation missed its pacing deadlines before it aborted (" + std::to_string(t.late_steps) + " of " +
                     std::to_string(t.paced_steps) + " paced steps late, max " + std::to_string(t.max_late_ms) +
                     " ms, slipped " + std::to_string(t.slipped_ms) + " ms; see participant-failed above)",
                 nullptr);
@@ -821,9 +820,9 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
         {
             const auto actual = t.actual_speed();
             add(config::Severity::Warning, "behind-real-time",
-                "the simulation fell behind real time: " + std::to_string(t.late_steps) + " of " + std::to_string(t.paced_steps) +
+                "the simulation missed its pacing deadlines: " + std::to_string(t.late_steps) + " of " + std::to_string(t.paced_steps) +
                     " paced steps of the launcher's controller (" + std::to_string(t.time_step_ms) + " ms each) began more than " +
-                    std::to_string(t.late_tolerance_ms) + " ms (late_tolerance_ms) after the real time they stand for, the latest by " +
+                    std::to_string(t.late_tolerance_ms) + " ms (late_tolerance_ms) after their scheduled wall-clock deadlines, the latest by " +
                     std::to_string(t.max_late_ms) + " ms" +
                     (t.late_ms > 0 ? "; when the run ended, the next step was " + std::to_string(t.late_ms) +
                                          " ms overdue (the simulation was not moving)"
@@ -832,10 +831,9 @@ std::vector<config::Finding> assess_run(const RunOutcome& outcome)
                     "goes on at the speed from there, so the simulation came " +
                     std::to_string(t.slipped_ms) + " ms behind in all" +
                     (actual ? " and ran at " + config::speed_text(actual) + " times real time (pauses not counted)" : std::string{}) +
-                    "; a device attached in real time got the ECUs' messages late by up to that" +
-                    (outcome.time_lock.locked
+                    (!outcome.time_lock.connected.empty() || !outcome.time_lock.bridges.empty()
                          ? " (" + config::detail::connected_outside(outcome.time_lock) +
-                               ": what is connected there does not wait, so the run was that far off from it)"
+                               ": the external devices continued on wall-clock time)"
                          : std::string{}) +
                     ". Lower the speed (speed, run "
                     "--speed), or find what is slow: an ECU whose step takes long needs a lighter step (a larger step of that "

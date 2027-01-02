@@ -623,7 +623,7 @@ void test_command(const Options& o)
             "(or <config_dir>/scenarios); run one scenario with vehicle_sil_launch run --scenario <file>",
             "test --scenario");
     refused({"test", "sim.yaml", "--speed", "2", "scn"},
-            "test does not accept --speed: test runs as fast as possible (or speed 1 when time-locked); "
+            "test does not accept --speed: test defaults to max (1 with the external realtime policy); "
             "set speed in --request <file>, or run one simulation with vehicle_sil_launch run --speed <speed>",
             "test --speed");
     refused({"test", "sim.yaml", "--timeline", "out.json", "scn"},

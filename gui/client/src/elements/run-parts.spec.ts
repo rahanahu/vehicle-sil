@@ -334,7 +334,7 @@ describe('the buttons', () => {
     start.click();
     await settle();
     expect(front.spies.start).toHaveBeenLastCalledWith(
-      { record_can: true, connect: { CAN1: 'tap' } },
+      { record_can: true, connect: { CAN1: 'tap' }, speed: 2 },
       { file: 'simulation.yaml' },
     );
   });
@@ -870,7 +870,7 @@ describe('<vsil-time-controls>', () => {
     speed.value = 'max';
     speed.dispatchEvent(new Event('change'));
     expect(front.spies.setSpeed).not.toHaveBeenCalled();
-    // Ending a run that was locked to real time re-opens all speeds in server limits for the next run
+    // Ending a run with a restricted speed range restores the server limits for the next run.
     front.cells.controls.patch({
       speed: { ...refused('not-running', 'No run is going.'), min: 1, max: 1, fastest: false },
     });
@@ -914,7 +914,7 @@ describe('<vsil-time-controls>', () => {
     const speed = part.querySelector('select')!;
     const option = (value: string) => [...speed.options].find((o) => o.value === value)!;
     expect([...speed.options].filter((o) => o.disabled)).toEqual([]);
-    // A run connected outside that keeps real time: only the speed 1
+    // The server reports a speed range limited to 1x.
     front.cells.controls.patch({ speed: { ...ok(), min: 1, max: 1, fastest: false } });
     expect(['0.5', '1', '5', 'max'].map((v) => option(v).disabled)).toEqual([
       true,

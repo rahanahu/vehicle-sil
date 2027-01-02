@@ -1045,7 +1045,7 @@ describe('ControlBar operational resilience, force stop, real-time lock, monitor
     expect(strip()).not.toBeNull();
   });
 
-  it('exposes direct Force stop for active manual participants, 1x real-time lock badge, disconnect & start, and staged parameter pill', async () => {
+  it('exposes direct Force stop for active manual participants, external time-policy badge, disconnect & start, and staged parameter pill', async () => {
     const runTarget = { run_id: 'r9', instance: 'inst-9' };
     const { m, fixture, el } = await mountControlBar({
       status: { file: 'sim.yaml' },
@@ -1072,9 +1072,9 @@ describe('ControlBar operational resilience, force stop, real-time lock, monitor
       },
     });
 
-    // 1. Explicit 1x real-time lock badge visible from SpeedPreference.realTimeLock with reason
+    // 1. Explicit external time-policy badge visible from SpeedPreference.realTimeLock with reason
     const lockBadge = el.querySelector('[data-testid="header-realtime-lock"]');
-    expect(lockBadge?.textContent).toContain('1x 実時間固定');
+    expect(lockBadge?.textContent).toContain('一時停止・ステップ不可');
     expect(lockBadge?.textContent).toContain('ETH_EXT');
     expect(lockBadge?.getAttribute('title')).toContain('real-time lock active (ETH_EXT)');
 

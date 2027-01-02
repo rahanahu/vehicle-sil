@@ -796,6 +796,7 @@ RunReport run_file(const RunRequest& request, const runner::RunObservers& observ
     const std::filesystem::path path = process::path_from_utf8(request.host.config);
     const std::filesystem::path base = path.parent_path().empty() ? std::filesystem::path(".") : path.parent_path();
     runner::RunChoices choices = run_choices(request);
+    choices.speed_is_default = check.fastest_by_default;
     choices.live_can = request.intent.record_can && lent.events != nullptr;
     choices.recorded_variables = report.check.recorded_variables;
     choices.derived_manifest = report.check.derived_manifest;

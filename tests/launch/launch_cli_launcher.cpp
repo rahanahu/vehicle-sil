@@ -901,7 +901,7 @@ void time_policy(const Options& o, const std::string& text)
     require(contains(own.standard_output, "\"locked\": true,\n    \"because\": [\n      \"Gateway\"\n    ]") &&
                 contains(own.standard_output, "\"code\": \"outside-speed-set\"") &&
                 contains(own.standard_output, "participant 'Gateway' is a bridge (role: bridge)") &&
-                contains(own.standard_output, "run with --disable Gateway"),
+                contains(own.standard_output, "To go at another speed, set it explicitly"),
             "check of a file with a role: bridge participant wrote:\n" + own.standard_output);
 }
 

@@ -64,9 +64,8 @@ struct ControlSituation
     bool paused = false;
     /// The run plays a scenario (run --scenario). Fixed for the run.
     bool scenario = false;
-    /// The run is connected outside the simulation and keeps to real time (TimeLock::locked of
-    /// time_plan.hpp, as TimeCommands::set_time_lock() was given it): what moves the time away
-    /// from real time is refused. Fixed for the run once given.
+    /// The run is connected outside the simulation under realtime policy (TimeLock::locked).
+    /// Pause, Step and RunUntil are refused. Fixed for the run once given.
     bool time_locked = false;
     /// The run is connected outside the simulation, and --time-policy free leaves its time to the
     /// user (a TimeLock that names something and is not locked): nothing is refused for it, and
@@ -177,7 +176,7 @@ struct Allowed
     std::string message{}; ///< as Decision::message
     /// Taken, but with something to know (never with a refusal). The one there is:
     /// caution::kOutsideNotRealTime for pause, step, run_until and speed in a run that is connected
-    /// outside with --time-policy free (ControlSituation::time_free).
+    /// outside. Pause, step and run_until are only accepted with --time-policy free.
     std::optional<Caution> caution{};
     /// Step and Speed, taken or not: what the argument may be.
     std::optional<ArgumentRange> range{};

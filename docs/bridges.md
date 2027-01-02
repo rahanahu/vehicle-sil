@@ -244,8 +244,8 @@ To run a diagnostic client directly against a Vector XL CAN channel without star
 
 ## Physical CAN and virtual time
 
-- When you connect to physical CAN, run the simulation in real time as a rule. `vehicle_sil_launch` does so by default: a run with `--connect`, or with an enabled `role: bridge` participant in its file, goes at speed 1 (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-connect.md](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)).
-- While such a run lasts, `vehicle_sil_launch` refuses the commands that pause or step it or change its speed (the reason `outside-real-time`), from stdin, a Control Server client and the GUI alike. With `--time-policy free` it accepts them; the bridge still carries frames both ways meanwhile, and the run ends with the note `outside-time-changed`.
+- When you connect to physical CAN, run the simulation in real time as a rule. `vehicle_sil_launch` does so by default: a run with `--connect` or an enabled `role: bridge` participant defaults to speed 1 under the `realtime` policy (see "Time of a run that is connected outside (`--time-policy`)" in [simulation-connect.md](simulation-connect.md#time-of-a-run-that-is-connected-outside---time-policy)).
+- With the `realtime` policy, pause, step, and run-until are refused with `outside-real-time`. Use `--time-policy free` for those operations. Both policies permit changing speed. Because the bridge continues to carry frames both ways, check the timing and traffic rate on the physical bus.
 - Treat Vector Virtual CAN, too, as not synchronized automatically with SIL Kit's virtual time.
 - The Vector XL CAN Bridge uses the autonomous lifecycle and runs in real time. Do not make it a participant of a virtual-time simulation.
 - A protocol stack placed directly on an XL channel (`ExternalPortAdapter`) also runs in real time only. Registering it with a host that runs with time synchronization is a configuration error.

@@ -508,7 +508,7 @@ steps:
 #### 対象範囲と制限
 
 - 対象は自動ポート割り当てを使うローカルの単純仮想 CAN（`start` 中は既存稼働 ECU が `--autonomous-late-join` 下で仮想時間を進めます）、管理下の登録済み必須 SIL ECU（`ecu_main` 作成）、静的 YAML の直列シナリオに限ります。
-- 外部 Registry、外部接続、実時間固定、詳細 CAN、`faults`、手動・任意 peer、非互換の管理下 peer、`--after-scenario pause` 引き継ぎは拒否され、先頭の該当 `start` / `stop` 手順に由来（テンプレート展開時の `file`、`line`、`call_stack` を保持）が帰属されます。
+- 外部 Registry、外部接続、実時間ロック、詳細 CAN、`faults`、手動・任意 peer、非互換の管理下 peer、`--after-scenario pause` 引き継ぎは拒否され、先頭の該当 `start` / `stop` 手順に由来（テンプレート展開時の `file`、`line`、`call_stack` を保持）が帰属されます。
 - **単体 JSON Schema と `check`:** `schema/scenario.schema.json`（Draft-07）が検証するのは表現可能な構文（単一アクション、時間キー排他、リテラル名形式、`parallel` 直下除外）だけです。手順順、テンプレート展開、ECU の存在、待機適格性、実行モード規則は `vehicle_sil_launch check` が検証します。
 - **サンプリング（`samples: every_step`）と `--record` のみ:** `samples: every_step` では、`--record` のみ・未購読・待機 ECU を含むすべての再起動対象を検査済みスキーマおよび正の仮想周期と照合し、周期ドリフトや不正な wire period はフェイルクローズします。`--record` のみ対象 ECU の再起動初回ステップが未観測でも、`peer_generations[].first_step_ms` は `null` を維持し、それだけで通常成功の合否を変えません。
 - **仮想時刻の決定性:** `start` / `stop` 手順を含むシナリオは実行間の厳密な仮想時刻決定性の保証対象外です。`start` / `stop` を含まない通常シナリオの決定性保証は維持されます。
@@ -1879,7 +1879,7 @@ Engine.engine.throttle  ?            -     dither none (after the wait of line 1
 一時停止、ステップ実行、速度の変更は、だれが（クライアントでも標準入力でも）いつ行っても、シナリオの結果を変えません。
 
 - シナリオは、仮想時間だけで書き込み、判定します。一時停止、ステップ実行、`run_until`、速度の変更が変えるのは、仮想時間がどこで止まり、どの速さで進むかで、ある仮想時刻に何が起きるかではありません。結果のステップ（状態、時刻、メッセージ）とタイムラインのファイル（`--timeline`）は、だれも触らなかった実行と 1 バイトも違いません。CTest の `launch_run.scenario_time_commands_same` がこれを確かめます。
-- これは、すべての参加者が時刻同期に入っている実行での話です。シミュレーションの外につながる実行は、代わりに `--time-policy` に従います（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。既定では、これらの呼び出しを理由 `outside-real-time` で拒否します。実時間で動く参加者（ステップのないもの）がいる実行では、これらの呼び出しを受け付け、実行は注記 `unsynchronized-time-changed` を付けて終わります。ほかの参加者が止まっている間もその参加者は動き続けるので、結果が同じになるとは約束しません。
+- これは、すべての参加者が時刻同期に入っている実行での話です。シミュレーションの外につながる実行は、代わりに `--time-policy` に従います（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。既定では、一時停止、ステップ送り、指定時刻までの実行を理由 `outside-real-time` で拒否します。速さは変更でき、実時間で動く外部機器はシナリオの結果に影響することがあります。実時間で動く参加者（ステップのないもの）がいる実行では、これらの呼び出しを受け付け、実行は注記 `unsynchronized-time-changed` を付けて終わります。ほかの参加者が止まっている間もその参加者は動き続けるので、結果が同じになるとは約束しません。
 - `--timeout-ms` は実時間を数えるので、シミュレーションが止まっている時間も数えます。一時停止のまま `--timeout-ms` が切れたシナリオは、`failed` でなく `incomplete` です。実行そのものは、所見 `timeout` で失敗します（終了コード 1）。`--timeout-ms` がなければ、クライアントが一時停止したままにした実行は、だれかが再開するか止めるまで止まったままです。だれも見ていない実行（CI）には `--timeout-ms` を付けます。
 - 時刻の呼び出しを拒否する理由は、どの実行でも同じものです（たとえば、進んでいるときの `Step` は `not-paused`。[simulation-events.md](simulation-events.md) の「理由のコード」）。
 

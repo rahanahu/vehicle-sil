@@ -716,14 +716,14 @@ TEST_CASE(a_run_that_fell_behind_real_time_is_a_warning_that_says_what_to_do)
 {
     const RunReport r = report_of(late_run());
     const std::string advice =
-        "; a device attached in real time got the ECUs' messages late by up to that. Lower the speed (speed, run --speed), "
+        ". Lower the speed (speed, run --speed), "
         "or find what is slow: an ECU whose step takes long needs a lighter step (a larger step of that ECU does not "
         "help), and many ECUs with small steps cost a round of synchronisation per step (larger ECU steps and a larger "
         "time_step_ms help then). The launcher cannot tell which participant is slow: leave ECUs out one at a time "
         "(--disable <name>) and compare\n";
     check_text(lines(r.findings),
-               "W 0 behind-real-time: the simulation fell behind real time: 37 of 100 paced steps of the launcher's "
-               "controller (10 ms each) began more than 10 ms (late_tolerance_ms) after the real time they stand for, the "
+               "W 0 behind-real-time: the simulation missed its pacing deadlines: 37 of 100 paced steps of the launcher's "
+               "controller (10 ms each) began more than 10 ms (late_tolerance_ms) after their scheduled wall-clock deadlines, the "
                "latest by 412 ms. The launcher does not catch up after a late step (the ECUs' periodic messages would leave "
                "in a burst): it goes on at the speed from there, so the simulation came 1000 ms behind in all and ran at 0.5 "
                "times real time (pauses not counted)" + advice);
@@ -739,8 +739,8 @@ TEST_CASE(a_run_that_fell_behind_real_time_is_a_warning_that_says_what_to_do)
     stalled.timing.slipped_ms = 4490;
     stalled.timing.late_ms = 4490;
     check_text(lines(assess_run(stalled)),
-               "W 0 behind-real-time: the simulation fell behind real time: 1 of 51 paced steps of the launcher's "
-               "controller (10 ms each) began more than 10 ms (late_tolerance_ms) after the real time they stand for, the "
+               "W 0 behind-real-time: the simulation missed its pacing deadlines: 1 of 51 paced steps of the launcher's "
+               "controller (10 ms each) began more than 10 ms (late_tolerance_ms) after their scheduled wall-clock deadlines, the "
                "latest by 4490 ms; when the run ended, the next step was 4490 ms overdue (the simulation was not moving). "
                "The launcher does not catch up after a late step (the ECUs' periodic messages would leave in a burst): it "
                "goes on at the speed from there, so the simulation came 4490 ms behind in all and ran at 0.1 times real time "
@@ -752,7 +752,7 @@ TEST_CASE(a_run_that_fell_behind_real_time_is_a_warning_that_says_what_to_do)
     // One late step is enough.
     RunOutcome once = late_run();
     once.timing.late_steps = 1;
-    CHECK(lines(assess_run(once)).starts_with("W 0 behind-real-time: the simulation fell behind real time: 1 of 100 paced"));
+    CHECK(lines(assess_run(once)).starts_with("W 0 behind-real-time: the simulation missed its pacing deadlines: 1 of 100 paced"));
     // Within the tolerance, or nothing paced: no finding.
     RunOutcome onTime = late_run();
     onTime.timing.late_steps = 0;
@@ -1117,17 +1117,17 @@ TEST_CASE(a_bridge_that_the_launcher_stopped_after_the_run_is_no_finding)
 
 TEST_CASE(a_time_command_in_a_run_that_is_connected_outside_is_one_note_about_the_first)
 {
-    // Such a run takes the command only with --time-policy free: the lock names what connects it.
+    // The lock names what connects the run outside. Free policy allows the pause.
     RunOutcome o = connected_run(stopped_bridge(0));
     o.time_lock = TimeLock{false, {"ETH"}, {}};
     o.time_changed = TimeChange{"pause", "stdin", 1200, std::nullopt, std::nullopt, std::nullopt};
     check_text(lines(report_of(o).findings),
                "N 0 outside-time-changed: --connect connects ETH to a real bus, which does not wait for the virtual time, "
-               "and with --time-policy free the run took the time command 'pause' from stdin at 1200 ms: the simulation "
+               "and the run took the time command 'pause' from stdin at 1200 ms: the simulation "
                "stood still while what is connected there went on in real time, so from then on it got the messages at "
                "the wrong times, and the bridge carried frames both ways all the while (frames from outside pile up while "
                "the simulation stands still). It is the first command of the run that paused, stepped or changed the "
-               "speed (the command events show each one). To keep the run to real time, leave --time-policy free out; to "
+               "speed (the command events show each one). To pace the simulation in real time, use speed 1 and keep it running; to "
                "pause, step or change the speed with nothing outside, run without --connect\n");
     // A note: the user chose it, so --strict passes too.
     CHECK(report_of(o).result() == RunResult::Passed);

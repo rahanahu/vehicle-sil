@@ -1013,7 +1013,6 @@ export class VsilTimeControlsElement extends Part {
       stepMs.disabled = rejected;
       untilMs.disabled = rejected;
       const controls = client.controls.get();
-      const speedView = speedFrontMismatch ? null : speedPref.get();
       const isIdle = idle();
       if (customPin && (customPin.idle !== isIdle || !tracker.isCurrent(customPin.pin))) {
         customPin = null;
@@ -1153,7 +1152,6 @@ export class VsilTimeControlsElement extends Part {
       }
 
       // Idle: the choice sets operator preferred speed for the next run, so "no run is going" does not apply.
-      // When idle real-time lock is active (e.g. outside bridge in draft), surface `realTimeLock.reason` visibly.
       if (speedFrontMismatch) {
         speed.disabled = true;
         speed.setAttribute('aria-disabled', 'true');
@@ -1167,17 +1165,9 @@ export class VsilTimeControlsElement extends Part {
         speed.disabled = false;
         speed.setAttribute('aria-disabled', 'false');
         setData(speed, 'caution', null);
-        const lockReason = speedView?.realTimeLock?.locked ? speedView.realTimeLock.reason : null;
-        if (lockReason) {
-          const text = reasonText(lockReason);
-          setData(speed, 'reason', lockReason.code);
-          speedWhy.textContent = text;
-          speedWhy.hidden = text === '' || isQuietReason(lockReason.code);
-        } else {
-          setData(speed, 'reason', null);
-          speedWhy.textContent = '';
-          speedWhy.hidden = true;
-        }
+        setData(speed, 'reason', null);
+        speedWhy.textContent = '';
+        speedWhy.hidden = true;
         speed.setAttribute('aria-describedby', speedWhy.id);
       } else {
         speed.disabled = false;

@@ -15,7 +15,7 @@ import sys
 import time
 from typing import Any, Callable
 
-from .common import allowed_map, emit, features, result_participants, run_check, version
+from .common import allowed_map, emit, features, outside_time_refusal, result_participants, run_check, version
 from .timeline import write_manual_timeline, write_scenario_timeline
 
 
@@ -163,6 +163,15 @@ class _RunContext:
             time_epoch=self.time_epoch, **extra,
         ))
 
+    def refuse_outside_time_command(self, cmd: dict) -> bool:
+        command = cmd.get("command")
+        if self.outside_locked and command in ("pause", "step", "run_until"):
+            emit(self.next_ev("command", run=self.run_id, command=command, source="stdin", accepted=False,
+                              reason="outside-real-time", id=cmd.get("id"), time_epoch=self.time_epoch,
+                              message=outside_time_refusal(command)))
+            return True
+        return False
+
     def emit_state(self, phase_name: str) -> None:
         self.state_rev += 1
         outside_rows = (
@@ -200,6 +209,7 @@ class _RunContext:
                 self.want_control,
                 outside_locked=self.outside_locked,
                 handed_over=self.handed_over,
+                outside_connected=self.outside_eth is not None,
             ),
             outside=outside_rows,
         ))
@@ -653,6 +663,8 @@ def _run_scenario_phase(ctx: _RunContext) -> tuple[bool, int | None]:
                 if ctx.ctrl_server is not None:
                     ctx.ctrl_server.stop()
                 return True, 0
+            if ctx.refuse_outside_time_command(cmd):
+                continue
             cname = cmd.get("command")
             if cname == "stop":
                 ctx.stop_reqs = max(ctx.stop_reqs, 2 if cmd.get("force") is True else 1)
@@ -1108,6 +1120,9 @@ def execute_run(
         if asked_run is not None and asked_run != run_id:
             emit(next_ev("command", command=cname, source="stdin", accepted=False,
                          reason="run-changed", asked_run=asked_run, id=cmd.get("id"), message="not current run"))
+            continue
+
+        if ctx.refuse_outside_time_command(cmd):
             continue
 
         if cname == "stop":

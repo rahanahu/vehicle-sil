@@ -79,33 +79,31 @@ The run request below connects a second independent network. A CLI selection for
 
 A run is connected outside the simulation if at least one of these holds:
 
-- `--connect` or `--connect-virtual` connects a network (a target other than `none`).
+- A network has an external target in the request file or via `--connect` or `--connect-virtual`. A virtual Ethernet NIC alone counts even when the physical target is `none`.
 - The file has an enabled participant with `role: bridge` (also one with `describe: false`). A participant that is disabled (`enabled: false`, `--disable`) does not count.
 
-What is connected there does not wait for the virtual time, so by default such a run keeps real time. `--time-policy` chooses:
+External devices continue on wall-clock time. Both policies accept an explicit `--speed` or request-file `speed`, including `0.5`, `2`, `10`, and `max`. A speed other than 1 produces the note `outside-not-real-time`. The bridge still forwards frames both ways. Check that the connected devices and buses can handle the message timing and traffic rate at the selected speed.
 
-| `--time-policy` | Speed of the run | `--speed` other than 1, `--start-paused`, `--after-scenario pause` |
+| `--time-policy` | Starting speed when omitted | `--start-paused` and `--after-scenario pause` |
 |---|---|---|
-| `realtime` (the default) | 1. The note `outside-speed-set` reports the change when the default would be as fast as possible. | The error `outside-real-time` of the check: nothing starts. (`--start-paused` goes with `--control` or `--stdin-commands`; alone it is a usage error, exit code 4, before this check. The same applies to `--after-scenario pause` / `after_scenario: "pause"` in `run`.) |
-| `free` | As in any run: `--speed`, or else `speed` in the run request, or else as fast as possible. | Accepted. The note `outside-not-real-time` says that the run is not in real time. |
+| `realtime` (the default) | 1x. `outside-speed-set` reports when this replaces the ordinary default. | The check fails with `outside-real-time`. Both options require `--control` or `--stdin-commands` in `run`. |
+| `free` | The entry point's ordinary default. CLI and Python runs default to `max`, and the GUI defaults to 1x. | Accepted when the usual requirements are met. The check reports `outside-not-real-time`. |
 
-- `--time-policy` has no effect on a run that is not connected outside.
-- `check`, `run` and `test` take it. `check` and `run` use the run request and the command-line options. `check --json` has the decision in `time_lock` (see [simulation-check.md](simulation-check.md#json---json)).
-- `test` runs each scenario as fast as possible, but at speed 1 when the file has an enabled `role: bridge` participant (the note `outside-speed-set`). The table of `test` then has the note `test-speed-set` after it, once for all the runs. To run them as fast as possible all the same, pass `--time-policy free` or `--disable` the bridge.
-- `free` changes only what you may do with the time. The bridge still carries frames both ways: while the simulation is paused, frames from outside pile up, and what the ECUs sent before stays sent.
-- The notes do not fail a run with `--strict`.
-- A real-time participant of your own (an ECU or a `role: test` participant without a step) does not make the run keep real time.
+- `check`, `run` and `test` take `--time-policy`. It applies to external connections. `check --json` reports the pause and step restriction and its causes in `time_lock`. See [check JSON](simulation-check.md#json---json).
+- `test` also takes an explicit `speed` in `--request`. With speed omitted it uses 1x for externally connected runs under `realtime` and `max` otherwise. `test-speed-set` summarizes runs that used the 1x default.
+- With `free`, frames from outside can accumulate while the simulation is paused. The bridge continues forwarding frames.
+- Notes do not fail `--strict`. An unsynchronized ECU or test participant does not activate this policy by itself.
 
-The commands during the run (stdin, a Control Server client, the GUI) follow the same choice:
+The same restrictions apply to commands from stdin, the Control Server, and the GUI.
 
 | Command | `realtime` (the default) | `free` |
 |---|---|---|
-| `pause`, `step`, `run_until`, `speed` other than 1 (also `max`) | Refused with the reason `outside-real-time`. Nothing changes. | Accepted. The run ends with the note `outside-time-changed`. |
-| `resume`, `speed` 1 | Accepted (they change nothing). | Accepted. |
-| `stop` | Accepted. | Accepted. |
+| `pause`, `step`, `run_until` | Refused with `outside-real-time`. | Accepted subject to the usual command rules. |
+| `speed` | Accepts 0.000001 through 1000000, or `max`. | Same range. |
+| `resume`, `stop` | Accepted subject to the usual command rules. | Same rules. |
 
-- The answer is the same from every entry, with a scenario or without: in `serve [--once]` the `command` event has `accepted: false` and `reason: "outside-real-time"`, a Control Server client gets `FAILED_PRECONDITION` with that reason (see "In a run that is connected outside" in [control-api.md](control-api.md#in-a-run-that-is-connected-outside)), and under `run --stdin-commands` a refused stdin line is a line on stderr. The message says what to do: start the run again with `--time-policy free`, or without the connection.
-- The `state` event says it before you send anything: with `realtime`, `allowed.pause`, `allowed.step` and `allowed.run_until` have `ok: false` with that reason, and `allowed.speed` has `min` and `max` 1. With `free` they have `ok: true` and a `caution` with the code `outside-not-real-time` (see "The `state` event" in [simulation-events.md](simulation-events.md#the-state-event)).
+- On refusal, `serve [--once]` emits a `command` event with `accepted: false` and `reason: "outside-real-time"`. The Control Server returns `FAILED_PRECONDITION` with that reason. `run --stdin-commands` reports the refusal on stderr. See [Control API](control-api.md#in-a-run-that-is-connected-outside).
+- The `state` event reports whether each command is available. Either policy advertises the full speed range and the `outside-not-real-time` caution for speed. Under `free` the accepted pause, step, and run-until commands also carry this caution. See [state events](simulation-events.md#the-state-event).
 - A run with a scenario (`--scenario`) follows this table too, for stdin commands and for Control Server clients alike. Only a client's write is rejected for the scenario (reason `scenario-running`; see "While a scenario runs" in [control-api.md](control-api.md#while-a-scenario-runs)).
 - A command that arrives before the launcher has read the configuration file waits, and is answered once the file is read: nothing gets past the rule by being early (see "When time commands are accepted" in [simulation-events.md](simulation-events.md#when-time-commands-are-accepted)).
 - `outside-time-changed` is written once, when the run ends: it names the first accepted command that paused or stepped the simulation or set a speed other than 1, where it came from and the virtual time it came at (the `command` events show every command). `resume`, a speed of 1 and `--start-paused` itself do not count.
@@ -118,11 +116,11 @@ In a manual run with one or more connected CAN buses, you can start standby SIL 
 
 | Item | Supported scope and behavior |
 |---|---|
-| Run mode | Manual runs without a static scenario (and not while a dynamic scenario is running), using a local SIL Kit registry (not an external or network registry), `--time-policy realtime` (default, real-time locked), simple CAN (not detailed CAN, not selective `faults:`, and not external LIN or Ethernet bridges), and launcher-managed, described virtual-time ECUs (`ecu_main` advertising `"autonomous-batch-start"`). `--time-policy free` is not supported for this mode. |
+| Run mode | Manual runs without a static scenario (and not while a dynamic scenario is running), using a local SIL Kit registry (not an external or network registry), `--time-policy realtime` (the default), simple CAN (not detailed CAN, not selective `faults:`, and not external LIN or Ethernet bridges), and launcher-managed, described virtual-time ECUs (`ecu_main` advertising `"autonomous-batch-start"`). `--time-policy free` is not supported for this mode. |
 | Connected buses | Any number of connected CAN buses (not limited to a fixed count), including all-bus, partial-bus, split-bus, and mixed external/virtual CAN topologies. Generated bridges (`bridge.<network>`) stay outside virtual-time synchronization, keep running across ECU start, stop, and restart, and are never added, stopped individually, or replaced mid-run. If a generated bridge exits during the run (even with exit code 0), the run aborts with `connect-lost`. |
 | Assignments and validation | Independent CAN buses are checked using each bus's own effective assignments, so the same CAN ID on separate independent buses is not treated as a global conflict. Mid-run start checks the run's generated-bridge provenance, active participants, and effective assignments both during preparation and immediately before spawning the child process, rejecting unknown origins, mismatches, or unknown active occupants without spawning. |
 | Joining and restarts | A participant is considered joined once the launcher confirms it is running, ready, connected with a new generation, matching the Hub, and alive with monitoring established—not from the first external frame, first step, or UI display. Same-name restart creates a new generation (`incarnation` / `connection_id`) distinct from a same-generation reconnect; stale writes or stops targeting an earlier generation are rejected rather than forwarded to the new generation. One-shot `initial_inputs` are applied once. Reuse is refused while cleanup of the previous process is unconfirmed (`peer-start-reap-unconfirmed`). |
-| Stopping the last virtual ECU | In a real-time locked run, stopping the last live virtual ECU closes intake for individual peer operations and dynamic scenarios and ends the run (via `StopPeer`, this requires `admin`; `operator` is refused with `admin-required`). Pure-SIL runs without external time lock keep 0-ECU pause and mid-run rejoin. |
+| Stopping the last virtual ECU | With an external connection under the `realtime` policy, stopping the last live virtual ECU closes intake for individual peer operations and dynamic scenarios and ends the run (via `StopPeer`, this requires `admin`; `operator` is refused with `admin-required`). Pure-SIL runs without external time lock keep 0-ECU pause and mid-run rejoin. |
 
 > [!WARNING]
 > **Prepare external transmission safety before calling Start.** Once a start operation begins, the ECU may transmit frames to the external bus before completion is reported. A failed or timed-out Start cannot undo frames that have already been transmitted. Start is never retried automatically. Inspect the target Run, the ECU generation and state, the cleanup result, and the reception or behavior on the connected bus.

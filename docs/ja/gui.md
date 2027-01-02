@@ -450,8 +450,10 @@ GUI サーバーはプロセスを起動できます（設定ファイルに書�
 | 終了の後 | 「結果」のカード | 時間の進み方（速度、仮想時間、かかった実時間、実際の速度、一時停止していた時間、速度を合わせたときの遅れ）を見ます。 |
 
 - ランチャーの `time-commands`、`stdin-run-until`、`state`、`speed`、`start-paused` は起動時に必須として確かめるので、サーバーはコマンドごとには確かめません。
-- GUI が `speed` なしで始めた実行は実時間（`1`）で進みます。ランチャーの既定（`max`）はコマンドラインと Python のものです。サーバーは既定を `api/app` の `limits.speed_default` で伝えます。
-- シミュレーションの外につながる実行（ファイルに `role: bridge` の participant がいる、または実行の要求に `connect` がある）では、ランチャーが、一時停止、ステップ、1 以外の速さを、理由 `outside-real-time` で断ります。コマンドラインのときと同じです（[simulation-connect.md](simulation-connect.md#外につながる実行の時間--time-policy) の「外につながる実行の時間（`--time-policy`）」）。これはランチャーの規則です。GUI サーバーは自分の規則を持たず、答えを中継します。要求の `time_policy`（`"free"`）がこれを外し、実行が実時間を守るかは、照合の `time_lock` が言います。「時刻」のカードは、一時停止とステップの下にランチャーの理由を出し、「等速」のほかの速さは選べません（カードが、この実行で選べる速さは等速だけだと言います）。
+- `speed` を省略すると、GUI は等速（`1`）で実行します。
+  コマンドラインと Python での既定値は `max` ですが、外部接続があり `realtime` 方針を使う場合は `1` です。
+  サーバーは GUI の既定値を `api/app` の `limits.speed_default` で伝えます。
+- 外部接続があり、方針が既定の `realtime` の場合、一時停止、ステップ送り、指定時刻までの実行は理由 `outside-real-time` で断られます。ランチャーが `time_lock` で制限を示し、GUI サーバーが中継します。速さは変更できます。一時停止やステップ送りを使うには要求に `time_policy: "free"` を設定します。[外につながる実行の時間](simulation-connect.md#外につながる実行の時間--time-policy)
 - 時間の操作ごとの、使えるか、使えない理由、ステップと速さの範囲は、クライアントのライブラリの `controls` から来ます（[gui/client/README.ja.md](../../gui/client/README.ja.md) および「[操作の理由コード・注意コードと `--time-policy`](gui-custom-screen.md#操作の理由コード注意コードと---time-policy)」）。画面は自分の規則を持ちません。画面に言葉のある理由は画面の言語で、ほかの理由はランチャーの英語の文のままで出ます。注意（コマンドは受け付けるが、先に知っておくとよいこと。`outside-not-real-time` など）も同じ場所に出ます。
 - 途中から開いた画面や、別のタブも、同じ時間の状態を表示します（サーバーの要約に、最後の `time` と `command` のイベントがあるため）。
 - 指摘 `behind-real-time` と `coarse-time-step` は、ほかの指摘と同じく結果の指摘に表示されます。
@@ -487,7 +489,7 @@ GUI サーバーはプロセスを起動できます（設定ファイルに書�
 
 | リクエスト | すること |
 |---|---|
-| `POST api/run` の `speed`、`start_paused` | ランチャーの `--speed`、`--start-paused`。`speed` なしで始めた実行は実時間（`1`）で進みます。GUI から始める実行は既定で実時間、コマンドラインと Python から始める実行は既定で `max` です（成功時は `{instance, run_id}` の Ack を返し、照合失敗時は前の実行画面を消さずに同期で `422 check-failed` を返します） |
+| `POST api/run` の `speed`、`start_paused` | ランチャーの `--speed`、`--start-paused`。`speed` を省略すると、GUI は等速（`1`）で実行します。コマンドラインと Python での既定値は `max` ですが、外部接続があり `realtime` 方針を使う場合は `1` です。成功時は `{instance, run_id}` の Ack を返します。照合に失敗した場合は、前の実行画面を消さずに同期で `422 check-failed` を返します。 |
 | `POST api/time` `{"run_id": "<run_id>", "instance": "<instance>", "command": "pause"}` または `"resume"` | 一時停止、再開（`{run_id, command}` の Ack を返す） |
 | `POST api/time` `{"run_id": "<run_id>", "instance": "<instance>", "command": "step", "ms": <ms>}` | ステップ実行（一時停止している間だけ。ランチャーがステップ幅の倍数に切り上げ、`{run_id, command}` の Ack を返す） |
 | `POST api/time` `{"run_id": "<run_id>", "instance": "<instance>", "command": "run_until", "at_ms": <ms>}` | `at_ms` まで進めて一時停止（一時停止中・実行中のどちらでも可。`{run_id, command}` の Ack を返す） |
@@ -717,7 +719,7 @@ ECU が宣言した変数（[control-api.md](control-api.md) の「ECU の変数
 | 変数の値 | GUI サーバーが読んだ時点の最後の値で、全部の値の記録ではありません（速いシミュレーションでは、間の値は届きません）。 |
 | 終了の後に残る値 | 最後に読めた値で、ランチャーが Control Server を閉じるのが早ければ、終了時の値より少し古いことがあります。 |
 | リポジトリの外にインストールした GUI サーバー | `vehicle-sil-gui`（grpcio、protobuf に依存）を入れただけでは足りません。一致する gRPC のスタブ（下記）も必要で、なければ起動しません。 |
-| ネットワークを外につなぐ | 見本の画面は、つなぐ先を選ぶだけで、いつも実時間を保ちます（`time_policy` を送りません）。自作の画面は送れます（gui/protocol/README.ja.md の「ネットワークを外につなぐ」）。 |
+| ネットワークを外につなぐ | 見本の画面は既定の `realtime` 方針を使います。自作画面では `time_policy` を送って一時停止やステップ送りを有効にできます。どちらでも速度を指定できます。[GUI プロトコル](../../gui/protocol/README.ja.md) |
 | Windows | 起動と照合だけを確認しています（`scripts/package.py verify`）。 |
 
 - **gRPC のスタブ**: GUI サーバーには、ビルド済みのツールの `vehicle-sil-gui`（スタブを同梱）か、リポジトリの中で動かす GUI サーバー（`uv sync` の後の `uv run vehicle-sil-gui`）が必要です。リポジトリの中では、gRPC のスタブを `proto/` から `grpcio-tools` で作るためです。

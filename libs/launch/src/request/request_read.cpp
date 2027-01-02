@@ -128,8 +128,8 @@ public:
                 else
                 {
                     error("value", doc().line(child),
-                          "time_policy must be \"realtime\" (a run that is connected outside the simulation goes at speed "
-                          "1; the default) or \"free\" (its speed and time can be changed), not " +
+                          "time_policy must be \"realtime\" (default, disallows pausing and stepping with external "
+                          "connections) or \"free\" (allows those operations), not " +
                               shown_value(child));
                 }
             }

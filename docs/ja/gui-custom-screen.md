@@ -619,7 +619,7 @@ function readObserved(row: SweepCaseResult, required: readonly string[]) {
 | `paused` | クライアント | `pause` | すでに一時停止中（Pause を押しても何も変わらない）。 |
 | `not-paused` | クライアント / ランチャー | `resume`、`step`、`run_until` | `resume`（クライアント）: 一時停止していない。`step`（ランチャー）: ステップ実行には一時停止が必要。`run_until`（クライアント / ランチャー）: 走行中、または停止点（`paused_at_ns`）が未確定（高水準の `controls.run_until`。低水準 API は従来の契約を維持）。 |
 | `not-set-up` | ランチャー | `step`、`run_until` | 参加者の立ち上げがまだ終わっていない（セットアップ完了後に解放される）。 |
-| `outside-real-time` | ランチャー | `pause`、`step`、`run_until` | シミュレーションの外につながる実行（`--connect` または有効な `role: bridge`）が既定の `--time-policy realtime` で動いている。`controls.speed` は `ok: true` のまま `min: 1, max: 1, fastest: false` になる（`1` 以外の速度を送るとランチャーから `outside-real-time` で拒否される）。受け付けるのは `resume`、`speed: 1`、`stop` のみ。 |
+| `outside-real-time` | ランチャー | `pause`、`step`、`run_until` | 外部接続があり、既定の `realtime` で動いています。速度はランチャーが示す範囲内で変更できます。 |
 | `unsupported` | クライアント | `pause`、`resume`、`step`、`run_until`、`speed`（および変数の `write`） | この実行の `state` イベントがランチャーからまだ届いていない、`state.allowed` にその操作の項目がない、または（高水準の `run_until` で）`time_epoch` が欠落・不正（低水準 API は従来の契約を維持）。 |
 | `refused` | クライアント（フォールバック） | 任意 | サーバーまたはランチャーの `allowed` が `reason` コードなしで `ok: false` を返した場合のフォールバック。 |
 
@@ -629,14 +629,14 @@ function readObserved(row: SweepCaseResult, required: readonly string[]) {
 
 | コード | 発行元 | 対象の操作 | 意味 |
 |---|---|---|---|
-| `outside-not-real-time` | ランチャー | `pause`、`step`、`run_until`、`speed` | 外部接続された実行が `time_policy: 'free'` で動いている。操作は受け付けられるが、外部機器は仮想時間を待たずブリッジは双方向転送を続ける（最初の操作後、実行終了時に注記 `outside-time-changed` が付く）。 |
+| `outside-not-real-time` | ランチャー | `speed`。方針が `free` の場合は `pause`、`step`、`run_until` にも付きます。 | 操作は受け付けられます。外部機器は実時間で動き、ブリッジはフレームの転送を続けます。 |
 | `command-changes-allowed` | GUI サーバー | `save` | GUI サーバーが `--allow-command-changes` で起動されている。保存で実行コマンドの変更や新規ファイル作成が可能になり、トークンを持つ者（`--no-auth` 下では任意のローカルプロセス）がこのユーザー権限でコマンドを実行できる。 |
 
 **`--time-policy` の優先順位と `free` 時の既定速度（`max`）:**
 
 - **優先順位**: CLI で明示した `--time-policy`（`--time-policy realtime` を明示した場合を含む）は、`--request` ファイル内の `time_policy` より優先されます。どちらにも指定がない場合（または GUI の `Intent.time_policy` を省略した場合）の既定は `realtime` です。
-- **`realtime`（既定）のとき**: 外部接続がある場合（`connect` または有効な `role: bridge`）、速度は `1`（実時間）に固定されます。速度を省略すると注記 `outside-speed-set` 付きで `1` で実行され、`1` 以外の速度・`start_paused: true`・`after_scenario: 'pause'` は照合エラー `outside-real-time` になります。
-- **`free` のとき**: 時間ロックが外れるため、速度は通常の非ロック時と同じ既定に従います — 明示した `speed` / `--speed`、なければ起動元の既定（GUI サーバーからは `1` の実時間、CLI と Python からは `max` の最速）。CLI・Python で一時停止やステップを許可しつつ実時間で動かしたい場合は `time_policy: 'free'` と `speed: 1` の両方を明示し、GUI から最速にしたい場合は `speed: 'max'` を渡してください。
+- **`realtime`（既定）のとき**、外部接続があり速度を省略すると速さ 1 で動きます。`speed` や `--speed` で指定した速さは適用されます。`start_paused: true` と `after_scenario: "pause"` は照合エラー `outside-real-time` になります。
+- **`free` のとき**、一時停止とステップ送りに通常の条件が適用されます。速さの既定値は、GUI で 1、CLI と Python で `max` です。CLI や Python から `free` の実行を実時間で進めるには、速度に 1 を指定します。
 
 
 ## 関連するドキュメント

@@ -1172,7 +1172,7 @@ def test_connect_examples(tmp_path: Path) -> None:
         status, body = await c.post("api/check", req)
         check_example("check-connect", http(
             "A check with ETH_EXT connected to a listed target: networks[].outside says where, and time_lock "
-            "that the run keeps real time.", "POST", "api/check", req, status, body), gui, tools)
+            "reports the pause and step restriction.", "POST", "api/check", req, status, body), gui, tools)
         sock = await c.ws()
         await sock.until(is_synced)
         status, body = await c.post("api/run", req)

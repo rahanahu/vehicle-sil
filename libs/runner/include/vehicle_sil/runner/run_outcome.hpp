@@ -515,11 +515,10 @@ struct RunOutcome
     std::vector<RunOutside> outside{};
     /// The first time command of the simulation that changed how its time goes (a pause, a step, a
     /// run_until, a speed other than 1), if any: TimeCommands::first_time_change() once the
-    /// simulation is over. The notes outside-time-changed (a run that is connected outside, which
-    /// accepts such a command only with --time-policy free) and unsynchronized-time-changed (a run
-    /// with real_time_peers).
+    /// simulation is over. Used by the notes outside-time-changed (external connections) and
+    /// unsynchronized-time-changed (real_time_peers).
     std::optional<TimeChange> time_changed{};
-    /// CheckReport::time_lock of the run: whether it kept to real time, and what connected it
+    /// CheckReport::time_lock of the run: its pause and step restriction, and what connected it
     /// outside the simulation.
     config::TimeLock time_lock{};
     /// The participants of the file that ran in real time (detail::real_time_peers()).

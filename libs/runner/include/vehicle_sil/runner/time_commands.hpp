@@ -197,7 +197,7 @@ public:
     /// Live ControlServer Operation::Write refusal under this object's mutex (reflects
     /// ControlSituation::handed_over). Thread safe.
     [[nodiscard]] std::optional<Decision> write_refusal() const;
-    /// Whether this run is connected outside the simulation, and whether that keeps it to real time
+    /// Whether this run is connected outside the simulation, and whether that restricts pause and step
     /// (ControlSituation::time_locked for `lock.locked`; time_free for a lock that names something
     /// and is not locked). For the run: once, right after it has read the configuration and
     /// before anything of it starts (run_file(): from the check, before --describe). Tells

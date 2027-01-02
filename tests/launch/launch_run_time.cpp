@@ -134,17 +134,17 @@ void late(const Options& o)
     require(contains(json, "      \"severity\": \"warning\",\n      \"code\": \"behind-real-time\",\n      \"file\": \"sim.yaml\",\n"
                            "      \"line\": null,\n      \"participant\": null,\n"),
             "a warning about no participant (the launcher cannot tell which one is slow):\n" + json);
-    const auto messageAt = json.find("\"message\": \"the simulation fell behind");
+    const auto messageAt = json.find("\"message\": \"the simulation missed its pacing deadlines");
     require(messageAt != std::string::npos, "the warning's message:\n" + json);
     const std::string message = json.substr(messageAt + 11, json.find('\n', messageAt) - messageAt - 11);
-    const std::string expected = "\"the simulation fell behind real time: " + json_value(json, "late_steps") +
+    const std::string expected = "\"the simulation missed its pacing deadlines: " + json_value(json, "late_steps") +
                                  " of 30 paced steps of the launcher's controller (10 ms each) began more than 10 ms "
-                                 "(late_tolerance_ms) after the real time they stand for, the latest by " +
+                                 "(late_tolerance_ms) after their scheduled wall-clock deadlines, the latest by " +
                                  json_value(json, "max_late_ms") +
                                  " ms. The launcher does not catch up after a late step (the ECUs' periodic messages would "
                                  "leave in a burst): it goes on at the speed from there, so the simulation came " +
                                  json_value(json, "slipped_ms") + " ms behind in all and ran at " + json_value(json, "actual_speed") +
-                                 " times real time (pauses not counted); ";
+                                 " times real time (pauses not counted). ";
     require(message.rfind(expected, 0) == 0, "the warning:\n" + message + "\nexpected to start with\n" + expected);
     // --strict fails on it; the events have it before the participants are ended, and the time
     // events count the late steps as they come.
@@ -521,8 +521,7 @@ void speed_change(const Options& o)
 }
 
 /// A participant with role: bridge in the file: the run is connected outside the simulation, so it
-/// keeps real time (speed 1) whatever speed the file has, in test too; --time-policy free and
-/// --disable lift that.
+/// defaults to speed 1 under realtime policy and honors explicit speeds in run and test.
 void own_bridge(const Options& o)
 {
     const fs::path dir = scenario_dir(o,
@@ -554,13 +553,10 @@ void own_bridge(const Options& o)
     require(contains(out, "\"timing\": {\n    \"speed\": 4,\n") && !contains(out, "\"outside-") &&
                 contains(out, "\"time_lock\": {\n      \"locked\": false,\n      \"because\": []\n"),
             "--disable Gateway: nothing connects the run outside:\n" + out);
-    fs::remove(dir / "gateway.pid");
-    const Captured refused = launch(o, {"run", "--json", "--speed", "2", "sim.yaml"}, dir);
-    expect_code(refused, 1, "run --speed 2 with a role: bridge participant");
-    require(contains(refused.standard_output, "\"result\": \"check_failed\"") &&
-                contains(refused.standard_output, "\"code\": \"outside-real-time\"") &&
-                contains(refused.standard_output, "--speed 2 is refused") && !fs::exists(dir / "gateway.pid"),
-            "outside-real-time, and nothing started:\n" + refused.standard_output);
+    out = ran({"run", "--json", "--speed", "2", "sim.yaml"}, 0, "run --speed 2 with a role: bridge participant");
+    require(contains(out, "\"timing\": {\n    \"speed\": 2,") &&
+                contains(out, "\"code\": \"outside-not-real-time\"") && !contains(out, "outside-speed-set"),
+            "a role: bridge run honored the explicit speed:\n" + out);
     expect_code(launch(o, {"run", "--speed", "1", "sim.yaml"}, dir), 0, "run --speed 1 with a role: bridge participant");
     // test: each run at speed 1 too (it is as fast as possible otherwise), and the command to run
     // one alone is one that run takes.
@@ -571,12 +567,24 @@ void own_bridge(const Options& o)
     require(contains(out, "run it alone: vehicle_sil_launch run sim.yaml --scenario scn/a.yaml --stop-at-ms 200\n") &&
                 contains(out, "note: sim.yaml: 1 of 1 runs went at speed 1 (real time), not as fast as possible: ") &&
                 contains(out, "The first of them (scenario scn/a.yaml) says why: participant 'Gateway' is a bridge") &&
-                contains(out, "pass --time-policy free if ") && contains(out, " [test-speed-set]\n"),
+                contains(out, "set it explicitly") && contains(out, " [test-speed-set]\n"),
             "test at speed 1: the run alone takes no --speed max, and a note says why the test is not as fast as possible:\n" + out);
     out = ran({"test", "sim.yaml", "scn", "--json"}, 1, "test --json with a role: bridge participant");
     require(contains(out, "\"speed\": 1,") && !contains(out, "\"speed\": \"max\",") && contains(out, "\"code\": \"outside-speed-set\"") &&
                 contains(out, "not as fast as possible"),
             "test --json at speed 1:\n" + out);
+    for (const std::string speed : {"2", "\"max\""})
+    {
+        write_file(dir / "bench.json", "{\"vehicle_sil_run_request\":1,\"speed\":" + speed + "}\n");
+        out = ran({"test", "sim.yaml", "scn", "--json", "--request", "bench.json"}, 1, "test --request with speed " + speed);
+        require(contains(out, "\"speed\": " + speed + ",") &&
+                    contains(out, "\"code\": \"outside-not-real-time\"") &&
+                    !contains(out, "outside-speed-set") && contains(out, "\"rerun_args\": ["),
+                "test ran the scenario at the request-file speed:\n" + out);
+        out = ran({"test", "sim.yaml", "scn", "--request", "bench.json"}, 1, "test rerun from the request file");
+        require(contains(out, "run it alone: vehicle_sil_launch run sim.yaml --scenario scn/a.yaml --request bench.json"),
+                "the rerun gets its speed from the same request file:\n" + out);
+    }
     out = ran({"test", "sim.yaml", "--time-policy", "free", "scn"}, 1, "test --time-policy free");
     require(contains(out, "run it alone: vehicle_sil_launch run sim.yaml --speed max --time-policy free --scenario scn/a.yaml --stop-at-ms 200\n"),
             "test --time-policy free: as fast as possible:\n" + out);

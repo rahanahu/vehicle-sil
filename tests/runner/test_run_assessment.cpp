@@ -1458,16 +1458,14 @@ TEST_CASE(behind_real_time_says_that_what_is_connected_outside_does_not_wait)
         }
         return std::string();
     };
-    const std::string plain = message(o);
-    CHECK(plain.find("a device attached in real time got the ECUs' messages late by up to that. Lower the speed") !=
-          std::string::npos);
+    o.timing.speed = 2.0;
+    CHECK(message(o).find("after their scheduled wall-clock deadlines") != std::string::npos);
     o.time_lock = TimeLock{true, {"ETH"}, {}};
-    CHECK(message(o).find("got the ECUs' messages late by up to that (--connect connects ETH to a real bus: what is "
-                          "connected there does not wait, so the run was that far off from it). Lower the speed") !=
+    const std::string external = message(o);
+    CHECK(external.find("--connect connects ETH to a real bus: the external devices continued on wall-clock time") !=
           std::string::npos);
-    // With --time-policy free the run is not kept to real time: the plain message.
-    o.time_lock = TimeLock{false, {"ETH"}, {}};
-    check_text(message(o), plain);
+    o.time_lock.locked = false;
+    check_text(message(o), external);
 
     // When a run aborted due to participant failure (participant-failed), behind-real-time
     // collapses to a concise 1-line summary instead of the verbose tuning paragraph.
@@ -1478,7 +1476,7 @@ TEST_CASE(behind_real_time_says_that_what_is_connected_outside_does_not_wait)
     aborted.participants[0].exit = ExitStatus{2, std::nullopt};
     const std::string aborted_msg = message(aborted);
     check_text(aborted_msg,
-               "the simulation fell behind real time before it aborted (3 of 100 paced steps late, max 40 ms, "
+               "the simulation missed its pacing deadlines before it aborted (3 of 100 paced steps late, max 40 ms, "
                "slipped 90 ms; see participant-failed above)");
     CHECK(aborted_msg.find("Lower the speed") == std::string::npos);
 
@@ -1487,7 +1485,7 @@ TEST_CASE(behind_real_time_says_that_what_is_connected_outside_does_not_wait)
     timed_out.end.simulation = SimulationEnd::Aborted;
     timed_out.end.timed_out = true;
     timed_out.end.timeout_ms = 3000;
-    check_text(message(timed_out), plain);
+    check_text(message(timed_out), external);
 }
 
 TEST_CASE(two_networks_whose_bridges_report_one_device_under_two_names_are_connect_target_shared)

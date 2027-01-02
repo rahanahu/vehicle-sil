@@ -796,8 +796,9 @@ void multi_bus_add_restart_swap_and_initial_inputs(const TestPaths& paths)
                            {{.name = "A", .executable = paths.test_ecu, .enabled = true},
                             {.name = "B", .executable = paths.test_ecu, .enabled = false}});
 
-        const launch::RunRequest asked =
+        launch::RunRequest asked =
             make_ext_run_request(sub, paths.connect_tools, {{"CAN0", "virtual:1"}}, /*strict=*/true);
+        asked.intent.speed = 2.0;
 
         const launch::RunReport report = run_ext_with_driver(
             asked, "1bus-control",
@@ -1649,8 +1650,9 @@ void diagnostic_ecu_and_failure_recovery_boundaries(const TestPaths& paths)
                            {{.name = "A", .executable = paths.test_ecu, .enabled = true},
                             {.name = "B", .executable = paths.test_ecu, .enabled = false}});
 
-        const launch::RunRequest asked = make_ext_run_request(
+        launch::RunRequest asked = make_ext_run_request(
             sub, paths.connect_tools, {{"CAN0", "virtual:1"}, {"CAN1", "virtual:2"}}, /*strict=*/true);
+        asked.intent.speed = 2.0;
 
         const launch::RunReport report = run_ext_with_driver(
             asked, "bridge-lost-exit0",
@@ -1723,9 +1725,10 @@ void final_ecu_stop_closure_scenario_exclusion_and_pure_sil_regression(const Tes
                            {{.name = "A", .executable = paths.test_ecu, .enabled = true},
                             {.name = "B", .executable = paths.test_ecu, .enabled = false}});
 
-        const launch::RunRequest asked = make_ext_run_request(
+        launch::RunRequest asked = make_ext_run_request(
             sub, paths.connect_tools, {{"CAN0", "virtual:1"}, {"CAN1", "virtual:2"}},
             /*strict=*/true, /*allow_scenarios=*/true, creds);
+        asked.intent.speed = 2.0;
 
         const launch::RunReport report = run_ext_with_driver(
             asked, "final-stop",

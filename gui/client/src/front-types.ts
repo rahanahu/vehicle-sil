@@ -410,7 +410,10 @@ export interface Intent {
    * (`target-not-listed`).
    */
   connect?: Record<string, ConnectSelection>;
-  /** A run connected outside keeps real time (`realtime`, the launcher's default) unless `free` is chosen. */
+  /**
+   * With external connections, `realtime` is the default policy. It uses 1x when speed is omitted and
+   * refuses pausing and stepping. Choose `free` to allow those operations.
+   */
   time_policy?: Open<'realtime' | 'free'>;
 }
 
@@ -479,7 +482,7 @@ export interface Outside {
   from_outside: number | null;
   /** Present and `'bridge'` for a `role: bridge` participant surfaced from `check.raw.time_lock.because`. */
   role?: 'bridge';
-  /** Present on `role: 'bridge'` rows: whether the run is locked to real time (`time_lock.locked`). */
+  /** Present on `role: 'bridge'` rows: whether the external time policy restricts pausing and stepping. */
   time_locked?: boolean;
 }
 

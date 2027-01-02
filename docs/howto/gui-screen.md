@@ -319,10 +319,10 @@ A `can` or `ethernet` network of your configuration file can be connected to a r
 
 | Element | What it shows or does |
 |---|---|
-| `<vsil-connect network="...">` | Where the network is connected in the next run. Add `network-kind="ethernet"` to show the independent **Physical NIC** and **Virtual NIC** dropdowns, both initially **None**. CAN uses a single dropdown that starts at **SIL Kit only (not connected)**. It asks for the list of targets only when you open it, and the list is that of the PC where the GUI server runs, not of the PC of the browser. After you choose, it shows what the check says about that choice, in the launcher's words (for example, that the run then keeps real time). **Start** of `<vsil-run-controls>` starts with the choice. |
+| `<vsil-connect network="...">` | Where the network is connected in the next run. Add `network-kind="ethernet"` to show the independent **Physical NIC** and **Virtual NIC** dropdowns, both initially **None**. CAN uses a single dropdown that starts at **SIL Kit only (not connected)**. It asks for the list of targets only when you open it, and the list is that of the PC where the GUI server runs, not of the PC of the browser. After you choose, it shows what the check says about that choice, in the launcher's words (for example, that an omitted speed defaults to 1x). **Start** of `<vsil-run-controls>` starts with the choice. |
 | `<vsil-outside>` | While the run goes, one row for each network that it connected: the link or the bus, the condition and the frame counts. Nothing when there is none. |
 
-A run connected outside keeps real time, so pause and step cannot be used. To use them anyway, and only when what is connected there can take messages that do not come in real time, set the time policy from a script of your own: `owner.draft.update({ time_policy: 'free' })`.
+With an external connection, select a starting speed with `owner.speedPreference.setPreferred(2)`. The default `realtime` policy restricts pause and step. To enable them, use `owner.draft.update({ time_policy: 'free' })` when the connected devices can tolerate the timing.
 
 A test bench can keep its choices in a [request file](../simulation-run.md#request-files---request). A script can read one into the choice of the next run, and save the choice as one; the GUI server writes no file:
 

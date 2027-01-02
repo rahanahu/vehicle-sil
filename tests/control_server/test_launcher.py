@@ -841,7 +841,7 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(clients, ["scenario"] * 5)
         self.assertEqual(operations, [])
 
-    def test_a_run_that_is_connected_outside_refuses_what_moves_its_time_away_from_real_time(self):
+    def test_connected_realtime_run_accepts_speed_and_refuses_pause_and_step(self):
         with Launch(LAUNCH, bridged_config("time_locked"), stop_at_ms=3600000) as launch:
             with Control(launch.address) as c:
                 launch.wait_for_event("phase", phase="running")
@@ -851,11 +851,8 @@ class LauncherTest(unittest.TestCase):
                     "pause at a time": lambda: c.low.pause(at=ms(100_000)),
                     "step": lambda: c._call(c._stub.Step, pb.StepRequest(duration_ns=ms(10).ns)),
                     "run until": lambda: c.sim.run_until(ms(100_000)),
-                    "set another speed": lambda: c.sim.set_speed(2.0),
-                    "set the speed max": lambda: c.sim.set_speed(None),
                     # The lock answers before the range of an argument does, as in the command event.
                     "step of 0": lambda: c._call(c._stub.Step, pb.StepRequest(duration_ns=0)),
-                    "set the speed 0": lambda: c.sim.set_speed(0.0),
                     "pause before 0": lambda: c._call(c._stub.Pause, pb.PauseRequest(at_ns=-1_000_000)),
                 }
                 for what, call in refusals.items():
@@ -863,9 +860,15 @@ class LauncherTest(unittest.TestCase):
                         call()
                     e = refused.exception
                     self.assertEqual((e.code, e.reason), (grpc.StatusCode.FAILED_PRECONDITION, "outside-real-time"), what)
-                    self.assertIn("this run is connected outside the simulation and keeps to real time", str(e), what)
-                # What keeps it in real time is taken, and so is a write (the lock is about the time).
+                    self.assertIn("this run is connected outside the simulation and uses --time-policy realtime", str(e), what)
+                self.assertEqual(c.sim.time().speed, 1.0)
                 self.assertFalse(c.sim.resume().paused)
+                for speed in (2.0, 10.0, None, 0.5):
+                    self.assertEqual(c.sim.set_speed(speed).speed, speed)
+                with self.assertRaises(ControlError) as refused:
+                    c.sim.set_speed(0.0)
+                self.assertEqual((refused.exception.code, refused.exception.reason),
+                                 (grpc.StatusCode.INVALID_ARGUMENT, ""))
                 self.assertEqual(c.sim.set_speed(1.0).speed, 1.0)
                 op = c.write(updates={"Engine": {"engine.throttle": 10.0}})
                 self.assertEqual(op.target("Engine").status, "applied")
@@ -875,7 +878,8 @@ class LauncherTest(unittest.TestCase):
                 allowed = launch.wait_for_event("state", phase="running")["allowed"]
                 for name in ("pause", "step", "run_until"):
                     self.assertEqual((allowed[name]["ok"], allowed[name]["reason"]), (False, "outside-real-time"), name)
-                self.assertEqual((allowed["speed"]["ok"], allowed["speed"]["min"], allowed["speed"]["max"]), (True, 1, 1))
+                self.assertEqual((allowed["speed"]["ok"], allowed["speed"]["min"], allowed["speed"]["max"]), (True, 1e-6, 1e6))
+                self.assertEqual(allowed["speed"]["caution"]["code"], "outside-not-real-time")
                 self.assertTrue(allowed["resume"]["ok"] and allowed["stop"]["ok"] and allowed["write"]["ok"])
                 launch.send({"command": "pause"})
                 told = launch.wait_for_event("command", command="pause", source="stdin")
@@ -888,19 +892,23 @@ class LauncherTest(unittest.TestCase):
             ("pause", "control_server", False, "outside-real-time"),
             ("step", "control_server", False, "outside-real-time"),
             ("run_until", "control_server", False, "outside-real-time"),
-            ("speed", "control_server", False, "outside-real-time"),
-            ("speed", "control_server", False, "outside-real-time"),
             ("step", "control_server", False, "outside-real-time"),
-            ("speed", "control_server", False, "outside-real-time"),
             ("pause", "control_server", False, "outside-real-time"),
             ("resume", "control_server", True, None),
+            ("speed", "control_server", True, None),
+            ("speed", "control_server", True, None),
+            ("speed", "control_server", True, None),
+            ("speed", "control_server", True, None),
+            ("speed", "control_server", False, "out-of-range"),
             ("speed", "control_server", True, None),
             ("pause", "stdin", False, "outside-real-time"),
             ("stop", "control_server", True, None),
         ])
         self.assertEqual(result["timing"]["speed"], 1)
         self.assertEqual(result["timing"]["paused_ms"], 0)
-        self.assertNotIn("outside-time-changed", [f["code"] for f in result["findings"]])
+        notes = [f for f in result["findings"] if f["code"] == "outside-time-changed"]
+        self.assertEqual([f["severity"] for f in notes], ["note"])
+        self.assertIn("the time command 'speed 2' from control_server", notes[0]["message"])
 
     def test_with_the_time_policy_free_a_run_that_is_connected_outside_takes_the_time_commands(self):
         with Launch(LAUNCH, bridged_config("time_free"), time_policy="free", speed=1, stop_at_ms=3600000) as launch:
@@ -911,7 +919,7 @@ class LauncherTest(unittest.TestCase):
                 for name in ("pause", "speed", "run_until"):
                     self.assertTrue(allowed[name]["ok"], name)
                     self.assertEqual(allowed[name]["caution"]["code"], "outside-not-real-time", name)
-                    self.assertIn("the run then ends with the note outside-time-changed", allowed[name]["caution"]["message"])
+                    self.assertIn("outside-time-changed", allowed[name]["caution"]["message"])
                 self.assertIsNone(allowed["resume"]["caution"])
                 self.assertIsNone(allowed["write"]["caution"])
                 # A refusal of another row has its code too: a step while the simulation goes.

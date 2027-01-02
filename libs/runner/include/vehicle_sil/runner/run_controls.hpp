@@ -415,7 +415,7 @@ public:
     /// Live ControlServer write refusal (returns reason::kScenarioRunning while scenario plays
     /// before handover, or empty once handed over / not a scenario). Thread safe.
     [[nodiscard]] std::optional<Decision> write_refusal() const { return time_.write_refusal(); }
-    /// Whether this run is connected outside the simulation and keeps to real time
+    /// External connections and their pause and step restriction
     /// (TimeCommands::set_time_lock()): once, right after the configuration has been read. Until
     /// then the time commands wait undecided; this decides them, each with its command event.
     void set_time_lock(const config::TimeLock& lock) { time_.set_time_lock(lock); }

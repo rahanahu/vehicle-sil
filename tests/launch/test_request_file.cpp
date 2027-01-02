@@ -170,6 +170,24 @@ TEST_CASE(a_request_file_accepts_independent_ethernet_interfaces)
     const auto virtual_only = time_lock(SimulationConfig{}, std::span(merged.intent.connect).subspan(1, 1),
                                         TimePolicy::Realtime);
     CHECK(virtual_only.locked && virtual_only.because() == list("B"));
+    for (const auto& connection : std::span(merged.intent.connect).first(2))
+    {
+        for (const auto policy : {TimePolicy::Realtime, TimePolicy::Free})
+        {
+            const auto lock = time_lock(SimulationConfig{}, std::span(&connection, 1), policy);
+            CHECK(lock.locked == (policy == TimePolicy::Realtime));
+            CHECK(lock.connected == list(connection.network));
+            const std::optional<double> default_speed = lock.locked ? std::optional<double>{1.0} : std::nullopt;
+            CHECK(planned_speed(lock, {}, {}) == default_speed);
+            for (const std::optional<double> speed : {std::optional<double>{2.0}, {10.0}, {}, {0.5}})
+            {
+                CHECK(planned_speed(lock, speed, {}) == speed);
+                const auto findings = time_lock_findings(lock, speed, {}, false, {});
+                CHECK(findings.size() == 1 && findings.front().severity == Severity::Note &&
+                      findings.front().code == "outside-not-real-time");
+            }
+        }
+    }
     CHECK(lines(time_lock_findings(virtual_only, {}, {}, true, {})).find("without --connect or --connect-virtual")
           != std::string::npos);
 
@@ -229,9 +247,8 @@ TEST_CASE(a_request_file_with_a_mistake_is_refused_with_the_file_and_the_line)
     wrong("\"connect\": {\"CAN1\": 1}", "connect: CAN1 must be a target as a text (\"CAN1\": \"physical:1\"; \"none\": SIL Kit "
                                         "only), not '1'");
     wrong("\"connect\": {\"CAN1\": null}", "connect: CAN1 must be a target as a text");
-    wrong("\"time_policy\": \"warn\"", "time_policy must be \"realtime\" (a run that is connected outside the simulation goes "
-                                       "at speed 1; the default) or \"free\" (its speed and time can be changed), not the text "
-                                       "\"warn\"");
+    wrong("\"time_policy\": \"warn\"", "time_policy must be \"realtime\" (default, disallows pausing and stepping with "
+                                       "external connections) or \"free\" (allows those operations), not the text \"warn\"");
     wrong("\"time_policy\": true", "time_policy must be \"realtime\"");
     wrong("\"speed\": \"fast\"", "speed must be a number of simulation seconds per wall-clock second from 0.000001 to 1000000 "
                                  "(1: real time, 2: twice as fast) or \"max\" (as fast as possible), not the text \"fast\"");
@@ -415,40 +432,25 @@ TEST_CASE(the_way_out_of_the_time_lock_names_the_request_file_for_the_networks_i
     origin.fields = {"connect", "speed"};
     origin.connected = {"CAN", "ETH"};
     // Every connected network is the file's: the user typed no --connect to leave out.
-    check_text(lines(time_lock_findings(TimeLock{true, {"CAN", "ETH"}, {}}, two, 1.0, true, origin)),
-               "E outside-real-time: connect in bench.json connects CAN and ETH to a real bus, which does not wait for the virtual "
-               "time, so the run goes at speed 1: speed 2 in bench.json is refused. Take speed out of bench.json, or pass "
-               "--speed 1; to go at another speed, take CAN and ETH out of connect in bench.json, or pass --connect CAN=none "
-               "--connect ETH=none, or " + freely + "\n"
-               "E outside-real-time: connect in bench.json connects CAN and ETH to a real bus, which does not stand still: "
-               "--start-paused is refused. To stop the simulation and look at it, take CAN and ETH out of connect in "
-               "bench.json, or pass --connect CAN=none --connect ETH=none, or " + freely + "\n");
-    // The note about the default speed still names the request's connection.
+    const std::string both = lines(time_lock_findings(TimeLock{true, {"CAN", "ETH"}, {}}, two, 1.0, true, origin));
+    CHECK(both.find("N outside-not-real-time: connect in bench.json connects CAN and ETH to a real bus") != std::string::npos);
+    CHECK(both.find("speed 2 in bench.json runs the simulation at that speed") != std::string::npos);
+    CHECK(both.find("E outside-real-time: connect in bench.json connects CAN and ETH to a real bus, which does not stand still: "
+                    "--start-paused is refused. To stop the simulation and look at it, take CAN and ETH out of connect in "
+                    "bench.json, or pass --connect CAN=none --connect ETH=none, or " + freely) != std::string::npos);
     origin.fields = {"connect"};
     origin.connected = {"CAN"};
-    check_text(lines(time_lock_findings(TimeLock{true, {"CAN"}, {}}, {}, 2.0, false, origin)),
-               "N outside-speed-set: connect in bench.json connects CAN to a real bus, which does not wait for the virtual time: the "
-               "run goes at speed 1 (real time), not at the default speed 2. To go at another speed, take CAN out of "
-               "connect in bench.json, or pass --connect CAN=none, or " + freely + "\n");
+    CHECK(lines(time_lock_findings(TimeLock{true, {"CAN"}, {}}, {}, 2.0, false, origin))
+              .starts_with("N outside-speed-set: connect in bench.json connects CAN to a real bus"));
     // One network of the file, one of the command line, and a bridge of the configuration.
-    check_text(lines(time_lock_findings(TimeLock{true, {"ETH", "CAN"}, {"Gateway"}}, {}, 2.0, false, origin)),
-               "N outside-speed-set: connect in bench.json and --connect connect ETH and CAN to a real bus, and participant 'Gateway' is a bridge "
-               "(role: bridge) to something outside the simulation, which does not wait for the virtual time: the run goes "
-               "at speed 1 (real time), not at the default speed 2. To go at another speed, take CAN out of connect in "
-               "bench.json, or pass --connect CAN=none, and leave the other --connect out, and run with --disable Gateway, "
-               "or " + freely + "\n");
-    // A network of the file that an argument replaced is the command line's: its words.
+    const std::string mixed = lines(time_lock_findings(TimeLock{true, {"ETH", "CAN"}, {"Gateway"}}, {}, 2.0, true, origin));
+    CHECK(mixed.starts_with("N outside-speed-set: connect in bench.json and --connect connect ETH and CAN to a real bus"));
+    CHECK(mixed.find("take CAN out of connect in bench.json, or pass --connect CAN=none, and leave the other --connect "
+                     "out, and run with --disable Gateway, or " + freely) != std::string::npos);
+    // A network of the file that an argument replaced is the command line's.
     origin.connected = {};
-    check_text(lines(time_lock_findings(TimeLock{true, {"CAN"}, {}}, {}, 2.0, false, origin)),
-               "N outside-speed-set: --connect connects CAN to a real bus, which does not wait for the virtual time: the "
-               "run goes at speed 1 (real time), not at the default speed 2. To go at another speed, run without "
-               "--connect, or " + freely + "\n");
-    // No request file at all: the options.
-    check_text(lines(time_lock_findings(TimeLock{true, {"CAN"}, {}}, {}, 2.0, false, RequestOrigin{})),
-               "N outside-speed-set: --connect connects CAN to a real bus, which does not wait for the virtual time: the "
-               "run goes at speed 1 (real time), not at the default speed 2. To go at another speed, run without "
-               "--connect, or pass --time-policy free if what is connected there can take messages that do not come in real "
-               "time (the bridge still carries frames both ways)\n");
+    CHECK(lines(time_lock_findings(TimeLock{true, {"CAN"}, {}}, {}, 2.0, false, origin))
+              .starts_with("N outside-speed-set: --connect connects CAN to a real bus"));
 }
 
 TEST_CASE(a_participant_of_the_request_file_that_the_configuration_lacks_is_an_error_that_names_the_file)
@@ -476,57 +478,42 @@ TEST_CASE(a_participant_of_the_request_file_that_the_configuration_lacks_is_an_e
 
 TEST_CASE(the_findings_about_the_time_name_the_request_file_for_what_it_gave)
 {
-    const std::string freely = "set time_policy free in bench.json if what is connected there can take messages that do not come "
-                               "in real time (the bridge still carries frames both ways)";
     const TimeLock locked{true, {"ETH"}, {}};
     RequestOrigin origin;
     origin.file = "bench.json";
     origin.fields = {"speed", "start_paused"};
     const std::optional<std::optional<double>> five(5.0);
-    check_text(lines(time_lock_findings(locked, five, 1.0, true, origin)),
-               "E outside-real-time: --connect connects ETH to a real bus, which does not wait for the virtual time, so the "
-               "run goes at speed 1: speed 5 in bench.json is refused. Take speed out of bench.json, or pass --speed 1; to "
-               "go at another speed, run without --connect, or " + freely + "\n"
-               "E outside-real-time: --connect connects ETH to a real bus, which does not stand still: start_paused in "
-               "bench.json is refused. To stop the simulation and look at it, run without --connect, or " + freely + "\n");
-    // The file's free policy, with a speed and a paused start of the command line, and of the file.
+    const std::string paused = lines(time_lock_findings(locked, five, 1.0, true, origin));
+    CHECK(paused.find("speed 5 in bench.json runs the simulation at that speed") != std::string::npos);
+    CHECK(paused.find("start_paused in bench.json is refused") != std::string::npos);
+    // The file's free policy is named in the paused-start note.
     const TimeLock free{false, {"ETH"}, {}};
     origin.fields = {"time_policy"};
-    check_text(lines(time_lock_findings(free, five, 1.0, true, origin)),
-               "N outside-not-real-time: --connect connects ETH to a real bus, which does not wait for the virtual time, "
-               "and with time_policy free in bench.json --speed 5 runs the simulation at that speed: what is connected "
-               "there gets the messages at the wrong times, and the bridge still carries frames both ways. To run in real "
-               "time, leave time_policy free in bench.json and --speed out\n"
-               "N outside-not-real-time: --connect connects ETH to a real bus, which does not stand still, and with "
-               "time_policy free in bench.json --start-paused makes the simulation wait before its first step: the bridge "
-               "still carries frames both ways, so frames from outside pile up while the simulation stands still. To run in "
-               "real time, leave time_policy free in bench.json and --start-paused out\n");
+    const std::string cli = lines(time_lock_findings(free, five, 1.0, true, origin));
+    CHECK(cli.find("--speed 5 runs the simulation at that speed") != std::string::npos);
+    CHECK(cli.find("time_policy free in bench.json --start-paused makes the simulation wait") != std::string::npos);
     origin.fields = {"time_policy", "speed", "start_paused"};
-    check_text(lines(time_lock_findings(free, std::optional<std::optional<double>>(std::optional<double>{}), 1.0, true, origin)),
-               "N outside-not-real-time: --connect connects ETH to a real bus, which does not wait for the virtual time, "
-               "and with time_policy free in bench.json speed max in bench.json runs the simulation as fast as possible: "
-               "what is connected there gets the messages at the wrong times, and the bridge still carries frames both "
-               "ways. To run in real time, leave time_policy free in bench.json and speed in bench.json out\n"
-               "N outside-not-real-time: --connect connects ETH to a real bus, which does not stand still, and with "
-               "time_policy free in bench.json start_paused in bench.json makes the simulation wait before its first step: "
-               "the bridge still carries frames both ways, so frames from outside pile up while the simulation stands "
-               "still. To run in real time, leave time_policy free in bench.json and start_paused in bench.json out\n");
-    // The file's free policy with a default speed: only the policy is named.
-    origin.fields = {"time_policy"};
-    check_text(lines(time_lock_findings(free, {}, 2.0, false, origin)),
-               "N outside-not-real-time: --connect connects ETH to a real bus, which does not wait for the virtual time, "
-               "and with time_policy free in bench.json the simulation runs at the default speed 2: what is connected "
-               "there gets the messages at the wrong times, and the bridge still carries frames both ways. To run in real "
-               "time, leave time_policy free in bench.json out\n");
+    const std::optional<std::optional<double>> max{std::optional<double>{}};
+    const std::string file = lines(time_lock_findings(free, max, 1.0, true, origin));
+    CHECK(file.find("speed max in bench.json runs the simulation as fast as possible") != std::string::npos);
+    CHECK(file.find("time_policy free in bench.json start_paused in bench.json makes the simulation wait") != std::string::npos);
+    // With a bridge and an omitted speed, the file's free policy lets the default speed apply.
+    const RunRequest policyOnly = with_request_file(RunRequest{}, file_of(with(R"("time_policy": "free")")));
+    const TimeLock bridge{false, {}, {"Gateway"}};
+    const std::string fastest = lines(time_lock_findings(bridge, policyOnly.intent.speed, std::nullopt, false, policyOnly.origin));
+    CHECK(fastest.starts_with("N outside-not-real-time: participant 'Gateway' is a bridge"));
+    CHECK(fastest.find("with time_policy free in bench.json the simulation runs as fast as possible") != std::string::npos);
+    const std::string paced = lines(time_lock_findings(bridge, policyOnly.intent.speed, 2.0, false, policyOnly.origin));
+    CHECK(paced.find("with time_policy free in bench.json the simulation runs at the default speed 2") != std::string::npos);
     // A file that gave none of them: the words of the command line, except the way to the free policy,
     // which a user of the request file gives in the file.
     origin.fields = {"variant"};
     const auto words = [&](const TimeLock& lock, const RequestOrigin& from) {
         std::string text = lines(time_lock_findings(lock, five, 1.0, true, from));
-        const std::string file = "set time_policy free in bench.json";
-        for (std::size_t at = text.find(file); at != std::string::npos; at = text.find(file, at))
+        const std::string file_policy_hint = "set time_policy free in bench.json";
+        for (std::size_t at = text.find(file_policy_hint); at != std::string::npos; at = text.find(file_policy_hint, at))
         {
-            text.replace(at, file.size(), "pass --time-policy free");
+            text.replace(at, file_policy_hint.size(), "pass --time-policy free");
         }
         return text;
     };

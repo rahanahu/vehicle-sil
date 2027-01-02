@@ -110,8 +110,8 @@ struct Rule
 //                                            speed
 //   not-a-time-command       all             unknown                            always
 //                            stdin / api     write                              always
-//   outside-real-time        all             pause step run_until,              the time is locked (the run is
-//                                            speed other than 1 (also max)      connected outside, --time-policy
+//   outside-real-time        all             pause, step, run_until             the time is locked (the run is
+//                                                                               connected outside, --time-policy
 //                                                                               realtime)
 //   out-of-range (speed)     all             speed                              value not kMinSpeed..kMaxSpeed
 //   out-of-range (step)      all             step                               ms not 1..kMaxMillis
@@ -188,16 +188,11 @@ constexpr std::array<Rule, 14> kRules{{
     {reason::kOutsideRealTime,
      [](const Query& q) {
          return q.situation.time_locked &&
-                (q.is(Operation::Pause) || q.is(Operation::Step) || q.is(Operation::RunUntil) ||
-                 (q.is(Operation::Speed) && q.arguments != nullptr &&
-                  q.arguments->speed != std::optional<double>(1.0)));
+                (q.is(Operation::Pause) || q.is(Operation::Step) || q.is(Operation::RunUntil));
      },
      [](const Query& q) {
-         return "this run is connected outside the simulation and keeps to real time: " +
-                q.name_text() +
-                (q.is(Operation::Speed) ? std::string(" other than 1") : std::string()) +
-                " is refused, because what is connected does not wait while the virtual time stands still, jumps or "
-                "goes at another speed (a resume, a speed of 1 and a stop are taken)";
+         return "this run is connected outside the simulation and uses --time-policy realtime: " +
+                q.name_text() + " is refused because external devices continue while virtual time stands still";
      }},
     {reason::kOutOfRange,
      [](const Query& q) {
@@ -292,16 +287,22 @@ Allowed allowed(const ControlSituation& situation, Entry entry, Operation operat
 {
     Decision d = decide(situation, entry, operation, operation_name(operation), nullptr);
     Allowed out{d.ok, std::move(d.reason), std::move(d.message), std::nullopt, std::nullopt};
-    // What the lock would refuse is taken in a run whose time is the user's although it is
-    // connected outside: it is told with the answer.
+    // Outside devices stay on wall-clock time under either policy.
+    if (out.ok && operation == Operation::Speed && (situation.time_locked || situation.time_free))
+    {
+        out.caution = Caution{
+            caution::kOutsideNotRealTime,
+            "this run is connected outside the simulation: at a speed other than 1, external devices stay on wall-clock "
+            "time and the bridge still carries frames both ways. Check that the external devices can handle the timing "
+            "and frame rate. The run ends with the note outside-time-changed"};
+    }
     if (out.ok && situation.time_free &&
-        (operation == Operation::Pause || operation == Operation::Step || operation == Operation::RunUntil ||
-         operation == Operation::Speed))
+        (operation == Operation::Pause || operation == Operation::Step || operation == Operation::RunUntil))
     {
         out.caution = Caution{
             caution::kOutsideNotRealTime,
             std::string("this run is connected outside the simulation and its time is left to you: ") +
-                operation_name(operation) + (operation == Operation::Speed ? " other than 1" : "") +
+                operation_name(operation) +
                 " is taken, but what is connected does not wait for the virtual time and its bridge still carries "
                 "frames both ways (frames from outside pile up while the simulation stands still); the run then ends "
                 "with the note outside-time-changed"};
@@ -312,8 +313,7 @@ Allowed allowed(const ControlSituation& situation, Entry entry, Operation operat
     }
     else if (operation == Operation::Speed)
     {
-        // Locked: only the speed of 1 is taken (the row outside-real-time).
-        out.range = situation.time_locked ? ArgumentRange{1, 1} : ArgumentRange{config::kMinSpeed, config::kMaxSpeed};
+        out.range = ArgumentRange{config::kMinSpeed, config::kMaxSpeed};
     }
     return out;
 }

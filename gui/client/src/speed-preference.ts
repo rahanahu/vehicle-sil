@@ -215,22 +215,22 @@ export function createSpeedPreference(
           ? extractTimeLock(liveSession.check)
           : null;
       const lockReasons = [
-        controls.speed.reason,
-        controls.speed.caution,
         controls.pause.reason,
         controls.pause.caution,
         controls.step.reason,
         controls.step.caution,
         controls.run_until.reason,
         controls.run_until.caution,
+        controls.speed.reason,
+        controls.speed.caution,
       ].filter((r): r is Reason => r?.code === 'outside-real-time');
 
       if (lockReasons.length > 0 || sessionLock?.locked === true) {
         const because = sessionLock?.because ?? Object.freeze([]);
         const fallbackMessage =
           because.length > 0
-            ? `real-time lock active (${because.join(', ')})`
-            : 'real-time lock active';
+            ? `Pause and step unavailable with external connections (${because.join(', ')})`
+            : 'Pause and step unavailable with external connections';
         realTimeLock = Object.freeze({
           locked: true,
           because,
@@ -250,8 +250,8 @@ export function createSpeedPreference(
       if (idleLock?.locked) {
         const message =
           idleLock.because.length > 0
-            ? `real-time lock active (${idleLock.because.join(', ')})`
-            : 'real-time lock active';
+            ? `Pause and step unavailable with external connections (${idleLock.because.join(', ')})`
+            : 'Pause and step unavailable with external connections';
         realTimeLock = Object.freeze({
           locked: true,
           because: idleLock.because,
@@ -270,9 +270,7 @@ export function createSpeedPreference(
     const effective: Speed = active
       ? (currentSpeed() ??
         (observed?.confirmed && lifetime.isCurrent(observed.pin) ? preferredValue : null))
-      : realTimeLock?.locked
-        ? 1
-        : (preferredValue ?? limits.defaultSpeed);
+      : (preferredValue ?? (realTimeLock?.locked ? 1 : limits.defaultSpeed));
 
     return Object.freeze({
       preferred: preferredValue,

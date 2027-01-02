@@ -221,38 +221,35 @@ describe('createSpeedPreference', () => {
     expect(pref.get().realTimeLock).toBeNull();
     expect(draft.get().startRequest?.intent.speed).toBe(4);
 
-    // Connect external bus -> draft derives realTimeLock -> SpeedPreference shows effective: 1 & reason,
-    // preserves preferred: 4, and draft omits speed without any cycle!
+    // The external pause restriction leaves both the preferred and effective speed intact.
     draft.setConnect('CAN1', 'vcan0');
     expect(draft.get().check.timeLock).toEqual({ locked: true, because: ['CAN1'] });
-    expect(draft.get().checkRequest?.intent.speed).toBeUndefined();
-    expect(draft.get().startRequest?.intent.speed).toBeUndefined();
+    expect(draft.get().checkRequest?.intent.speed).toBe(4);
+    expect(draft.get().startRequest?.intent.speed).toBe(4);
     expect(pref.get().preferred).toBe(4);
-    expect(pref.get().effective).toBe(1);
-    expect(pref.get().realTimeLock).toEqual({
+    expect(pref.get().effective).toBe(4);
+    expect(pref.get().realTimeLock).toMatchObject({
       locked: true,
       because: ['CAN1'],
-      reason: { code: 'outside-real-time', message: 'real-time lock active (CAN1)' },
+      reason: {
+        code: 'outside-real-time',
+        message: 'Pause and step unavailable with external connections (CAN1)',
+      },
     });
 
-    // Changing preferred while locked preserves preference and triggers 0 extra draft revisions
-    const revBefore = draft.get().revision;
     await pref.set(8);
     expect(pref.get().preferred).toBe(8);
-    expect(pref.get().effective).toBe(1);
-    expect(draft.get().revision).toBe(revBefore);
-    expect(draft.get().startRequest?.intent.speed).toBeUndefined();
+    expect(pref.get().effective).toBe(8);
+    expect(draft.get().startRequest?.intent.speed).toBe(8);
 
-    // Removing connect restores preferred (8) into startRequest immediately
     draft.setConnect('CAN1', 'none');
     expect(pref.get().effective).toBe(8);
     expect(pref.get().realTimeLock).toBeNull();
     expect(draft.get().startRequest?.intent.speed).toBe(8);
 
-    // Unbind clears idle lock binding
     const lockCell = new Writable<RealTimeLockInfo | null>({ locked: true, because: ['Bridge'] });
     const unbindCell = pref.bindIdleCheck(lockCell);
-    expect(pref.get().effective).toBe(1);
+    expect(pref.get().effective).toBe(8);
     expect(pref.get().realTimeLock?.locked).toBe(true);
     unbind(); // stale unbind for draft must not clear lockCell
     expect(pref.get().realTimeLock?.locked).toBe(true);
@@ -378,17 +375,17 @@ describe('createSpeedPreference', () => {
     },
   );
 
-  it('surfaces active real-time lock when speed.ok=true (min=max=1) and pause/step/run_until are refused outside-real-time, and clears on time_policy free or ended', async () => {
-    const locked = refusal('outside-real-time', 'this run keeps to real time');
+  it('surfaces active real-time lock with the ordinary speed range and pause/step/run_until refused, and clears on time_policy free or ended', async () => {
+    const locked = refusal('outside-real-time', 'pause is unavailable under realtime policy');
     const rig = await harness.running(
       stateEvent(
         1,
-        { speed: 1 },
+        { speed: 10 },
         {
           pause: locked,
           step: { ...locked, min_ms: 10, max_ms: 5000 },
           run_until: locked,
-          speed: { ok: true, reason: null, message: null, caution: null, min: 1, max: 1 },
+          speed: { ok: true, reason: null, message: null, caution: null, min: 1e-6, max: 1e6 },
         },
       ),
     );
@@ -396,10 +393,10 @@ describe('createSpeedPreference', () => {
     expect(pref.get().realTimeLock).toEqual({
       locked: true,
       because: [],
-      reason: { code: 'outside-real-time', message: 'this run keeps to real time' },
+      reason: { code: 'outside-real-time', message: 'pause is unavailable under realtime policy' },
     });
-    expect(pref.get().effective).toBe(1);
-    expect(pref.get().preferred).toBe(1);
+    expect(pref.get().effective).toBe(10);
+    expect(pref.get().preferred).toBe(10);
 
     // Free time policy caution (outside-not-real-time) is NOT reported as locked
     const caution = { code: 'outside-not-real-time', message: 'free time with external bridge' };
@@ -458,12 +455,12 @@ describe('createSpeedPreference', () => {
 
     const unbindA = pref.bindIdleCheck(draft);
     const unbindB = pref.bindIdleCheck(draft);
-    expect(pref.get().effective).toBe(1);
+    expect(pref.get().effective).toBe(4);
     expect(pref.get().realTimeLock?.locked).toBe(true);
 
     // Calling stale unbindA must NOT detach binding B or drop the lock display
     unbindA();
-    expect(pref.get().effective).toBe(1);
+    expect(pref.get().effective).toBe(4);
     expect(pref.get().realTimeLock?.locked).toBe(true);
 
     // Binding B still reacts to draft updates
@@ -471,7 +468,7 @@ describe('createSpeedPreference', () => {
     expect(pref.get().effective).toBe(4);
     expect(pref.get().realTimeLock).toBeNull();
     draft.setConnect('CAN1', 'vcan0');
-    expect(pref.get().effective).toBe(1);
+    expect(pref.get().effective).toBe(4);
 
     // Calling active unbindB cleanly unsubscribes and clears lock display
     unbindB();

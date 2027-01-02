@@ -2096,15 +2096,15 @@ TEST_CASE(time_lock_counts_the_connect_requests_and_the_enabled_bridges)
     }
 }
 
-TEST_CASE(planned_speed_is_1_with_the_time_lock)
+TEST_CASE(planned_speed_uses_the_requested_speed_before_the_locked_default)
 {
     const TimeLock locked{true, {"ETH"}, {}};
     const TimeLock free{false, {"ETH"}, {}};
-    for (const AskedSpeed& asked : {kNoSpeedAsked, kSpeedMax, asked_speed(1.0), asked_speed(4.0)})
+    for (const AskedSpeed& asked : {kNoSpeedAsked, kSpeedMax, asked_speed(1.0), asked_speed(2.0), asked_speed(10.0), asked_speed(0.5)})
     {
         for (const std::optional<double>& otherwise : {std::optional<double>{}, std::optional<double>(1.0), std::optional<double>(2.0)})
         {
-            CHECK(planned_speed(locked, asked, otherwise) == std::optional<double>(1.0));
+            CHECK(planned_speed(locked, asked, otherwise) == (asked ? *asked : std::optional<double>(1.0)));
             for (const TimeLock& open : {free, TimeLock{}})
             {
                 CHECK(planned_speed(open, asked, otherwise) == (asked ? *asked : otherwise));
@@ -2113,7 +2113,7 @@ TEST_CASE(planned_speed_is_1_with_the_time_lock)
     }
 }
 
-TEST_CASE(time_lock_findings_refuse_another_speed_and_a_paused_start_with_the_lock)
+TEST_CASE(time_lock_findings_note_non_realtime_speeds_and_refuse_paused_start_with_the_lock)
 {
     const TimeLock locked{true, {"ETH"}, {}};
     const TimeLock free{false, {"ETH"}, {}};
@@ -2131,21 +2131,22 @@ TEST_CASE(time_lock_findings_refuse_another_speed_and_a_paused_start_with_the_lo
     check_text(codes(time_lock_findings(free, kNoSpeedAsked, 2.0, false, RequestOrigin{})), "N outside-not-real-time\n");
     check_text(codes(time_lock_findings(locked, kNoSpeedAsked, 1.0, false, RequestOrigin{})), "");
     check_text(codes(time_lock_findings(free, kNoSpeedAsked, 1.0, false, RequestOrigin{})), "");
-    // --speed: an error with the lock unless it is 1, whatever the file has.
-    for (const std::optional<double>& file : {max, std::optional<double>(1.0), std::optional<double>(2.0)})
+    // Explicit speeds get the same findings under either policy, regardless of the fallback.
+    for (const TimeLock& lock : {locked, free})
     {
-        check_text(codes(time_lock_findings(locked, asked_speed(2.0), file, false, RequestOrigin{})), "E outside-real-time\n");
-        check_text(codes(time_lock_findings(locked, asked_speed(0.5), file, false, RequestOrigin{})), "E outside-real-time\n");
-        check_text(codes(time_lock_findings(locked, kSpeedMax, file, false, RequestOrigin{})), "E outside-real-time\n");
-        check_text(codes(time_lock_findings(locked, asked_speed(1.0), file, false, RequestOrigin{})), "");
-        check_text(codes(time_lock_findings(free, asked_speed(2.0), file, false, RequestOrigin{})), "N outside-not-real-time\n");
-        check_text(codes(time_lock_findings(free, kSpeedMax, file, false, RequestOrigin{})), "N outside-not-real-time\n");
-        check_text(codes(time_lock_findings(free, asked_speed(1.0), file, false, RequestOrigin{})), "");
+        for (const std::optional<double>& fallback : {max, std::optional<double>(1.0), std::optional<double>(2.0)})
+        {
+            for (const AskedSpeed& speed : {asked_speed(2.0), asked_speed(10.0), asked_speed(0.5), kSpeedMax})
+            {
+                check_text(codes(time_lock_findings(lock, speed, fallback, false, RequestOrigin{})), "N outside-not-real-time\n");
+            }
+            check_text(codes(time_lock_findings(lock, asked_speed(1.0), fallback, false, RequestOrigin{})), "");
+        }
     }
     // --start-paused, alone and with a speed.
     check_text(codes(time_lock_findings(locked, kNoSpeedAsked, 1.0, true, RequestOrigin{})), "E outside-real-time\n");
     check_text(codes(time_lock_findings(free, kNoSpeedAsked, 1.0, true, RequestOrigin{})), "N outside-not-real-time\n");
-    check_text(codes(time_lock_findings(locked, asked_speed(2.0), 1.0, true, RequestOrigin{})), "E outside-real-time\nE outside-real-time\n");
+    check_text(codes(time_lock_findings(locked, asked_speed(2.0), 1.0, true, RequestOrigin{})), "N outside-not-real-time\nE outside-real-time\n");
     check_text(codes(time_lock_findings(locked, kNoSpeedAsked, max, true, RequestOrigin{})), "N outside-speed-set\nE outside-real-time\n");
     check_text(codes(time_lock_findings(free, asked_speed(2.0), 1.0, true, RequestOrigin{})), "N outside-not-real-time\nN outside-not-real-time\n");
 
@@ -2154,7 +2155,7 @@ TEST_CASE(time_lock_findings_refuse_another_speed_and_a_paused_start_with_the_lo
     check_text(codes(time_lock_findings(locked, kNoSpeedAsked, 1.0, false, RequestOrigin{}, AfterScenario::Pause)), "E outside-real-time\n");
     check_text(codes(time_lock_findings(free, kNoSpeedAsked, 1.0, false, RequestOrigin{}, AfterScenario::Pause)), "N outside-not-real-time\n");
     check_text(codes(time_lock_findings(locked, asked_speed(2.0), 1.0, false, RequestOrigin{}, AfterScenario::Pause)),
-               "E outside-real-time\nE outside-real-time\n");
+               "N outside-not-real-time\nE outside-real-time\n");
     check_text(codes(time_lock_findings(free, asked_speed(2.0), 1.0, false, RequestOrigin{}, AfterScenario::Pause)),
                "N outside-not-real-time\nN outside-not-real-time\n");
     CHECK(lines(time_lock_findings(locked, kNoSpeedAsked, 1.0, false, RequestOrigin{}, AfterScenario::Pause))
@@ -2177,53 +2178,31 @@ TEST_CASE(time_lock_findings_say_what_is_connected_and_how_to_go_on)
     const std::string freely = "pass --time-policy free if what is connected there can take messages that do not come in real "
                                "time (the bridge still carries frames both ways)";
     const TimeLock networks{true, {"ETH", "CAN1"}, {}};
+    const std::string caution = ". External devices stay on wall-clock time and the bridge still carries frames both ways. "
+                                "Check that the external devices can handle the timing and frame rate. "
+                                "Set speed to 1 to pace the simulation in real time\n";
     check_text(lines(time_lock_findings(networks, asked_speed(2.0), 1.0, true, RequestOrigin{})),
-               "E 0 outside-real-time: --connect connects ETH and CAN1 to a real bus, which does not wait for the virtual "
-               "time, so the run goes at speed 1: --speed 2 is refused. Leave --speed out; to go at another speed, run "
-               "without --connect, or " + freely + "\n"
+               "N 0 outside-not-real-time: --connect connects ETH and CAN1 to a real bus, which does not wait for "
+               "the virtual time, and --speed 2 runs the simulation at that speed" + caution +
                "E 0 outside-real-time: --connect connects ETH and CAN1 to a real bus, which does not stand still: "
                "--start-paused is refused. To stop the simulation and look at it, run without --connect, or " + freely + "\n");
-    check_text(lines(time_lock_findings(networks, kSpeedMax, 1.0, false, RequestOrigin{})),
-               "E 0 outside-real-time: --connect connects ETH and CAN1 to a real bus, which does not wait for the virtual "
-               "time, so the run goes at speed 1: --speed max is refused. Leave --speed out; to go at another speed, run "
-               "without --connect, or " + freely + "\n");
     const TimeLock bridge{true, {}, {"Gateway"}};
     check_text(lines(time_lock_findings(bridge, kNoSpeedAsked, 2.0, false, RequestOrigin{})),
                "N 0 outside-speed-set: participant 'Gateway' is a bridge (role: bridge) to something outside the "
                "simulation, which does not wait for the virtual time: the run goes at speed 1 (real time), not at the "
-               "default speed 2. To go at another speed, run with --disable Gateway, or " + freely + "\n");
+               "default speed 2. To go at another speed, set it explicitly\n");
     const TimeLock all{true, {"ETH"}, {"Gateway", "Tap"}};
     check_text(lines(time_lock_findings(all, kNoSpeedAsked, std::nullopt, false, RequestOrigin{})),
                "N 0 outside-speed-set: --connect connects ETH to a real bus, and participants 'Gateway' and 'Tap' are "
                "bridges (role: bridge) to something outside the simulation, which does not wait for the virtual time: the "
-               "run goes at speed 1 (real time), not as fast as possible. To go at another speed, run without --connect "
-               "and with --disable Gateway --disable Tap, or " + freely + "\n");
-    // free: notes, which say that the bridge goes on in both directions.
+               "run goes at speed 1 (real time), not as fast as possible. To go at another speed, set it explicitly\n");
     const TimeLock free{false, {"ETH"}, {}};
-    check_text(lines(time_lock_findings(free, asked_speed(2.0), 1.0, true, RequestOrigin{})),
-               "N 0 outside-not-real-time: --connect connects ETH to a real bus, which does not wait for the virtual time, "
-               "and with --time-policy free --speed 2 runs the simulation at that speed: what is connected there gets the "
-               "messages at the wrong times, and the bridge still carries frames both ways. To run in real time, leave "
-               "--time-policy free and --speed out\n"
-               "N 0 outside-not-real-time: --connect connects ETH to a real bus, which does not stand still, and with "
-               "--time-policy free --start-paused makes the simulation wait before its first step: the bridge still "
-               "carries frames both ways, so frames from outside pile up while the simulation stands still. To run in "
-               "real time, leave --time-policy free and --start-paused out\n");
     check_text(lines(time_lock_findings(free, kSpeedMax, 1.0, false, RequestOrigin{})),
                "N 0 outside-not-real-time: --connect connects ETH to a real bus, which does not wait for the virtual time, "
-               "and with --time-policy free --speed max runs the simulation as fast as possible: what is connected there "
-               "gets the messages at the wrong times, and the bridge still carries frames both ways. To run in real time, "
-               "leave --time-policy free and --speed out\n");
+               "and --speed max runs the simulation as fast as possible" + caution);
     check_text(lines(time_lock_findings(free, kNoSpeedAsked, 2.0, false, RequestOrigin{})),
                "N 0 outside-not-real-time: --connect connects ETH to a real bus, which does not wait for the virtual time, "
-               "and with --time-policy free the simulation runs at the default speed 2: what is connected there gets "
-               "the messages at the wrong times, and the bridge still carries frames both ways. To run in real time, "
-               "leave --time-policy free out\n");
-    check_text(lines(time_lock_findings(free, kNoSpeedAsked, std::nullopt, false, RequestOrigin{})),
-               "N 0 outside-not-real-time: --connect connects ETH to a real bus, which does not wait for the virtual time, "
-               "and with --time-policy free the simulation runs as fast as possible: what is connected there gets the "
-               "messages at the wrong times, and the bridge still carries frames both ways. To run in real time, leave "
-               "--time-policy free out\n");
+               "and the simulation runs at the default speed 2" + caution);
 }
 
 

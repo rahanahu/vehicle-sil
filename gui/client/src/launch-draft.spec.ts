@@ -135,11 +135,13 @@ describe('createLaunchDraft', () => {
   it.each([
     { paused: false },
     { paused: true },
+    { paused: false, connect: { CAN1: 'vcan0' } },
     { paused: false, connect: { ETH1: { physical: 'eth0', virtual: 'tap:host0' }, ETH2: {} } },
     { paused: false, connect: { ['__proto__']: { virtual: 'tap:host0' } } },
   ])(
-    'resets the same run after a fresh check and observed end (%j)',
+    'resets the same run with the confirmed speed after a fresh check and observed end (%j)',
     async ({ paused, connect }) => {
+      const external = !!connect;
       const rig = await harness.open();
       await rig.deliver(
         helloMsg({
@@ -148,8 +150,7 @@ describe('createLaunchDraft', () => {
             intent: {
               variant: 'registered',
               speed: 4,
-              start_paused: !paused,
-              ...(connect ? { connect } : {}),
+              ...(external ? { connect } : { start_paused: !paused }),
             },
             launcher_state: stateEvent(1, { speed: 3 }),
           }),
@@ -165,15 +166,19 @@ describe('createLaunchDraft', () => {
       const expected = {
         file: 'registered.yaml',
         variant: 'registered',
-        ...(connect ? { connect } : { speed: 3 }),
+        speed: 3,
+        ...(external ? { connect } : {}),
         ...(paused ? { start_paused: true } : {}),
       };
       const check = rig.http.expectOne('api/check');
       expect(check.request.body).toMatchObject(expected);
-      if (connect) expect(check.request.body).not.toHaveProperty('speed');
       if (!paused) expect(check.request.body).not.toHaveProperty('start_paused');
       rig.http.expectNone('api/stop-session');
-      check.flush(makeCheckResponse('registered.yaml'));
+      check.flush(
+        makeCheckResponse('registered.yaml', {
+          time_lock: { locked: external, because: connect ? Object.keys(connect).slice(0, 1) : [] },
+        }),
+      );
       await rig.turn();
 
       const stop = rig.http.expectOne('api/stop-session');
@@ -1064,7 +1069,7 @@ describe('createLaunchDraft', () => {
       .flush(makeCheckResponse('sim.yaml', { time_lock: { locked: true, because: ['CAN1'] } }));
     await check;
     const locked = draft.get();
-    expect(draft.previewStart({ record_can: true }).startRequest?.intent.speed).toBeUndefined();
+    expect(draft.previewStart({ record_can: true }).startRequest?.intent.speed).toBe(2);
     expect(draft.previewStart({ connect: {} }).startRequest?.intent.speed).toBe(2);
     expect(draft.get()).toBe(locked);
     draft.setConnect('CAN1', 'none');
@@ -1360,7 +1365,7 @@ describe('createLaunchDraft', () => {
     },
   );
 
-  it('converges role: bridge time_lock with preferredSpeed without oscillation or hard-fail', async () => {
+  it('keeps preferred speed when auto-check discovers a role: bridge time lock', async () => {
     const rig = await harness.open();
     await rig.deliver(helloMsg(), { type: 'synced', run_id: null, last_seq: 0 });
 
@@ -1375,42 +1380,27 @@ describe('createLaunchDraft', () => {
     });
     speedPref.bindIdleCheck(draft);
 
-    // First auto-check includes speed: 2; server responds with time_lock: { locked: true, because: ['CanBridge'] }
     await vi.advanceTimersByTimeAsync(50);
-    const check1 = rig.http.expectOne('api/check');
-    expect(check1.request.body).toMatchObject({ file: 'bridge.yaml', speed: 2 });
-    check1.flush(
-      makeCheckResponse('bridge.yaml', {
-        result: 'failed',
-        errors: 1,
-        findings: [{ severity: 'error', code: 'outside-real-time', message: 'locked' }],
-        time_lock: { locked: true, because: ['CanBridge'] },
-      }),
-    );
-    await rig.turn();
-
-    // Draft omits speed now and auto-checks once without speed
-    expect(draft.get().checkRequest?.intent.speed).toBeUndefined();
-    expect(speedPref.get().preferred).toBe(2);
-    expect(speedPref.get().effective).toBe(1);
-    expect(speedPref.get().realTimeLock?.reason?.code).toBe('outside-real-time');
-
-    await vi.advanceTimersByTimeAsync(50);
-    const check2 = rig.http.expectOne('api/check');
-    expect((check2.request.body as Record<string, unknown>)['speed']).toBeUndefined();
-    check2.flush(
+    const check = rig.http.expectOne('api/check');
+    expect(check.request.body).toMatchObject({ file: 'bridge.yaml', speed: 2 });
+    check.flush(
       makeCheckResponse('bridge.yaml', {
         result: 'passed',
+        findings: [{ severity: 'note', code: 'outside-not-real-time', message: 'external timing' }],
         time_lock: { locked: true, because: ['CanBridge'] },
       }),
     );
     await rig.turn();
 
-    // Fixed point reached: ready, matchesCurrent: true, NO further checks even after advancing timers
+    expect(draft.get().checkRequest?.intent.speed).toBe(2);
+    expect(draft.get().startRequest?.intent.speed).toBe(2);
+    expect(speedPref.get().preferred).toBe(2);
+    expect(speedPref.get().effective).toBe(2);
+    expect(speedPref.get().realTimeLock?.locked).toBe(true);
     expect(draft.get().check.status).toBe('ready');
     expect(draft.get().check.matchesCurrent).toBe(true);
     await vi.advanceTimersByTimeAsync(500);
-    expect(rig.http.requests.filter((p) => p.request.path === 'api/check')).toHaveLength(0);
+    rig.http.expectNone('api/check');
 
     draft.dispose();
     speedPref.dispose();

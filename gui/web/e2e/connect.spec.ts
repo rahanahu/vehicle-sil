@@ -1,4 +1,4 @@
-// 実行の画面でネットワークを外につなぐ（<vsil-connect> / <vsil-outside> + 1x 実時間固定バッジ）の E2E 試験。
+// 実行の画面でネットワークを外につなぐ（<vsil-connect> / <vsil-outside> + 一時停止・ステップ不可バッジ）の E2E 試験。
 import { expect, test } from './support/gui-test';
 import { test as browserTest, type Response } from '@playwright/test';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -138,7 +138,7 @@ browserTest(
   },
 );
 
-test('outside network connection: lazy list on open, 1x real-time lock badge, active row while running, persistence after end, and reset on language switch', async ({
+test('outside network connection: lazy list on open, external time-policy badge with adjustable speed, active row while running, persistence after end, and reset on language switch', async ({
   page,
 }, testInfo) => {
   test.skip(testInfo.project.name !== 'static', 'only with the built screen');
@@ -184,11 +184,15 @@ test('outside network connection: lazy list on open, 1x real-time lock badge, ac
     ]);
     await expect(virtual.locator('option[value="tap:lo"]')).toBeDisabled();
 
+    const speed2 = page.getByTestId('header-speed-2');
+    await speed2.click();
+    await expect(speed2).toHaveAttribute('aria-pressed', 'true');
     await select.selectOption('fake0');
+    await expect(speed2).toHaveAttribute('aria-pressed', 'true');
     await expect(page.getByTestId('connect-summary')).toContainText('ETH_EXT → fake0');
     const lockBadge = page.getByTestId('header-realtime-lock');
     await expect(lockBadge).toBeVisible({ timeout: RUN_TIMEOUT });
-    await expect(lockBadge).toContainText('1x 実時間固定');
+    await expect(lockBadge).toContainText('一時停止・ステップ不可');
 
     const narrow = VIEWPORTS[0];
     await shoot('chosen');
@@ -205,6 +209,7 @@ test('outside network connection: lazy list on open, 1x real-time lock badge, ac
       {
         path: '/api/run',
         body: expect.objectContaining({
+          speed: 2,
           connect: { ETH_EXT: { physical: 'fake0', virtual: 'tap:fake-tap' } },
         }),
       },
@@ -222,7 +227,14 @@ test('outside network connection: lazy list on open, 1x real-time lock badge, ac
       'header-custom-speed',
       'header-custom-speed-apply',
     ])
-      await expect(page.getByTestId(control)).toBeDisabled();
+      await expect(page.getByTestId(control)).toBeEnabled();
+    await expect(page.getByTestId('header-confirmed-speed')).toContainText('2x');
+    const max = page.getByTestId('header-speed-max');
+    await max.click();
+    await expect(max).toHaveAttribute('aria-pressed', 'true');
+    const realtime = page.getByTestId('header-speed-1');
+    await realtime.click();
+    await expect(realtime).toHaveAttribute('aria-pressed', 'true');
     await expect(stopButton(page)).not.toHaveAttribute('aria-disabled', 'true');
     await selectRunTab(page, 'overview');
     // The selected connection remains visible and reflects the active configuration.
