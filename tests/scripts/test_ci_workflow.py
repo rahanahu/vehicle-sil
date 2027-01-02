@@ -371,9 +371,13 @@ class WorkflowInvariants(unittest.TestCase):
         self.assertIsNotNone(m_e2e)
         gui_only = set(m_gui.group(1).split(","))
         e2e_only = set(m_e2e.group(1).split(","))
+        web_scripts = json.loads((ROOT / "gui" / "web" / "package.json").read_text(encoding="utf-8"))["scripts"]
+        build_parts = [part.strip() for part in web_scripts["build"].split("&&")]
+        # gui-e2e omits the standalone `bundle` step because `npm run build` already runs `npm run build:client`.
+        self.assertIn("npm run build:client", build_parts)
         self.assertTrue(gui_only.isdisjoint(e2e_only), f"overlapping verify-web steps: {gui_only & e2e_only}")
-        self.assertEqual(gui_only | e2e_only, set(verify_web_mod.ALL_STEPS) - {"install", "e2e-dev"})
-        self.assertEqual(e2e_only, {"build", "bundle", "e2e"})
+        self.assertEqual(gui_only | e2e_only, set(verify_web_mod.ALL_STEPS) - {"install", "bundle", "e2e-dev"})
+        self.assertEqual(e2e_only, {"build", "e2e"})
 
         for job_name in ("gui", "gui-e2e"):
             all_runs = "\n".join(str(s.get("run", "")) for s in JOBS[job_name]["steps"])
