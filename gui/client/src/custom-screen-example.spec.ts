@@ -7,6 +7,7 @@ import {
   bindNumberInput,
   createMomentary,
   createWaveforms,
+  toWaveformSegments,
 } from './ui';
 import {
   alreadyRunning,
@@ -417,7 +418,7 @@ async function sendValues(
     paused: boolean;
     holding?: boolean;
     throttle: number;
-    speed: number;
+    speed: number | null;
     timeEpoch?: number;
     connectionId?: number;
     runId?: string;
@@ -455,16 +456,18 @@ async function sendValues(
   );
 }
 
-function mountDeps(ownsFront = false) {
+function mountDeps(ownsFront = false, extra?: { waveWindowMs?: number }) {
   return {
     watch,
     ActionError,
     createWaveforms,
+    toWaveformSegments,
     createMomentary,
     bindMomentary,
     bindActionButton,
     bindNumberInput,
     ownsFront,
+    ...extra,
   };
 }
 
@@ -1142,69 +1145,72 @@ describe('custom HTML/CSS screen example and contracts', () => {
     }
   });
 
-  it('buildWaveformSegments preserves 0 and splits segments on null, non-monotonic sampleMs, and recorded gap boundaries even at the same value', () => {
-    // Valid 0 reading is preserved in a contiguous segment.
-    expect(
-      screenMod.buildWaveformSegments(
-        [
-          { sampleMs: 100, value: 0 },
-          { sampleMs: 200, value: 1200 },
-        ],
-        [],
-        250,
-        10_000,
-      ),
-    ).toEqual([
-      [
-        { sampleMs: 100, value: 0 },
-        { sampleMs: 200, value: 1200 },
-      ],
+  it('requires deps.toWaveformSegments on mount and clips waveforms via SDK toWaveformSegments without bridging null samples', async () => {
+    expect(Object.keys(screenMod).sort()).toEqual([
+      'SPEED_REF',
+      'THROTTLE_REF',
+      'copyPublicCanFrame',
+      'deriveInputState',
+      'deriveReadingState',
+      'mountCustomScreen',
+      'summarizeStepFailure',
     ]);
 
-    // Same value (1200 -> 1200) across a recorded breakAfterMs boundary splits into 2 segments.
-    expect(
-      screenMod.buildWaveformSegments(
-        [
-          { sampleMs: 100, value: 1200 },
-          { sampleMs: 200, value: 1200 },
-          { sampleMs: 500, value: 1200 },
-          { sampleMs: 600, value: 1200 },
-        ],
-        new Set([200]),
-        650,
-        10_000,
+    const rig = await startRig(stateEvent(1));
+    const missingDoc = new FakeDocument();
+    const { toWaveformSegments: _omitted, ...depsWithoutSegments } = mountDeps();
+    void _omitted;
+    expect(() =>
+      screenMod.mountCustomScreen(
+        rig.front,
+        missingDoc,
+        depsWithoutSegments as Parameters<CustomScreenModule['mountCustomScreen']>[2],
       ),
-    ).toEqual([
-      [
-        { sampleMs: 100, value: 1200 },
-        { sampleMs: 200, value: 1200 },
-      ],
-      [
-        { sampleMs: 500, value: 1200 },
-        { sampleMs: 600, value: 1200 },
-      ],
-    ]);
+    ).toThrow(TypeError);
+    expect(missingDoc.el('btn-start').listenerCount('click')).toBe(0);
 
-    // Null values and non-monotonic sampleMs split without bridging.
-    expect(
-      screenMod.buildWaveformSegments(
-        [
-          { sampleMs: 100, value: 1200 },
-          { sampleMs: 200, value: null },
-          { sampleMs: 300, value: 1200 },
-          { sampleMs: 300, value: 1200 },
-          { sampleMs: 250, value: 1200 },
-        ],
-        [],
-        400,
-        10_000,
-      ),
-    ).toEqual([
-      [{ sampleMs: 100, value: 1200 }],
-      [{ sampleMs: 300, value: 1200 }],
-      [{ sampleMs: 300, value: 1200 }],
-      [{ sampleMs: 250, value: 1200 }],
-    ]);
+    const doc = new FakeDocument();
+    const dispose = screenMod.mountCustomScreen(
+      rig.front,
+      doc,
+      mountDeps(false, { waveWindowMs: 500 }),
+    );
+    const invalidWindowDoc = new FakeDocument();
+    const disposeInvalidWindow = screenMod.mountCustomScreen(
+      rig.front,
+      invalidWindowDoc,
+      mountDeps(false, { waveWindowMs: 0 }),
+    );
+    try {
+      // Valid 0 rpm sample stays in a contiguous polyline with 200 ms.
+      await sendValues(rig, { simMs: 100, paused: false, throttle: 20, speed: 0 });
+      await sendValues(rig, { simMs: 200, paused: false, throttle: 20, speed: 1200 });
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(1);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnRects).toHaveLength(0);
+      expect(invalidWindowDoc.el('rpm-wave').drawnPolylines).toHaveLength(0);
+      expect(invalidWindowDoc.el('rpm-wave').drawnRects).toHaveLength(0);
+
+      // A null sample splits the curve without bridging across 200 -> 400.
+      await sendValues(rig, { simMs: 300, paused: false, throttle: 20, speed: null });
+      await sendValues(rig, { simMs: 400, paused: false, throttle: 20, speed: 1200 });
+      await sendValues(rig, { simMs: 500, paused: false, throttle: 20, speed: 1200 });
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnPolylines[1]).toHaveLength(2);
+      expect(doc.el('rpm-wave').drawnRects).toHaveLength(0);
+      expect(doc.el('wave-meta').textContent).toContain('2 segs');
+
+      // Advancing to 850 ms with waveWindowMs=500 clips [100, 200] out of [350, 850].
+      await sendValues(rig, { simMs: 850, paused: false, throttle: 20, speed: 1200 });
+      expect(doc.el('rpm-wave').drawnPolylines).toHaveLength(1);
+      expect(doc.el('rpm-wave').drawnPolylines[0]).toHaveLength(3);
+      expect(doc.el('rpm-wave').drawnRects).toHaveLength(0);
+      expect(doc.el('wave-meta').textContent).toContain('1 segs');
+    } finally {
+      disposeInvalidWindow();
+      dispose();
+    }
   });
 
   it('splits waveform across ECU stop, same-name restart, and WS disconnect even when RPM returns to the exact same value, and preserves 0 rpm', async () => {

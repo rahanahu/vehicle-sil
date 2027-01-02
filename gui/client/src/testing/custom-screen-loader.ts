@@ -6,6 +6,7 @@ import type {
   bindNumberInput,
   createMomentary,
   createWaveforms,
+  toWaveformSegments,
 } from '../ui';
 
 export interface CustomScreenModule {
@@ -74,12 +75,6 @@ export interface CustomScreenModule {
       signals: { name: string; expected: string; actual: string; matched: boolean }[];
     } | null;
   };
-  buildWaveformSegments(
-    points: readonly { sampleMs: number; value: unknown }[],
-    breakAfterMs: Iterable<number> | null | undefined,
-    simMs: number | null,
-    windowMs: number,
-  ): { sampleMs: number; value: number }[][];
   mountCustomScreen(
     front: Front,
     doc: unknown,
@@ -87,11 +82,13 @@ export interface CustomScreenModule {
       watch: typeof watch;
       ActionError: typeof ActionError;
       createWaveforms: typeof createWaveforms;
+      toWaveformSegments: typeof toWaveformSegments;
       createMomentary: typeof createMomentary;
       bindMomentary: typeof bindMomentary;
       bindActionButton: typeof bindActionButton;
       bindNumberInput: typeof bindNumberInput;
       ownsFront?: boolean;
+      waveWindowMs?: number;
     },
   ): () => void;
 }
