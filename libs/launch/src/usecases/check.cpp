@@ -816,8 +816,9 @@ std::string scenario_peer_incompatibility_message(const Checked& report, const c
         const bool has_virtual =
             std::ranges::any_of(report.outside,
                                 [](const config::NetworkOutside& o) { return o.virtual_target.has_value(); }) ||
-            std::ranges::any_of(intent.connect,
-                                [](const config::ConnectRequest& r) { return r.virtual_target.has_value(); });
+            std::ranges::any_of(intent.connect, [](const config::ConnectRequest& r) {
+                return r.virtual_target.has_value() || r.virtual_option;
+            });
         if (!has_virtual)
         {
             return "--connect";
@@ -826,9 +827,10 @@ std::string scenario_peer_incompatibility_message(const Checked& report, const c
             std::ranges::any_of(
                 report.outside,
                 [](const config::NetworkOutside& o) { return !o.target.empty() && o.target != config::kNoTarget; }) ||
-            std::ranges::any_of(
-                intent.connect,
-                [](const config::ConnectRequest& r) { return !r.target.empty() && r.target != config::kNoTarget; });
+            std::ranges::any_of(intent.connect, [](const config::ConnectRequest& r) {
+                return (!r.target.empty() && r.target != config::kNoTarget) || r.physical_option ||
+                       (!r.virtual_target.has_value() && !r.virtual_option);
+            });
         return has_physical ? "--connect / --connect-virtual" : "--connect-virtual";
     };
     if (!report.outside.empty())

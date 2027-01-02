@@ -3,10 +3,13 @@
 // Launch-level validation, standby preparation, explicit --disable handling, template provenance,
 // eligibility checks, static last-live-ECU check, and temporary execution refusal for static YAML
 // scenario peer lifecycle actions (start / stop).
+#include "cli_request.hpp"
+#include "cli_spec.hpp"
 #include "launch_test_util.hpp"
 #include "test_harness.hpp"
 #include "usecases/peer_start.hpp"
 
+#include "vehicle_sil/cli/args.hpp"
 #include "vehicle_sil/control/wire.hpp"
 #include "vehicle_sil/ecu/executable.hpp"
 #include "vehicle_sil/launch/checked.hpp"
@@ -861,6 +864,32 @@ TEST_CASE(scenario_peer_check_reports_concrete_mode_rejection_reasons)
             CHECK(!r.passed());
             CHECK(r.outside.empty());
             CHECK(mode_finding(r) == "scenario peer actions are not supported with --connect");
+        }
+        // CLI --connect-virtual ETH1=none alone attributes the rejection to --connect-virtual.
+        {
+            const launch_cli::CommandSpec spec = launch_cli::command_spec(launch_cli::Subcommand::Check);
+            const cli::Args args(
+                {"--scenario", process::utf8_from_path(stop_scn), "--connect-virtual", "ETH1=none",
+                 process::utf8_from_path(eth_cfg)},
+                spec.value_options, spec.flags, spec.repeatable);
+            const auto built = launch_cli::build_check_request(args);
+            const Checked r = check_file(built.request);
+            CHECK(!r.passed());
+            CHECK(r.outside.empty());
+            CHECK(mode_finding(r) == "scenario peer actions are not supported with --connect-virtual");
+        }
+        // CLI --connect ETH1=none --connect-virtual ETH1=none names both flags.
+        {
+            const launch_cli::CommandSpec spec = launch_cli::command_spec(launch_cli::Subcommand::Check);
+            const cli::Args args(
+                {"--scenario", process::utf8_from_path(stop_scn), "--connect", "ETH1=none", "--connect-virtual",
+                 "ETH1=none", process::utf8_from_path(eth_cfg)},
+                spec.value_options, spec.flags, spec.repeatable);
+            const auto built = launch_cli::build_check_request(args);
+            const Checked r = check_file(built.request);
+            CHECK(!r.passed());
+            CHECK(r.outside.empty());
+            CHECK(mode_finding(r) == "scenario peer actions are not supported with --connect / --connect-virtual");
         }
     }
 

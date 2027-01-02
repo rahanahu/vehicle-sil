@@ -203,6 +203,24 @@ TEST_CASE(cli_request_ethernet_interfaces_replace_one_networks_complete_selectio
         static_cast<void>(build_run_request(parse_args(Subcommand::Run,
             {"--connect-virtual", "ETH=none", "--connect-virtual", "ETH=tap9", "sim.yaml"}), env));
     }), "--connect-virtual ETH is given twice"));
+
+    const auto virtual_none = build_check_request(
+        parse_args(Subcommand::Check, {"--connect-virtual", "ETH=none", "sim.yaml"}), env);
+    CHECK_EQ(virtual_none.request.intent.connect.size(), std::size_t{1});
+    CHECK(virtual_none.request.intent.connect[0].target == "none" &&
+          !virtual_none.request.intent.connect[0].virtual_target &&
+          virtual_none.request.intent.connect[0].ethernet_fields &&
+          !virtual_none.request.intent.connect[0].physical_option &&
+          virtual_none.request.intent.connect[0].virtual_option);
+
+    const auto both_none = build_check_request(
+        parse_args(Subcommand::Check, {"--connect", "ETH=none", "--connect-virtual", "ETH=none", "sim.yaml"}), env);
+    CHECK_EQ(both_none.request.intent.connect.size(), std::size_t{1});
+    CHECK(both_none.request.intent.connect[0].target == "none" &&
+          !both_none.request.intent.connect[0].virtual_target &&
+          both_none.request.intent.connect[0].ethernet_fields &&
+          both_none.request.intent.connect[0].physical_option &&
+          both_none.request.intent.connect[0].virtual_option);
 }
 
 TEST_CASE(cli_request_run_maps_host_options_control_and_diagnostics)

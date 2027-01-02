@@ -34,6 +34,10 @@ struct ConnectRequest
     std::optional<std::string> virtual_target{};
     /// The request used Ethernet-specific fields, even if both were unset.
     bool ethernet_fields = false;
+    /// True when `--connect` explicitly named this network on the CLI (even with `none`).
+    bool physical_option = false;
+    /// True when `--connect-virtual` explicitly named this network on the CLI (even with `none`).
+    bool virtual_option = false;
 
     [[nodiscard]] bool connects() const { return target != kNoTarget || virtual_target.has_value(); }
 

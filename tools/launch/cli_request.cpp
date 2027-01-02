@@ -229,6 +229,7 @@ std::vector<config::ConnectRequest> read_connect_arguments(const cli::Args& args
                                       connect->target + "): connect each network once");
             }
         }
+        connect->physical_option = true;
         out.push_back(std::move(*connect));
     }
     for (const std::string& given : args.all("connect-virtual"))
@@ -252,6 +253,7 @@ std::vector<config::ConnectRequest> read_connect_arguments(const cli::Args& args
                                   " is given twice: select one virtual interface per network");
         }
         existing->ethernet_fields = true;
+        existing->virtual_option = true;
         if (connect->target != config::kNoTarget)
         {
             existing->virtual_target = std::move(connect->target);
