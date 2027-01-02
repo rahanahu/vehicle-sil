@@ -1,13 +1,7 @@
 import { getLowClient } from './front-low';
 import { BATCH_MS } from './connection';
-import {
-  connect,
-  createFront,
-  until,
-  watch,
-  createFrontWithTransport,
-  connectWithTransport,
-} from './front';
+import { connect, createFront, until, watch } from './index';
+import { createFrontWithTransport, connectWithTransport } from './front';
 import { ActionError } from './front-types';
 import { runInForeignRealm } from './testing/cross-realm';
 import { FakeHttp } from './testing/fake-http';
