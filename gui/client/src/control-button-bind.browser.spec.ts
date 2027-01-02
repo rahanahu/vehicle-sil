@@ -1844,4 +1844,767 @@ describe('PeerControlView.bindButton and BusGatesController.bindButton (browser)
       view.close();
     }
   });
+
+  it('scales linearly O(N) per state change (32 and 128 buttons), shares 1 state.subscribe per controller, and isolates sibling controllers on one Front', async () => {
+    const trackSubscriptions = <T>(target: {
+      readonly subscribe: (listener: (value: T) => void, options?: never) => () => void;
+    }) => {
+      const mutable = target as {
+        subscribe: (listener: (value: T) => void, options?: unknown) => () => void;
+      };
+      const orig = mutable.subscribe;
+      let active = 0;
+      let calls = 0;
+      mutable.subscribe = (listener, options) => {
+        calls += 1;
+        active += 1;
+        const off = orig.call(target, listener, options);
+        let closed = false;
+        return () => {
+          if (!closed) {
+            closed = true;
+            active -= 1;
+          }
+          off();
+        };
+      };
+      return {
+        get active() {
+          return active;
+        },
+        get calls() {
+          return calls;
+        },
+        restore: () => {
+          mutable.subscribe = orig;
+        },
+      };
+    };
+
+    const rig = await openRig();
+    const opTracker = createPeerOpTracker(rig.front);
+    const view = createPeerControlView(rig.front, { tracker: opTracker });
+    const gates = createBusGates(rig.front);
+    const statusSpy = trackSubscriptions(rig.front.status);
+    const viewStateSpy = trackSubscriptions(view.state);
+    const gatesStateSpy = trackSubscriptions(gates.state);
+
+    try {
+      await sendBusValues(rig, 'Engine', {
+        'ecu.connected': true,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': true,
+      });
+
+      // 1. Single-controller O(N) scaling at N = 32 and N = 128 on BusGatesController.
+      let txFlip = true;
+      for (const n of [32, 128]) {
+        const buttons: HTMLButtonElement[] = [];
+        const unbinds: (() => void)[] = [];
+        let checks = 0;
+        const callsBefore = gatesStateSpy.calls;
+        for (let i = 0; i < n; i++) {
+          const btn = makeButton(`Bus ${i}`);
+          buttons.push(btn);
+          unbinds.push(
+            gates.bindButton(btn, {
+              peer: 'Engine',
+              network: 'CAN1',
+              mode: 'rx-cut',
+              isValid: () => {
+                checks += 1;
+                return true;
+              },
+            }),
+          );
+        }
+        expect(checks).toBe(0);
+        expect(gatesStateSpy.calls - callsBefore).toBe(1);
+        expect(gatesStateSpy.active).toBe(1);
+        expect(statusSpy.active).toBe(1);
+
+        // Hold Space on all N buttons -> 1 controller state change must run exactly N checks (not N^2).
+        for (const btn of buttons) {
+          btn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+        }
+        expect(checks).toBe(n);
+        checks = 0;
+        txFlip = !txFlip;
+        await sendBusValues(rig, 'Engine', {
+          'ecu.connected': true,
+          'ecu.bus.CAN1.connected': true,
+          'ecu.bus.CAN1.tx': txFlip,
+          'ecu.bus.CAN1.rx': true,
+        });
+        expect(checks).toBe(n);
+
+        // With 1 held button among N bound buttons -> 1 controller state change runs exactly 1 check.
+        for (const btn of buttons) btn.dispatchEvent(new FocusEvent('blur'));
+        buttons[0]!.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+        checks = 0;
+        txFlip = !txFlip;
+        await sendBusValues(rig, 'Engine', {
+          'ecu.connected': true,
+          'ecu.bus.CAN1.connected': true,
+          'ecu.bus.CAN1.tx': txFlip,
+          'ecu.bus.CAN1.rx': true,
+        });
+        expect(checks).toBe(1);
+
+        for (const unbind of unbinds) unbind();
+        for (const btn of buttons) btn.remove();
+        expect(gatesStateSpy.active).toBe(0);
+        expect(statusSpy.active).toBe(0);
+      }
+
+      // 2. Single-controller O(N) scaling at N = 32 and N = 128 on PeerControlView.
+      for (const n of [32, 128]) {
+        const buttons: HTMLButtonElement[] = [];
+        const unbinds: (() => void)[] = [];
+        let checks = 0;
+        const callsBefore = viewStateSpy.calls;
+        for (let i = 0; i < n; i++) {
+          const btn = makeButton(`Peer ${i}`);
+          buttons.push(btn);
+          unbinds.push(
+            view.bindButton(btn, {
+              peer: 'Engine',
+              isValid: () => {
+                checks += 1;
+                return true;
+              },
+            }),
+          );
+        }
+        expect(checks).toBe(0);
+        expect(viewStateSpy.calls - callsBefore).toBe(1);
+        expect(viewStateSpy.active).toBe(1);
+        expect(statusSpy.active).toBe(1);
+
+        for (const btn of buttons) {
+          btn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+        }
+        expect(checks).toBe(n);
+        checks = 0;
+        const dashPin = view.captureAction('Dashboard');
+        expect(dashPin).not.toBeNull();
+        const opPromise = view.executeAction(dashPin);
+        expect(checks).toBe(n);
+
+        // Settle the in-flight Dashboard start so opTracker returns to idle (another 1 state change).
+        for (const btn of buttons) btn.dispatchEvent(new FocusEvent('blur'));
+        buttons[0]!.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+        checks = 0;
+        rig.http
+          .expectOne('api/runs/run-1/peers/start')
+          .flush(
+            { error: { code: 'peer-op-busy', message: 'busy' } },
+            { status: 409, statusText: 'Conflict' },
+          );
+        await expect(opPromise).rejects.toBeInstanceOf(ActionError);
+        expect(checks).toBe(1);
+        view.clearProblem('Dashboard');
+
+        for (const unbind of unbinds) unbind();
+        for (const btn of buttons) btn.remove();
+        expect(viewStateSpy.active).toBe(0);
+        expect(statusSpy.active).toBe(0);
+      }
+
+      // 3. Multi-controller isolation on a shared Front (32 BusGates + 32 PeerControlView buttons).
+      const busBtns: HTMLButtonElement[] = [];
+      const peerBtns: HTMLButtonElement[] = [];
+      const busUnbinds: (() => void)[] = [];
+      const peerUnbinds: (() => void)[] = [];
+      let busChecks = 0;
+      let peerChecks = 0;
+      for (let i = 0; i < 32; i++) {
+        const bBtn = makeButton(`SharedBus ${i}`);
+        busBtns.push(bBtn);
+        busUnbinds.push(
+          gates.bindButton(bBtn, {
+            peer: 'Engine',
+            network: 'CAN1',
+            mode: 'rx-cut',
+            isValid: () => {
+              busChecks += 1;
+              return true;
+            },
+          }),
+        );
+        const pBtn = makeButton(`SharedPeer ${i}`);
+        peerBtns.push(pBtn);
+        peerUnbinds.push(
+          view.bindButton(pBtn, {
+            peer: 'Engine',
+            isValid: () => {
+              peerChecks += 1;
+              return true;
+            },
+          }),
+        );
+      }
+      expect(gatesStateSpy.active).toBe(1);
+      expect(viewStateSpy.active).toBe(1);
+      expect(statusSpy.active).toBe(1);
+
+      for (const btn of busBtns) {
+        btn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      }
+      for (const btn of peerBtns) {
+        btn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      }
+      expect(busChecks).toBe(32);
+      expect(peerChecks).toBe(32);
+
+      // BusGatesController.state change -> checks ONLY BusGates buttons (32), 0 PeerControlView checks.
+      busChecks = 0;
+      peerChecks = 0;
+      txFlip = !txFlip;
+      await sendBusValues(rig, 'Engine', {
+        'ecu.connected': true,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': txFlip,
+        'ecu.bus.CAN1.rx': true,
+      });
+      expect(busChecks).toBe(32);
+      expect(peerChecks).toBe(0);
+
+      // PeerControlView.state change -> checks ONLY PeerControlView buttons (32), 0 BusGates checks.
+      busChecks = 0;
+      peerChecks = 0;
+      const dashPin2 = view.captureAction('Dashboard');
+      const opPromise2 = view.executeAction(dashPin2);
+      expect(busChecks).toBe(0);
+      expect(peerChecks).toBe(32);
+      rig.http
+        .expectOne('api/runs/run-1/peers/start')
+        .flush(
+          { error: { code: 'peer-op-busy', message: 'busy' } },
+          { status: 409, statusText: 'Conflict' },
+        );
+      await expect(opPromise2).rejects.toBeInstanceOf(ActionError);
+      view.clearProblem('Dashboard');
+
+      // Front-level status change -> checks each controller's buttons once (32 + 32 = 64).
+      busChecks = 0;
+      peerChecks = 0;
+      await rig.deliver({
+        type: 'event',
+        run_id: rig.runId,
+        seq: ++rig.eventSeq,
+        event: { ...stateEvent(1), speed: 2 },
+      });
+      expect(busChecks).toBe(32);
+      expect(peerChecks).toBe(32);
+
+      // Unbinding all BusGates buttons releases gates.state while keeping PeerControlView & Front active.
+      for (const unbind of busUnbinds) unbind();
+      expect(gatesStateSpy.active).toBe(0);
+      expect(viewStateSpy.active).toBe(1);
+      expect(statusSpy.active).toBe(1);
+
+      // PeerControlView remains operational after BusGates releases.
+      for (const btn of peerBtns) btn.dispatchEvent(new FocusEvent('blur'));
+      pointerClick(peerBtns[0]!);
+      await flushTicks();
+      rig.http.expectOne('api/runs/run-1/peers/stop').flush({
+        instance: 'inst-1',
+        run_id: 'run-1',
+        peer: 'Engine',
+        stopped: true,
+      });
+      await flushTicks();
+
+      for (const unbind of peerUnbinds) unbind();
+      expect(viewStateSpy.active).toBe(0);
+      expect(statusSpy.active).toBe(0);
+      expect(uncaughtWindowErrors).toEqual([]);
+      expect(unhandledRejections).toEqual([]);
+    } finally {
+      gatesStateSpy.restore();
+      viewStateSpy.restore();
+      statusSpy.restore();
+      gates.close();
+      view.close();
+      opTracker.close();
+    }
+  });
+
+  it('never resurrects held pointer or keyboard gestures across transient valid->invalid->valid (ABA), mid-press ECU/Run swaps, WS disconnect, or double-submit', async () => {
+    const rig = await openRig();
+    const opTracker = createPeerOpTracker(rig.front);
+    const view = createPeerControlView(rig.front, { tracker: opTracker });
+    const gates = createBusGates(rig.front);
+
+    try {
+      await sendBusValues(rig, 'Engine', {
+        'ecu.connected': true,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': true,
+      });
+
+      let allowBus = true;
+      let allowPeer = true;
+      let busCommits = 0;
+      let peerCommits = 0;
+      const busBtn = makeButton('Bus ABA');
+      const peerBtn = makeButton('Peer ABA');
+      const unbindBus = gates.bindButton(busBtn, {
+        peer: 'Engine',
+        network: 'CAN1',
+        mode: 'rx-cut',
+        isValid: () => allowBus,
+        onCommit: () => {
+          busCommits += 1;
+        },
+      });
+      const unbindPeer = view.bindButton(peerBtn, {
+        peer: 'Engine',
+        isValid: () => allowPeer,
+        onCommit: () => {
+          peerCommits += 1;
+        },
+      });
+
+      let tx = true;
+      const pulseBusState = async () => {
+        tx = !tx;
+        await sendBusValues(rig, 'Engine', {
+          'ecu.connected': true,
+          'ecu.bus.CAN1.connected': true,
+          'ecu.bus.CAN1.tx': tx,
+          'ecu.bus.CAN1.rx': true,
+        });
+      };
+      const pulsePeerState = async () => {
+        const pin = view.captureAction('Dashboard');
+        const p = view.executeAction(pin);
+        rig.http
+          .expectOne('api/runs/run-1/peers/start')
+          .flush(
+            { error: { code: 'peer-op-busy', message: 'busy' } },
+            { status: 409, statusText: 'Conflict' },
+          );
+        await expect(p).rejects.toBeInstanceOf(ActionError);
+        view.clearProblem('Dashboard');
+      };
+
+      // 1. Pointer ABA on both BusGatesController and PeerControlView: valid -> invalid -> valid must NOT resurrect.
+      busBtn.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, buttons: 1, pointerId: 11, bubbles: true }),
+      );
+      allowBus = false;
+      await pulseBusState();
+      allowBus = true;
+      await pulseBusState();
+      busBtn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 1, bubbles: true }));
+      expect(busCommits).toBe(0);
+      pointerClick(busBtn);
+      expect(busCommits).toBe(1);
+
+      peerBtn.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, buttons: 1, pointerId: 12, bubbles: true }),
+      );
+      allowPeer = false;
+      await pulsePeerState();
+      allowPeer = true;
+      await pulsePeerState();
+      peerBtn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 1, bubbles: true }));
+      expect(peerCommits).toBe(0);
+      pointerClick(peerBtn);
+      expect(peerCommits).toBe(1);
+
+      // 2. Keyboard Space (keydown -> keyup -> click) and Enter (keydown -> click -> keyup) ABA + repeat suppression.
+      for (const key of [' ', 'Enter'] as const) {
+        busBtn.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+        busBtn.dispatchEvent(new KeyboardEvent('keydown', { key, repeat: true, bubbles: true }));
+        allowBus = false;
+        await pulseBusState();
+        allowBus = true;
+        await pulseBusState();
+        if (key === ' ') {
+          busBtn.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true }));
+          busBtn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 0, bubbles: true }));
+        } else {
+          busBtn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 0, bubbles: true }));
+          busBtn.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true }));
+        }
+        expect(busCommits).toBe(1);
+
+        peerBtn.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+        peerBtn.dispatchEvent(new KeyboardEvent('keydown', { key, repeat: true, bubbles: true }));
+        allowPeer = false;
+        await pulsePeerState();
+        allowPeer = true;
+        await pulsePeerState();
+        if (key === ' ') {
+          peerBtn.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true }));
+          peerBtn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 0, bubbles: true }));
+        } else {
+          peerBtn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 0, bubbles: true }));
+          peerBtn.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true }));
+        }
+        expect(peerCommits).toBe(1);
+      }
+
+      // Fresh Space and Enter activations after recovery commit once each.
+      busBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      busBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+      busBtn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 0, bubbles: true }));
+      expect(busCommits).toBe(2);
+
+      peerBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      peerBtn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 0, bubbles: true }));
+      peerBtn.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
+      expect(peerCommits).toBe(2);
+
+      // 3. Mid-press ECU generation change invalidates held presses on both controllers.
+      busBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      peerBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      await rig.deliver({
+        type: 'variables',
+        run_id: rig.runId,
+        variables: makeVarsPayload([
+          {
+            name: 'Engine',
+            connected: true,
+            incarnation: 'eng-2',
+            connection_id: 2,
+            withBusGate: true,
+          },
+          { name: 'Dashboard', connected: false, withBusGate: false },
+        ]),
+      });
+      busBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+      busBtn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 0, bubbles: true }));
+      peerBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+      peerBtn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 0, bubbles: true }));
+      expect(busCommits).toBe(2);
+      expect(peerCommits).toBe(2);
+
+      // 4. Mid-press Run change invalidates held presses on both controllers.
+      busBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      peerBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      rig.runId = 'run-2';
+      const sess2 = rig.buildSession({
+        runId: 'run-2',
+        peers: [
+          {
+            name: 'Engine',
+            connected: true,
+            incarnation: 'eng-2',
+            connection_id: 2,
+            withBusGate: true,
+          },
+          { name: 'Dashboard', connected: false, withBusGate: false },
+        ],
+      });
+      await rig.deliver(
+        helloMsg({ instance: 'inst-1', session: sess2, allowed: serverAllowed(1, alreadyRunning) }),
+        { type: 'synced', run_id: 'run-2', last_seq: ++rig.eventSeq },
+      );
+      busBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+      busBtn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 0, bubbles: true }));
+      peerBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+      peerBtn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 0, bubbles: true }));
+      expect(busCommits).toBe(2);
+      expect(peerCommits).toBe(2);
+
+      // 5. Double-submit prevention on real HTTP execution while op is in-flight.
+      unbindBus();
+      unbindPeer();
+      const realPeerBtn = makeButton('Real Stop');
+      const unbindRealPeer = view.bindButton(realPeerBtn, { peer: 'Engine' });
+      pointerClick(realPeerBtn);
+      pointerClick(realPeerBtn);
+      await flushTicks();
+      expect(rig.http.requests.length).toBe(1);
+      rig.http.expectOne('api/runs/run-2/peers/stop').flush({
+        instance: 'inst-1',
+        run_id: 'run-2',
+        peer: 'Engine',
+        stopped: true,
+      });
+      await flushTicks();
+
+      // 6. Mid-press WS disconnect invalidates held press (0 HTTP).
+      realPeerBtn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      rig.socket.close();
+      await flushTicks();
+      realPeerBtn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+      realPeerBtn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 0, bubbles: true }));
+      await flushTicks();
+      rig.http.verify();
+
+      unbindRealPeer();
+      expect(uncaughtWindowErrors).toEqual([]);
+      expect(unhandledRejections).toEqual([]);
+    } finally {
+      gates.close();
+      view.close();
+      opTracker.close();
+    }
+  });
+
+  it('handles reentrant unbind, bindButton, controller.close, live AbortSignal, double-bind refcounts, and partial state.subscribe throws safely', async () => {
+    const trackSubscriptions = <T>(target: {
+      readonly subscribe: (listener: (value: T) => void, options?: never) => () => void;
+    }) => {
+      const mutable = target as {
+        subscribe: (listener: (value: T) => void, options?: unknown) => () => void;
+      };
+      const orig = mutable.subscribe;
+      let active = 0;
+      let calls = 0;
+      mutable.subscribe = (listener, options) => {
+        calls += 1;
+        active += 1;
+        const off = orig.call(target, listener, options);
+        let closed = false;
+        return () => {
+          if (!closed) {
+            closed = true;
+            active -= 1;
+          }
+          off();
+        };
+      };
+      return {
+        get active() {
+          return active;
+        },
+        get calls() {
+          return calls;
+        },
+        restore: () => {
+          mutable.subscribe = orig;
+        },
+      };
+    };
+
+    const rig = await openRig();
+    const view = createPeerControlView(rig.front);
+    const gates = createBusGates(rig.front);
+    const statusSpy = trackSubscriptions(rig.front.status);
+    const viewStateSpy = trackSubscriptions(view.state);
+    const gatesStateSpy = trackSubscriptions(gates.state);
+
+    try {
+      await sendBusValues(rig, 'Engine', {
+        'ecu.connected': true,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': true,
+      });
+
+      let tx = true;
+      const pulseBus = async () => {
+        tx = !tx;
+        await sendBusValues(rig, 'Engine', {
+          'ecu.connected': true,
+          'ecu.bus.CAN1.connected': true,
+          'ecu.bus.CAN1.tx': tx,
+          'ecu.bus.CAN1.rx': true,
+        });
+      };
+
+      // 1. Reentrant unbind(sibling) inside isValid skips the unbound sibling and still notifies remaining siblings.
+      const btnA = makeButton('ReA');
+      const btnB = makeButton('ReB');
+      const btnC = makeButton('ReC');
+      let triggerUnbindB = false;
+      let bNotified = 0;
+      let cNotified = 0;
+      let unbindB: () => void = () => undefined;
+      const unbindA = gates.bindButton(btnA, {
+        peer: 'Engine',
+        network: 'CAN1',
+        mode: 'rx-cut',
+        isValid: () => {
+          if (triggerUnbindB) {
+            triggerUnbindB = false;
+            unbindB();
+          }
+          return true;
+        },
+      });
+      unbindB = gates.bindButton(btnB, {
+        peer: 'Engine',
+        network: 'CAN1',
+        mode: 'rx-cut',
+        isValid: () => {
+          bNotified += 1;
+          return true;
+        },
+      });
+      const unbindC = gates.bindButton(btnC, {
+        peer: 'Engine',
+        network: 'CAN1',
+        mode: 'rx-cut',
+        isValid: () => {
+          cNotified += 1;
+          return true;
+        },
+      });
+      btnA.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      btnB.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      btnC.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      bNotified = 0;
+      cNotified = 0;
+      triggerUnbindB = true;
+      await pulseBus();
+      expect(bNotified).toBe(0);
+      expect(cNotified).toBe(1);
+
+      // Rebinding 1 of 2 active buttons on the same controller must NOT tear down or churn state.subscribe.
+      const stateCallsBeforeRebind = gatesStateSpy.calls;
+      const unbindC2 = gates.bindButton(btnC, {
+        peer: 'Engine',
+        network: 'CAN1',
+        mode: 'tx-cut',
+      });
+      unbindC(); // stale unbind after replacement is an idempotent no-op
+      expect(gatesStateSpy.calls).toBe(stateCallsBeforeRebind);
+      expect(gatesStateSpy.active).toBe(1);
+      unbindA();
+      unbindC2();
+      expect(gatesStateSpy.active).toBe(0);
+      expect(statusSpy.active).toBe(0);
+
+      // 2. Reentrant unbind(self) on sole button + immediate reentrant bindButton(replacement) inside isValid.
+      const btnSole = makeButton('Sole');
+      const btnReplacement = makeButton('Replacement');
+      let triggerSelfReplace = false;
+      let replacementCommits = 0;
+      let unbindSole: () => void = () => undefined;
+      let unbindReplacement: () => void = () => undefined;
+      unbindSole = gates.bindButton(btnSole, {
+        peer: 'Engine',
+        network: 'CAN1',
+        mode: 'rx-cut',
+        isValid: () => {
+          if (triggerSelfReplace) {
+            triggerSelfReplace = false;
+            unbindSole();
+            unbindReplacement = gates.bindButton(btnReplacement, {
+              peer: 'Engine',
+              network: 'CAN1',
+              mode: 'tx-cut',
+              onCommit: () => {
+                replacementCommits += 1;
+              },
+            });
+          }
+          return true;
+        },
+      });
+      btnSole.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      triggerSelfReplace = true;
+      await pulseBus();
+      expect(gatesStateSpy.active).toBe(1);
+      expect(statusSpy.active).toBe(1);
+      pointerClick(btnReplacement);
+      expect(replacementCommits).toBe(1);
+      unbindReplacement();
+      expect(gatesStateSpy.active).toBe(0);
+      expect(statusSpy.active).toBe(0);
+
+      // 3. Live AbortSignal unbinds and drops refcounts cleanly to 0.
+      const ac = new AbortController();
+      const btnAbort = makeButton('Abort');
+      gates.bindButton(btnAbort, {
+        peer: 'Engine',
+        network: 'CAN1',
+        mode: 'rx-cut',
+        signal: ac.signal,
+      });
+      expect(gatesStateSpy.active).toBe(1);
+      expect(statusSpy.active).toBe(1);
+      ac.abort();
+      expect(gatesStateSpy.active).toBe(0);
+      expect(statusSpy.active).toBe(0);
+
+      // 4. Synchronous state.subscribe throw on Controller B leaves active Controller A intact on shared Front.
+      const btnView = makeButton('View Live');
+      let viewCommits = 0;
+      const unbindView = view.bindButton(btnView, {
+        peer: 'Dashboard',
+        onCommit: () => {
+          viewCommits += 1;
+        },
+      });
+      expect(viewStateSpy.active).toBe(1);
+      expect(statusSpy.active).toBe(1);
+
+      gatesStateSpy.restore();
+      const throwingGatesSub = vi.spyOn(gates.state, 'subscribe').mockImplementationOnce(() => {
+        throw new Error('gates subscribe boom');
+      });
+      const btnFail = makeButton('Fail Bus');
+      expect(() =>
+        gates.bindButton(btnFail, { peer: 'Engine', network: 'CAN1', mode: 'rx-cut' }),
+      ).toThrow('gates subscribe boom');
+      throwingGatesSub.mockRestore();
+      expect(statusSpy.active).toBe(1);
+      pointerClick(btnView);
+      expect(viewCommits).toBe(1);
+
+      // 5. Reentrant controller.close() inside isValid stops remaining buttons in that controller while keeping sibling view alive.
+      const btnClose1 = makeButton('Close1');
+      const btnClose2 = makeButton('Close2');
+      let triggerClose = false;
+      let close2Notified = 0;
+      gates.bindButton(btnClose1, {
+        peer: 'Engine',
+        network: 'CAN1',
+        mode: 'rx-cut',
+        isValid: () => {
+          if (triggerClose) {
+            triggerClose = false;
+            gates.close();
+          }
+          return true;
+        },
+      });
+      gates.bindButton(btnClose2, {
+        peer: 'Engine',
+        network: 'CAN1',
+        mode: 'rx-cut',
+        isValid: () => {
+          close2Notified += 1;
+          return true;
+        },
+      });
+      btnClose1.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      btnClose2.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      close2Notified = 0;
+      triggerClose = true;
+      await pulseBus();
+      expect(close2Notified).toBe(0);
+      expect(viewStateSpy.active).toBe(1);
+      expect(statusSpy.active).toBe(1);
+
+      pointerClick(btnView);
+      expect(viewCommits).toBe(2);
+
+      // 6. front.close() prevents commits and releases subscriptions cleanly on unbind.
+      rig.front.close();
+      pointerClick(btnView);
+      expect(viewCommits).toBe(2);
+      unbindView();
+      expect(viewStateSpy.active).toBe(0);
+      expect(statusSpy.active).toBe(0);
+      expect(uncaughtWindowErrors).toEqual([]);
+      expect(unhandledRejections).toEqual([]);
+    } finally {
+      gatesStateSpy.restore();
+      viewStateSpy.restore();
+      statusSpy.restore();
+      gates.close();
+      view.close();
+    }
+  });
 });
