@@ -88,7 +88,9 @@ export interface BindActionButtonInternalOptions<
   readonly alive: () => boolean;
   readonly isDisabled?: () => boolean;
   readonly beforeCapture?: (() => void) | undefined;
-  readonly capture: (source?: 'pointer' | 'key' | 'click') => TPin | InvalidatedPin;
+  readonly capture: (
+    source?: 'pointer' | 'enter-key' | 'key' | 'trusted-click' | 'click',
+  ) => TPin | InvalidatedPin;
   readonly isValid: (pin: TPin) => boolean;
   readonly onCommit: (pin: TPin) => void;
 }
@@ -185,7 +187,9 @@ export function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }
   readonly alive: () => boolean;
   readonly isDisabled: () => boolean;
   readonly beforeCapture?: (() => void) | undefined;
-  readonly capture: (source?: 'pointer' | 'key' | 'click') => TPin | InvalidatedPin;
+  readonly capture: (
+    source?: 'pointer' | 'enter-key' | 'key' | 'trusted-click' | 'click',
+  ) => TPin | InvalidatedPin;
   readonly isValid: (pin: TPin) => boolean;
   readonly onCommit: (pin: TPin) => void;
 }): () => void {
@@ -265,7 +269,7 @@ export function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }
     key = undefined;
     try {
       if (alive()) beforeCapture?.();
-      const captured = capture('key');
+      const captured = capture(e.key === 'Enter' ? 'enter-key' : 'key');
       if (!unbound && alive()) {
         key = { source: e.key, pin: captured };
         if (e.key === ' ') spaceHeld = true;
@@ -318,7 +322,7 @@ export function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }
         pin = press.pin;
       }
     } else {
-      pin = key?.pin ?? capture('click');
+      pin = key?.pin ?? capture(e.isTrusted ? 'trusted-click' : 'click');
       clearKeyExpiry();
       key = consumedSpace();
     }

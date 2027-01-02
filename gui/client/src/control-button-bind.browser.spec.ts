@@ -3811,4 +3811,161 @@ describe('PeerControlView.bindButton and BusGatesController.bindButton (browser)
     expect(uncaughtWindowErrors).toEqual([]);
     expect(unhandledRejections).toEqual([]);
   });
+
+  it('allows standalone programmatic button.click() immediately after a Space keydown rebind or cancelled Enter rebind across PeerControlView and BusGatesController', async () => {
+    const rig = await openRig();
+    const view = createPeerControlView(rig.front);
+    const gates = createBusGates(rig.front);
+
+    try {
+      await sendBusValues(rig, 'Engine', {
+        'ecu.connected': true,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': true,
+      });
+
+      // 1. PeerControlView: Space keydown rebind (Engine -> Dashboard), then standalone b.click() -> 1/1 HTTP Start.
+      {
+        const btn = makeButton('Peer Space Rebind Click');
+        let armed = true;
+        let unbindReplacement: () => void = () => undefined;
+        const unbindOld = view.bindButton(btn, {
+          peer: 'Engine',
+          isValid: () => {
+            if (armed) {
+              armed = false;
+              unbindReplacement = view.bindButton(btn, { peer: 'Dashboard' });
+            }
+            return true;
+          },
+        });
+        try {
+          btn.focus();
+          await userEvent.keyboard(' ');
+          await flushTicks();
+          rig.http.verify();
+
+          btn.click();
+          await flushTicks();
+          expect(rig.http.requests.map((r) => r.request.path)).toEqual([
+            'api/runs/run-1/peers/start',
+          ]);
+          expect(rig.http.requests[0]!.request.body).toMatchObject({ peer: 'Dashboard' });
+          rig.http.expectOne('api/runs/run-1/peers/start').flush({
+            instance: 'inst-1',
+            run_id: 'run-1',
+            peer: 'Dashboard',
+            connection_id: 41,
+            incarnation: 'dash-41',
+          });
+          await flushTicks();
+        } finally {
+          unbindReplacement();
+          unbindOld();
+          btn.remove();
+        }
+      }
+
+      // 2. BusGatesController: Space keydown rebind (rx-cut -> tx-cut), then standalone b.click() -> 1/1 HTTP write.
+      {
+        const btn = makeButton('Bus Space Rebind Click');
+        let armed = true;
+        let unbindReplacement: () => void = () => undefined;
+        const unbindOld = gates.bindButton(btn, {
+          peer: 'Engine',
+          network: 'CAN1',
+          mode: 'rx-cut',
+          isValid: () => {
+            if (armed) {
+              armed = false;
+              unbindReplacement = gates.bindButton(btn, {
+                peer: 'Engine',
+                network: 'CAN1',
+                mode: 'tx-cut',
+              });
+            }
+            return true;
+          },
+        });
+        try {
+          btn.focus();
+          await userEvent.keyboard(' ');
+          await flushTicks();
+          rig.http.verify();
+
+          btn.click();
+          await flushTicks();
+          expect(rig.http.requests.map((r) => r.request.path)).toEqual(['api/write']);
+          const writeReq = rig.http.expectOne('api/write');
+          expect(writeReq.request.body).toMatchObject({
+            writes: {
+              Engine: {
+                'ecu.bus.CAN1.connected': true,
+                'ecu.bus.CAN1.tx': false,
+                'ecu.bus.CAN1.rx': true,
+              },
+            },
+          });
+          writeReq.flush({ run_id: 'run-1', seq: 91 });
+          await flushTicks();
+        } finally {
+          unbindReplacement();
+          unbindOld();
+          btn.remove();
+        }
+      }
+
+      // 3. Cancelled Enter rebind (keydown listener calls preventDefault after rebind) -> immediate standalone b.click() commits 1/1 HTTP.
+      {
+        const btn = makeButton('Cancelled Enter Rebind Click');
+        let armed = true;
+        let unbindReplacement: () => void = () => undefined;
+        const unbindOld = view.bindButton(btn, {
+          peer: 'Engine',
+          isValid: () => {
+            if (armed) {
+              armed = false;
+              unbindReplacement = view.bindButton(btn, { peer: 'Dashboard' });
+            }
+            return true;
+          },
+        });
+        const cancelEnter = (event: KeyboardEvent) => {
+          if (event.key === 'Enter') event.preventDefault();
+        };
+        btn.addEventListener('keydown', cancelEnter);
+        try {
+          btn.focus();
+          await userEvent.keyboard('{Enter}');
+          // Call b.click() synchronously right after cancelled Enter (no timer wait needed).
+          btn.click();
+          await flushTicks();
+          expect(rig.http.requests.map((r) => r.request.path)).toEqual([
+            'api/runs/run-1/peers/start',
+          ]);
+          expect(rig.http.requests[0]!.request.body).toMatchObject({ peer: 'Dashboard' });
+          rig.http.expectOne('api/runs/run-1/peers/start').flush({
+            instance: 'inst-1',
+            run_id: 'run-1',
+            peer: 'Dashboard',
+            connection_id: 42,
+            incarnation: 'dash-42',
+          });
+          await flushTicks();
+        } finally {
+          btn.removeEventListener('keydown', cancelEnter);
+          unbindReplacement();
+          unbindOld();
+          btn.remove();
+        }
+      }
+
+      expect(uncaughtWindowErrors).toEqual([]);
+      expect(unhandledRejections).toEqual([]);
+    } finally {
+      gates.close();
+      view.close();
+    }
+  });
 });

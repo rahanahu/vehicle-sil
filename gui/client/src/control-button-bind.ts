@@ -30,7 +30,7 @@ interface SharedTrackerEntry {
 
 const sharedPinTrackers = new WeakMap<Front, SharedTrackerEntry>();
 const activeButtonBindings = new WeakMap<HTMLButtonElement, () => void>();
-const capturingKeyButtons = new WeakSet<HTMLButtonElement>();
+const capturingEnterButtons = new WeakSet<HTMLButtonElement>();
 
 function acquireSharedPinTracker(front: Front): {
   readonly entry: SharedTrackerEntry;
@@ -264,13 +264,23 @@ export function bindControllerButton<TPin>(params: {
     root,
   } = params;
 
-  let skipNextClickCapture = capturingKeyButtons.has(button);
+  let skipNextTrustedClick = capturingEnterButtons.has(button);
   const previousUnbind = activeButtonBindings.get(button);
   if (previousUnbind) {
     previousUnbind();
   }
 
   if (isClosed() || isFrontClosed(front) || signal?.aborted) return () => undefined;
+
+  let skipTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearSkipNextTrustedClick = (): void => {
+    skipNextTrustedClick = false;
+    clearTimeout(skipTimer);
+    skipTimer = undefined;
+  };
+  if (skipNextTrustedClick) {
+    skipTimer = setTimeout(clearSkipNextTrustedClick, 0);
+  }
 
   const errorSink = resolveFrontErrorSink(front);
   const { tracker: pinTracker, release: releasePinTracker } = acquireScopedPinTracker(front, state);
@@ -313,12 +323,12 @@ export function bindControllerButton<TPin>(params: {
       alive: isAlive,
       isDisabled,
       capture: (source) => {
-        if (source === 'click' && skipNextClickCapture) {
-          skipNextClickCapture = false;
+        if (source === 'trusted-click' && skipNextTrustedClick) {
+          clearSkipNextTrustedClick();
           return { kind: 'invalidated' };
         }
-        if (source === 'pointer' || source === 'key') {
-          skipNextClickCapture = false;
+        if (source === 'pointer' || source === 'enter-key' || source === 'key') {
+          clearSkipNextTrustedClick();
         }
         if (!isAlive() || isDisabled()) return { kind: 'invalidated' };
         const runCapture = ():
@@ -327,12 +337,12 @@ export function bindControllerButton<TPin>(params: {
           if (pin === null || !safeIsValid(pin)) return { kind: 'invalidated' };
           return { kind: 'pinned', pin };
         };
-        if (source !== 'key') return runCapture();
-        capturingKeyButtons.add(button);
+        if (source !== 'enter-key') return runCapture();
+        capturingEnterButtons.add(button);
         try {
           return runCapture();
         } finally {
-          capturingKeyButtons.delete(button);
+          capturingEnterButtons.delete(button);
         }
       },
       isValid: ({ pin }) => safeIsValid(pin),
@@ -354,6 +364,7 @@ export function bindControllerButton<TPin>(params: {
     });
   } catch (error) {
     unbound = true;
+    clearSkipNextTrustedClick();
     try {
       unbindGesture?.();
     } finally {
@@ -367,6 +378,7 @@ export function bindControllerButton<TPin>(params: {
   const unbind = (): void => {
     if (unbound) return;
     unbound = true;
+    clearSkipNextTrustedClick();
     if (activeButtonBindings.get(button) === unbind) {
       activeButtonBindings.delete(button);
     }
