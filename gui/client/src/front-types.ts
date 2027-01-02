@@ -1,4 +1,4 @@
-import type { ConnectSelection } from './protocol/connect';
+import { copyConnectMap, type ConnectSelection } from './protocol/connect';
 import type { AbortSignalLike } from './abort-signal';
 import type { ManualInputs } from './manual-inputs';
 import type { LaunchDraft, LaunchDraftOptions } from './launch-draft';
@@ -1615,23 +1615,6 @@ export function readStartPaused(value: unknown, fallback: boolean): boolean {
     throw new ActionError('invalid-argument', 'start_paused must be a boolean', 'refused');
   }
   return value;
-}
-
-function copyConnectSelection(selection: ConnectSelection): ConnectSelection {
-  if (typeof selection !== 'object' || selection === null) return selection;
-  if (Array.isArray(selection)) return [...selection] as unknown as ConnectSelection;
-  return Object.fromEntries(Object.entries(selection)) as ConnectSelection;
-}
-
-function copyConnectMap(
-  connect: Record<string, ConnectSelection>,
-): Record<string, ConnectSelection> {
-  return Object.fromEntries(
-    Object.entries(connect).map(([network, selection]) => [
-      network,
-      copyConnectSelection(selection),
-    ]),
-  );
 }
 
 // Keep pause intent even for accessor-backed options. Absence and an explicit undefined merge differently.

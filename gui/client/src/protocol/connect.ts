@@ -15,6 +15,30 @@ export function hasConnectTarget(value: ConnectSelection | undefined): boolean {
     : value?.physical !== undefined || value?.virtual !== undefined;
 }
 
+export function copyConnectSelection(selection: ConnectSelection): ConnectSelection {
+  if (typeof selection !== 'object' || selection === null) return selection;
+  if (Array.isArray(selection)) return [...selection] as unknown as ConnectSelection;
+  const entries = Object.entries(selection);
+  const seen = new Set(entries.map(([key]) => key));
+  for (const side of ['physical', 'virtual'] as const) {
+    if (!seen.has(side) && side in selection) {
+      entries.push([side, (selection as Record<string, unknown>)[side]]);
+    }
+  }
+  return Object.fromEntries(entries) as ConnectSelection;
+}
+
+export function copyConnectMap(
+  connect: Record<string, ConnectSelection>,
+): Record<string, ConnectSelection> {
+  return Object.fromEntries(
+    Object.entries(connect).map(([network, selection]) => [
+      network,
+      copyConnectSelection(selection),
+    ]),
+  );
+}
+
 export const readConnectSelection: Reader<ConnectSelection> = (value, path) => {
   if (typeof value === 'string') return value;
   const f = object(value, path);
