@@ -129,9 +129,17 @@ export class History {
     return out;
   }
 
-  /** Raises the limit (memory is taken as points arrive). */
-  raise(max: number): void {
-    if (max > this.max) this.max = max;
+  /**
+   * Updates the maximum points kept. When lowering below the current allocated capacity,
+   * shrinks the ring buffer immediately to keep the newest points and returns the freed capacity.
+   */
+  setLimit(max: number): number {
+    const next = Math.max(0, Math.floor(max));
+    this.max = next;
+    if (this.capacity <= next) return 0;
+    const freed = this.capacity - next;
+    this.resize(next);
+    return freed;
   }
 
   private resize(capacity: number): void {
@@ -139,18 +147,20 @@ export class History {
     const oldValues = this.values;
     const oldKinds = this.kinds;
     const oldCapacity = this.capacity;
-    const count = this.length;
+    const keep = Math.min(this.length, capacity);
+    const drop = this.length - keep;
     this.capacity = capacity;
     this.times = new Float64Array(capacity);
     this.values = new Float64Array(capacity);
     this.kinds = new Uint8Array(capacity);
-    for (let i = 0; i < count; i++) {
-      const src = (this.start + i) % oldCapacity;
+    for (let i = 0; i < keep; i++) {
+      const src = (this.start + drop + i) % oldCapacity;
       this.times[i] = oldTimes[src] ?? 0;
       this.values[i] = oldValues[src] ?? 0;
       this.kinds[i] = oldKinds[src] ?? 0;
     }
     this.start = 0;
+    this.length = keep;
   }
 }
 
@@ -260,8 +270,8 @@ export class HistoryStore {
       if (!mayGrow(Math.min(wanted, HISTORY_FIRST))) return false;
       history = new History(wanted);
       this.histories.set(key, history);
-    } else {
-      history.raise(wanted);
+    } else if (wanted !== history.limit) {
+      this.historyReserved -= history.setLimit(wanted);
     }
     const last = history.lastTime;
     const validConn =
@@ -325,13 +335,18 @@ export class HistoryStore {
     this.allHistory = allHistory;
     this.namedHistory = namedHistory;
     for (const [key, history] of this.histories) {
-      if (allHistory === 0 && !namedHistory.has(key)) {
+      const wanted = Math.max(namedHistory.get(key) ?? 0, allHistory);
+      if (wanted === 0) {
         this.historyReserved -= history.reserved;
         this.histories.delete(key);
         this.lastConnectionIds.delete(key);
         this.pendingBreaks.delete(key);
         this.unavailableKeys.delete(key);
         this.resyncPendingKeys.delete(key);
+        continue;
+      }
+      if (wanted !== history.limit) {
+        this.historyReserved -= history.setLimit(wanted);
       }
     }
     if (allHistory === 0) {

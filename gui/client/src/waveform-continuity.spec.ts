@@ -104,6 +104,117 @@ describe('VariablesFeed and WatchRegistry upstream waveform continuity', () => {
     vi.useRealTimers();
   });
 
+  it('preserves stored and pending peer-change gaps when replacing a history demand', async () => {
+    const { client, front, sockets, deliver, activeWatchId } = makeRig();
+    const speed = { peer: 'Engine', name: 'engine.speed' };
+    const temp = { peer: 'Engine', name: 'engine.temp' };
+    try {
+      const variables = (connection: number) =>
+        makePeersSummary([
+          { name: 'Engine', incarnation: `inc-${connection}`, connection_id: connection },
+        ]);
+      await deliver(makeVarHello(makeVarSession(1, { variables: variables(1) })), makeSynced(1));
+      const large = client.variables.watch([speed], { history: 2000 });
+      const other = client.variables.watch([temp], { history: 600 });
+      await vi.advanceTimersByTimeAsync(0);
+      const id = activeWatchId();
+      const sample = (at: number, connection: number) =>
+        makeValuesMsg(id, at, false, {
+          Engine: {
+            sample_ms: at,
+            sample_connection_id: connection,
+            values: { 'engine.speed': 1000, 'engine.temp': 20 },
+          },
+        });
+      await deliver(sample(100, 1), sample(200, 2));
+      await deliver({ type: 'variables', run_id: '1', variables: variables(3) });
+
+      const sent = sockets.last().sent.length;
+      const reduced = client.variables.watch([speed], { history: 50 });
+      large.close();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sockets.last().sent).toHaveLength(sent);
+      await deliver(sample(300, 2), sample(400, 3));
+      expect(reduced.history(speed)).toEqual([
+        { sampleMs: 100, value: 1000 },
+        { sampleMs: 200, value: 1000, gapBefore: true, gapKind: 'peer-change' },
+        { sampleMs: 300, value: 1000 },
+        { sampleMs: 400, value: 1000, gapBefore: true, gapKind: 'peer-change' },
+      ]);
+      expect(other.history(temp)).toHaveLength(4);
+      reduced.close();
+      const reopened = client.variables.watch([speed], { history: 2000 });
+      expect(reopened.history(speed)).toEqual([]);
+      expect(other.history(temp)).toHaveLength(4);
+      reopened.close();
+      other.close();
+    } finally {
+      front.close();
+    }
+  });
+
+  it('preserves newest samples and peer-change gaps when shrinking an already-populated history buffer', async () => {
+    const { client, front, deliver, activeWatchId } = makeRig();
+    const speed = { peer: 'Engine', name: 'engine.speed' };
+    try {
+      const variables = (connection: number) =>
+        makePeersSummary([
+          { name: 'Engine', incarnation: `inc-${connection}`, connection_id: connection },
+        ]);
+      await deliver(makeVarHello(makeVarSession(1, { variables: variables(1) })), makeSynced(1));
+      const large = client.variables.watch([speed], { history: 200 });
+      await vi.advanceTimersByTimeAsync(0);
+      const id = activeWatchId();
+
+      // Populate 80 samples (> 50) with a peer-change gap at sample 60 and a pending peer-change break after 80.
+      for (let i = 1; i <= 80; i++) {
+        await deliver(
+          makeValuesMsg(id, i * 10, false, {
+            Engine: {
+              sample_ms: i * 10,
+              sample_connection_id: i < 60 ? 1 : 2,
+              values: { 'engine.speed': i },
+            },
+          }),
+        );
+      }
+      await deliver({ type: 'variables', run_id: '1', variables: variables(3) });
+
+      // Shrink active demand from 200 -> 50: keeps newest 50 points (31..80) with sample 60's gap intact.
+      const reduced = client.variables.watch([speed], { history: 50 });
+      large.close();
+      const afterShrink = reduced.history(speed);
+      expect(afterShrink).toHaveLength(50);
+      expect(afterShrink[0]).toEqual({ sampleMs: 310, value: 31 });
+      expect(afterShrink[29]).toEqual({
+        sampleMs: 600,
+        value: 60,
+        gapBefore: true,
+        gapKind: 'peer-change',
+      });
+      expect(afterShrink[49]).toEqual({ sampleMs: 800, value: 80 });
+
+      // Pending peer-change break recorded before the shrink still attaches to the next new-connection sample.
+      await deliver(
+        makeValuesMsg(id, 810, false, {
+          Engine: { sample_ms: 810, sample_connection_id: 3, values: { 'engine.speed': 81 } },
+        }),
+      );
+      const afterNext = reduced.history(speed);
+      expect(afterNext).toHaveLength(50);
+      expect(afterNext[0]).toEqual({ sampleMs: 320, value: 32 });
+      expect(afterNext[49]).toEqual({
+        sampleMs: 810,
+        value: 81,
+        gapBefore: true,
+        gapKind: 'peer-change',
+      });
+      reduced.close();
+    } finally {
+      front.close();
+    }
+  });
+
   it('breaks on same-value ECU restart even when values with new connection_id arrive before variables', async () => {
     const { front, deliver, activeWatchId } = makeRig();
     try {

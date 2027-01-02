@@ -240,7 +240,7 @@ export class GraphWidget {
   private readonly hasInfo = computed(() => this.variable.info() !== undefined);
 
   constructor() {
-    effect(() => {
+    effect((onCleanup) => {
       this.retention.runRevision();
       const target = this.variable.ref();
       const shown = this.variable.inView();
@@ -253,7 +253,8 @@ export class GraphWidget {
         this.retention.hasRun() &&
         !this.ecuVariables.isShowingOtherConfig()
       ) {
-        untracked(() => this.retention.retain(target, points));
+        const release = untracked(() => this.retention.registerDemand(target, points));
+        if (release) onCleanup(() => untracked(release));
       }
     });
   }
