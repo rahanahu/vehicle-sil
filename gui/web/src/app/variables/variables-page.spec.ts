@@ -11,7 +11,7 @@ import type { VariableInfo, VariablePeer } from '@vehicle-sil/gui-client';
 import { BATCH_MS } from '@vehicle-sil/gui-client/low';
 import { FakeWebSockets, httpExamples } from '@vehicle-sil/gui-client/testing';
 import { authInterceptor } from '../core/auth/auth-interceptor';
-import { SOCKET_FACTORY } from '../core/session/gui-client';
+import { GUI_CLIENT, SOCKET_FACTORY } from '../core/session/gui-client';
 import { EcuVariables } from '../core/session/ecu-variables';
 import { ManualInputScreen } from '../core/session/manual-input-screen';
 import { RunCommands } from '../core/session/run-commands';
@@ -2480,6 +2480,877 @@ describe('VariablesPage', () => {
       TestBed.tick();
       expect(retention.retainedCount()).toBe(32);
       expect(retention.isRetained({ peer: 'Engine', name: 'sig.val_00' })).toBe(true);
+    });
+
+    describe('saved dashboard loading and retention preservation', () => {
+      const totalVars = 72;
+      const savedStart = 40;
+      const savedCount = 32;
+      const nameOf = (i: number) => `sig.val_${String(i).padStart(2, '0')}`;
+      const makeAllVars = () =>
+        Array.from({ length: totalVars }, (_, i) =>
+          output(nameOf(i), { min: 0, max: 5000, unit: 'rpm' }),
+        );
+      const savedRefs = Array.from({ length: savedCount }, (_, k) => ({
+        peer: 'Engine',
+        name: nameOf(savedStart + k),
+      }));
+      const provisionalRefs = Array.from({ length: savedCount }, (_, k) => ({
+        peer: 'Engine',
+        name: nameOf(k),
+      }));
+      const makeSavedDashboard = (file = 'simulation.yaml', title = 'Saved 32 Waveforms') => ({
+        file,
+        path: `${file.replace(/\.yaml$/, '')}.dashboard.yaml`,
+        found: true,
+        errors: [],
+        dashboard: {
+          title,
+          panels: [],
+          sections: [
+            {
+              title: 'Saved Waveforms',
+              collapsed: false,
+              items: savedRefs.map((variable) => ({
+                variable,
+                widget: 'graph',
+                label: null,
+                options: {},
+              })),
+            },
+            {
+              title: 'Remaining Engine',
+              collapsed: true,
+              items: [{ auto: 'Engine' }],
+            },
+          ],
+        },
+      });
+      const buildValues = (offset: number, zeroFirst: boolean) => {
+        const values: Record<string, number> = {};
+        for (let i = 0; i < totalVars; i++) {
+          values[nameOf(i)] = i === savedStart && zeroFirst ? 0 : (i - savedStart) * 10 + offset;
+        }
+        return values;
+      };
+      const pushProvenanceSample = async (
+        sampleMs: number,
+        values: Record<string, number>,
+        opts: { connectionId?: number; runId?: string; paused?: boolean } = {},
+      ) => {
+        const connectionId = opts.connectionId ?? 1;
+        const runId = opts.runId ?? '1';
+        const paused = opts.paused ?? false;
+        for (const watchId of activeWatches()) {
+          send({
+            type: 'values',
+            watch_id: watchId,
+            run_id: runId,
+            sim_ms: sampleMs,
+            sim_ns: sampleMs * 1_000_000,
+            paused,
+            peers: {
+              Engine: {
+                sample_ms: sampleMs,
+                sample_ns: sampleMs * 1_000_000,
+                sample_connection_id: connectionId,
+                values,
+              },
+            },
+          });
+        }
+        await flush();
+      };
+      const sendPeerState = async (
+        allVars: VariableInfo[],
+        opts: {
+          connected: boolean;
+          connectionId: number;
+          incarnation: string;
+          availability: 'active' | 'inactive';
+          state?: string;
+          runId?: string;
+        },
+      ) => {
+        send({
+          type: 'variables',
+          run_id: opts.runId ?? '1',
+          variables: {
+            state: opts.state ?? 'ready',
+            reason: null,
+            initial: { state: 'ready' },
+            peers: [
+              {
+                name: 'Engine',
+                connected: opts.connected,
+                step0_eligible: true,
+                incarnation: opts.incarnation,
+                connection_id: opts.connectionId,
+                variables: allVars.map((v) => ({ ...v, availability: opts.availability })),
+              },
+            ],
+            peers_omitted: 0,
+            variables_omitted: 0,
+            operations: [],
+            operations_from_seq: 0,
+          },
+        });
+        await flush();
+      };
+      const createTopViewport = (limit = 32) => {
+        let count = 0;
+        const observers = new Map<Element, (visible: boolean) => void>();
+        return {
+          reset: () => {
+            count = 0;
+            observers.clear();
+          },
+          setVisible: (variableKey: string, shown: boolean) => {
+            for (const [hostEl, listener] of observers) {
+              if (hostEl.querySelector(`[data-variable="${variableKey}"]`)) {
+                listener(shown);
+                return;
+              }
+            }
+            throw new Error(`No observed graph widget for ${variableKey}`);
+          },
+          visibility: {
+            observe(element: Element, listener: (visible: boolean) => void) {
+              if (!element.matches('app-graph-widget')) {
+                listener(true);
+                return () => undefined;
+              }
+              observers.set(element, listener);
+              const isVisible = count < limit;
+              count += 1;
+              listener(isVisible);
+              return () => {
+                observers.delete(element);
+              };
+            },
+          } satisfies Pick<Visibility, 'observe'>,
+        };
+      };
+      /** Records exact history snapshots via a short-lived watch opened only after settle. */
+      const readAllSavedHistories = () => {
+        const client = TestBed.inject(GUI_CLIENT);
+        const inspect = client.variables.watch(savedRefs, { history: 600 });
+        try {
+          return Object.fromEntries(savedRefs.map((ref) => [ref.name, inspect.history(ref)]));
+        } finally {
+          inspect.close();
+        }
+      };
+      const sentWatchMessagesSince = (index: number) =>
+        (fake.last().sent as Rec[])
+          .slice(index)
+          .filter((m) => m['type'] === 'watch' || m['type'] === 'unwatch');
+
+      it('preserves all 32 retained series and gap boundaries across Running, Paused, and Ended remounts while GET api/dashboard is delayed >=300ms', async () => {
+        const allVars = makeAllVars();
+        const savedDashboard = makeSavedDashboard();
+        const viewport = createTopViewport(32);
+
+        await mount(
+          hello({ peers: [peerOf('Engine', ...allVars)] }),
+          savedDashboard,
+          viewport.visibility,
+        );
+
+        const retention = TestBed.inject(WaveformHistoryRetention);
+        const client = TestBed.inject(GUI_CLIENT);
+        expect(fixture.componentInstance.watchAll()).toBe(false);
+        expect(retention.retainedCount()).toBe(32);
+        for (const ref of savedRefs) {
+          expect(retention.isRetained(ref)).toBe(true);
+        }
+
+        // Deterministic samples: exact 0, equal-value restart after peer disconnect, and unavailable gap.
+        const v100 = buildValues(0, true);
+        const v200 = buildValues(5, true);
+        const v400 = buildValues(5, true);
+        const v600 = buildValues(15, false);
+        const v700 = buildValues(25, false);
+
+        await pushProvenanceSample(100, v100, { connectionId: 1 });
+        await pushProvenanceSample(200, v200, { connectionId: 1 });
+        await sendPeerState(allVars, {
+          connected: false,
+          connectionId: 0,
+          incarnation: 'inc-Engine',
+          availability: 'active',
+        });
+        await sendPeerState(allVars, {
+          connected: true,
+          connectionId: 2,
+          incarnation: 'inc-Engine-2',
+          availability: 'active',
+        });
+        await pushProvenanceSample(400, v400, { connectionId: 2 });
+        await sendPeerState(allVars, {
+          connected: true,
+          connectionId: 2,
+          incarnation: 'inc-Engine-2',
+          availability: 'inactive',
+        });
+        await sendPeerState(allVars, {
+          connected: true,
+          connectionId: 2,
+          incarnation: 'inc-Engine-2',
+          availability: 'active',
+        });
+        await pushProvenanceSample(600, v600, { connectionId: 2 });
+
+        // 1. RUNNING round-trip (Variables -> Run -> Variables) with >=300ms delayed dashboard fetch.
+        fixture.destroy();
+        TestBed.tick();
+        await pushProvenanceSample(700, v700, { connectionId: 2 });
+
+        const sentBeforePending = fake.last().sent.length;
+        viewport.reset();
+        fixture = TestBed.createComponent(VariablesPage);
+        TestBed.tick();
+        const runningReq = http.expectOne((r) => r.url.startsWith('api/dashboard'));
+
+        await flush(350);
+        await renderDefers();
+
+        // Pending state: Standard dashboard is gated, zero provisional keys enter retention,
+        // zero original positive history demands drop, toolbar & filters remain usable, and
+        // misleading "no matches" text is suppressed.
+        expect(q('app-dashboard-view')).toBeNull();
+        expect(q(tid('retained-waveforms-bar'))).not.toBeNull();
+        expect(text('retained-waveforms-count')).toBe('保持中: 32/32');
+        const filterInput = q<HTMLInputElement>(tid('variables-filter'))!;
+        typeInto(filterInput, 'no-such-variable-name');
+        TestBed.tick();
+        expect(q(tid('variables-none-match'))).toBeNull();
+        typeInto(filterInput, '');
+        TestBed.tick();
+
+        // Workbench mode remains operable while dashboard fetch is pending.
+        click(tid('view-mode-workbench'));
+        expect(q(tid('dense-workbench-view'))).not.toBeNull();
+        click(tid('view-mode-standard'));
+        expect(q('app-dashboard-view')).toBeNull();
+
+        expect(sentWatchMessagesSince(sentBeforePending)).toEqual([]);
+        expect(retention.retainedCount()).toBe(32);
+        for (const ref of provisionalRefs) {
+          expect(
+            retention.isRetained(ref),
+            `provisional ${ref.name} must not enter retention`,
+          ).toBe(false);
+        }
+        for (const ref of savedRefs) {
+          expect(retention.isRetained(ref), `original ${ref.name} must remain retained`).toBe(true);
+        }
+
+        // Complete delayed dashboard fetch.
+        runningReq.flush(savedDashboard);
+        await flush(0);
+        await renderDefers();
+
+        const runningHistories = readAllSavedHistories();
+        for (const ref of savedRefs) {
+          expect(retention.isRetained(ref)).toBe(true);
+          expect(runningHistories[ref.name]).toEqual([
+            { sampleMs: 100, value: v100[ref.name] },
+            { sampleMs: 200, value: v200[ref.name] },
+            {
+              sampleMs: 400,
+              value: v400[ref.name],
+              gapBefore: true,
+              gapKind: 'peer-change',
+            },
+            {
+              sampleMs: 600,
+              value: v600[ref.name],
+              gapBefore: true,
+              gapKind: 'unavailable',
+            },
+            { sampleMs: 700, value: v700[ref.name] },
+          ]);
+          const svg = rowOf(`Engine/${ref.name}`).querySelector('svg')!;
+          expect(svg.getAttribute('data-points')).toBe('5');
+          expect(svg.getAttribute('data-segments')).toBe('3');
+          expect(svg.getAttribute('data-gaps')).toBe('2');
+        }
+        for (const ref of provisionalRefs) {
+          expect(retention.isRetained(ref)).toBe(false);
+        }
+
+        // 2. PAUSED round-trip: paused_at_ns + time_epoch unchanged, exact 32-series equality.
+        send(
+          stateEvent(
+            2,
+            {
+              paused: true,
+              paused_at_ms: 700,
+              paused_at_ns: 700_000_000,
+              time_epoch: 7,
+              pacing: 'not-paced',
+              allowed: pausedAllowed(),
+            },
+            700,
+          ),
+        );
+        await flush();
+        expect(client.session.session.get()?.launcherState?.paused_at_ns).toBe(700_000_000n);
+        expect(client.session.session.get()?.launcherState?.time_epoch).toBe(7);
+
+        fixture.destroy();
+        TestBed.tick();
+        const sentBeforePaused = fake.last().sent.length;
+        viewport.reset();
+        fixture = TestBed.createComponent(VariablesPage);
+        TestBed.tick();
+        const pausedReq = http.expectOne((r) => r.url.startsWith('api/dashboard'));
+        await flush(350);
+        await renderDefers();
+        expect(q('app-dashboard-view')).toBeNull();
+        expect(sentWatchMessagesSince(sentBeforePaused)).toEqual([]);
+
+        pausedReq.flush(savedDashboard);
+        await flush(0);
+        await renderDefers();
+
+        expect(client.session.session.get()?.launcherState?.paused_at_ns).toBe(700_000_000n);
+        expect(client.session.session.get()?.launcherState?.time_epoch).toBe(7);
+        expect(readAllSavedHistories()).toEqual(runningHistories);
+        for (const ref of savedRefs) {
+          const svg = rowOf(`Engine/${ref.name}`).querySelector('svg')!;
+          expect(svg.getAttribute('data-points')).toBe('5');
+          expect(svg.getAttribute('data-segments')).toBe('3');
+          expect(svg.getAttribute('data-gaps')).toBe('2');
+        }
+
+        // 3. ENDED round-trip: same Run identity stays ended with exact 32-series equality.
+        const endedPeers = [{ ...peerOf('Engine', ...allVars), connected: false }];
+        send({
+          type: 'session',
+          session: {
+            ...hello({ peers: endedPeers }).session,
+            state: 'ended',
+            phase: 'ended',
+            launcher_state: null,
+            result: {
+              result: 'stopped',
+              end: 'stopped',
+              ok: true,
+              message: 'stopped',
+              findings: [],
+              participants: [],
+            },
+            launcher: { ...RUNNING_LAUNCHER, running: false, process_alive: false, exit_code: 0 },
+            variables: variablesMessage(endedPeers, 'ended').variables,
+          },
+        });
+        await sendPeerState(allVars, {
+          connected: false,
+          connectionId: 0,
+          incarnation: 'inc-Engine-2',
+          availability: 'active',
+          state: 'ended',
+        });
+        expect(client.session.session.get()?.state).toBe('ended');
+        expect(client.session.currentTarget()).toEqual({ instance: 'inst-1', run_id: '1' });
+
+        fixture.destroy();
+        TestBed.tick();
+        const sentBeforeEnded = fake.last().sent.length;
+        viewport.reset();
+        fixture = TestBed.createComponent(VariablesPage);
+        TestBed.tick();
+        const endedReq = http.expectOne((r) => r.url.startsWith('api/dashboard'));
+        await flush(350);
+        await renderDefers();
+        expect(q('app-dashboard-view')).toBeNull();
+        expect(sentWatchMessagesSince(sentBeforeEnded)).toEqual([]);
+
+        endedReq.flush(savedDashboard);
+        await flush(0);
+        await renderDefers();
+
+        expect(client.session.session.get()?.state).toBe('ended');
+        expect(client.session.currentTarget()).toEqual({ instance: 'inst-1', run_id: '1' });
+        expect(retention.retainedCount()).toBe(32);
+        expect(readAllSavedHistories()).toEqual(runningHistories);
+        for (const ref of savedRefs) {
+          const svg = rowOf(`Engine/${ref.name}`).querySelector('svg')!;
+          expect(svg.getAttribute('data-points')).toBe('5');
+          expect(svg.getAttribute('data-segments')).toBe('3');
+          expect(svg.getAttribute('data-gaps')).toBe('2');
+        }
+      });
+
+      it('activates autoDashboard retention once found:false settles, guards fallback graphs on transport error until retry succeeds, preserves invalid-file diagnostics, and keeps widgets mounted during same-file reload', async () => {
+        const allVars = makeAllVars();
+        const savedDashboard = makeSavedDashboard();
+        const viewport = createTopViewport(32);
+
+        // 1. Unsaved dashboard (found: false): gated while pending, then normal autoDashboard retention.
+        vi.useFakeTimers();
+        streamSeq = 1;
+        sessionStorage.setItem('vehicle-sil-gui-token', 'secret');
+        fake = new FakeWebSockets();
+        await TestBed.configureTestingModule({
+          imports: [VariablesPage],
+          deferBlockBehavior: DeferBlockBehavior.Manual,
+          providers: [
+            provideRouter([]),
+            provideHttpClient(withInterceptors([authInterceptor])),
+            provideHttpClientTesting(),
+            { provide: SOCKET_FACTORY, useValue: fake.factory },
+            { provide: Visibility, useValue: viewport.visibility },
+          ],
+        }).compileComponents();
+        http = TestBed.inject(HttpTestingController);
+        fixture = TestBed.createComponent(VariablesPage);
+        TestBed.tick();
+        http.expectOne('api/app').flush(app);
+        fake.last().open();
+        send(hello({ peers: [peerOf('Engine', ...allVars)] }));
+        send(synced('1'));
+        await flush();
+
+        const retention = TestBed.inject(WaveformHistoryRetention);
+        const initialReq = http.expectOne((r) => r.url.startsWith('api/dashboard'));
+        await flush(350);
+        await renderDefers();
+        expect(q('app-dashboard-view')).toBeNull();
+        expect(retention.retainedCount()).toBe(0);
+
+        initialReq.flush(noDashboard);
+        await flush(0);
+        await renderDefers();
+        expect(q('app-dashboard-view')).not.toBeNull();
+        expect(text('dashboard-file')).toContain('simulation.dashboard.yaml');
+        expect(retention.retainedCount()).toBe(32);
+        for (const ref of provisionalRefs) {
+          expect(retention.isRetained(ref)).toBe(true);
+        }
+
+        // Reset module for saved-dashboard error/retry + invalid-file + reload stability checks.
+        TestBed.resetTestingModule();
+        viewport.reset();
+        await mount(
+          hello({ peers: [peerOf('Engine', ...allVars)] }),
+          savedDashboard,
+          viewport.visibility,
+        );
+        const retention2 = TestBed.inject(WaveformHistoryRetention);
+        const v100 = buildValues(0, true);
+        const v200 = buildValues(10, false);
+        await pushProvenanceSample(100, v100);
+        await pushProvenanceSample(200, v200);
+        const expectedBeforeFailure = readAllSavedHistories();
+
+        // Same-file reload keeps existing DashboardView mounted while reloading.
+        const viewElBeforeReload = q('app-dashboard-view')!;
+        click(tid('dashboard-reload'));
+        const sameFileReloadReq = http.expectOne((r) => r.url.startsWith('api/dashboard'));
+        await flush(300);
+        expect(q('app-dashboard-view')).toBe(viewElBeforeReload);
+        expect(retention2.retainedCount()).toBe(32);
+        sameFileReloadReq.flush(savedDashboard);
+        await flush(0);
+        expect(q('app-dashboard-view')).toBe(viewElBeforeReload);
+
+        // 2. Remount with transport failure (HTTP 500): shows failed diagnostic and autoDashboard fallback,
+        //    but blocks fallback graphs from registering retention until retry succeeds.
+        fixture.destroy();
+        TestBed.tick();
+        viewport.reset();
+        fixture = TestBed.createComponent(VariablesPage);
+        TestBed.tick();
+        const failedReq = http.expectOne((r) => r.url.startsWith('api/dashboard'));
+        failedReq.flush(
+          { error: { code: 'internal', message: 'disk timeout', detail: null } },
+          { status: 500, statusText: 'Internal Server Error' },
+        );
+        await flush(0);
+        await renderDefers();
+
+        expect(text('dashboard-file')).toContain('ダッシュボードのファイルを読めないので');
+        expect(q('app-dashboard-view')).not.toBeNull();
+        expect(q('[data-variable="Engine/sig.val_00"]')).not.toBeNull();
+        expect(fixture.componentInstance.retentionAllowed()).toBe(false);
+        for (const ref of provisionalRefs) {
+          expect(retention2.isRetained(ref)).toBe(false);
+        }
+        for (const ref of savedRefs) {
+          expect(retention2.isRetained(ref)).toBe(true);
+        }
+
+        // Click Reload: stays retentionAllowed === false while reloading, then recovers saved dashboard.
+        click(tid('dashboard-reload'));
+        const retryReq = http.expectOne((r) => r.url.startsWith('api/dashboard'));
+        await flush(300);
+        expect(fixture.componentInstance.retentionAllowed()).toBe(false);
+        retryReq.flush(savedDashboard);
+        await flush(0);
+        await renderDefers();
+
+        expect(fixture.componentInstance.retentionAllowed()).toBe(true);
+        expect(readAllSavedHistories()).toEqual(expectedBeforeFailure);
+
+        // 3. Transport failure followed by retry returning found:false activates retention on mounted autoDashboard.
+        retention2.clearAll();
+        TestBed.tick();
+        fixture.destroy();
+        TestBed.tick();
+        viewport.reset();
+        fixture = TestBed.createComponent(VariablesPage);
+        TestBed.tick();
+        http
+          .expectOne((r) => r.url.startsWith('api/dashboard'))
+          .flush(
+            { error: { code: 'internal', message: 'temporary error', detail: null } },
+            { status: 503, statusText: 'Service Unavailable' },
+          );
+        await flush(0);
+        await renderDefers();
+        expect(retention2.retainedCount()).toBe(0);
+        expect(fixture.componentInstance.retentionAllowed()).toBe(false);
+
+        click(tid('dashboard-reload'));
+        http.expectOne((r) => r.url.startsWith('api/dashboard')).flush(noDashboard);
+        await flush(0);
+        await renderDefers();
+        expect(fixture.componentInstance.retentionAllowed()).toBe(true);
+        expect(retention2.retainedCount()).toBe(32);
+        for (const ref of provisionalRefs) {
+          expect(retention2.isRetained(ref)).toBe(true);
+        }
+
+        // 4. Invalid dashboard file preserves error diagnostics and autoDashboard display fallback.
+        click(tid('dashboard-reload'));
+        http
+          .expectOne((r) => r.url.startsWith('api/dashboard'))
+          .flush({
+            file: 'simulation.yaml',
+            path: 'simulation.dashboard.yaml',
+            found: true,
+            errors: [{ line: 3, column: 5, at: 'sections[0]', message: 'unknown widget' }],
+            dashboard: null,
+          });
+        await flush(0);
+        await renderDefers();
+        expect(text('dashboard-file')).toContain('に誤りがあるので');
+        expect(text('dashboard-errors')).toContain('unknown widget');
+        expect(q('[data-variable="Engine/sig.val_00"]')).not.toBeNull();
+      });
+
+      it('ignores late dashboard responses after destroy and preserves all 32 histories across rapid out-of-order remounts', async () => {
+        const allVars = makeAllVars();
+        const savedDashboard = makeSavedDashboard();
+        const viewport = createTopViewport(32);
+
+        // 1. Destroy during pending fetch: late response must not register or leak watches.
+        vi.useFakeTimers();
+        streamSeq = 1;
+        sessionStorage.setItem('vehicle-sil-gui-token', 'secret');
+        fake = new FakeWebSockets();
+        await TestBed.configureTestingModule({
+          imports: [VariablesPage],
+          deferBlockBehavior: DeferBlockBehavior.Manual,
+          providers: [
+            provideRouter([]),
+            provideHttpClient(withInterceptors([authInterceptor])),
+            provideHttpClientTesting(),
+            { provide: SOCKET_FACTORY, useValue: fake.factory },
+            { provide: Visibility, useValue: viewport.visibility },
+          ],
+        }).compileComponents();
+        http = TestBed.inject(HttpTestingController);
+        fixture = TestBed.createComponent(VariablesPage);
+        TestBed.tick();
+        http.expectOne('api/app').flush(app);
+        fake.last().open();
+        send(hello({ peers: [peerOf('Engine', ...allVars)] }));
+        send(synced('1'));
+        await flush();
+
+        const retention = TestBed.inject(WaveformHistoryRetention);
+        const pendingReq = http.expectOne((r) => r.url.startsWith('api/dashboard'));
+        fixture.destroy();
+        TestBed.tick();
+        // Flush late response after component destruction (if not cancelled by HttpClient).
+        if (!pendingReq.cancelled) pendingReq.flush(savedDashboard);
+        await flush(0);
+        expect(retention.retainedCount()).toBe(0);
+        expect(activeWatches().size).toBe(0);
+
+        // 2. Rapid consecutive Variables -> Run -> Variables switches with out-of-order HTTP completions.
+        viewport.reset();
+        fixture = TestBed.createComponent(VariablesPage);
+        TestBed.tick();
+        await answerDashboards(savedDashboard);
+        expect(retention.retainedCount()).toBe(32);
+
+        await pushProvenanceSample(100, buildValues(0, true));
+        await pushProvenanceSample(200, buildValues(7, false));
+        const expectedHistories = readAllSavedHistories();
+
+        // Mount #1 -> destroy #1 while req #1 is still in flight.
+        fixture.destroy();
+        TestBed.tick();
+        viewport.reset();
+        const mount1 = TestBed.createComponent(VariablesPage);
+        TestBed.tick();
+        const req1 = http.expectOne((r) => r.url.startsWith('api/dashboard'));
+        mount1.destroy();
+        TestBed.tick();
+
+        // Mount #2 -> destroy #2 while req #2 is still in flight.
+        viewport.reset();
+        const mount2 = TestBed.createComponent(VariablesPage);
+        TestBed.tick();
+        const req2 = http.expectOne((r) => r.url.startsWith('api/dashboard'));
+        mount2.destroy();
+        TestBed.tick();
+
+        // Mount #3 stays active while req #3 is in flight.
+        viewport.reset();
+        fixture = TestBed.createComponent(VariablesPage);
+        TestBed.tick();
+        const req3 = http.expectOne((r) => r.url.startsWith('api/dashboard'));
+
+        // Complete out of order: req1 (stale), then req3 (active), then req2 (stale).
+        if (!req1.cancelled) req1.flush(noDashboard);
+        await flush(150);
+        expect(q('app-dashboard-view')).toBeNull();
+        expect(retention.retainedCount()).toBe(32);
+
+        req3.flush(savedDashboard);
+        await flush(0);
+        await renderDefers();
+
+        if (!req2.cancelled) req2.flush(noDashboard);
+        await flush(0);
+        await renderDefers();
+
+        expect(retention.retainedCount()).toBe(32);
+        expect(readAllSavedHistories()).toEqual(expectedHistories);
+        for (const ref of provisionalRefs) {
+          expect(retention.isRetained(ref)).toBe(false);
+        }
+      });
+
+      it('handles new Run, new instance with reused Run ID, Reset, different-config return delay, Clear, and legitimate 33rd signal LRU eviction', async () => {
+        const allVars = makeAllVars();
+        const savedConfigA = makeSavedDashboard('configA.yaml', 'Config A Saved');
+        const viewport = createTopViewport(32);
+
+        await mount(
+          hello({
+            peers: [peerOf('Engine', ...allVars)],
+            session: { id: '1', file: 'configA.yaml' },
+          }),
+          savedConfigA,
+          viewport.visibility,
+        );
+
+        const retention = TestBed.inject(WaveformHistoryRetention);
+        await pushProvenanceSample(100, buildValues(0, true));
+        await pushProvenanceSample(200, buildValues(5, true));
+        await sendPeerState(allVars, {
+          connected: false,
+          connectionId: 0,
+          incarnation: 'inc-Engine',
+          availability: 'active',
+        });
+        await sendPeerState(allVars, {
+          connected: true,
+          connectionId: 2,
+          incarnation: 'inc-Engine-2',
+          availability: 'active',
+        });
+        await pushProvenanceSample(400, buildValues(5, true), { connectionId: 2 });
+        const configAHistories = readAllSavedHistories();
+
+        // 1. Different-config preview isolation on ended Run + delayed return to Config A.
+        const endedPeers = [{ ...peerOf('Engine', ...allVars), connected: false }];
+        send({
+          type: 'session',
+          session: {
+            ...hello({ peers: endedPeers, session: { id: '1', file: 'configA.yaml' } }).session,
+            state: 'ended',
+            phase: 'ended',
+            launcher_state: null,
+            result: {
+              result: 'stopped',
+              end: 'stopped',
+              ok: true,
+              message: 'stopped',
+              findings: [],
+              participants: [],
+            },
+            launcher: { ...RUNNING_LAUNCHER, running: false, process_alive: false, exit_code: 0 },
+            variables: variablesMessage(endedPeers, 'ended').variables,
+          },
+        });
+        await sendPeerState(allVars, {
+          connected: false,
+          connectionId: 0,
+          incarnation: 'inc-Engine-2',
+          availability: 'active',
+          state: 'ended',
+        });
+
+        const runCommands = TestBed.inject(RunCommands);
+        for (const req of http.match('api/configs')) {
+          req.flush({
+            root: '/root',
+            files: [
+              { path: 'configA.yaml', simulation: true, modified: '', size: 10 },
+              { path: 'configB.yaml', simulation: true, modified: '', size: 10 },
+            ],
+            truncated: false,
+          });
+        }
+        await flush(0);
+        runCommands.draft.setFile('configB.yaml');
+        await flush(0);
+        for (const req of http.match((r) => r.url.startsWith('api/scenarios'))) {
+          if (!req.cancelled) {
+            req.flush({
+              file: 'configB.yaml',
+              directory: 'scenarios',
+              found: true,
+              scenarios: [],
+              truncated: false,
+            });
+          }
+        }
+        const checkedB = runCommands.draft.check();
+        const configBCheck = checkBody([
+          checkParticipant('Motor', [
+            { name: 'motor.rpm', type: 'real', causality: 'output', min: 0, max: 8000 },
+          ]),
+        ]);
+        http.expectOne('api/check').flush({
+          check: { ...configBCheck.check, file: 'configB.yaml' },
+        });
+        await checkedB;
+        await flush(0);
+        // While Config B's dashboard is pending, Config A's dashboard must NOT be inherited.
+        const reqB = http.expectOne((r) => r.url.startsWith('api/dashboard'));
+        expect(q('app-dashboard-view')).toBeNull();
+        expect(q(tid('dashboard-title'))).toBeNull();
+        viewport.reset();
+        reqB.flush({ ...noDashboard, file: 'configB.yaml', path: 'configB.dashboard.yaml' });
+        await flush(0);
+        await renderDefers();
+
+        expect(TestBed.inject(EcuVariables).isShowingOtherConfig()).toBe(true);
+        expect(q(tid('retained-waveforms-bar'))).toBeNull();
+        expect(retention.isRetained({ peer: 'Motor', name: 'motor.rpm' })).toBe(false);
+
+        // Switch back to Config A with >=300ms delayed dashboard fetch: zero provisional graphs mount.
+        runCommands.draft.setFile('configA.yaml');
+        await flush(0);
+        for (const req of http.match((r) => r.url.startsWith('api/scenarios'))) {
+          if (!req.cancelled) {
+            req.flush({
+              file: 'configA.yaml',
+              directory: 'scenarios',
+              found: true,
+              scenarios: [],
+              truncated: false,
+            });
+          }
+        }
+        const reqBackA = http.expectOne((r) => r.url.startsWith('api/dashboard'));
+        viewport.reset();
+        await flush(350);
+        await renderDefers();
+        expect(q('app-dashboard-view')).toBeNull();
+        reqBackA.flush(savedConfigA);
+        await flush(0);
+        await renderDefers();
+
+        expect(retention.retainedCount()).toBe(32);
+        expect(readAllSavedHistories()).toEqual(configAHistories);
+
+        // 2. Legitimate 33rd distinct signal LRU eviction: expand Remaining Engine and view sig.val_00.
+        click(tid('dashboard-toggle'));
+        await renderDefers();
+        viewport.setVisible('Engine/sig.val_00', true);
+        TestBed.tick();
+        expect(retention.retainedCount()).toBe(32);
+        expect(retention.isRetained({ peer: 'Engine', name: 'sig.val_00' })).toBe(true);
+        expect(retention.isRetained({ peer: 'Engine', name: 'sig.val_40' })).toBe(false);
+        expect(retention.isRetained({ peer: 'Engine', name: 'sig.val_41' })).toBe(true);
+
+        // 3. Explicit Clear drops retention to 0 and same-file reload does not re-register.
+        click(tid('retained-waveforms-clear'));
+        await flush();
+        expect(retention.retainedCount()).toBe(0);
+        click(tid('dashboard-reload'));
+        http.expectOne((r) => r.url.startsWith('api/dashboard')).flush(savedConfigA);
+        await flush(0);
+        expect(retention.retainedCount()).toBe(0);
+
+        // 4. New Run (id: '2') clears retention and never inherits Run 1's dashboard while loading.
+        send(
+          hello({
+            peers: [peerOf('Engine', ...allVars)],
+            session: { id: '2', file: 'configA.yaml' },
+          }),
+        );
+        send(synced('2'));
+        await flush();
+        const reqRun2 = http.expectOne((r) => r.url.startsWith('api/dashboard'));
+        expect(q('app-dashboard-view')).toBeNull();
+        expect(q(tid('dashboard-title'))).toBeNull();
+        viewport.reset();
+        reqRun2.flush(savedConfigA);
+        await flush(0);
+        await renderDefers();
+        expect(retention.retainedCount()).toBe(32);
+        expect(retention.isRetained({ peer: 'Engine', name: 'sig.val_40' })).toBe(true);
+
+        // 5. New instance ('inst-2') with reused Run ID '2' clears retention and refetches cleanly.
+        send(
+          hello({
+            instance: 'inst-2',
+            peers: [peerOf('Engine', ...allVars)],
+            session: { id: '2', file: 'configA.yaml' },
+          }),
+        );
+        send(synced('2'));
+        await flush();
+        expect(retention.retainedCount()).toBe(0);
+        const reqInst2 = http.expectOne((r) => r.url.startsWith('api/dashboard'));
+        expect(q('app-dashboard-view')).toBeNull();
+        viewport.reset();
+        reqInst2.flush(savedConfigA);
+        await flush(0);
+        await renderDefers();
+        expect(retention.retainedCount()).toBe(32);
+
+        // 6. Genuine Reset (same-batch hello(session: null) + session(id: '2')) clears retention and refetches.
+        const freshSession = hello({
+          instance: 'inst-2',
+          peers: [peerOf('Engine', ...allVars)],
+          session: { id: '2', file: 'configA.yaml' },
+        }).session;
+        send({ ...idleHello(), instance: 'inst-2' });
+        send({ type: 'session', session: freshSession });
+        send({ ...variablesMessage([peerOf('Engine', ...allVars)]), run_id: '2' });
+        send(synced('2'));
+        await flush();
+        expect(retention.retainedCount()).toBe(0);
+        const reqReset = http.expectOne((r) => r.url.startsWith('api/dashboard'));
+        expect(q('app-dashboard-view')).toBeNull();
+        viewport.reset();
+        reqReset.flush(savedConfigA);
+        await flush(0);
+        await renderDefers();
+        expect(retention.retainedCount()).toBe(32);
+      });
     });
   });
 });

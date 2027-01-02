@@ -36,7 +36,7 @@ import {
   mappedBusNetworks,
 } from '../widgets/dashboard-spec';
 import { DashboardView } from '../widgets/dashboard-view';
-import { EAGER_VARIABLE_WATCH } from '../widgets/visibility';
+import { EAGER_VARIABLE_WATCH, WAVEFORM_RETENTION_ALLOWED } from '../widgets/visibility';
 import { TOKEN_REJECTED_TEXT } from '../widgets/control-labels';
 import { launcherWriteText, monitoringTitle } from '../widgets/labels';
 import { DenseObservation } from './dense-variable-row';
@@ -74,7 +74,13 @@ interface Notice {
  */
 @Component({
   selector: 'app-variables-page',
-  providers: [{ provide: EAGER_VARIABLE_WATCH, useFactory: () => inject(VariablesPage).watchAll }],
+  providers: [
+    { provide: EAGER_VARIABLE_WATCH, useFactory: () => inject(VariablesPage).watchAll },
+    {
+      provide: WAVEFORM_RETENTION_ALLOWED,
+      useFactory: () => inject(VariablesPage).retentionAllowed,
+    },
+  ],
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
     DashboardView,
@@ -405,7 +411,7 @@ interface Notice {
             (togglePin)="togglePin($event)"
             (observed)="recordObservation($event)"
           />
-        } @else {
+        } @else if (!dashboardPending()) {
           @if (shown() === 0) {
             <p class="hint" data-testid="variables-none-match" i18n>名前に合う変数はありません。</p>
           }
@@ -819,32 +825,78 @@ export class VariablesPage {
   protected readonly configFile = computed(
     () => this.variables.activeConfigFile() ?? this.info.initialFile() ?? null,
   );
-  /** いまの（最後の）実行の番号（要約が変わるたびに読み直さないよう、番号だけ）。 */
-  private readonly sessionId = computed(() => this.server.session()?.id ?? null);
+  /** 現在の実行の識別子（instance・run_id・切替世代。同一実行内の状態変化では変えない）。 */
+  private readonly dashboardSession = computed(() => {
+    const session = this.server.session();
+    if (!session) return null;
+    const target = this.server.currentTarget();
+    const rev = this.retention.runRevision();
+    return target
+      ? `${target.instance}\u0000${target.run_id}\u0000${rev}`
+      : `\u0000${session.id}\u0000${rev}`;
+  });
   private readonly reloads = signal(0);
   /** ダッシュボードのファイル（構成ファイルが変わったとき、実行が替わったとき、「読み直す」で読み直す）。 */
   protected readonly dashboardFile = resource({
     params: () => {
       const file = this.configFile();
       if (this.auth.rejected() || !file) return undefined;
-      return { file, session: this.sessionId(), reloads: this.reloads() };
+      return { file, session: this.dashboardSession(), reloads: this.reloads() };
     },
     loader: ({ params }) => this.info.dashboard(params.file),
   });
-  /** 最後に読み終えた結果（読み直している間は前の結果のまま: 部品を作り直さない）。 */
+  /** 最後に読み終えた結果（同じ構成ファイル・実行の読み直し中のみ前の結果を保ち、別のファイルや実行へは引き継がない）。 */
   private readonly loaded = linkedSignal<
-    { status: string; value: DashboardResponse | undefined; error: unknown },
-    { value: DashboardResponse | null; error: unknown } | null
+    {
+      file: string | null;
+      session: string | null;
+      rejected: boolean;
+      status: string;
+      value: DashboardResponse | undefined;
+      error: unknown;
+    },
+    {
+      file: string;
+      session: string | null;
+      value: DashboardResponse | null;
+      error: unknown;
+    } | null
   >({
     source: () => ({
+      file: this.configFile(),
+      session: this.dashboardSession(),
+      rejected: this.auth.rejected(),
       status: this.dashboardFile.status(),
       value: this.dashboardFile.hasValue() ? this.dashboardFile.value() : undefined,
       error: this.dashboardFile.error(),
     }),
-    computation: (now, previous) =>
-      now.status === 'loading' || now.status === 'reloading'
-        ? (previous?.value ?? null)
-        : { value: now.value ?? null, error: now.error ?? null },
+    computation: (now, previous) => {
+      if (!now.file) return null;
+      const prev = previous?.value ?? null;
+      const sameTarget = prev !== null && prev.file === now.file && prev.session === now.session;
+      if (now.status === 'loading' || now.status === 'reloading') {
+        return sameTarget ? prev : null;
+      }
+      if (now.status === 'idle') {
+        return now.rejected && sameTarget ? prev : null;
+      }
+      return {
+        file: now.file,
+        session: now.session,
+        value: now.value ?? null,
+        error: now.error ?? null,
+      };
+    },
+  });
+  /** 現在の構成ファイルのダッシュボード定義が未確定（初回読み込み・ファイル切替・実行切替の待ち中）か。 */
+  protected readonly dashboardPending = computed(
+    () => this.configFile() !== null && !this.auth.rejected() && this.loaded() === null,
+  );
+  /** 現在のダッシュボード定義が確定しており、表示中グラフを背景保持へ登録してよいか。 */
+  readonly retentionAllowed = computed(() => {
+    if (this.configFile() === null) return true;
+    const loaded = this.loaded();
+    return loaded !== null && loaded.error === null && loaded.value !== null;
   });
   /** ファイルの様子（まだ読んでいなければ null）。 */
   protected readonly fileState = computed<

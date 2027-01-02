@@ -15,6 +15,7 @@ import { WaveformHistoryRetention } from '../core/session/waveform-history-reten
 import { bindVariable } from './variable-binding';
 import { VariableFrame } from './variable-frame';
 import { hasRange } from './dashboard-spec';
+import { WAVEFORM_RETENTION_ALLOWED } from './visibility';
 
 /** グラフが覚える点の数。 */
 export const GRAPH_POINTS = 600;
@@ -223,6 +224,7 @@ export function plot(
 export class GraphWidget {
   private readonly ecuVariables = inject(EcuVariables);
   private readonly retention = inject(WaveformHistoryRetention);
+  private readonly retentionAllowed = inject(WAVEFORM_RETENTION_ALLOWED);
   readonly ref = input.required<VariableRef>();
   readonly label = input<string | null | undefined>(null);
   readonly options = input<Readonly<Record<string, unknown>> | null | undefined>(null);
@@ -247,6 +249,7 @@ export class GraphWidget {
       if (
         shown &&
         hasInfo &&
+        this.retentionAllowed() &&
         this.retention.hasRun() &&
         !this.ecuVariables.isShowingOtherConfig()
       ) {
