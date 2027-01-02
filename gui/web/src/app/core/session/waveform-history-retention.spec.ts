@@ -1,3 +1,4 @@
+import { Component, inject, signal } from '@angular/core';
 import { provideHttpClient, withInterceptors } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
@@ -7,7 +8,7 @@ import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
 import { authInterceptor } from '../auth/auth-interceptor';
 import { provideVisibleNow, type VisibleNow } from '../../testing/visible-now';
 import { GraphWidget } from '../../widgets/graph-widget';
-import { Visibility } from '../../widgets/visibility';
+import { Visibility, WAVEFORM_RETENTION_ALLOWED } from '../../widgets/visibility';
 import { GUI_CLIENT, SOCKET_FACTORY } from './gui-client';
 import { ServerConnection } from './server-connection';
 import { WaveformHistoryRetention } from './waveform-history-retention';
@@ -118,6 +119,23 @@ function makeHello(
 
 function sigRef(index: number): VariableRef {
   return { peer: 'Engine', name: `sig.val_${index}` };
+}
+
+@Component({
+  selector: 'app-test-retention-gated-graph',
+  imports: [GraphWidget],
+  providers: [
+    {
+      provide: WAVEFORM_RETENTION_ALLOWED,
+      useFactory: () => inject(RetentionGatedGraphHost).allowed,
+    },
+  ],
+  template: `<app-graph-widget [ref]="ref()" [options]="options()" />`,
+})
+class RetentionGatedGraphHost {
+  readonly ref = signal<VariableRef>(sigRef(0));
+  readonly options = signal<Readonly<Record<string, unknown>> | null>(null);
+  readonly allowed = signal(true);
 }
 
 function trackRetentionWatches() {
@@ -506,6 +524,76 @@ describe('WaveformHistoryRetention', () => {
     small.destroy();
     expect(length()).toEqual([]);
     expect(retention.retainedCount()).toBe(0);
+  });
+
+  it('respects WAVEFORM_RETENTION_ALLOWED without evicting retained history and releases active demand on true -> false -> true transitions', async () => {
+    const retention = TestBed.inject(WaveformHistoryRetention);
+    await deliver(makeHello({ varCount: 35 }), { type: 'synced', run_id: '1', last_seq: 1 });
+    const { active } = trackRetentionWatches();
+    const lengths = () => [...active.values()].map(({ points }) => points);
+    const mountGated = (ref: VariableRef, points: number, allowed: boolean) => {
+      const fixture = TestBed.createComponent(RetentionGatedGraphHost);
+      fixture.componentInstance.ref.set(ref);
+      fixture.componentInstance.options.set({ points });
+      fixture.componentInstance.allowed.set(allowed);
+      TestBed.tick();
+      return fixture;
+    };
+
+    // Fallback graph with WAVEFORM_RETENTION_ALLOWED = false must not register or evict retained signals.
+    for (let i = 0; i < 32; i++) retention.retain(sigRef(i));
+    const blocked = mountGated(sigRef(32), 2000, false);
+    expect(retention.retainedCount()).toBe(32);
+    expect(retention.isRetained(sigRef(0))).toBe(true);
+    expect(retention.isRetained(sigRef(32))).toBe(false);
+    expect(lengths()).toEqual([600]);
+    blocked.destroy();
+
+    // Multi-card demand with independent WAVEFORM_RETENTION_ALLOWED transitions preserves shared history.
+    retention.clearAll();
+    const small = mountGated(sigRef(0), 600, true);
+    const large = mountGated(sigRef(0), 100_000, false);
+    expect(lengths()).toEqual([600]);
+
+    large.componentInstance.allowed.set(true);
+    TestBed.tick();
+    expect(lengths()).toEqual([100_000]);
+
+    await sendSample(100, { 'sig.val_0': 10 }, '1', 1);
+    await sendSample(200, { 'sig.val_0': 20 }, '1', 2);
+    const sentBeforeToggle = fake.last().sent.length;
+
+    // Toggling the larger card's gate false releases its demand via onCleanup and shrinks to remaining max (600).
+    large.componentInstance.allowed.set(false);
+    TestBed.tick();
+    expect(lengths()).toEqual([600]);
+
+    // Toggling the last allowed card false releases all active demands while preserving background retention.
+    small.componentInstance.allowed.set(false);
+    TestBed.tick();
+    expect(lengths()).toEqual([600]);
+    expect(retention.isRetained(sigRef(0))).toBe(true);
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    expect(fake.last().sent).toHaveLength(sentBeforeToggle);
+
+    // Samples arriving while gated off continue accumulating; options changes stay inactive until re-allowed.
+    await sendSample(300, { 'sig.val_0': 30 }, '1', 2);
+    large.componentInstance.options.set({ points: 2000 });
+    TestBed.tick();
+    expect(lengths()).toEqual([600]);
+
+    large.componentInstance.allowed.set(true);
+    TestBed.tick();
+    expect(lengths()).toEqual([2000]);
+    const [[watch]] = active;
+    expect(watch.history(sigRef(0))).toEqual([
+      { sampleMs: 100, value: 10 },
+      { sampleMs: 200, value: 20, gapBefore: true, gapKind: 'peer-change' },
+      { sampleMs: 300, value: 30 },
+    ]);
+
+    large.destroy();
+    small.destroy();
   });
 
   it('coalesces 32 distinct point counts and ignores cleanup from an evicted entry', async () => {
