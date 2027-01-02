@@ -3,13 +3,39 @@
 // state machine, and exposes the three operability inputs unavailable on root `Front` alone:
 // `variables.state`, launcher `session.participants` launching state, and `session.check`/`controlLink`
 // controllability (including defined `enabled: false` standby ECUs).
+import type { AbortSignalLike } from './abort-signal';
 import { clientErrorSink } from './client';
+import {
+  assertAllowedOptionKeys,
+  assertButtonArg,
+  assertOptionalFunction,
+  assertOptionalRoot,
+  assertOptionalSignal,
+  bindControllerButton,
+  isButtonDisabled,
+  isPlainOptionObject,
+  reportToErrorSink,
+  resolveFrontErrorSink,
+} from './control-button-bind';
 import { isFrontClosed, tryGetLowClient } from './front-low';
-import type { Front, Reason, RunInputPin } from './front-types';
-import type { PeerOpProblem, PeerOpState, PeerOpTracker } from './peer-control-state';
+import {
+  ActionError,
+  type Front,
+  type PeerStartOptions,
+  type PeerStartResult,
+  type PeerStopResult,
+  type Reason,
+  type RunInputPin,
+} from './front-types';
+import {
+  createPeerOpTracker,
+  type PeerOpProblem,
+  type PeerOpState,
+  type PeerOpTracker,
+} from './peer-control-state';
 import type { CheckParticipant } from './protocol-public';
 import type { RunTarget } from './run-target';
-import { sameRunTarget } from './session';
+import { sameRunTarget, sessionHelloResyncSeq } from './session';
 import { runOutcome, type ParticipantView, type SessionView } from './session-state';
 import { Writable, validateSubscribeOptions, type Readable } from './values';
 import type { VariablePeer, WriteTargetRef } from './variable-data-types';
@@ -88,16 +114,66 @@ export type PeerActionPin =
       readonly stopTarget: WriteTargetRef;
     };
 
+/** Terminal outcome emitted by `PeerControlView.bindButton()`. */
+export type PeerActionOutcome =
+  | {
+      readonly ok: true;
+      readonly op: 'start';
+      readonly peer: string;
+      readonly result: PeerStartResult;
+    }
+  | {
+      readonly ok: true;
+      readonly op: 'stop';
+      readonly peer: string;
+      readonly result: PeerStopResult;
+    }
+  | {
+      readonly ok: false;
+      readonly op: 'start' | 'stop';
+      readonly peer: string;
+      readonly error: ActionError;
+    };
+
+/** Options accepted by `PeerControlView.bindButton()`. */
+export interface PeerControlBindButtonOptions {
+  /** Participant name whose Start/Stop toggle this button drives. */
+  readonly peer: string;
+  /**
+   * Optional Start options (or lazy callback evaluated at commit time).
+   * Returning `null` cancels the Start before any HTTP request is sent.
+   */
+  readonly startOptions?:
+    PeerStartOptions | (() => PeerStartOptions | null | undefined) | undefined;
+  /** Optional extra validity predicate checked at press start, on updates, and at commit. */
+  readonly isValid?: ((pin: PeerActionPin) => boolean) | undefined;
+  /** Optional custom commit handler (overrides default `executeAction()`). */
+  readonly onCommit?: ((pin: PeerActionPin) => void | Promise<unknown>) | undefined;
+  /** Optional callback receiving Start/Stop outcomes while still bound and open. */
+  readonly onResult?: ((outcome: PeerActionOutcome) => void) | undefined;
+  /** Optional callback invoked if `onCommit`, `startOptions`, or execution errors while still bound and open. */
+  readonly onError?: ((error: unknown) => void) | undefined;
+  /** Optional `AbortSignal` removing listeners and subscriptions on abort. */
+  readonly signal?: AbortSignalLike | undefined;
+  /** Optional container/shadow root for pointer/keyboard delegation. */
+  readonly root?: Node | undefined;
+}
+
 /** Options accepted by `createPeerControlView()`. */
 export interface PeerControlViewOptions {
-  /** Optional `PeerOpTracker` whose transient busy/problem state is reflected in each row. */
+  /**
+   * Optional shared `PeerOpTracker`. When omitted, `createPeerControlView()` creates an internal
+   * tracker and disposes it on `view.close()`. When supplied, ownership stays with the caller and
+   * `view.close()` never closes it.
+   */
   readonly tracker?: PeerOpTracker | undefined;
   /** Optional single peer name to focus `snapshot.peers` on. */
   readonly filterPeer?: string | null | undefined;
 }
 
 /**
- * Read-only reactive view of per-peer Start/Stop operability plus execution-time target pinning.
+ * Reactive view of per-peer Start/Stop operability plus execution-time target pinning,
+ * unified Start/Stop execution, and gesture-pinned `<button>` binding.
  *
  * Server-only dynamic refusals (`run-not-eligible`, `unsupported-run`, `not-running` during `t=0`
  * hold or initial join, `address-conflict`, `ineligible-peer`, `unknown-participant`,
@@ -114,11 +190,29 @@ export interface PeerControlView {
    */
   captureAction(peer: string): PeerActionPin | null;
   /**
-   * Verifies at commit/click time that `pin` belongs to this view and that the run, link, peer
-   * generation, operability, and intervening transient launch state have not changed since capture.
+   * Verifies at commit/click time that `pin` belongs to this view and that the run, link, resync,
+   * peer generation, operability, and intervening transient launch state have not changed since capture.
    */
   isActionCurrent(pin: PeerActionPin | null | undefined): boolean;
-  /** Disposes all upstream subscriptions and invalidates any captured `PeerActionPin`s. */
+  /**
+   * Re-checks `isActionCurrent(pin)` immediately before dispatch and executes Start or Stop
+   * through the view's active `PeerOpTracker` (internal owned or caller-shared). Returns `null`
+   * with 0 HTTP requests if closed, stale, or already busy.
+   */
+  executeAction(
+    pin: PeerActionPin | null | undefined,
+    startOptions?: PeerStartOptions,
+  ): Promise<PeerStartResult | PeerStopResult | null>;
+  /** Clears recorded `row.op.problem` on the active `PeerOpTracker` for one peer or all peers. */
+  clearProblem(peer?: string): void;
+  /**
+   * Binds a `<button>` using the shared `action-button.ts` gesture-pinning engine: captures
+   * `PeerActionPin` on press start, invalidates automatically on state/run/link/resync/peer/launchEpoch
+   * changes, executes through `executeAction()` (or `onCommit`), and unbinds cleanly on returned
+   * cleanup, `AbortSignal`, or `view.close()`.
+   */
+  bindButton(button: HTMLButtonElement, options: PeerControlBindButtonOptions): () => void;
+  /** Disposes subscriptions, unbinds buttons, invalidates pins, and closes any internally owned tracker. */
   close(): void;
 }
 
@@ -126,7 +220,19 @@ interface InternalPinMeta {
   readonly runPin: RunInputPin | null;
   readonly epoch: number;
   readonly globalEpoch: number;
+  readonly helloSeq: number;
 }
+
+const PEER_BIND_BUTTON_OPTION_FIELDS = new Set([
+  'peer',
+  'startOptions',
+  'isValid',
+  'onCommit',
+  'onResult',
+  'onError',
+  'signal',
+  'root',
+]);
 
 const IDLE_OP: PeerOpState = Object.freeze({ phase: 'idle', busy: false, problem: null });
 
@@ -317,7 +423,8 @@ export function createPeerControlView(
   options?: PeerControlViewOptions,
 ): PeerControlView {
   const low = tryGetLowClient(front);
-  const tracker = options?.tracker;
+  const ownsTracker = options?.tracker === undefined;
+  const tracker = options?.tracker ?? createPeerOpTracker(front);
   const filterPeer = options?.filterPeer?.trim() || null;
   const runLifetime =
     !isFrontClosed(front) && typeof front.createRunInputLifetime === 'function'
@@ -335,6 +442,8 @@ export function createPeerControlView(
   const lastVarConnByPeer = new Map<string, string>();
   const pinMeta = new WeakMap<PeerActionPin, InternalPinMeta>();
   const activeSubscribers = new Set<() => void>();
+  const boundButtons = new Set<() => void>();
+  const readHelloSeq = (): number => (low ? sessionHelloResyncSeq(low.session) : 0);
 
   for (const p of low?.variables.state.get().peers ?? front.peers?.get() ?? []) {
     lastVarConnByPeer.set(p.name, varPeerConnSig(p));
@@ -732,7 +841,7 @@ export function createPeerControlView(
     if (tracker) unsubs.push(tracker.subscribe(refresh));
   }
 
-  return {
+  const view: PeerControlView = {
     state: {
       get: () => cell.get(),
       subscribe: (listener, subOptions) => {
@@ -789,6 +898,7 @@ export function createPeerControlView(
           runPin,
           epoch: stopEpochs.get(peer) ?? 0,
           globalEpoch: globalInvalidationEpoch,
+          helloSeq: readHelloSeq(),
         });
         return pin;
       }
@@ -802,6 +912,7 @@ export function createPeerControlView(
         runPin,
         epoch: startEpochs.get(peer) ?? 0,
         globalEpoch: globalInvalidationEpoch,
+        helloSeq: readHelloSeq(),
       });
       return pin;
     },
@@ -810,6 +921,7 @@ export function createPeerControlView(
       const meta = pinMeta.get(pin);
       if (!meta) return false;
       if (meta.globalEpoch !== globalInvalidationEpoch) return false;
+      if (meta.helloSeq !== readHelloSeq()) return false;
       if (runLifetime && meta.runPin && !runLifetime.isCurrent(meta.runPin)) return false;
       const target = currentRunTarget();
       if (!target || !sameRunTarget(target, pin.target)) return false;
@@ -823,9 +935,166 @@ export function createPeerControlView(
       if (pin.action === 'stop' && !sameStopTarget(row.stopTarget, pin.stopTarget)) return false;
       return true;
     },
+    async executeAction(
+      pin: PeerActionPin | null | undefined,
+      startOptions?: PeerStartOptions,
+    ): Promise<PeerStartResult | PeerStopResult | null> {
+      if (!pin || !view.isActionCurrent(pin)) return null;
+      if (pin.action === 'stop') {
+        return tracker.stop(pin.peer, pin.target, pin.stopTarget);
+      }
+      return tracker.start(pin.peer, pin.target, startOptions);
+    },
+    clearProblem(peer?: string): void {
+      if (closed) return;
+      tracker.clearProblem(peer);
+    },
+    bindButton(button: HTMLButtonElement, bindOptions: PeerControlBindButtonOptions): () => void {
+      assertButtonArg(button, 'PeerControlView.bindButton');
+      if (!isPlainOptionObject(bindOptions)) {
+        throw new ActionError(
+          'invalid-argument',
+          'the options of PeerControlView.bindButton must be a plain object',
+          'refused',
+        );
+      }
+      assertAllowedOptionKeys(
+        bindOptions,
+        PEER_BIND_BUTTON_OPTION_FIELDS,
+        'PeerControlView.bindButton',
+      );
+      const peer = bindOptions['peer'];
+      if (typeof peer !== 'string' || peer.length === 0) {
+        throw new ActionError(
+          'invalid-argument',
+          'options.peer must be a non-empty string',
+          'refused',
+        );
+      }
+      const rawStartOptions = bindOptions['startOptions'];
+      if (
+        rawStartOptions !== undefined &&
+        typeof rawStartOptions !== 'function' &&
+        !isPlainOptionObject(rawStartOptions)
+      ) {
+        throw new ActionError(
+          'invalid-argument',
+          'options.startOptions must be a plain object or function',
+          'refused',
+        );
+      }
+      const startOptions = rawStartOptions as PeerControlBindButtonOptions['startOptions'];
+      const extraIsValid = assertOptionalFunction<
+        NonNullable<PeerControlBindButtonOptions['isValid']>
+      >(bindOptions['isValid'], 'isValid');
+      const onCommit = assertOptionalFunction<
+        NonNullable<PeerControlBindButtonOptions['onCommit']>
+      >(bindOptions['onCommit'], 'onCommit');
+      const onResult = assertOptionalFunction<
+        NonNullable<PeerControlBindButtonOptions['onResult']>
+      >(bindOptions['onResult'], 'onResult');
+      const onError = assertOptionalFunction<NonNullable<PeerControlBindButtonOptions['onError']>>(
+        bindOptions['onError'],
+        'onError',
+      );
+      const signal = assertOptionalSignal(bindOptions['signal']);
+      const root = assertOptionalRoot(bindOptions['root']);
+      const errorSink = resolveFrontErrorSink(front);
+
+      const toActionError = (err: unknown): ActionError =>
+        err instanceof ActionError
+          ? err
+          : new ActionError('failed', err instanceof Error ? err.message : String(err), 'unknown');
+
+      const emitResult = (outcome: PeerActionOutcome): void => {
+        if (!onResult) return;
+        try {
+          onResult(outcome);
+        } catch (callbackError) {
+          reportToErrorSink(errorSink, callbackError);
+        }
+      };
+
+      const emitError = (error: unknown): void => {
+        if (onError) {
+          try {
+            onError(error);
+          } catch (callbackError) {
+            reportToErrorSink(errorSink, callbackError);
+          }
+          return;
+        }
+        if (!onResult && !(error instanceof ActionError)) {
+          reportToErrorSink(errorSink, error);
+        }
+      };
+
+      return bindControllerButton<PeerActionPin>({
+        front,
+        state: view.state,
+        button,
+        registry: boundButtons,
+        isClosed: () => closed,
+        capture: () => view.captureAction(peer),
+        isValid: (pin) =>
+          view.isActionCurrent(pin) && (extraIsValid === undefined || extraIsValid(pin)),
+        onCommit: (pin, isAlive, isCurrentValid) => {
+          if (onCommit) return onCommit(pin);
+          let resolvedStart: PeerStartOptions | undefined;
+          if (pin.action === 'start') {
+            if (typeof startOptions === 'function') {
+              const computed = startOptions();
+              if (computed === null) return;
+              resolvedStart = computed;
+              if (!isAlive() || isButtonDisabled(button) || !isCurrentValid(pin)) {
+                return;
+              }
+            } else {
+              resolvedStart = startOptions;
+            }
+          }
+          void view.executeAction(pin, resolvedStart).then(
+            (result) => {
+              if (!isAlive() || result === null) return;
+              if (pin.action === 'stop') {
+                emitResult({
+                  ok: true,
+                  op: 'stop',
+                  peer: pin.peer,
+                  result: result as PeerStopResult,
+                });
+              } else {
+                emitResult({
+                  ok: true,
+                  op: 'start',
+                  peer: pin.peer,
+                  result: result as PeerStartResult,
+                });
+              }
+            },
+            (error: unknown) => {
+              if (!isAlive()) return;
+              emitResult({
+                ok: false,
+                op: pin.action,
+                peer: pin.peer,
+                error: toActionError(error),
+              });
+              if (!isAlive()) return;
+              emitError(error);
+            },
+          );
+        },
+        onError,
+        signal,
+        root,
+      });
+    },
     close(): void {
       if (closed) return;
       closed = true;
+      for (const unbind of [...boundButtons]) unbind();
+      boundButtons.clear();
       for (const unsub of [...activeSubscribers]) unsub();
       activeSubscribers.clear();
       peerSignatures.clear();
@@ -834,6 +1103,8 @@ export function createPeerControlView(
       launchEpochs.clear();
       lastVarConnByPeer.clear();
       for (const off of unsubs.splice(0, unsubs.length)) off();
+      if (ownsTracker) tracker.close();
     },
   };
+  return view;
 }

@@ -161,6 +161,30 @@ try {
   - `problem`: `{ code, message } | null` — 接続エラーを最優先し、それ以外はランチャー異常終了・実行失敗・直近の操作失敗のうち最新のもの（変数書き込み失敗は `variable.get().problem` に出ます）。
 - **`clock`**: `{ sim_ms, speed, actual_speed, pacing }`（`pacing`: `'not-paced' | 'on-time' | 'late'`）。`sim_ms` は頻繁に更新されるため `status` から分離しています。実行がアクティブな間は、受信した `values` フレームに含まれるより新しい `sim_ms` も取り込むため、高頻度な変数 watch に対して時計表示が遅れません。実行切り替え時にリセットされ、終了・異常終了・後処理中（`finishing`）のセッション時刻を超えることはありません。
 - **`controls`**: `{ start, stop, force_stop, pause, resume, step, run_until, speed, save, write }`。各項目は `{ ok, reason, caution }` で、`reason` と `caution` は `{ code, message } | null` です。英語の `message` ではなく `code` で分岐してください。全 `controls.*.reason.code` と `caution.code` の網羅表（および `--time-policy` 優先順位・`free` 既定速度）は [docs/ja/gui-custom-screen.md](../../docs/ja/gui-custom-screen.md#操作の理由コード注意コードと---time-policy) の「操作の理由コード・注意コードと `--time-policy`」を参照してください。
+- **`scenario`**: `Readable<FrontScenario | null>`（`{ file, name, case?, params?, step_count, steps, steps_omitted, status, handed_over, over_at_ms }`）。`steps` の各 `ScenarioStep` は、任意の構造化 `failure`（`ScenarioStepFailure`: `at_ms`、`code`、`conditions[]`、`writes[]`）および `can_evidence`（`ScenarioStepCanEvidence`: `network`、`kind`、`matched_count`、`signals[]`、対象 ID/PGN・時刻メタデータ）をステップ本体に昇格して公開します。失敗条件・書き込み失敗・CAN 証拠を得るために `step.message` を文字列パースしないでください。未提供時はキー自体を省略（`undefined`）して空オブジェクトを捏造せず、提供済みの空配列（`conditions: []`、`writes: []`、`signals: []`）と `matched_count: 0` はそのまま保持されます。実行中は決定済み `expect_can` の `scenario_step` イベントで `can_evidence` が届き、実行結果（`result`）で `failure` が揃います（いずれも `GET api/session` 再接続後も保持されます）。
+
+```ts
+import type { ScenarioStep } from '@vehicle-sil/gui-client';
+
+function describeStepFailure(step: ScenarioStep): string[] {
+  const lines: string[] = [];
+  if (step.failure) {
+    for (const c of step.failure.conditions) {
+      lines.push(`${c.variable}: actual=${c.actual ?? 'none'} @ ${c.sample_ms ?? '-'} ms`);
+    }
+    for (const w of step.failure.writes) {
+      lines.push(`${w.variable}: applied=${w.applied ?? 'unknown'} (${w.reason ?? 'none'})`);
+    }
+  }
+  if (step.can_evidence) {
+    lines.push(`${step.can_evidence.network}: matched=${step.can_evidence.matched_count}`);
+    for (const s of step.can_evidence.signals) {
+      lines.push(`${s.name}: expected=${s.expected}, actual=${s.actual}, matched=${s.matched}`);
+    }
+  }
+  return lines;
+}
+```
 
 ### `run`、`time`、`until()`
 
@@ -258,11 +282,44 @@ stop();
 - **Run 対象アクションボタン（`@vehicle-sil/gui-client/ui` の `bindActionButton`）**: `bindActionButton(front, button, { scope?, peer?, isValid?, signal?, onCommit, onError? })` は `<vsil-run-controls>` / `<vsil-time-controls>` と同一のジェスチャ固定コアを共用し、押下開始（`pointerdown` / `keydown` / 関連 `<label>`）から確定まで `(instance, run_id)`（`scope: 'run'` では接続エポック、`scope: 'point'` では一時停止点、`peer` 指定時は `{ incarnation, connection_id }` も含む）を固定し、キー長押し連打を抑止し、`unbind()` や `signal` 中断時に全リスナーを解放します。同一 Run への停止を切断・再接続越しに維持するには `scope: 'same-run'`、一時停止中の Step / Resume には `scope: 'point'` を使います（`onCommit` には `manual.step(ms, pin)` / `manual.resume(pin)` へそのまま渡せる `ActionButtonPin` が渡されます）。`bindActionButton` は Run 存在時（`pin.target !== null`）の操作専用であり、待機状態の Start Run ボタンには使用できません。また `<form>` 内のボタンではネイティブ送信を抑止するため `type="button"` の指定が必須です。
 - **数値入力バインダー（`@vehicle-sil/gui-client/ui` の `bindNumberInput`）**: `bindNumberInput(front, ref, { input, form?, submit?, manual?, min?, max?, step?, periodMs?, syncDisabled?, syncBounds?, signal?, onInvalid?, onError?, onCommit? })` は `<vsil-number>` と同一の内部コアを共用し、編集中ドラフト保持、全角数値正規化と範囲・整数検証、`<form>` 確定（Enter / blur / change による二重送信を防ぎつつ意図的な同値再操作を許容）、Enter 長押し抑止、IME 変換中ガード、Run 境界・一時停止エポック変更時のドラフト破棄（復元値への後続打鍵連結を防止）、および `ManualInputs` 連携（`manual.stage()` + `variable.enqueue()` により `pendingTarget` / `discardPending` を維持し、実行中書き込み失敗を `onError` へ通知）を行います。全角正規化と安全整数検証を安定させるため `<input type="text" inputmode="decimal">` の使用を推奨します。
 - **シナリオケース・パラメーター補助関数（`@vehicle-sil/gui-client/ui`）**: `checkSelectionGuidance(check)`、`caseOptionsFor(scenario, variant)`、`buildScenarioParamRows(scenario, overrides, drafts)`、`parseScenarioParamText(raw, control, type, resolvedValue)`、`controlKindFor(...)`、`coerceSelectParamValue(...)`、`normalizeProvenance(...)`、`formatParamValue(...)`、`isParamRecord(...)`（および型 `SelectionGuidance`、`CaseOption`、`ParamControlKind`、`ParamInvalidReason`、`ParamProvenance`、`ParamRow`、`ScenarioParamParseResult`）により、`CheckResult` から型付きパラメーター上書き UI やケース選択 UI を直接構築できます。JavaScript の安全整数範囲（`[-9007199254740991, 9007199254740991]`）外の整数リテラルは暗黙に丸めたり文字列へフォールバックせず無効として拒否します。
-- **バス別ゲート補助関数（`@vehicle-sil/gui-client/ui`）**: `ECU_CONNECTED_VARIABLE`、`ECU_BUS_PREFIX`、`BUS_GATE_MODES`、`busGateVariableName(network, axis)`、`parseBusGateVariable(name)`（`ecu.bus.` より後ろで `lastIndexOf('.')` を使うためドットを含む `<net>` 名も正しく解析）、`isBusGateVariableName(name)`、`discoverPeerBusGates(peers)`、`discoverBusGateNetworks(peers, filter?)`、`computeBusGateState(ecuConnected, busConnected, busTx, busRx)`、`busGateWritesForMode(network, targetMode)`、`createBusGates(front, options?)`（および型 `BusGateAxis`、`BusGateTargetMode`、`BusGateMode`、`ParsedBusGateVariable`、`BusGateNetwork`、`PeerBusGates`、`BusGateState`、`BusGateFilter`、`BusGatesController`、`BusGatesOptions`、`BusGatesSnapshot`、`BusGateRowState`、`BusGateTargetPin`、`BusGateSelectOptions`、`BusGateWriteQueued`、`BusGateWriteOutcome`）により、ECU ごと・バスごとの方向別ゲート（`ecu.bus.<net>.{connected,tx,rx}`）を発見し、1 回の原子的な複数変数 `POST /api/write` バッチで切り替えられます:
+- **バス別ゲート補助関数（`@vehicle-sil/gui-client/ui`）**: `ECU_CONNECTED_VARIABLE`、`ECU_BUS_PREFIX`、`BUS_GATE_MODES`、`busGateVariableName(network, axis)`、`parseBusGateVariable(name)`（`ecu.bus.` より後ろで `lastIndexOf('.')` を使うためドットを含む `<net>` 名も正しく解析）、`isBusGateVariableName(name)`、`discoverPeerBusGates(peers)`、`discoverBusGateNetworks(peers, filter?)`、`computeBusGateState(ecuConnected, busConnected, busTx, busRx)`、`busGateWritesForMode(network, targetMode)`、`createBusGates(front, options?)`（および型 `BusGateAxis`、`BusGateTargetMode`、`BusGateMode`、`ParsedBusGateVariable`、`BusGateNetwork`、`PeerBusGates`、`BusGateState`、`BusGateFilter`、`BusGatesController`、`BusGatesOptions`、`BusGatesSnapshot`、`BusGateRowState`、`BusGateTargetPin`、`BusGateSelectOptions`、`BusGateBindButtonOptions`、`BusGateWriteQueued`、`BusGateWriteOutcome`）により、ECU ごと・バスごとの方向別ゲート（`ecu.bus.<net>.{connected,tx,rx}`）を発見し、1 回の原子的な複数変数 `POST /api/write` バッチで切り替えられます:
   - `'rx-cut'`（`{ connected: true, tx: true, rx: false }`、ラベル `Cut RX (TX safe)`）は、`TX` を有効に保ったまま受信フレームだけを遮断するため、受信タイムアウト試験で送信側の `TxConfirmation` メールボックス詰まりを防げます。ほかのモードは `'connected'`（`connected=true, tx=true, rx=true`）、`'tx-cut'`（`connected=true, tx=false, rx=true`）、`'disconnected'`（`connected=false, tx=true, rx=true`）です。
   - `computeBusGateState()` は 3 値の `effectiveTx` / `effectiveRx` を計算し、親ゲート `ecu.connected === false` で全バスが遮断されている間は `overriddenByEcu: true` を設定する一方、`mode` には配下の `ecu.bus.<net>.*` の設定をそのまま残すため、UI 側でバス設定を隠さずに親による上書き警告を出せます。
-  - `createBusGates(front, { peer?, network?, gates?, periodMs?, visible?, onWriteQueued?, onWriteResult? })` は `<vsil-bus-gates>` と標準 Angular `<app-bus-gates>` が共用する非 DOM コントローラであり、表示切替・終了・再接続に連動する購読管理（`setVisible()`、`setGates()`、`close()`）、Run・接続・ECU 世代（同一バッチ往復を含む）の対象固定（`captureTarget()` / `isTargetCurrent()`）、`WriteBlock` 評価、重複送信抑止、3 項目一括送信（`selectMode()`）、Pause 中にタイムアウトせず待機し `applied` / `not-applied` / `unknown` を区別する受動完了追跡を提供します。
-- **個別 peer 起動・停止 UI 補助（`@vehicle-sil/gui-client/ui` の `createPeerOpTracker`、`createPeerControlView`、`parseExplicitInitialInputs`）**: `createPeerOpTracker(front)` は peer ごとに一時的な 1 スロット操作状態（`get(peer)`、`isBusy(peer)`、`subscribe(listener)`、`start(peer, target, options?)`、`stop(peer, target, peerTarget, options?)`、`clearProblem(peer?)`、`close()`）を管理し、HTTP 通信中の重複操作抑止、`refused` / `unknown` を区別した `PeerOpProblem`、Run 切替・終了・`close()` での自動クリア、世代交代時の古い停止エラー撤回を行います。`createPeerControlView(front, { tracker?, filterPeer? })` はリンク・Run・シナリオ・変数準備状態・ランチャー起動途中・`session.check`/制御リンクによる対象判定・待機 ECU・`tracker` 状態を統合した読み取り専用かつ構造重複排除済みの操作可否ビュー（`state: Readable<PeerControlSnapshot>`・行ごとの単調 `launchEpoch`）に加え、押下開始時の対象固定と実行時照合を表示から分離する `captureAction(peer)` / `isActionCurrent(pin)`（世代交代・Run 切替・同一バッチの一過性 `started`/`joined` 遷移の誤操作防止）を提供します。サーバー専有の動的拒否（固定シナリオ引継ぎ後の `run-not-eligible`/`unsupported-run`、`t=0` 保持中や初期 ECU 未合流時の `not-running`、`address-conflict`、`ineligible-peer`、`unknown-participant`、`target-not-running`、`step-in-progress`、`launcher-unsupported`、イベント到着前・待機上限の `peer-op-busy`、`admin-required`、`unknown` 結果）は事前予測対象外であり引き続き `op.problem` で扱います。`parseExplicitInitialInputs(rawText)` は改行またはカンマ区切りの `"var=value"` 文字列を `{ ok: true, inputs }`（真偽値・有限数値は型変換、その他はサーバー側 enum 検証用に文字列のまま保持）または `{ ok: false, message }` へ変換します。
+  - `createBusGates(front, { peer?, network?, gates?, periodMs?, visible?, onWriteQueued?, onWriteResult? })` は `<vsil-bus-gates>` や独自画面が共用するコントローラであり、表示切替・終了・再接続に連動する購読管理（`setVisible()`、`setGates()`、`close()`）、Run・接続・ECU 世代（同一バッチ往復を含む）の対象固定（`captureTarget()` / `isTargetCurrent()`）、`WriteBlock` 評価、重複送信抑止、3 項目一括送信（`selectMode()`）、Pause 中にタイムアウトせず待機し `applied` / `not-applied` / `unknown` を区別する受動完了追跡、およびジェスチャ固定 `<button>` 結線（`bindButton(button, { peer, network, mode, isValid?, onCommit?, onError?, signal?, root? })`）を提供します。同一 `<button>` への再バインド時は既存バインドを自動解除してから差し替え、`close()` で全ボタンを自動解除し、`close()` / `front.close()` 済みまたは中断済み `signal` では例外を投げず no-op の解除関数を返します。
+- **個別 peer 起動・停止 UI 補助（`@vehicle-sil/gui-client/ui` の `createPeerOpTracker`、`createPeerControlView`、`parseExplicitInitialInputs`）**: `createPeerOpTracker(front)` は peer ごとに一時的な 1 スロット操作状態（`get(peer)`、`isBusy(peer)`、`subscribe(listener)`、`start(peer, target, options?)`、`stop(peer, target, peerTarget, options?)`、`clearProblem(peer?)`、`close()`）を管理し、HTTP 通信中の重複操作抑止、`refused` / `unknown` を区別した `PeerOpProblem`、Run 切替・終了・`close()` での自動クリア、世代交代時の古い停止エラー撤回を行います。`createPeerControlView(front, { tracker?, filterPeer? })` はリンク・Run・シナリオ・変数準備状態・ランチャー起動途中・`session.check`/制御リンクによる対象判定・待機 ECU・トラッカー状態を統合した構造重複排除済みの操作可否ビュー（`state: Readable<PeerControlSnapshot>`・行ごとの単調 `launchEpoch`）に加え、押下開始時の対象固定と実行時照合を表示から分離する `captureAction(peer)` / `isActionCurrent(pin)`（世代交代・Run 切替・同一 WS `hello` 再同期・同一バッチの一過性 `started`/`joined` 遷移の誤操作防止）、実行直前に `isActionCurrent(pin)` を再検証して Start/Stop を送る `executeAction(pin, startOptions?)`、`clearProblem(peer?)`、およびジェスチャ固定 `<button>` 結線 `bindButton(button, { peer, startOptions?, isValid?, onCommit?, onResult?, onError?, signal?, root? })`（`PeerControlBindButtonOptions`、結果通知 `PeerActionOutcome`）を提供します。`options.tracker` を省略すると内部所有の `PeerOpTracker` を自動生成して `view.close()` 時に破棄し、共有 `tracker` を渡した場合は所有権を呼び出し側に残します（`view.close()` は共有 `tracker` を閉じません）。`startOptions` には静的な `PeerStartOptions` または確定時評価のコールバック（`null` を返すと 0 HTTP で中止。コールバック後に生存・無効状態・`isValid` を再検証）を渡せます。同一 `<button>` への再バインドは既存バインドを自動置換し、`view.close()` は紐づく全ボタンを自動解除し、`onResult`/`onError` の例外はクライアントのエラー受け口へ隔離されます。サーバー専有の動的拒否（固定シナリオ引継ぎ後の `run-not-eligible`/`unsupported-run`、`t=0` 保持中や初期 ECU 未合流時の `not-running`、`address-conflict`、`ineligible-peer`、`unknown-participant`、`target-not-running`、`step-in-progress`、`launcher-unsupported`、イベント到着前・待機上限の `peer-op-busy`、`admin-required`、`unknown` 結果）は事前予測対象外であり引き続き `op.problem` や `onResult` で扱います。`parseExplicitInitialInputs(rawText)` は改行またはカンマ区切りの `"var=value"` 文字列を `{ ok: true, inputs }`（真偽値・有限数値は型変換、その他はサーバー側 enum 検証用に文字列のまま保持）または `{ ok: false, message }` へ変換します。
+
+```ts
+import { connect } from '@vehicle-sil/gui-client';
+import { createBusGates, createPeerControlView } from '@vehicle-sil/gui-client/ui';
+
+const front = await connect();
+const peerBtn = document.querySelector<HTMLButtonElement>('#peer-engine')!;
+const rxCutBtn = document.querySelector<HTMLButtonElement>('#can1-rx-cut')!;
+
+// `tracker` を省略すると `PeerControlView` が内部の `PeerOpTracker` を所有・自動破棄する。
+const peerView = createPeerControlView(front);
+const busGates = createBusGates(front);
+
+const unbindPeer = peerView.bindButton(peerBtn, {
+  peer: 'Engine',
+  startOptions: () => ({ keepInputs: 'all' }),
+  onResult: (outcome) => {
+    if (!outcome.ok) console.error(outcome.peer, outcome.error.code, outcome.error.outcome);
+  },
+});
+const unbindBus = busGates.bindButton(rxCutBtn, {
+  peer: 'Engine',
+  network: 'CAN1',
+  mode: 'rx-cut',
+});
+
+// 個別解除のほか、`close()` だけで各コントローラに結線した全ボタンも自動解除される。
+unbindPeer();
+unbindBus();
+peerView.close();
+busGates.close();
+```
+
 - **Vector XL 直結診断コントローラ（`@vehicle-sil/gui-client/ui` の `createDirectDiagnostics`）**: `createDirectDiagnostics(front, { open?, signal? })` は定期ポーリングや WebSocket 拡張を追加せず、`front.direct` 上でオンデマンド状態管理（`setOpen()`、`load()`、`refresh()`、`prepare()`、`cancel()`、`start()`、`stopAll({ includeRun?, plan? })`、`close()`）を提供します。状態取得はパネル表示時・操作完了時（`start()` / `stopAll()`）・手動更新時（`load()` / `refresh()`）・表示中の再接続時のみ行われるため、別画面操作や外部終了は次の更新または操作時に反映されます（古い対象を `stopAll()` に渡した場合は自動再試行せずサーバー `409 selection-stale` で拒否されます）。一回限りの準備は `start()` 時に同期消費され、順序逆転・古い応答は破棄され、`stopAll()` は停止要求受理（`request`）とプロセス/チャネル回収完了（`release`・`allDirectReleased`）を厳密に区別し、通常 Run 終了後も直結対象は継続します。
 - **未登録診断 peer（`@vehicle-sil/gui-client/low` の `diagnosticPeers`）**: `diagnosticPeers(getLowClient(front), pin)`（`Front` ではなく低水準 `GuiClient` が必要）は `POST api/runs/{run_id}/peers/{definitions,prepare,attach,stop}` を呼び出す `{ definitions(), prepare(def), attach(selection_id, assignments), stop(target) }` を返します。`pin`（`RunInputPin`）は同一クライアントの `front.createRunInputLifetime().capture()`（または `manual.capture()`）で取得してください（素の `{ target, ready }` オブジェクトには内部の origin シンボルが無く `Error('Run changed')` で拒否されます）。`stop(target)` には `RunTarget` ではなく `attach()` が返す `DiagnosticTarget`（`{ peer, connection_id, incarnation }`）を渡します。呼び出しは元の Run・`ready` 状態・接続エポックに固定され、変更や再接続時は再照準・再試行せずに `Error('Run changed')` で拒否します。
 - **カスタムダッシュボードパネル（`@vehicle-sil/gui-client/panel`、`definePanel`、`mountPanel`、`PanelVariableHandle`、`/vsil/panel.d.ts`）**: `gui/web` が `panels/*.js` から読み込むカスタムパネル要素には `{ front: Front, options: Options, variables: readonly VariableRef[] }`（`DashboardPanelProps`）が渡されます。`definePanel(tag, impl)`（または `mountPanel(host, impl)`）で登録するとモジュール再読込時に `customElements.get(tag)` が定義済みでも `NotSupportedError` にならず安全に差し替えられ、`PanelVariableHandle`（`get()` スナップショットの `enum_label`・`display_enum_label`・`items`・`write_phase`・`can_write`・`problem`、`subscribe(fn, { periodMs?, immediate?, signal? })`、`writeLatest()`、`enqueue()`、`write()`、`bindRange()`）で変数を扱えます。ゼロビルドのパネルは `/vsil/vehicle-sil-gui-panel.mjs` から `definePanel` を import し、`/vsil/panel.d.ts` をエディター型補完に利用できます。
@@ -1136,6 +1193,146 @@ export function LiveAndTimelineBench() {
           onload={(e) => console.log('loaded status:', e.detail.status)}
         />
       )}
+    </section>
+  );
+}
+```
+
+**React 18・19 レシピ: `PeerControlView.bindButton()` と `BusGatesController.bindButton()` の安全な結線**
+
+> **レンダーごとに新規関数を作るインラインコールバック ref（`ref={bindPeerRef(peer)}` や `ref={(el) => ...}`）は使わないでください。** 再レンダー（50 ms 周期のバス更新や無関係な状態更新など）のたびに ref 関数参照が変わると、React が `oldRef(null)` → `unbind()` と `newRef(btn)` → `bindButton()` を実行するため、`pointerdown` から `click` の間の押下状態が消えてクリックが消失します。ボタン専用コンポーネント＋`useEffect`（依存配列は `[view, peer]` または `[controller, peer, network, mode]` のみ）を使うか、キーごとに安定したコールバック ref をキャッシュしてください。
+
+```tsx
+import { useEffect, useRef, useState } from 'react';
+import type { Front } from '@vehicle-sil/gui-client';
+import {
+  BUS_GATE_MODES,
+  createBusGates,
+  createPeerControlView,
+  type BusGateTargetMode,
+  type BusGatesController,
+  type BusGatesSnapshot,
+  type PeerControlSnapshot,
+  type PeerControlView,
+} from '@vehicle-sil/gui-client/ui';
+
+function PeerToggleButton({
+  view,
+  peer,
+  disabled,
+  label,
+}: {
+  view: PeerControlView | null;
+  peer: string;
+  disabled: boolean;
+  label: string;
+}) {
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const btn = buttonRef.current;
+    if (!btn || !view) return;
+    return view.bindButton(btn, { peer });
+  }, [view, peer]);
+  return (
+    <button ref={buttonRef} type="button" disabled={disabled}>
+      {label}
+    </button>
+  );
+}
+
+function BusGateModeButton({
+  controller,
+  peer,
+  network,
+  mode,
+  pressed,
+  disabled,
+}: {
+  controller: BusGatesController | null;
+  peer: string;
+  network: string;
+  mode: BusGateTargetMode;
+  pressed: boolean;
+  disabled: boolean;
+}) {
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const btn = buttonRef.current;
+    if (!btn || !controller) return;
+    return controller.bindButton(btn, { peer, network, mode });
+  }, [controller, peer, network, mode]);
+  return (
+    <button ref={buttonRef} type="button" aria-pressed={pressed} aria-disabled={disabled}>
+      {mode}
+    </button>
+  );
+}
+
+export function PeerAndBusControlPanel({ front }: { front: Front }) {
+  const [peerView, setPeerView] = useState<PeerControlView | null>(null);
+  const [busGates, setBusGates] = useState<BusGatesController | null>(null);
+  const [peerSnap, setPeerSnap] = useState<PeerControlSnapshot | null>(null);
+  const [busSnap, setBusSnap] = useState<BusGatesSnapshot | null>(null);
+
+  useEffect(() => {
+    const view = createPeerControlView(front);
+    const gates = createBusGates(front);
+    setPeerView(view);
+    setBusGates(gates);
+    setPeerSnap(view.state.get());
+    setBusSnap(gates.state.get());
+    const stopPeers = view.state.subscribe(setPeerSnap);
+    const stopBuses = gates.state.subscribe(setBusSnap);
+    return () => {
+      stopPeers();
+      stopBuses();
+      gates.close();
+      view.close();
+      setPeerView(null);
+      setBusGates(null);
+    };
+  }, [front]);
+
+  return (
+    <section>
+      <ul>
+        {(peerSnap?.peers ?? []).map((row) => (
+          <li key={row.name}>
+            <PeerToggleButton
+              view={peerView}
+              peer={row.name}
+              disabled={!row.canAct}
+              label={row.connected ? `${row.name} を停止` : `${row.name} を開始`}
+            />
+            <span>{row.state}</span>
+            {row.op.problem && (
+              <span>
+                {row.op.problem.outcome}: {row.op.problem.code}
+              </span>
+            )}
+          </li>
+        ))}
+      </ul>
+      <ul>
+        {(busSnap?.rows ?? []).map((row) => (
+          <li key={row.key}>
+            <span>
+              {row.gate.peer} {row.gate.network}: {row.state.mode}
+            </span>
+            {BUS_GATE_MODES.map((mode) => (
+              <BusGateModeButton
+                key={mode}
+                controller={busGates}
+                peer={row.gate.peer}
+                network={row.gate.network}
+                mode={mode}
+                pressed={row.pressedMode === mode}
+                disabled={row.disabled}
+              />
+            ))}
+          </li>
+        ))}
+      </ul>
     </section>
   );
 }

@@ -143,6 +143,8 @@ participants:
 | ほかの PC の participant も参加させる | `silkit://0.0.0.0:8500` のように書きます（この PC の participant には `127.0.0.1` の URI を渡します）。 |
 | ループバックのアドレス（`127.x.x.x`、`[::1]`、`localhost`）でない | 注記 `registry-on-network` を表示し、`run` が起動する participant に環境変数 `VEHICLE_SIL_LISTEN_ON_NETWORK=1` を渡します（[待ち受けるアドレス](simulation-run.md#待ち受けるアドレス)）。 |
 
+- **個別 ECU `stop`/`start` および常駐 `serve` での制約**: 固定の `registry_uri` を指定すると（`silkit://127.0.0.1:8500` のようなループバックアドレスを含む）、複数回連続の常駐 `serve` の対象外（`hot_eligibility.reason: "fixed-registry"`、単発の `serve --once` へ切替）となり、個別 ECU の `start`/`stop` 制御も無効になります（シナリオの `start`/`stop` 手順は `check` で `scenario-peer` となり、GUI/Control API の個別起動・停止は `409 launcher-unsupported` で拒否）。ローカル純 SIL 実行で個別 ECU `start`/`stop` を使う場合は `registry_uri` を省略してください。
+
 ほかの PC から参加させる手順は、[howto/multi-pc.md](howto/multi-pc.md) にあります。
 
 **`time_step_ms`** は、コントローラーの仮想時間の刻みです。省略すると、ランチャーが稼働する ECU の周期、10 ms、Run の停止時刻（指定時）の最大公約数から求めます。固定値を使う場合は、Run の停止時刻がその倍数でなければ `check` と `run` が `stop-not-on-step` を報告します。

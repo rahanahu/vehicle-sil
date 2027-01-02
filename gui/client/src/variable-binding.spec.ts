@@ -1376,9 +1376,9 @@ describe('client.variables.bind', () => {
       expect(demand.state.get().block).toBe('disconnected');
       expect(fvar.get().can_write).toBe(false);
 
-      // Complete sync for run 2 and populate a reading
+      // Complete sync for run 2 and populate a reading on the rotated post-resync watch id
       http.requests.splice(0);
-      await deliver(synced(2), values(200, true, { 'engine.demand': 60 }, 2));
+      await deliver(synced(2), values(200, true, { 'engine.demand': 60 }, 2, 2));
       expect(client.session.ready.get()).toBe(true);
       expect(fvar.get().value).toBe(60);
 
@@ -1526,8 +1526,8 @@ describe('client.variables.bind', () => {
         expect.objectContaining({ type: 'watch' }),
       );
 
-      // Multi-hop batch with resync: Run 2 (value 60) -> session(3) -> resync -> hello(4) -> synced(4)
-      await deliver(values(200, true, { 'engine.demand': 60 }, 2));
+      // Multi-hop batch with resync: Run 2 (value 60 on rotated watch id 2) -> session(3) -> resync -> hello(4) -> synced(4)
+      await deliver(values(200, true, { 'engine.demand': 60 }, 2, 2));
       expect(fvar.get().value).toBe(60);
       seenViews.length = 0;
 
@@ -1609,7 +1609,7 @@ describe('client.variables.bind', () => {
 
       // 2. Sole subscriber unsubscribes during re-entrant binding.state.get() on live run switch
       const holdWatch = client.variables.watch([ref('engine.demand')]);
-      await deliver(values(200, true, { 'engine.demand': 42 }, 2, 2));
+      await deliver(values(200, true, { 'engine.demand': 42 }, 2, 3));
       const waitingCleared = until(fvar, (v) => v.value === null);
       expect(fvar.get().value).toBe(42);
       const readsOnStatus: unknown[] = [];
@@ -2179,11 +2179,14 @@ describe('client.variables.bind', () => {
       });
       expect(fvar.get().stale).toBe(true);
       expect(socket().sent.slice(sentBefore)).toEqual([
-        expect.objectContaining({ type: 'watch', id: 1 }),
+        { type: 'unwatch', id: 1 },
+        expect.objectContaining({ type: 'watch', id: 2 }),
       ]);
 
-      // Even an identical paused reading clears the post-resync stale flag
-      await deliver(values(100, true, { 'engine.demand': 25 }));
+      // Stale frame on pre-resync watch id 1 is ignored; even an identical paused reading on rotated id 2 clears stale
+      await deliver(values(100, true, { 'engine.demand': 25 }, 1, 1));
+      expect(fvar.get().stale).toBe(true);
+      await deliver(values(100, true, { 'engine.demand': 25 }, 1, 2));
       expect(demand.state.get().condition).toEqual({
         kind: 'paused',
         reading: expectedReading,

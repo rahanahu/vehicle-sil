@@ -161,6 +161,30 @@ Data fields use the wire's snake_case names (`force_stop`, `sim_ms`, `can_write`
   - `problem`: `{ code, message } | null` — connection errors first, otherwise the newest of launcher crash, failed run, or last failed action (variable write errors appear on `variable.get().problem` instead).
 - **`clock`**: `{ sim_ms, speed, actual_speed, pacing }` (`pacing`: `'not-paced' | 'on-time' | 'late'`). Separated from `status` because `sim_ms` updates frequently. While a run is active, `sim_ms` also reflects newer `sim_ms` timestamps carried by incoming `values` frames so the displayed clock does not lag behind high-frequency variable watches; it resets on run switch and never exceeds an ended, crashed, or finishing run's session time.
 - **`controls`**: `{ start, stop, force_stop, pause, resume, step, run_until, speed, save, write }`. Each entry is `{ ok, reason, caution }` where `reason` and `caution` are `{ code, message } | null`. Branch on `code` rather than matching the English `message`. For the complete table of every `controls.*.reason.code` and `caution.code` (plus `--time-policy` precedence and `free` default speed), see "[Control reason codes, caution codes, and `--time-policy`](../../docs/gui-custom-screen.md#control-reason-codes-caution-codes-and---time-policy)" in `docs/gui-custom-screen.md`.
+- **`scenario`**: `Readable<FrontScenario | null>` (`{ file, name, case?, params?, step_count, steps, steps_omitted, status, handed_over, over_at_ms }`). Each `ScenarioStep` in `steps` promotes optional structured `failure` (`ScenarioStepFailure`: `at_ms`, `code`, `conditions[]`, `writes[]`) and `can_evidence` (`ScenarioStepCanEvidence`: `network`, `kind`, `matched_count`, `signals[]`, and target ID/PGN/timestamp metadata) directly on the step—do not parse `step.message` to recover failed conditions, writes, or CAN signals. Absent keys stay `undefined` (omitted) and are never fabricated as empty objects, while present empty arrays (`conditions: []`, `writes: []`, `signals: []`) and `matched_count: 0` are preserved as-is. During a run, `can_evidence` arrives on decided `expect_can` `scenario_step` events and `failure` arrives on the run `result` (both survive `GET api/session` reconnects).
+
+```ts
+import type { ScenarioStep } from '@vehicle-sil/gui-client';
+
+function describeStepFailure(step: ScenarioStep): string[] {
+  const lines: string[] = [];
+  if (step.failure) {
+    for (const c of step.failure.conditions) {
+      lines.push(`${c.variable}: actual=${c.actual ?? 'none'} @ ${c.sample_ms ?? '-'} ms`);
+    }
+    for (const w of step.failure.writes) {
+      lines.push(`${w.variable}: applied=${w.applied ?? 'unknown'} (${w.reason ?? 'none'})`);
+    }
+  }
+  if (step.can_evidence) {
+    lines.push(`${step.can_evidence.network}: matched=${step.can_evidence.matched_count}`);
+    for (const s of step.can_evidence.signals) {
+      lines.push(`${s.name}: expected=${s.expected}, actual=${s.actual}, matched=${s.matched}`);
+    }
+  }
+  return lines;
+}
+```
 
 ### `run`, `time`, and `until()`
 
@@ -258,11 +282,44 @@ The `view` passed to `subscribe()` is a `VariableView`: it carries `info` (`Vari
 - **Run-targeted action buttons (`bindActionButton` in `@vehicle-sil/gui-client/ui`)**: `bindActionButton(front, button, { scope?, peer?, isValid?, signal?, onCommit, onError? })` shares the gesture-pinning core of `<vsil-run-controls>` / `<vsil-time-controls>`: it pins `(instance, run_id)` (plus link epoch for `scope: 'run'`, confirmed pause stop point for `scope: 'point'`, and optional `{ incarnation, connection_id }` when `peer` is set) from press start (`pointerdown` / `keydown` / associated `<label>`) through activation, suppresses held-key repeats, and removes all listeners on `unbind()` or `signal` abort. Use `scope: 'same-run'` for Stop / Force Stop so disconnect/reconnect on the same Run still commits, and `scope: 'point'` for paused Step / Resume (`onCommit` receives the pinned `ActionButtonPin` directly usable with `manual.step(ms, pin)` / `manual.resume(pin)`). `bindActionButton` requires an active Run target (`pin.target !== null`; do not use it for idle Start Run buttons), and buttons inside a `<form>` must set `type="button"` so native form submission does not also fire.
 - **Numeric inputs (`bindNumberInput` in `@vehicle-sil/gui-client/ui`)**: `bindNumberInput(front, ref, { input, form?, submit?, manual?, min?, max?, step?, periodMs?, syncDisabled?, syncBounds?, signal?, onInvalid?, onError?, onCommit? })` shares the exact draft-preservation, full-width numeric normalization, range/integer validation, `<form>` submit (preventing Enter/blur/change double-submits while allowing intentional same-value re-submits), held-Enter repeat guard, IME guard, run-boundary & pause-epoch invalidation (preventing trailing keystrokes from concatenating onto restored values), and `ManualInputs` staging (`manual.stage()` + `variable.enqueue()`, preserving `pendingTarget` / `discardPending` and reporting immediate write failures via `onError`) core of `<vsil-number>`. Prefer `<input type="text" inputmode="decimal">` for consistent full-width normalization and safe-integer handling.
 - **Scenario case and parameter helpers (`@vehicle-sil/gui-client/ui`)**: `checkSelectionGuidance(check)`, `caseOptionsFor(scenario, variant)`, `buildScenarioParamRows(scenario, overrides, drafts)`, `parseScenarioParamText(raw, control, type, resolvedValue)`, `controlKindFor(...)`, `coerceSelectParamValue(...)`, `normalizeProvenance(...)`, `formatParamValue(...)`, and `isParamRecord(...)` (with types `SelectionGuidance`, `CaseOption`, `ParamControlKind`, `ParamInvalidReason`, `ParamProvenance`, `ParamRow`, and `ScenarioParamParseResult`) build typed parameter override and case-selection UIs directly from `CheckResult`, rejecting integer literals outside JavaScript's safe integer range (`[-9007199254740991, 9007199254740991]`) without silent rounding or string fallback.
-- **Per-bus gate helpers (`@vehicle-sil/gui-client/ui`)**: `ECU_CONNECTED_VARIABLE`, `ECU_BUS_PREFIX`, `BUS_GATE_MODES`, `busGateVariableName(network, axis)`, `parseBusGateVariable(name)` (uses `lastIndexOf('.')` after `ecu.bus.` so dotted `<net>` names work), `isBusGateVariableName(name)`, `discoverPeerBusGates(peers)`, `discoverBusGateNetworks(peers, filter?)`, `computeBusGateState(ecuConnected, busConnected, busTx, busRx)`, `busGateWritesForMode(network, targetMode)`, and `createBusGates(front, options?)` (with types `BusGateAxis`, `BusGateTargetMode`, `BusGateMode`, `ParsedBusGateVariable`, `BusGateNetwork`, `PeerBusGates`, `BusGateState`, `BusGateFilter`, `BusGatesController`, `BusGatesOptions`, `BusGatesSnapshot`, `BusGateRowState`, `BusGateTargetPin`, `BusGateSelectOptions`, `BusGateWriteQueued`, and `BusGateWriteOutcome`) discover and control per-ECU/per-bus directional gates (`ecu.bus.<net>.{connected,tx,rx}`) via atomic multi-variable `POST /api/write` batches:
+- **Per-bus gate helpers (`@vehicle-sil/gui-client/ui`)**: `ECU_CONNECTED_VARIABLE`, `ECU_BUS_PREFIX`, `BUS_GATE_MODES`, `busGateVariableName(network, axis)`, `parseBusGateVariable(name)` (uses `lastIndexOf('.')` after `ecu.bus.` so dotted `<net>` names work), `isBusGateVariableName(name)`, `discoverPeerBusGates(peers)`, `discoverBusGateNetworks(peers, filter?)`, `computeBusGateState(ecuConnected, busConnected, busTx, busRx)`, `busGateWritesForMode(network, targetMode)`, and `createBusGates(front, options?)` (with types `BusGateAxis`, `BusGateTargetMode`, `BusGateMode`, `ParsedBusGateVariable`, `BusGateNetwork`, `PeerBusGates`, `BusGateState`, `BusGateFilter`, `BusGatesController`, `BusGatesOptions`, `BusGatesSnapshot`, `BusGateRowState`, `BusGateTargetPin`, `BusGateSelectOptions`, `BusGateBindButtonOptions`, `BusGateWriteQueued`, and `BusGateWriteOutcome`) discover and control per-ECU/per-bus directional gates (`ecu.bus.<net>.{connected,tx,rx}`) via atomic multi-variable `POST /api/write` batches:
   - `'rx-cut'` (`{ connected: true, tx: true, rx: false }`, labeled `Cut RX (TX safe)`) blocks incoming frames while keeping `TX` active so receive-timeout tests do not stall sender `TxConfirmation` mailboxes. The other modes are `'connected'` (`connected=true, tx=true, rx=true`), `'tx-cut'` (`connected=true, tx=false, rx=true`), and `'disconnected'` (`connected=false, tx=true, rx=true`).
   - `computeBusGateState()` computes 3-valued `effectiveTx` / `effectiveRx`, sets `overriddenByEcu: ecuConnected === false` when the parent ECU-wide gate cuts all buses, and keeps `mode` reflecting the underlying `ecu.bus.<net>.*` configuration so UIs can warn about the parent override without hiding the per-bus setting.
-  - `createBusGates(front, { peer?, network?, gates?, periodMs?, visible?, onWriteQueued?, onWriteResult? })` shares the DOM-free watch lifecycle (`setVisible()`, `setGates()`, `close()`), boundary resets, per-peer target pinning (`captureTarget()` / `isTargetCurrent()`, invalidating held presses across run switches, reconnects, and same-name ECU restarts including same-batch round trips), `WriteBlock` evaluation, no-op suppression, atomic 3-variable batch dispatch (`selectMode()`), and passive settlement (staying `queued` while paused without wall-clock timeouts and distinguishing `applied`, `not-applied`, and `unknown`) used by both `<vsil-bus-gates>` and the standard Angular `<app-bus-gates>` widget.
-- **Per-peer Start/Stop UI helpers (`createPeerOpTracker`, `createPeerControlView`, `parseExplicitInitialInputs` in `@vehicle-sil/gui-client/ui`)**: `createPeerOpTracker(front)` tracks one transient in-flight slot per peer (`get(peer)`, `isBusy(peer)`, `subscribe(listener)`, `start(peer, target, options?)`, `stop(peer, target, peerTarget, options?)`, `clearProblem(peer?)`, `close()`), suppressing duplicate submissions while an HTTP request is in flight, surfacing `refused` vs `unknown` `PeerOpProblem` diagnostics, clearing slots on run switch/end/`close()`, and retiring stale stop diagnostics when a replacement peer generation appears. `createPeerControlView(front, { tracker?, filterPeer? })` adds a read-only, structurally deduplicated operability view (`state: Readable<PeerControlSnapshot>` with `blocked`, `peers`, `peer(name)`, and per-row monotonic `launchEpoch`) combining link/run/scenario state, variable readiness, launcher launching transitions, standby/controllability check evidence, and `tracker` state—plus `captureAction(peer)` / `isActionCurrent(pin)` to separate displayed operability from execution-time target verification across press-to-release gestures (including same-batch transient `started`/`joined` transitions and peer generation swaps). Server-only dynamic refusals (`run-not-eligible`/`unsupported-run` after fixed-scenario handover, `not-running` while held at `t=0` or before initial ECUs finish joining, `address-conflict`, `ineligible-peer`, `unknown-participant`, `target-not-running`, `step-in-progress`, `launcher-unsupported`, pre-event/waiting-limit `peer-op-busy`, `admin-required`, and `unknown` outcomes) remain outside client-side prediction and surface through `op.problem`. `parseExplicitInitialInputs(rawText)` parses newline- or comma-separated `"var=value"` entries into `{ ok: true, inputs }` (booleans and finite numbers typed; other tokens kept as strings for server-side enum validation) or `{ ok: false, message }`.
+  - `createBusGates(front, { peer?, network?, gates?, periodMs?, visible?, onWriteQueued?, onWriteResult? })` shares the DOM-free watch lifecycle (`setVisible()`, `setGates()`, `close()`), boundary resets, per-peer target pinning (`captureTarget()` / `isTargetCurrent()`, invalidating held presses across run switches, reconnects, and same-name ECU restarts including same-batch round trips), `WriteBlock` evaluation, no-op suppression, atomic 3-variable batch dispatch (`selectMode()`), passive settlement (staying `queued` while paused without wall-clock timeouts and distinguishing `applied`, `not-applied`, and `unknown`), and gesture-pinned `<button>` binding (`bindButton(button, { peer, network, mode, isValid?, onCommit?, onError?, signal?, root? })`) used by `<vsil-bus-gates>` and custom screens. Re-binding the same `<button>` automatically unbinds the previous binding first, calling `close()` automatically unbinds all bound buttons, and calling `bindButton()` after `close()` or `front.close()` (or with an aborted `signal`) safely returns a no-op cleanup.
+- **Per-peer Start/Stop UI helpers (`createPeerOpTracker`, `createPeerControlView`, `parseExplicitInitialInputs` in `@vehicle-sil/gui-client/ui`)**: `createPeerOpTracker(front)` tracks one transient in-flight slot per peer (`get(peer)`, `isBusy(peer)`, `subscribe(listener)`, `start(peer, target, options?)`, `stop(peer, target, peerTarget, options?)`, `clearProblem(peer?)`, `close()`), suppressing duplicate submissions while an HTTP request is in flight, surfacing `refused` vs `unknown` `PeerOpProblem` diagnostics, clearing slots on run switch/end/`close()`, and retiring stale stop diagnostics when a replacement peer generation appears. `createPeerControlView(front, { tracker?, filterPeer? })` adds a structurally deduplicated operability view (`state: Readable<PeerControlSnapshot>` with `blocked`, `peers`, `peer(name)`, and per-row monotonic `launchEpoch`) combining link/run/scenario state, variable readiness, launcher launching transitions, standby/controllability check evidence, and tracker state—plus `captureAction(peer)` / `isActionCurrent(pin)` (invalidating across run switches, reconnects, same-WS `hello` resyncs, peer generation swaps, and same-batch transient `started`/`joined` transitions), `executeAction(pin, startOptions?)` (re-checking `isActionCurrent(pin)` immediately before dispatch), `clearProblem(peer?)`, and `bindButton(button, { peer, startOptions?, isValid?, onCommit?, onResult?, onError?, signal?, root? })` (`PeerControlBindButtonOptions`, emitting `PeerActionOutcome`). When `options.tracker` is omitted, `createPeerControlView(front)` creates an internal `PeerOpTracker` and disposes it automatically on `view.close()`; when a shared `tracker` is supplied, ownership stays with the caller (`view.close()` never closes it). `startOptions` accepts either static `PeerStartOptions` or a commit-time callback returning `PeerStartOptions | null | undefined` (returning `null` cancels Start with 0 HTTP requests, and validity/disabled/liveness are re-checked after the callback). Re-binding the same `<button>` automatically replaces the previous binding, `view.close()` unbinds all buttons bound through that view, and `onResult`/`onError` exceptions are isolated to the client error sink. Server-only dynamic refusals (`run-not-eligible`/`unsupported-run` after fixed-scenario handover, `not-running` while held at `t=0` or before initial ECUs finish joining, `address-conflict`, `ineligible-peer`, `unknown-participant`, `target-not-running`, `step-in-progress`, `launcher-unsupported`, pre-event/waiting-limit `peer-op-busy`, `admin-required`, and `unknown` outcomes) remain outside client-side prediction and surface through `op.problem` and `onResult`. `parseExplicitInitialInputs(rawText)` parses newline- or comma-separated `"var=value"` entries into `{ ok: true, inputs }` (booleans and finite numbers typed; other tokens kept as strings for server-side enum validation) or `{ ok: false, message }`.
+
+```ts
+import { connect } from '@vehicle-sil/gui-client';
+import { createBusGates, createPeerControlView } from '@vehicle-sil/gui-client/ui';
+
+const front = await connect();
+const peerBtn = document.querySelector<HTMLButtonElement>('#peer-engine')!;
+const rxCutBtn = document.querySelector<HTMLButtonElement>('#can1-rx-cut')!;
+
+// Omit `tracker` to let `PeerControlView` own and dispose an internal `PeerOpTracker`.
+const peerView = createPeerControlView(front);
+const busGates = createBusGates(front);
+
+const unbindPeer = peerView.bindButton(peerBtn, {
+  peer: 'Engine',
+  startOptions: () => ({ keepInputs: 'all' }),
+  onResult: (outcome) => {
+    if (!outcome.ok) console.error(outcome.peer, outcome.error.code, outcome.error.outcome);
+  },
+});
+const unbindBus = busGates.bindButton(rxCutBtn, {
+  peer: 'Engine',
+  network: 'CAN1',
+  mode: 'rx-cut',
+});
+
+// Unbind individual buttons or call close() to unbind every button registered on each controller.
+unbindPeer();
+unbindBus();
+peerView.close();
+busGates.close();
+```
+
 - **Direct Vector XL diagnostics controller (`createDirectDiagnostics` in `@vehicle-sil/gui-client/ui`)**: `createDirectDiagnostics(front, { open?, signal? })` wraps `front.direct` in an on-demand state controller (`setOpen()`, `load()`, `refresh()`, `prepare()`, `cancel()`, `start()`, `stopAll({ includeRun?, plan? })`, `close()`) without periodic polling timers or WebSocket extensions. It refreshes only on panel open, action completion (`start()` / `stopAll()`), manual refresh (`load()` / `refresh()`), and reconnect while open—so changes from another screen or external child exits are reflected on the next refresh or action (and stale targets submitted to `stopAll()` receive server `409 selection-stale` without auto-retry). One-shot channel preparations are consumed synchronously on `start()`, stale/out-of-order responses are discarded, `stopAll()` keeps stop-request acceptance (`request`) distinct from hardware/process release (`release`, `allDirectReleased`), and direct targets survive normal SIL Run stops.
 - **Unregistered diagnostic peers (`diagnosticPeers` in `@vehicle-sil/gui-client/low`)**: `diagnosticPeers(getLowClient(front), pin)` (expects a low-level `GuiClient`, not `Front`) returns `{ definitions(), prepare(def), attach(selection_id, assignments), stop(target) }` over `POST api/runs/{run_id}/peers/{definitions,prepare,attach,stop}`. Capture `pin` (`RunInputPin`) from the same client via `front.createRunInputLifetime().capture()` (or `manual.capture()`)—a plain `{ target, ready }` object lacks the internal origin symbol and rejects with `Error('Run changed')`—and pass `attach()`'s `DiagnosticTarget` (`{ peer, connection_id, incarnation }`, not `RunTarget`) to `stop(target)`. Calls stay pinned to that run, `ready` state, and connection epoch, rejecting with `Error('Run changed')` on any change or reconnect without retargeting or retrying.
 - **Custom dashboard panels (`@vehicle-sil/gui-client/panel`, `definePanel`, `mountPanel`, `PanelVariableHandle`, `/vsil/panel.d.ts`)**: custom panel elements loaded by `gui/web` from `panels/*.js` receive `{ front: Front, options: Options, variables: readonly VariableRef[] }` (`DashboardPanelProps`). Register panels with `definePanel(tag, impl)` (or `mountPanel(host, impl)`) so hot-reloading a module never throws `NotSupportedError` when `customElements.get(tag)` is already defined, and read/write bound variables through `PanelVariableHandle` (`get()` snapshot with `enum_label`, `display_enum_label`, `items`, `write_phase`, `can_write`, `problem`; `subscribe(fn, { periodMs?, immediate?, signal? })`, `writeLatest()`, `enqueue()`, `write()`, `bindRange()`). Zero-build panels import `definePanel` from `/vsil/vehicle-sil-gui-panel.mjs` and reference `/vsil/panel.d.ts` for editor types.
@@ -1136,6 +1193,146 @@ export function LiveAndTimelineBench() {
           onload={(e) => console.log('loaded status:', e.detail.status)}
         />
       )}
+    </section>
+  );
+}
+```
+
+**React 18 and 19 recipe: binding `PeerControlView.bindButton()` and `BusGatesController.bindButton()` safely**
+
+> **Do not use inline per-render callback refs (`ref={bindPeerRef(peer)}` or `ref={(el) => ...}` returning a new function each render).** When a callback ref changes identity on a re-render (for example during a 50 ms bus or telemetry update), React calls `oldRef(null)` -> `unbind()` and `newRef(btn)` -> `bindButton()`. If that occurs between `pointerdown` and `click`, the active press state is cleared and the click is dropped. Bind inside a dedicated button component with `useEffect` (depending only on `[view, peer]` or `[controller, peer, network, mode]`), or cache one stable ref callback per key across renders.
+
+```tsx
+import { useEffect, useRef, useState } from 'react';
+import type { Front } from '@vehicle-sil/gui-client';
+import {
+  BUS_GATE_MODES,
+  createBusGates,
+  createPeerControlView,
+  type BusGateTargetMode,
+  type BusGatesController,
+  type BusGatesSnapshot,
+  type PeerControlSnapshot,
+  type PeerControlView,
+} from '@vehicle-sil/gui-client/ui';
+
+function PeerToggleButton({
+  view,
+  peer,
+  disabled,
+  label,
+}: {
+  view: PeerControlView | null;
+  peer: string;
+  disabled: boolean;
+  label: string;
+}) {
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const btn = buttonRef.current;
+    if (!btn || !view) return;
+    return view.bindButton(btn, { peer });
+  }, [view, peer]);
+  return (
+    <button ref={buttonRef} type="button" disabled={disabled}>
+      {label}
+    </button>
+  );
+}
+
+function BusGateModeButton({
+  controller,
+  peer,
+  network,
+  mode,
+  pressed,
+  disabled,
+}: {
+  controller: BusGatesController | null;
+  peer: string;
+  network: string;
+  mode: BusGateTargetMode;
+  pressed: boolean;
+  disabled: boolean;
+}) {
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const btn = buttonRef.current;
+    if (!btn || !controller) return;
+    return controller.bindButton(btn, { peer, network, mode });
+  }, [controller, peer, network, mode]);
+  return (
+    <button ref={buttonRef} type="button" aria-pressed={pressed} aria-disabled={disabled}>
+      {mode}
+    </button>
+  );
+}
+
+export function PeerAndBusControlPanel({ front }: { front: Front }) {
+  const [peerView, setPeerView] = useState<PeerControlView | null>(null);
+  const [busGates, setBusGates] = useState<BusGatesController | null>(null);
+  const [peerSnap, setPeerSnap] = useState<PeerControlSnapshot | null>(null);
+  const [busSnap, setBusSnap] = useState<BusGatesSnapshot | null>(null);
+
+  useEffect(() => {
+    const view = createPeerControlView(front);
+    const gates = createBusGates(front);
+    setPeerView(view);
+    setBusGates(gates);
+    setPeerSnap(view.state.get());
+    setBusSnap(gates.state.get());
+    const stopPeers = view.state.subscribe(setPeerSnap);
+    const stopBuses = gates.state.subscribe(setBusSnap);
+    return () => {
+      stopPeers();
+      stopBuses();
+      gates.close();
+      view.close();
+      setPeerView(null);
+      setBusGates(null);
+    };
+  }, [front]);
+
+  return (
+    <section>
+      <ul>
+        {(peerSnap?.peers ?? []).map((row) => (
+          <li key={row.name}>
+            <PeerToggleButton
+              view={peerView}
+              peer={row.name}
+              disabled={!row.canAct}
+              label={row.connected ? `Stop ${row.name}` : `Start ${row.name}`}
+            />
+            <span>{row.state}</span>
+            {row.op.problem && (
+              <span>
+                {row.op.problem.outcome}: {row.op.problem.code}
+              </span>
+            )}
+          </li>
+        ))}
+      </ul>
+      <ul>
+        {(busSnap?.rows ?? []).map((row) => (
+          <li key={row.key}>
+            <span>
+              {row.gate.peer} {row.gate.network}: {row.state.mode}
+            </span>
+            {BUS_GATE_MODES.map((mode) => (
+              <BusGateModeButton
+                key={mode}
+                controller={busGates}
+                peer={row.gate.peer}
+                network={row.gate.network}
+                mode={mode}
+                pressed={row.pressedMode === mode}
+                disabled={row.disabled}
+              />
+            ))}
+          </li>
+        ))}
+      </ul>
     </section>
   );
 }

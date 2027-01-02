@@ -1794,6 +1794,124 @@ class PackageWrapperTemplatesTest(unittest.TestCase):
             self.assertIsNone(gui_env[stripped], stripped)
         self.assertEqual(gui_env["PYTHONUTF8"], "1")
 
+    def test_control_wrapper_missing_deps_guidance(self) -> None:
+        # Both wrappers keep stdlib/uv paths intact and print actionable alternatives when deps are missing.
+        self.assertIn("run_uv_stdlib", pkg_templates.CONTROL_SH_WRAPPER)
+        self.assertIn("-S -P -m vehicle_sil_control", pkg_templates.CONTROL_SH_WRAPPER)
+        self.assertIn(":try_uv_stdlib", pkg_templates.CONTROL_CMD_WRAPPER)
+        self.assertIn("-S -P -m vehicle_sil_control", pkg_templates.CONTROL_CMD_WRAPPER)
+
+        cmd_missing = pkg_templates.CONTROL_CMD_WRAPPER.split(":missing_deps", 1)[1]
+        self.assertIn("Run: python get_tools.py --setup-venv 1>&2", cmd_missing)
+        self.assertIn("VEHICLE_SIL_PYTHON", cmd_missing)
+        self.assertIn(
+            'python -m pip install --require-hashes -r "%VSIL_TOOLS%\\python\\requirements-control.txt"',
+            cmd_missing,
+        )
+        self.assertIn("%VSIL_IMPORT%", cmd_missing)
+
+        if sys.platform == "win32":
+            return
+
+        tools = self.dir / "tools with spaces"
+        (tools / "bin").mkdir(parents=True)
+        (tools / "python").mkdir(parents=True)
+        ctrl_sh = tools / "bin" / "vehicle-sil-control"
+        ctrl_sh.write_text(pkg_templates.CONTROL_SH_WRAPPER, encoding="ascii", newline="\n")
+        ctrl_sh.chmod(0o755)
+        resolved_tools = tools.resolve()
+
+        # Fake Python that passes the stdlib probe (-S -P) but fails third-party imports (yaml / grpc).
+        fake_py = self.dir / "stdlib_only_py"
+        fake_py.write_text(
+            "#!/bin/sh\n"
+            'for a in "$@"; do\n'
+            '  if [ "$a" = "-S" ]; then exit 0; fi\n'
+            "done\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        fake_py.chmod(0o755)
+
+        env = dict(self._base_clean_env("/usr/bin:/bin"), VEHICLE_SIL_PYTHON=str(fake_py))
+        p_yaml = subprocess.run(
+            ["/bin/sh", str(ctrl_sh), "migrate-check", "simulation.yaml"],
+            cwd=self.dir,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(p_yaml.returncode, 2, (p_yaml.stdout, p_yaml.stderr))
+        self.assertIn("import yaml", p_yaml.stderr)
+        self.assertIn("Run: python3 get_tools.py --setup-venv", p_yaml.stderr)
+        self.assertIn("VEHICLE_SIL_PYTHON", p_yaml.stderr)
+        self.assertIn(
+            f'python3 -m pip install --require-hashes -r "{resolved_tools}/python/requirements-control.txt"',
+            p_yaml.stderr,
+        )
+
+        p_grpc = subprocess.run(
+            ["/bin/sh", str(ctrl_sh), "can", "--summary"],
+            cwd=self.dir,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(p_grpc.returncode, 2, (p_grpc.stdout, p_grpc.stderr))
+        self.assertIn("import grpc", p_grpc.stderr)
+
+        # Simulate MSYS2 cygpath on Linux (including XSI echo shells like bash -O xpg_echo / dash)
+        # to verify backslashes (\r in \requirements-control.txt) are not corrupted.
+        fake_msys_bin = self.dir / "fake_msys_bin"
+        fake_msys_bin.mkdir()
+        fake_cygpath = fake_msys_bin / "cygpath"
+        fake_cygpath.write_text(
+            "#!/bin/sh\n"
+            'printf \'C:\\\\msys tools\\\\python\\\\requirements-control.txt\\n\'\n',
+            encoding="utf-8",
+        )
+        fake_cygpath.chmod(0o755)
+        msys_env = dict(self._base_clean_env(f"{fake_msys_bin}:/usr/bin:/bin"), VEHICLE_SIL_PYTHON=str(fake_py))
+        import shutil
+
+        shells: list[list[str]] = [["/bin/sh"]]
+        bash = shutil.which("bash")
+        if bash:
+            shells.append([bash, "-O", "xpg_echo"])
+        dash = shutil.which("dash")
+        if dash:
+            shells.append([dash])
+        for shell_cmd in shells:
+            p_msys = subprocess.run(
+                [*shell_cmd, str(ctrl_sh), "migrate-check", "simulation.yaml"],
+                cwd=self.dir,
+                env=msys_env,
+                capture_output=True,
+                text=False,
+            )
+            stderr_raw = p_msys.stderr
+            stderr_text = stderr_raw.decode("utf-8", errors="replace")
+            self.assertEqual(p_msys.returncode, 2, (shell_cmd, p_msys.stdout, stderr_raw))
+            self.assertNotIn(b"\r", stderr_raw, f"{shell_cmd} corrupted backslash escape into CR: {stderr_raw!r}")
+            self.assertIn(
+                r'python3 -m pip install --require-hashes -r "C:\msys tools\python\requirements-control.txt"',
+                stderr_text,
+                f"{shell_cmd}: {stderr_text!r}",
+            )
+
+        # Verify VEHICLE_SIL_PYTHON with backslashes is also preserved verbatim under XSI echo shells.
+        if bash:
+            p_bad_bs = subprocess.run(
+                [bash, "-O", "xpg_echo", str(ctrl_sh), "--help"],
+                cwd=self.dir,
+                env=dict(self._base_clean_env("/usr/bin:/bin"), VEHICLE_SIL_PYTHON=r"C:\new\tools\run\python.exe"),
+                capture_output=True,
+                text=False,
+            )
+            self.assertEqual(p_bad_bs.returncode, 2, p_bad_bs.stderr)
+            self.assertNotIn(b"\r", p_bad_bs.stderr, f"CR corruption in VEHICLE_SIL_PYTHON: {p_bad_bs.stderr!r}")
+            self.assertIn(r"C:\new\tools\run\python.exe", p_bad_bs.stderr.decode("utf-8", errors="replace"))
+
     def test_stage_licenses_extracts_silkit_and_rapidyaml_notices(self) -> None:
         silkit = ROOT / "external" / "sil-kit"
         if not (silkit / "LICENSE").is_file():

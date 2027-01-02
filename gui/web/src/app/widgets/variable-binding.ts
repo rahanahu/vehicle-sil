@@ -74,6 +74,10 @@ export interface VariableBinding {
   readonly condition: Signal<ValueCondition>;
   /** 値を待つ前の、画面外で購読を保留している状態。 */
   readonly deferred: Signal<boolean>;
+  /** 部品が現在見えているか（`EAGER_VARIABLE_WATCH` または viewport 内）。 */
+  readonly visible: Signal<boolean>;
+  /** 部品が実際に viewport 内に入っているか（`EAGER_VARIABLE_WATCH` を含まない生の可視状態）。 */
+  readonly inView: Signal<boolean>;
   /** いま書けない理由（書けるなら null）。 */
   readonly block: Signal<WriteBlock | null>;
   /** Stable identity for the editable variable and, when staging, its configuration. */
@@ -188,6 +192,7 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
   // 走るので、template が最初の effect の前の様子（下の UNKNOWN、IDLE、block は not-ready）を見ることはない
   const bound = signal<ClientBinding | null>(null);
   const state = signal<BoundVariable | null>(null);
+  const visibilityRevision = signal(0);
   effect((onCleanup) => {
     const target = current();
     const history = historyAsked();
@@ -212,7 +217,11 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
   effect(() => {
     const opened = bound();
     const shown = visible();
-    untracked(() => opened?.setVisible(shown));
+    if (!opened) return;
+    untracked(() => {
+      opened.setVisible(shown);
+      visibilityRevision.update((v) => v + 1);
+    });
   });
 
   const showingOtherConfig = computed(() => ecuVariables.isShowingOtherConfig());
@@ -293,10 +302,13 @@ export function bindVariable(ref: () => VariableRef, options: BindOptions = {}):
     history: computed(() => {
       if (showingOtherConfig()) return [];
       state(); // 値が届くたびに読み直させる
+      visibilityRevision(); // setVisible 切り替え直後も保持済みの履歴を読み直させる
       return historyAsked() ? (bound()?.history() ?? []) : [];
     }),
     condition,
     deferred,
+    visible,
+    inView: inView.asReadonly(),
     block,
     editContext,
     launcherReason: computed(() =>

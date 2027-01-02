@@ -1,0 +1,1847 @@
+// Real-Chromium browser regression suite for `PeerControlView.bindButton()` and
+// `BusGatesController.bindButton()` (`@vehicle-sil/gui-client/ui`).
+import { createFrontWithTransport } from './front';
+import { ActionError, type Front } from './index';
+import { FakeHttp } from './testing/fake-http';
+import { FakeWebSockets, type FakeSocket } from './testing/fake-web-socket';
+import {
+  alreadyRunning,
+  helloMsg,
+  serverAllowed,
+  stateEvent,
+  summary,
+} from './testing/front-harness';
+import {
+  createBusGates,
+  createPeerControlView,
+  createPeerOpTracker,
+  type PeerActionOutcome,
+  type PeerControlView,
+} from './ui';
+
+interface BrowserRig {
+  readonly front: Front;
+  readonly http: FakeHttp;
+  readonly sockets: FakeWebSockets;
+  readonly sinkErrors: unknown[];
+  socket: FakeSocket;
+  streamSeq: number;
+  eventSeq: number;
+  runId: string;
+  deliver: (...msgs: Record<string, unknown>[]) => Promise<void>;
+  buildSession: (opts?: {
+    runId?: string;
+    peers?: PeerVarInput[];
+    participants?: { name: string; state: string; manual: boolean }[];
+  }) => Record<string, unknown>;
+}
+
+interface PeerVarInput {
+  readonly name: string;
+  readonly connected: boolean;
+  readonly incarnation?: string;
+  readonly connection_id?: number;
+  readonly withBusGate?: boolean;
+}
+
+const openFronts: Front[] = [];
+
+async function flushTicks(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function defaultCheckParticipants() {
+  return [
+    {
+      name: 'SimulationController',
+      role: 'controller',
+      enabled: true,
+      status: 'ok',
+      manual: false,
+      describe: false,
+      command: [],
+    },
+    {
+      name: 'Engine',
+      role: 'ecu',
+      enabled: true,
+      status: 'ok',
+      manual: false,
+      describe: true,
+      command: ['engine'],
+    },
+    {
+      name: 'Dashboard',
+      role: 'ecu',
+      enabled: true,
+      status: 'ok',
+      manual: false,
+      describe: true,
+      command: ['dashboard'],
+    },
+  ];
+}
+
+function busGateDefs() {
+  const names = ['ecu.connected', 'ecu.bus.CAN1.connected', 'ecu.bus.CAN1.tx', 'ecu.bus.CAN1.rx'];
+  return names.map((name) => ({
+    name,
+    type: 'bool',
+    role: 'input',
+    writable: true,
+    builtin: true,
+    unit: '',
+    min: null,
+    max: null,
+    step: null,
+    description: '',
+    enum: null,
+    availability: 'active',
+  }));
+}
+
+function makeVarsPayload(
+  peers: PeerVarInput[],
+  state: 'ready' | 'connecting' | 'failed' = 'ready',
+) {
+  return {
+    state,
+    reason: state === 'ready' ? null : `variables ${state}`,
+    initial: { state: state === 'ready' ? 'ready' : 'pending' },
+    peers_omitted: 0,
+    variables_omitted: 0,
+    operations: [],
+    operations_from_seq: 0,
+    peers: peers.map((p) => ({
+      name: p.name,
+      connected: p.connected,
+      step0_eligible: true,
+      ...(p.incarnation !== undefined ? { incarnation: p.incarnation } : {}),
+      ...(p.connection_id !== undefined ? { connection_id: p.connection_id } : {}),
+      variables: p.withBusGate ? busGateDefs() : [],
+    })),
+  };
+}
+
+function sendBusValues(
+  rig: BrowserRig,
+  peer: string,
+  values: Record<string, boolean>,
+): Promise<void> {
+  const watches = rig.socket.sent.filter(
+    (m): m is { type: 'watch'; id: number } =>
+      typeof m === 'object' && m !== null && (m as { type?: string }).type === 'watch',
+  );
+  const watchId = watches[watches.length - 1]?.id ?? 1;
+  return rig.deliver({
+    type: 'values',
+    run_id: rig.runId,
+    watch_id: watchId,
+    sim_ms: 100,
+    paused: false,
+    peers: { [peer]: { sample_ms: 100, values } },
+  });
+}
+
+async function openRig(opts?: {
+  peers?: PeerVarInput[];
+  onError?: (err: unknown) => void;
+}): Promise<BrowserRig> {
+  const http = new FakeHttp();
+  const sockets = new FakeWebSockets();
+  const sinkErrors: unknown[] = [];
+  const front = createFrontWithTransport({
+    baseUrl: 'http://127.0.0.1:18765/',
+    token: 'tok',
+    batchMs: 0,
+    onError: (err) => {
+      sinkErrors.push(err);
+      opts?.onError?.(err);
+    },
+    http: http.transport,
+    socket: sockets.factory,
+  });
+  openFronts.push(front);
+  await flushTicks();
+  http.expectOne('api/app').flush({
+    vehicle_sil_gui: 7,
+    version: '0.16.0',
+    instance: 'inst-1',
+    file: 'sim.yaml',
+    limits: { step_ms_max: 10000, speed_min: 0.1, speed_max: 100, speed_default: 1 },
+  });
+  const socket = sockets.last();
+  socket.open();
+
+  const initialPeers: PeerVarInput[] = opts?.peers ?? [
+    {
+      name: 'Engine',
+      connected: true,
+      incarnation: 'eng-1',
+      connection_id: 1,
+      withBusGate: true,
+    },
+    { name: 'Dashboard', connected: false, withBusGate: false },
+  ];
+
+  const rig: BrowserRig = {
+    front,
+    http,
+    sockets,
+    sinkErrors,
+    socket,
+    streamSeq: 0,
+    eventSeq: 10,
+    runId: 'run-1',
+    deliver: async (...msgs) => {
+      const sequenced = new Set([
+        'hello',
+        'runtime',
+        'allowed',
+        'event',
+        'synced',
+        'session',
+        'variables',
+        'operation',
+        'availability',
+      ]);
+      for (const msg of msgs) {
+        const needsSeq =
+          typeof msg['type'] === 'string' &&
+          sequenced.has(msg['type']) &&
+          msg['stream_seq'] === undefined;
+        rig.socket.send(needsSeq ? { ...msg, stream_seq: ++rig.streamSeq } : msg);
+      }
+      await flushTicks();
+    },
+    buildSession: (sessionOpts) => {
+      const runId = sessionOpts?.runId ?? rig.runId;
+      const peers = sessionOpts?.peers ?? initialPeers;
+      const participants = sessionOpts?.participants ?? [
+        { name: 'Engine', state: 'joined', manual: false },
+        { name: 'Dashboard', state: 'ended', manual: false },
+      ];
+      return summary(
+        {
+          launcher_state: stateEvent(1),
+          allowed: serverAllowed(1, alreadyRunning),
+          check: { ok: true, participants: defaultCheckParticipants() },
+          participants,
+          variables: makeVarsPayload(peers),
+        },
+        runId,
+      );
+    },
+  };
+
+  const sess = rig.buildSession();
+  await rig.deliver(
+    helloMsg({ instance: 'inst-1', session: sess, allowed: serverAllowed(1, alreadyRunning) }),
+    { type: 'synced', run_id: rig.runId, last_seq: rig.eventSeq },
+  );
+  return rig;
+}
+
+function makeButton(label = 'Act'): HTMLButtonElement {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.textContent = label;
+  document.body.append(btn);
+  return btn;
+}
+
+function pointerClick(btn: HTMLElement, pointerType = 'mouse', pointerId = 1): void {
+  btn.dispatchEvent(
+    new PointerEvent('pointerdown', {
+      button: 0,
+      buttons: 1,
+      pointerId,
+      pointerType,
+      bubbles: true,
+      composed: true,
+    }),
+  );
+  btn.dispatchEvent(
+    new MouseEvent('click', {
+      button: 0,
+      detail: 1,
+      bubbles: true,
+      composed: true,
+    }),
+  );
+}
+
+/** Tracks net `addEventListener` / `removeEventListener` balance across targets. */
+function trackListeners(targets: EventTarget[]) {
+  const originals = new Map<
+    EventTarget,
+    { add: EventTarget['addEventListener']; remove: EventTarget['removeEventListener'] }
+  >();
+  let net = 0;
+  for (const t of targets) {
+    const add = t.addEventListener.bind(t);
+    const remove = t.removeEventListener.bind(t);
+    originals.set(t, { add, remove });
+    t.addEventListener = ((
+      type: string,
+      listener: EventListenerOrEventListenerObject | null,
+      opts?: boolean | AddEventListenerOptions,
+    ) => {
+      net += 1;
+      return add(type, listener, opts);
+    }) as EventTarget['addEventListener'];
+    t.removeEventListener = ((
+      type: string,
+      listener: EventListenerOrEventListenerObject | null,
+      opts?: boolean | EventListenerOptions,
+    ) => {
+      net -= 1;
+      return remove(type, listener, opts);
+    }) as EventTarget['removeEventListener'];
+  }
+  return {
+    get net(): number {
+      return net;
+    },
+    restore(): void {
+      for (const [t, orig] of originals) {
+        t.addEventListener = orig.add;
+        t.removeEventListener = orig.remove;
+      }
+    },
+  };
+}
+
+describe('PeerControlView.bindButton and BusGatesController.bindButton (browser)', () => {
+  const unhandledRejections: unknown[] = [];
+  const uncaughtWindowErrors: unknown[] = [];
+  const onUnhandled = (event: PromiseRejectionEvent) => {
+    event.preventDefault();
+    unhandledRejections.push(event.reason);
+  };
+  const onWindowError = (event: ErrorEvent) => {
+    event.preventDefault();
+    uncaughtWindowErrors.push(event.error ?? event.message);
+  };
+
+  beforeEach(() => {
+    unhandledRejections.length = 0;
+    uncaughtWindowErrors.length = 0;
+    window.addEventListener('unhandledrejection', onUnhandled);
+    window.addEventListener('error', onWindowError);
+  });
+
+  afterEach(() => {
+    window.removeEventListener('unhandledrejection', onUnhandled);
+    window.removeEventListener('error', onWindowError);
+    for (const front of openFronts.splice(0, openFronts.length)) {
+      front.close();
+    }
+    document.body.innerHTML = '';
+  });
+
+  it('auto-replaces existing bindings on double bindButton (peer->peer, bus->bus, peer->bus), keeps stale unbind idempotent, and leaks 0 DOM listeners', async () => {
+    const rig = await openRig();
+    const view = createPeerControlView(rig.front);
+    const gates = createBusGates(rig.front);
+    const btn = makeButton('Action');
+    const spy = trackListeners([btn, document, window]);
+    try {
+      await sendBusValues(rig, 'Engine', {
+        'ecu.connected': true,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': true,
+      });
+
+      // 1. peer -> peer replacement on the same button without calling unbind1.
+      const unbindPeer1 = view.bindButton(btn, { peer: 'Engine' });
+      const listenersAfterFirst = spy.net;
+      expect(listenersAfterFirst).toBeGreaterThan(0);
+
+      const unbindPeer2 = view.bindButton(btn, { peer: 'Dashboard' });
+      expect(spy.net).toBe(listenersAfterFirst);
+
+      // Stale unbind1 is an idempotent no-op and must not detach peer2.
+      unbindPeer1();
+      unbindPeer1();
+      expect(spy.net).toBe(listenersAfterFirst);
+
+      pointerClick(btn);
+      await flushTicks();
+      // Only Dashboard Start is sent; Engine Stop is NOT sent.
+      expect(rig.http.requests.map((p) => p.request.path)).toEqual(['api/runs/run-1/peers/start']);
+      expect(rig.http.requests[0]!.request.body).toMatchObject({ peer: 'Dashboard' });
+      rig.http.expectOne('api/runs/run-1/peers/start').flush({
+        instance: 'inst-1',
+        run_id: 'run-1',
+        peer: 'Dashboard',
+        connection_id: 2,
+        incarnation: 'dash-2',
+      });
+      await flushTicks();
+
+      // 2. peer -> bus replacement on the same button without calling unbindPeer2.
+      const unbindBus1 = gates.bindButton(btn, {
+        peer: 'Engine',
+        network: 'CAN1',
+        mode: 'rx-cut',
+      });
+      expect(spy.net).toBe(listenersAfterFirst);
+      unbindPeer2();
+      expect(spy.net).toBe(listenersAfterFirst);
+
+      // 3. bus -> bus replacement: tx-cut replaces rx-cut cleanly (latest mode wins).
+      const unbindBus2 = gates.bindButton(btn, {
+        peer: 'Engine',
+        network: 'CAN1',
+        mode: 'tx-cut',
+      });
+      expect(spy.net).toBe(listenersAfterFirst);
+      unbindBus1();
+      expect(spy.net).toBe(listenersAfterFirst);
+
+      pointerClick(btn);
+      await flushTicks();
+      const writeReq = rig.http.expectOne('api/write');
+      expect(writeReq.request.body).toMatchObject({
+        writes: {
+          Engine: {
+            'ecu.bus.CAN1.connected': true,
+            'ecu.bus.CAN1.tx': false,
+            'ecu.bus.CAN1.rx': true,
+          },
+        },
+      });
+      writeReq.flush({ run_id: 'run-1', seq: 1 });
+      await flushTicks();
+
+      // Unbinding the latest binding leaves 0 leaked DOM listeners and 0 ghost HTTP on click.
+      unbindBus2();
+      expect(spy.net).toBe(0);
+
+      // 4. bus -> peer replacement on the same button without calling unbindBus3.
+      const unbindBus3 = gates.bindButton(btn, {
+        peer: 'Engine',
+        network: 'CAN1',
+        mode: 'rx-cut',
+      });
+      const unbindPeer3 = view.bindButton(btn, { peer: 'Dashboard' });
+      expect(spy.net).toBe(listenersAfterFirst);
+      unbindBus3();
+      expect(spy.net).toBe(listenersAfterFirst);
+
+      pointerClick(btn);
+      await flushTicks();
+      expect(rig.http.requests.map((p) => p.request.path)).toEqual(['api/runs/run-1/peers/start']);
+      rig.http.expectOne('api/runs/run-1/peers/start').flush({
+        instance: 'inst-1',
+        run_id: 'run-1',
+        peer: 'Dashboard',
+        connection_id: 6,
+        incarnation: 'dash-6',
+      });
+      await flushTicks();
+
+      unbindPeer3();
+      expect(spy.net).toBe(0);
+      pointerClick(btn);
+      await flushTicks();
+      rig.http.verify();
+      expect(unhandledRejections).toEqual([]);
+    } finally {
+      spy.restore();
+      gates.close();
+      view.close();
+    }
+  });
+
+  it('isolates onResult and onError synchronous throws with 0 double-fire and 0 unhandledrejection', async () => {
+    const rig = await openRig();
+    const view = createPeerControlView(rig.front);
+    const gates = createBusGates(rig.front);
+    try {
+      // 1. HTTP 200 where onResult throws synchronously: called once (ok: true), onError not called, routed to sink.
+      const btn1 = makeButton('Start');
+      const outcomes1: PeerActionOutcome[] = [];
+      const errors1: unknown[] = [];
+      const unbind1 = view.bindButton(btn1, {
+        peer: 'Dashboard',
+        onResult: (outcome) => {
+          outcomes1.push(outcome);
+          throw new Error('onResult boom on 200');
+        },
+        onError: (err) => errors1.push(err),
+      });
+      pointerClick(btn1);
+      await flushTicks();
+      rig.http.expectOne('api/runs/run-1/peers/start').flush({
+        instance: 'inst-1',
+        run_id: 'run-1',
+        peer: 'Dashboard',
+        connection_id: 3,
+        incarnation: 'dash-3',
+      });
+      await flushTicks();
+      expect(outcomes1).toHaveLength(1);
+      expect(outcomes1[0]!.ok).toBe(true);
+      expect(errors1).toEqual([]);
+      expect(rig.sinkErrors.map((e) => (e as Error).message)).toEqual(['onResult boom on 200']);
+      expect(unhandledRejections).toEqual([]);
+      unbind1();
+
+      // 2. HTTP 409 where both onResult and onError throw: both run once, both routed to sink, 0 unhandledrejection.
+      rig.sinkErrors.length = 0;
+      const btn2 = makeButton('Stop');
+      const outcomes2: PeerActionOutcome[] = [];
+      const errors2: unknown[] = [];
+      const unbind2 = view.bindButton(btn2, {
+        peer: 'Engine',
+        onResult: (outcome) => {
+          outcomes2.push(outcome);
+          throw new Error('onResult boom on 409');
+        },
+        onError: (err) => {
+          errors2.push(err);
+          throw new Error('onError boom on 409');
+        },
+      });
+      pointerClick(btn2);
+      await flushTicks();
+      rig.http.expectOne('api/runs/run-1/peers/stop').flush(
+        {
+          error: { code: 'connection-mismatch', message: 'mismatch', detail: { mutated: false } },
+        },
+        { status: 409, statusText: 'Conflict' },
+      );
+      await flushTicks();
+      expect(outcomes2).toHaveLength(1);
+      expect(outcomes2[0]!.ok).toBe(false);
+      expect(errors2).toHaveLength(1);
+      expect(rig.sinkErrors.map((e) => (e as Error).message)).toEqual([
+        'onResult boom on 409',
+        'onError boom on 409',
+      ]);
+      expect(unhandledRejections).toEqual([]);
+      unbind2();
+
+      // 3. BusGates custom onCommit rejecting with throwing onError: isolated to sink, 0 unhandledrejection.
+      rig.sinkErrors.length = 0;
+      const btn3 = makeButton('Bus');
+      const unbind3 = gates.bindButton(btn3, {
+        peer: 'Engine',
+        network: 'CAN1',
+        mode: 'rx-cut',
+        onCommit: async () => {
+          throw new Error('bus commit boom');
+        },
+        onError: () => {
+          throw new Error('bus onError boom');
+        },
+      });
+      pointerClick(btn3);
+      await flushTicks();
+      expect(rig.sinkErrors.map((e) => (e as Error).message)).toEqual(['bus onError boom']);
+      expect(unhandledRejections).toEqual([]);
+      unbind3();
+
+      // 4. Unhandled non-ActionError when neither onResult nor onError is supplied routes to sink (both peer & bus).
+      rig.sinkErrors.length = 0;
+      const btn4 = makeButton('Bus2');
+      const unbind4 = gates.bindButton(btn4, {
+        peer: 'Engine',
+        network: 'CAN1',
+        mode: 'rx-cut',
+        onCommit: () => {
+          throw new TypeError('unexpected bus bug');
+        },
+      });
+      pointerClick(btn4);
+      await flushTicks();
+      expect(rig.sinkErrors.map((e) => (e as Error).message)).toEqual(['unexpected bus bug']);
+      expect(unhandledRejections).toEqual([]);
+      unbind4();
+
+      rig.sinkErrors.length = 0;
+      const rejectingTracker = {
+        ...createPeerOpTracker(rig.front),
+        start: () => Promise.reject(new TypeError('unexpected peer bug')),
+      };
+      const rejectingView = createPeerControlView(rig.front, { tracker: rejectingTracker });
+      const btn5 = makeButton('PeerBug');
+      const unbind5 = rejectingView.bindButton(btn5, { peer: 'Dashboard' });
+      pointerClick(btn5);
+      await flushTicks();
+      expect(rig.sinkErrors.map((e) => (e as Error).message)).toEqual(['unexpected peer bug']);
+      expect(unhandledRejections).toEqual([]);
+      unbind5();
+      rejectingView.close();
+      rejectingTracker.close();
+    } finally {
+      gates.close();
+      view.close();
+    }
+  });
+
+  it('returns safe no-op unbind without throwing when front is closed, controller is closed, or signal is pre-aborted', async () => {
+    const rig = await openRig();
+    const view = createPeerControlView(rig.front);
+    const gates = createBusGates(rig.front);
+    const btn = makeButton('Closed');
+    const spy = trackListeners([btn, document, window]);
+    try {
+      // Pre-aborted signal returns safe no-op and registers 0 listeners.
+      const aborted = new AbortController();
+      aborted.abort();
+      const uAbortedPeer = view.bindButton(btn, { peer: 'Dashboard', signal: aborted.signal });
+      const uAbortedBus = gates.bindButton(btn, {
+        peer: 'Engine',
+        network: 'CAN1',
+        mode: 'rx-cut',
+        signal: aborted.signal,
+      });
+      expect(spy.net).toBe(0);
+      uAbortedPeer();
+      uAbortedBus();
+
+      // Closed front with open view/controller must NOT throw ActionError('closed').
+      rig.front.close();
+      let uClosedFrontPeer!: () => void;
+      let uClosedFrontBus!: () => void;
+      expect(() => {
+        uClosedFrontPeer = view.bindButton(btn, { peer: 'Dashboard' });
+      }).not.toThrow();
+      expect(() => {
+        uClosedFrontBus = gates.bindButton(btn, {
+          peer: 'Engine',
+          network: 'CAN1',
+          mode: 'rx-cut',
+        });
+      }).not.toThrow();
+      expect(spy.net).toBe(0);
+      pointerClick(btn);
+      await flushTicks();
+      rig.http.verify();
+      uClosedFrontPeer();
+      uClosedFrontBus();
+
+      // Closed view/controller returns no-op.
+      view.close();
+      gates.close();
+      expect(() => view.bindButton(btn, { peer: 'Dashboard' })()).not.toThrow();
+      expect(() =>
+        gates.bindButton(btn, { peer: 'Engine', network: 'CAN1', mode: 'rx-cut' })(),
+      ).not.toThrow();
+      expect(spy.net).toBe(0);
+    } finally {
+      spy.restore();
+      gates.close();
+      view.close();
+    }
+  });
+
+  it('re-validates state after startOptions() across sync unbind, abort, view.close, front.close, WS disconnect, isValid flip, re-entrant executeAction, null cancel, and sync throw', async () => {
+    // Helper to run isolated sub-case on a fresh rig.
+    const runCase = async (
+      setup: (ctx: {
+        rig: BrowserRig;
+        view: PeerControlView;
+        btn: HTMLButtonElement;
+        ac: AbortController;
+        getUnbind: () => () => void;
+        setAllow: (v: boolean) => void;
+      }) => () => Record<string, unknown> | null | undefined,
+      opts?: { onError?: (err: unknown) => void },
+    ) => {
+      const rig = await openRig();
+      const view = createPeerControlView(rig.front);
+      const btn = makeButton('Start');
+      const ac = new AbortController();
+      let allow = true;
+      let unbind: () => void = () => undefined;
+      const startOptions = setup({
+        rig,
+        view,
+        btn,
+        ac,
+        getUnbind: () => unbind,
+        setAllow: (v) => {
+          allow = v;
+        },
+      });
+      unbind = view.bindButton(btn, {
+        peer: 'Dashboard',
+        signal: ac.signal,
+        isValid: () => allow,
+        startOptions,
+        onError: opts?.onError,
+      });
+      pointerClick(btn);
+      await flushTicks();
+      return { rig, view, unbind };
+    };
+
+    // 1. startOptions returns null -> 0 HTTP.
+    {
+      const { rig, view, unbind } = await runCase(() => () => null);
+      rig.http.verify();
+      unbind();
+      view.close();
+    }
+
+    // 2. startOptions calls synchronous unbind() -> 0 HTTP.
+    {
+      const { rig, view } = await runCase(({ getUnbind }) => () => {
+        getUnbind()();
+        return { keepInputs: 'all' };
+      });
+      rig.http.verify();
+      view.close();
+    }
+
+    // 3. startOptions calls synchronous AbortController.abort() -> 0 HTTP.
+    {
+      const { rig, view } = await runCase(({ ac }) => () => {
+        ac.abort();
+        return { keepInputs: 'all' };
+      });
+      rig.http.verify();
+      view.close();
+    }
+
+    // 4. startOptions calls synchronous view.close() -> 0 HTTP.
+    {
+      const { rig, view } = await runCase(({ view: v }) => () => {
+        v.close();
+        return { keepInputs: 'all' };
+      });
+      rig.http.verify();
+      view.close();
+    }
+
+    // 5. startOptions calls synchronous front.close() -> 0 HTTP.
+    {
+      const { rig, view } = await runCase(({ rig: r }) => () => {
+        r.front.close();
+        return { keepInputs: 'all' };
+      });
+      rig.http.verify();
+      view.close();
+    }
+
+    // 6. startOptions triggers synchronous WS disconnect -> 0 HTTP.
+    {
+      const { rig, view } = await runCase(({ rig: r }) => () => {
+        r.socket.close();
+        return { keepInputs: 'all' };
+      });
+      rig.http.verify();
+      view.close();
+    }
+
+    // 7. startOptions flips user isValid to false -> 0 HTTP.
+    {
+      const { rig, view, unbind } = await runCase(({ setAllow }) => () => {
+        setAllow(false);
+        return { keepInputs: 'all' };
+      });
+      rig.http.verify();
+      unbind();
+      view.close();
+    }
+
+    // 8. startOptions re-entrantly invokes view.executeAction() -> strictly 1 HTTP total.
+    {
+      const { rig, view, unbind } = await runCase(({ view: v }) => () => {
+        const pin = v.captureAction('Dashboard');
+        void v.executeAction(pin);
+        return { keepInputs: 'all' };
+      });
+      expect(rig.http.requests).toHaveLength(1);
+      rig.http.expectOne('api/runs/run-1/peers/start').flush({
+        instance: 'inst-1',
+        run_id: 'run-1',
+        peer: 'Dashboard',
+        connection_id: 4,
+        incarnation: 'dash-4',
+      });
+      await flushTicks();
+      rig.http.verify();
+      unbind();
+      view.close();
+    }
+
+    // 9. startOptions throws synchronously -> 0 HTTP, onError called once, 0 unhandledrejection.
+    {
+      const caught: unknown[] = [];
+      const { rig, view, unbind } = await runCase(
+        () => () => {
+          throw new Error('bad startOptions');
+        },
+        { onError: (e) => caught.push(e) },
+      );
+      rig.http.verify();
+      expect(caught).toHaveLength(1);
+      expect((caught[0] as Error).message).toBe('bad startOptions');
+      expect(unhandledRejections).toEqual([]);
+      unbind();
+      view.close();
+    }
+
+    // 10. startOptions sets button.disabled = true synchronously -> 0 HTTP.
+    {
+      const { rig, view, unbind } = await runCase(({ btn }) => () => {
+        btn.disabled = true;
+        return { keepInputs: 'all' };
+      });
+      rig.http.verify();
+      unbind();
+      view.close();
+    }
+
+    // 11. startOptions sets aria-disabled="true" synchronously -> 0 HTTP.
+    {
+      const { rig, view, unbind } = await runCase(({ btn }) => () => {
+        btn.setAttribute('aria-disabled', 'true');
+        return { keepInputs: 'all' };
+      });
+      rig.http.verify();
+      unbind();
+      view.close();
+    }
+  });
+
+  it('rejects unknown option keys and invalid argument/callback types on both PeerControlView and BusGatesController without disturbing existing bindings', async () => {
+    const rig = await openRig();
+    const view = createPeerControlView(rig.front);
+    const gates = createBusGates(rig.front);
+    const btn = makeButton('Validate');
+    try {
+      // PeerControlView.bindButton validation
+      expect(() =>
+        view.bindButton(null as unknown as HTMLButtonElement, { peer: 'Engine' }),
+      ).toThrow(ActionError);
+      expect(() =>
+        view.bindButton(btn, null as unknown as Parameters<PeerControlView['bindButton']>[1]),
+      ).toThrow(ActionError);
+      expect(() =>
+        view.bindButton(btn, {
+          peer: 'Engine',
+          startOption: {},
+        } as unknown as Parameters<PeerControlView['bindButton']>[1]),
+      ).toThrow(expect.objectContaining({ code: 'unknown-field', outcome: 'refused' }));
+      expect(() => view.bindButton(btn, { peer: '' })).toThrow(
+        expect.objectContaining({ code: 'invalid-argument' }),
+      );
+      expect(() =>
+        view.bindButton(btn, {
+          peer: 'Engine',
+          startOptions: 42 as unknown as Record<string, never>,
+        }),
+      ).toThrow(expect.objectContaining({ code: 'invalid-argument' }));
+      for (const field of ['isValid', 'onCommit', 'onResult', 'onError'] as const) {
+        expect(() =>
+          view.bindButton(btn, {
+            peer: 'Engine',
+            [field]: 'not-a-function',
+          } as unknown as Parameters<PeerControlView['bindButton']>[1]),
+        ).toThrow(expect.objectContaining({ code: 'invalid-argument' }));
+      }
+      expect(() =>
+        view.bindButton(btn, {
+          peer: 'Engine',
+          signal: {} as unknown as AbortSignal,
+        }),
+      ).toThrow(expect.objectContaining({ code: 'invalid-argument' }));
+      expect(() =>
+        view.bindButton(btn, {
+          peer: 'Engine',
+          root: {} as unknown as Node,
+        }),
+      ).toThrow(expect.objectContaining({ code: 'invalid-argument' }));
+
+      // BusGatesController.bindButton validation
+      expect(() =>
+        gates.bindButton(null as unknown as HTMLButtonElement, {
+          peer: 'Engine',
+          network: 'CAN1',
+          mode: 'rx-cut',
+        }),
+      ).toThrow(ActionError);
+      expect(() =>
+        gates.bindButton(btn, {
+          peer: 'Engine',
+          network: 'CAN1',
+          mode: 'rx-cut',
+          typo: true,
+        } as unknown as Parameters<typeof gates.bindButton>[1]),
+      ).toThrow(expect.objectContaining({ code: 'unknown-field', outcome: 'refused' }));
+      expect(() =>
+        gates.bindButton(btn, {
+          peer: 'Engine',
+          network: 'CAN1',
+          mode: 'bad-mode' as 'rx-cut',
+        }),
+      ).toThrow(expect.objectContaining({ code: 'invalid-argument' }));
+      for (const field of ['isValid', 'onCommit', 'onError'] as const) {
+        expect(() =>
+          gates.bindButton(btn, {
+            peer: 'Engine',
+            network: 'CAN1',
+            mode: 'rx-cut',
+            [field]: 123,
+          } as unknown as Parameters<typeof gates.bindButton>[1]),
+        ).toThrow(expect.objectContaining({ code: 'invalid-argument' }));
+      }
+
+      // Invalid call on an already-bound button must NOT detach the existing valid binding.
+      const unbind = view.bindButton(btn, { peer: 'Dashboard' });
+      expect(() =>
+        view.bindButton(btn, {
+          peer: 'Dashboard',
+          unknownKey: 1,
+        } as unknown as Parameters<PeerControlView['bindButton']>[1]),
+      ).toThrow(ActionError);
+      pointerClick(btn);
+      await flushTicks();
+      rig.http.expectOne('api/runs/run-1/peers/start').flush({
+        instance: 'inst-1',
+        run_id: 'run-1',
+        peer: 'Dashboard',
+        connection_id: 5,
+        incarnation: 'dash-5',
+      });
+      await flushTicks();
+      unbind();
+    } finally {
+      gates.close();
+      view.close();
+    }
+  });
+
+  it('preserves full 409/504 refusal and unknown classification with 0 auto-retries and intact stop generation pin', async () => {
+    const cases: {
+      readonly peer: 'Engine' | 'Dashboard';
+      readonly endpoint: 'api/runs/run-1/peers/stop' | 'api/runs/run-1/peers/start';
+      readonly status: number;
+      readonly code: string;
+      readonly detail?: Record<string, unknown>;
+      readonly expectedOutcome: 'refused' | 'unknown';
+    }[] = [
+      {
+        peer: 'Engine',
+        endpoint: 'api/runs/run-1/peers/stop',
+        status: 409,
+        code: 'connection-mismatch',
+        detail: { mutated: false },
+        expectedOutcome: 'refused',
+      },
+      {
+        peer: 'Dashboard',
+        endpoint: 'api/runs/run-1/peers/start',
+        status: 409,
+        code: 'already-active',
+        detail: { mutated: false },
+        expectedOutcome: 'refused',
+      },
+      {
+        peer: 'Engine',
+        endpoint: 'api/runs/run-1/peers/stop',
+        status: 409,
+        code: 'target-not-running',
+        detail: { mutated: false },
+        expectedOutcome: 'refused',
+      },
+      {
+        peer: 'Dashboard',
+        endpoint: 'api/runs/run-1/peers/start',
+        status: 409,
+        code: 'peer-op-busy',
+        detail: { mutated: false },
+        expectedOutcome: 'refused',
+      },
+      {
+        peer: 'Dashboard',
+        endpoint: 'api/runs/run-1/peers/start',
+        status: 409,
+        code: 'scenario-running',
+        detail: { mutated: false },
+        expectedOutcome: 'refused',
+      },
+      {
+        peer: 'Engine',
+        endpoint: 'api/runs/run-1/peers/stop',
+        status: 409,
+        code: 'peer-stop-rejected',
+        detail: { mutated: true },
+        expectedOutcome: 'unknown',
+      },
+      {
+        peer: 'Dashboard',
+        endpoint: 'api/runs/run-1/peers/start',
+        status: 504,
+        code: 'peer-start-timeout',
+        expectedOutcome: 'unknown',
+      },
+      {
+        peer: 'Engine',
+        endpoint: 'api/runs/run-1/peers/stop',
+        status: 504,
+        code: 'peer-stop-timeout',
+        expectedOutcome: 'unknown',
+      },
+    ];
+
+    const rig = await openRig();
+    const view = createPeerControlView(rig.front);
+    try {
+      for (const tc of cases) {
+        const btn = makeButton(tc.code);
+        const outcomes: PeerActionOutcome[] = [];
+        const unbind = view.bindButton(btn, {
+          peer: tc.peer,
+          onResult: (o) => outcomes.push(o),
+        });
+        pointerClick(btn);
+        await flushTicks();
+        const req = rig.http.expectOne(tc.endpoint);
+        if (tc.peer === 'Engine') {
+          expect(req.request.body).toEqual({
+            instance: 'inst-1',
+            target: { peer: 'Engine', incarnation: 'eng-1', connection_id: 1 },
+          });
+        }
+        req.flush(
+          {
+            error: {
+              code: tc.code,
+              message: `${tc.code} message`,
+              ...(tc.detail !== undefined ? { detail: tc.detail } : {}),
+            },
+          },
+          { status: tc.status, statusText: tc.status === 504 ? 'Gateway Timeout' : 'Conflict' },
+        );
+        await flushTicks();
+
+        expect(outcomes).toHaveLength(1);
+        expect(outcomes[0]!.ok).toBe(false);
+        if (!outcomes[0]!.ok) {
+          expect(outcomes[0]!.error.code).toBe(tc.code);
+          expect(outcomes[0]!.error.outcome).toBe(tc.expectedOutcome);
+        }
+        expect(view.state.get().peer(tc.peer).op.problem).toMatchObject({
+          code: tc.code,
+          outcome: tc.expectedOutcome,
+        });
+        // Zero auto-retries.
+        rig.http.verify();
+        view.clearProblem(tc.peer);
+        unbind();
+      }
+      expect(unhandledRejections).toEqual([]);
+    } finally {
+      view.close();
+    }
+  });
+
+  it('invalidates held presses on both PeerControlView.bindButton and BusGatesController.bindButton on same-WS 1-tick hello+synced (0-emit) resync', async () => {
+    const rig = await openRig();
+    const view = createPeerControlView(rig.front);
+    const gates = createBusGates(rig.front);
+    try {
+      await sendBusValues(rig, 'Engine', {
+        'ecu.connected': true,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': true,
+      });
+
+      const peerBtn = makeButton('Stop Engine');
+      const busBtn = makeButton('RX Cut');
+      const unbindPeer = view.bindButton(peerBtn, { peer: 'Engine' });
+      const unbindBus = gates.bindButton(busBtn, {
+        peer: 'Engine',
+        network: 'CAN1',
+        mode: 'rx-cut',
+      });
+
+      const directPeerPin = view.captureAction('Engine');
+      const directBusPin = gates.captureTarget('Engine');
+      expect(view.isActionCurrent(directPeerPin)).toBe(true);
+      expect(gates.isTargetCurrent(directBusPin)).toBe(true);
+
+      let peerStateEmits = 0;
+      const offPeer = view.state.subscribe(() => {
+        peerStateEmits += 1;
+      });
+
+      // Begin holding both buttons before the resync.
+      peerBtn.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, buttons: 1, pointerId: 1, bubbles: true }),
+      );
+      busBtn.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, buttons: 1, pointerId: 2, bubbles: true }),
+      );
+
+      // Deliver 1-tick hello + synced with identical state on the same WebSocket.
+      const identicalSess = rig.buildSession();
+      await rig.deliver(
+        helloMsg({
+          instance: 'inst-1',
+          session: identicalSess,
+          allowed: serverAllowed(1, alreadyRunning),
+        }),
+        { type: 'synced', run_id: rig.runId, last_seq: rig.eventSeq },
+      );
+      offPeer();
+
+      expect(peerStateEmits).toBe(0);
+      expect(view.isActionCurrent(directPeerPin)).toBe(false);
+      expect(gates.isTargetCurrent(directBusPin)).toBe(false);
+
+      // Releasing the stale presses sends 0 HTTP requests.
+      peerBtn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 1, bubbles: true }));
+      busBtn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 1, bubbles: true }));
+      await flushTicks();
+      rig.http.verify();
+
+      // Fresh clicks after resync succeed cleanly.
+      pointerClick(peerBtn);
+      await flushTicks();
+      rig.http.expectOne('api/runs/run-1/peers/stop').flush({
+        instance: 'inst-1',
+        run_id: 'run-1',
+        peer: 'Engine',
+        connection_id: 1,
+        incarnation: 'eng-1',
+        forced: false,
+      });
+      await flushTicks();
+
+      unbindPeer();
+      unbindBus();
+    } finally {
+      gates.close();
+      view.close();
+    }
+  });
+
+  it('handles pointercancel, mouse+keyboard conflict, key repeats, dynamic disabled/aria-disabled/isValid, label retargeting, standalone click, touch/pen, and bus-gate edge cases', async () => {
+    const rig = await openRig();
+    const view = createPeerControlView(rig.front);
+    const gates = createBusGates(rig.front);
+    try {
+      await sendBusValues(rig, 'Engine', {
+        'ecu.connected': true,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': true,
+      });
+
+      let allow = true;
+      const btn = makeButton('Start Dashboard');
+      btn.id = 'dash-start-btn';
+      const unbind = view.bindButton(btn, {
+        peer: 'Dashboard',
+        isValid: () => allow,
+      });
+
+      const flushStart = async () => {
+        await flushTicks();
+        rig.http.expectOne('api/runs/run-1/peers/start').flush({
+          instance: 'inst-1',
+          run_id: 'run-1',
+          peer: 'Dashboard',
+          connection_id: 9,
+          incarnation: 'dash-9',
+        });
+        await flushTicks();
+      };
+
+      // 1. pointerdown -> pointercancel -> click sends 0 HTTP.
+      btn.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, buttons: 1, pointerId: 10, bubbles: true }),
+      );
+      window.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 10, bubbles: true }));
+      btn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 1, bubbles: true }));
+      await flushTicks();
+      rig.http.verify();
+
+      // 2. Mouse held while pressing Space or Enter -> single HTTP each (no double fire).
+      btn.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, buttons: 1, pointerId: 11, bubbles: true }),
+      );
+      btn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      btn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 1, bubbles: true }));
+      btn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+      btn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 0, bubbles: true }));
+      await flushStart();
+      rig.http.verify();
+
+      btn.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, buttons: 1, pointerId: 111, bubbles: true }),
+      );
+      btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      btn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 0, bubbles: true }));
+      btn.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
+      btn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 1, bubbles: true }));
+      await flushStart();
+      rig.http.verify();
+
+      // 3. Space repeat-only sends 0 HTTP; Enter repeat is prevented.
+      btn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', repeat: true, bubbles: true }));
+      btn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+      btn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 0, bubbles: true }));
+      await flushTicks();
+      rig.http.verify();
+
+      const enterRepeat = new KeyboardEvent('keydown', {
+        key: 'Enter',
+        repeat: true,
+        cancelable: true,
+        bubbles: true,
+      });
+      btn.dispatchEvent(enterRepeat);
+      expect(enterRepeat.defaultPrevented).toBe(true);
+      btn.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
+
+      // Normal Space down -> repeat -> up -> click sends 1 HTTP.
+      btn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      btn.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', repeat: true, bubbles: true }));
+      btn.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+      btn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 0, bubbles: true }));
+      await flushStart();
+      rig.http.verify();
+
+      // 4. Dynamic disabled / aria-disabled / isValid false mid-press -> 0 HTTP.
+      btn.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, buttons: 1, pointerId: 12, bubbles: true }),
+      );
+      btn.disabled = true;
+      btn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 1, bubbles: true }));
+      btn.disabled = false;
+      await flushTicks();
+      rig.http.verify();
+
+      btn.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, buttons: 1, pointerId: 13, bubbles: true }),
+      );
+      btn.setAttribute('aria-disabled', 'true');
+      btn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 1, bubbles: true }));
+      btn.removeAttribute('aria-disabled');
+      await flushTicks();
+      rig.http.verify();
+
+      btn.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, buttons: 1, pointerId: 14, bubbles: true }),
+      );
+      allow = false;
+      btn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 1, bubbles: true }));
+      allow = true;
+      await flushTicks();
+      rig.http.verify();
+
+      // 5. <label for="..."> normal click sends 1 HTTP; retargeted htmlFor mid-press sends 0 HTTP; standalone .click() sends 1 HTTP.
+      const label = document.createElement('label');
+      label.htmlFor = btn.id;
+      label.textContent = 'Trigger';
+      document.body.append(label);
+      const otherBtn = makeButton('Other');
+      otherBtn.id = 'other-btn';
+
+      label.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, buttons: 1, pointerId: 15, bubbles: true }),
+      );
+      btn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 1, bubbles: true }));
+      await flushStart();
+
+      label.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, buttons: 1, pointerId: 16, bubbles: true }),
+      );
+      label.htmlFor = otherBtn.id;
+      btn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 1, bubbles: true }));
+      await flushTicks();
+      rig.http.verify();
+
+      btn.click();
+      await flushStart();
+
+      // 6. Touch & pen PointerEvents succeed; touch pointercancel cancels.
+      pointerClick(btn, 'touch', 20);
+      await flushStart();
+      pointerClick(btn, 'pen', 21);
+      await flushStart();
+
+      btn.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          button: 0,
+          buttons: 1,
+          pointerId: 22,
+          pointerType: 'touch',
+          bubbles: true,
+        }),
+      );
+      window.dispatchEvent(
+        new PointerEvent('pointercancel', { pointerId: 22, pointerType: 'touch', bubbles: true }),
+      );
+      btn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 1, bubbles: true }));
+      await flushTicks();
+      rig.http.verify();
+      unbind();
+
+      // 7. BusGates: same-mode suppression, ecu.connected=false allows underlying bus write, peer disconnect mid-press sends 0 HTTP.
+      const connectedBtn = makeButton('Connected');
+      const rxCutBtn = makeButton('RX Cut');
+      const uBusConn = gates.bindButton(connectedBtn, {
+        peer: 'Engine',
+        network: 'CAN1',
+        mode: 'connected',
+      });
+      const uBusRx = gates.bindButton(rxCutBtn, {
+        peer: 'Engine',
+        network: 'CAN1',
+        mode: 'rx-cut',
+      });
+
+      // Already connected -> 0 HTTP.
+      pointerClick(connectedBtn);
+      await flushTicks();
+      rig.http.verify();
+
+      // ecu.connected = false: underlying bus gate write still succeeds while preserving ECU override.
+      await sendBusValues(rig, 'Engine', {
+        'ecu.connected': false,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': true,
+      });
+      expect(gates.state.get().rows[0]!.state.overriddenByEcu).toBe(true);
+      pointerClick(rxCutBtn);
+      await flushTicks();
+      rig.http.expectOne('api/write').flush({ run_id: 'run-1', seq: 2 });
+      await flushTicks();
+      expect(gates.state.get().rows[0]!.state.overriddenByEcu).toBe(true);
+
+      // Peer disconnect mid-press invalidates held press -> 0 HTTP.
+      const txCutBtn = makeButton('TX Cut');
+      const uBusTx = gates.bindButton(txCutBtn, {
+        peer: 'Engine',
+        network: 'CAN1',
+        mode: 'tx-cut',
+      });
+      txCutBtn.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, buttons: 1, pointerId: 30, bubbles: true }),
+      );
+      await rig.deliver({
+        type: 'variables',
+        run_id: rig.runId,
+        variables: makeVarsPayload([
+          { name: 'Engine', connected: false, withBusGate: true },
+          { name: 'Dashboard', connected: false, withBusGate: false },
+        ]),
+      });
+      txCutBtn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 1, bubbles: true }));
+      await flushTicks();
+      rig.http.verify();
+
+      uBusConn();
+      uBusRx();
+      uBusTx();
+    } finally {
+      gates.close();
+      view.close();
+    }
+  });
+
+  it('suppresses view1 callbacks when view1 closes mid-flight on a shared PeerOpTracker while keeping view2 live', async () => {
+    const rig = await openRig();
+    const sharedTracker = createPeerOpTracker(rig.front);
+    const view1 = createPeerControlView(rig.front, { tracker: sharedTracker });
+    const view2 = createPeerControlView(rig.front, { tracker: sharedTracker });
+    const btn1 = makeButton('View1 Start');
+    const btn2 = makeButton('View2 Start');
+    const v1Results: PeerActionOutcome[] = [];
+    const v1Errors: unknown[] = [];
+    const v2Results: PeerActionOutcome[] = [];
+    try {
+      view1.bindButton(btn1, {
+        peer: 'Dashboard',
+        onResult: (o) => v1Results.push(o),
+        onError: (e) => v1Errors.push(e),
+      });
+      view2.bindButton(btn2, {
+        peer: 'Dashboard',
+        onResult: (o) => v2Results.push(o),
+      });
+
+      pointerClick(btn1);
+      await flushTicks();
+      const req1 = rig.http.expectOne('api/runs/run-1/peers/start');
+      view1.close();
+      expect(sharedTracker.isBusy('Dashboard')).toBe(true);
+      req1.flush(
+        { error: { code: 'peer-start-timeout', message: 'timeout' } },
+        { status: 504, statusText: 'Gateway Timeout' },
+      );
+      await flushTicks();
+
+      expect(v1Results).toEqual([]);
+      expect(v1Errors).toEqual([]);
+      expect(view2.state.get().peer('Dashboard').op.problem).toMatchObject({
+        code: 'peer-start-timeout',
+        outcome: 'unknown',
+      });
+
+      pointerClick(btn2);
+      await flushTicks();
+      rig.http.expectOne('api/runs/run-1/peers/start').flush({
+        instance: 'inst-1',
+        run_id: 'run-1',
+        peer: 'Dashboard',
+        connection_id: 14,
+        incarnation: 'dash-14',
+      });
+      await flushTicks();
+      expect(v2Results).toHaveLength(1);
+      expect(v2Results[0]!.ok).toBe(true);
+      expect(unhandledRejections).toEqual([]);
+    } finally {
+      view1.close();
+      view2.close();
+      sharedTracker.close();
+    }
+  });
+
+  it('unbinds an existing binding when rebound with a pre-aborted signal, closed controller, or closed front while preserving existing bindings on invalid options', async () => {
+    const rig = await openRig();
+    const closedRig = await openRig();
+    const view = createPeerControlView(rig.front);
+    const gates = createBusGates(rig.front);
+    const closedView = createPeerControlView(rig.front);
+    const closedGates = createBusGates(rig.front);
+    closedView.close();
+    closedGates.close();
+
+    const viewOnClosedFront = createPeerControlView(closedRig.front);
+    const gatesOnClosedFront = createBusGates(closedRig.front);
+    closedRig.front.close();
+
+    const btn = makeButton('Rebind');
+    const spy = trackListeners([btn, document, window]);
+    const aborted = new AbortController();
+    aborted.abort();
+    try {
+      await sendBusValues(rig, 'Engine', {
+        'ecu.connected': true,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': true,
+      });
+
+      // 1. PeerControlView: active -> rebind with pre-aborted signal detaches stale binding.
+      view.bindButton(btn, { peer: 'Dashboard' });
+      expect(spy.net).toBeGreaterThan(0);
+      view.bindButton(btn, { peer: 'Dashboard', signal: aborted.signal });
+      expect(spy.net).toBe(0);
+      pointerClick(btn);
+      await flushTicks();
+      rig.http.verify();
+
+      // 2. PeerControlView: active -> rebind with closed controller detaches stale binding.
+      view.bindButton(btn, { peer: 'Dashboard' });
+      expect(spy.net).toBeGreaterThan(0);
+      closedView.bindButton(btn, { peer: 'Dashboard' });
+      expect(spy.net).toBe(0);
+      pointerClick(btn);
+      await flushTicks();
+      rig.http.verify();
+
+      // 3. PeerControlView: active -> rebind with closed front detaches stale binding.
+      view.bindButton(btn, { peer: 'Dashboard' });
+      expect(spy.net).toBeGreaterThan(0);
+      viewOnClosedFront.bindButton(btn, { peer: 'Dashboard' });
+      expect(spy.net).toBe(0);
+      pointerClick(btn);
+      await flushTicks();
+      rig.http.verify();
+
+      // 4. BusGatesController: active -> rebind with pre-aborted signal detaches stale binding.
+      gates.bindButton(btn, { peer: 'Engine', network: 'CAN1', mode: 'rx-cut' });
+      expect(spy.net).toBeGreaterThan(0);
+      gates.bindButton(btn, {
+        peer: 'Engine',
+        network: 'CAN1',
+        mode: 'tx-cut',
+        signal: aborted.signal,
+      });
+      expect(spy.net).toBe(0);
+      pointerClick(btn);
+      await flushTicks();
+      rig.http.verify();
+
+      // 5. BusGatesController: active -> rebind with closed controller detaches stale binding.
+      gates.bindButton(btn, { peer: 'Engine', network: 'CAN1', mode: 'rx-cut' });
+      expect(spy.net).toBeGreaterThan(0);
+      closedGates.bindButton(btn, { peer: 'Engine', network: 'CAN1', mode: 'rx-cut' });
+      expect(spy.net).toBe(0);
+      pointerClick(btn);
+      await flushTicks();
+      rig.http.verify();
+
+      // 6. BusGatesController: active -> rebind with closed front detaches stale binding.
+      gates.bindButton(btn, { peer: 'Engine', network: 'CAN1', mode: 'rx-cut' });
+      expect(spy.net).toBeGreaterThan(0);
+      gatesOnClosedFront.bindButton(btn, { peer: 'Engine', network: 'CAN1', mode: 'rx-cut' });
+      expect(spy.net).toBe(0);
+      pointerClick(btn);
+      await flushTicks();
+      rig.http.verify();
+
+      // 7. Cross-controller: active peer -> aborted bus, and active bus -> aborted peer.
+      view.bindButton(btn, { peer: 'Dashboard' });
+      expect(spy.net).toBeGreaterThan(0);
+      gates.bindButton(btn, {
+        peer: 'Engine',
+        network: 'CAN1',
+        mode: 'rx-cut',
+        signal: aborted.signal,
+      });
+      expect(spy.net).toBe(0);
+      pointerClick(btn);
+      await flushTicks();
+      rig.http.verify();
+
+      gates.bindButton(btn, { peer: 'Engine', network: 'CAN1', mode: 'rx-cut' });
+      expect(spy.net).toBeGreaterThan(0);
+      view.bindButton(btn, { peer: 'Dashboard', signal: aborted.signal });
+      expect(spy.net).toBe(0);
+      pointerClick(btn);
+      await flushTicks();
+      rig.http.verify();
+
+      // 8. Invalid options on rebind (even with pre-aborted signal) throw without detaching active binding.
+      const unbindPeer = view.bindButton(btn, { peer: 'Dashboard' });
+      const peerListeners = spy.net;
+      expect(() =>
+        view.bindButton(btn, {
+          peer: 'Dashboard',
+          signal: aborted.signal,
+          unknownKey: true,
+        } as unknown as Parameters<PeerControlView['bindButton']>[1]),
+      ).toThrow(expect.objectContaining({ code: 'unknown-field', outcome: 'refused' }));
+      expect(spy.net).toBe(peerListeners);
+      pointerClick(btn);
+      await flushTicks();
+      rig.http.expectOne('api/runs/run-1/peers/start').flush({
+        instance: 'inst-1',
+        run_id: 'run-1',
+        peer: 'Dashboard',
+        connection_id: 21,
+        incarnation: 'dash-21',
+      });
+      await flushTicks();
+      unbindPeer();
+      expect(spy.net).toBe(0);
+
+      const unbindBus = gates.bindButton(btn, {
+        peer: 'Engine',
+        network: 'CAN1',
+        mode: 'rx-cut',
+      });
+      const busListeners = spy.net;
+      expect(() =>
+        gates.bindButton(btn, {
+          peer: 'Engine',
+          network: 'CAN1',
+          mode: 'invalid' as 'rx-cut',
+          signal: aborted.signal,
+        }),
+      ).toThrow(expect.objectContaining({ code: 'invalid-argument', outcome: 'refused' }));
+      expect(spy.net).toBe(busListeners);
+      pointerClick(btn);
+      await flushTicks();
+      rig.http.expectOne('api/write').flush({ run_id: 'run-1', seq: 21 });
+      await flushTicks();
+      unbindBus();
+      expect(spy.net).toBe(0);
+      expect(uncaughtWindowErrors).toEqual([]);
+      expect(unhandledRejections).toEqual([]);
+    } finally {
+      spy.restore();
+      viewOnClosedFront.close();
+      gatesOnClosedFront.close();
+      gates.close();
+      view.close();
+    }
+  });
+
+  it('isolates throwing isValid (fail closed on self, no sibling tracker poisoning, error reported with 0 uncaught window errors)', async () => {
+    const rig = await openRig();
+    const view = createPeerControlView(rig.front);
+    const gates = createBusGates(rig.front);
+    try {
+      await sendBusValues(rig, 'Engine', {
+        'ecu.connected': true,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': true,
+      });
+
+      // 1. Throwing isValid during shared StatusPinTracker.notify():
+      //    - btnA (registered first) throws during notify() and must fail closed on self
+      //    - sibling btnB (PeerControlView) and btnC (BusGatesController) on the same Front must
+      //      still receive notify() so their pins invalidate even if their predicates later recover.
+      let throwOnA = false;
+      let allowB = true;
+      let allowC = true;
+      let siblingBChecksDuringInvalid = 0;
+      let siblingCChecksDuringInvalid = 0;
+      const btnA = makeButton('Throw A');
+      const btnB = makeButton('Sibling Peer B');
+      const btnC = makeButton('Sibling Bus C');
+
+      const unbindA = view.bindButton(btnA, {
+        peer: 'Engine',
+        isValid: () => {
+          if (throwOnA) throw new Error('isValid notify boom');
+          return true;
+        },
+      });
+      const unbindB = view.bindButton(btnB, {
+        peer: 'Dashboard',
+        isValid: () => {
+          if (!allowB) siblingBChecksDuringInvalid += 1;
+          return allowB;
+        },
+      });
+      const unbindC = gates.bindButton(btnC, {
+        peer: 'Engine',
+        network: 'CAN1',
+        mode: 'rx-cut',
+        isValid: () => {
+          if (!allowC) siblingCChecksDuringInvalid += 1;
+          return allowC;
+        },
+      });
+
+      // Hold gestures on all three buttons simultaneously while valid (Space on A/B, pointer on C).
+      btnA.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      btnB.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+      btnC.dispatchEvent(
+        new PointerEvent('pointerdown', { button: 0, buttons: 1, pointerId: 43, bubbles: true }),
+      );
+
+      // Flip A to throw and siblings B/C to invalid, then trigger shared StatusPinTracker.notify()
+      // via an unrelated peer change (keeping Engine and Dashboard pins otherwise current).
+      throwOnA = true;
+      allowB = false;
+      allowC = false;
+      await rig.deliver({
+        type: 'variables',
+        run_id: rig.runId,
+        variables: makeVarsPayload([
+          {
+            name: 'Engine',
+            connected: true,
+            incarnation: 'eng-1',
+            connection_id: 1,
+            withBusGate: true,
+          },
+          { name: 'Dashboard', connected: false, withBusGate: false },
+          { name: 'Auxiliary', connected: true, incarnation: 'aux-1', connection_id: 99 },
+        ]),
+      });
+
+      expect(
+        rig.sinkErrors.some((e) => e instanceof Error && e.message === 'isValid notify boom'),
+      ).toBe(true);
+      expect(siblingBChecksDuringInvalid).toBeGreaterThan(0);
+      expect(siblingCChecksDuringInvalid).toBeGreaterThan(0);
+      expect(uncaughtWindowErrors).toEqual([]);
+
+      // Restore predicates before releasing: all three held gestures must stay invalidated (0 HTTP).
+      throwOnA = false;
+      allowB = true;
+      allowC = true;
+      btnA.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+      btnA.dispatchEvent(new MouseEvent('click', { button: 0, detail: 0, bubbles: true }));
+      btnB.dispatchEvent(new KeyboardEvent('keyup', { key: ' ', bubbles: true }));
+      btnB.dispatchEvent(new MouseEvent('click', { button: 0, detail: 0, bubbles: true }));
+      btnC.dispatchEvent(new MouseEvent('click', { button: 0, detail: 1, bubbles: true }));
+      await flushTicks();
+      rig.http.verify();
+      expect(uncaughtWindowErrors).toEqual([]);
+
+      // 2. Throwing isValid at pointerdown capture and click time (both PeerControlView & BusGatesController).
+      rig.sinkErrors.length = 0;
+      throwOnA = true;
+      pointerClick(btnA);
+      await flushTicks();
+      rig.http.verify();
+      expect(rig.sinkErrors.map((e) => (e as Error).message)).toContain('isValid notify boom');
+      expect(uncaughtWindowErrors).toEqual([]);
+
+      rig.sinkErrors.length = 0;
+      const btnBusThrow = makeButton('Bus Throw');
+      const busErrors: unknown[] = [];
+      const unbindBusThrow = gates.bindButton(btnBusThrow, {
+        peer: 'Engine',
+        network: 'CAN1',
+        mode: 'tx-cut',
+        isValid: () => {
+          throw new Error('bus isValid boom');
+        },
+        onError: (err) => busErrors.push(err),
+      });
+      pointerClick(btnBusThrow);
+      await flushTicks();
+      rig.http.verify();
+      expect(busErrors.map((e) => (e as Error).message)).toEqual(['bus isValid boom']);
+      expect(uncaughtWindowErrors).toEqual([]);
+      unbindBusThrow();
+
+      // 3. Throwing isValid post-startOptions() in PeerControlView.bindButton fails closed and reports cleanly.
+      rig.sinkErrors.length = 0;
+      let throwAfterStart = false;
+      const btnPostStart = makeButton('Post Start Throw');
+      const unbindPostStart = view.bindButton(btnPostStart, {
+        peer: 'Dashboard',
+        isValid: () => {
+          if (throwAfterStart) throw new Error('post-startOptions isValid boom');
+          return true;
+        },
+        startOptions: () => {
+          throwAfterStart = true;
+          return { keepInputs: 'all' };
+        },
+      });
+      pointerClick(btnPostStart);
+      await flushTicks();
+      rig.http.verify();
+      expect(rig.sinkErrors.map((e) => (e as Error).message)).toEqual([
+        'post-startOptions isValid boom',
+      ]);
+      expect(uncaughtWindowErrors).toEqual([]);
+      expect(unhandledRejections).toEqual([]);
+
+      unbindPostStart();
+      unbindA();
+      unbindB();
+      unbindC();
+    } finally {
+      gates.close();
+      view.close();
+    }
+  });
+
+  it('unwinds state subscription and shared pin tracker cleanly if bindPinnedButtonGesture or state.subscribe throws synchronously', async () => {
+    const rig = await openRig();
+    const view = createPeerControlView(rig.front);
+    const gates = createBusGates(rig.front);
+
+    const trackSubscriptions = <T>(target: {
+      readonly subscribe: (listener: (value: T) => void, options?: never) => () => void;
+    }) => {
+      const mutable = target as {
+        subscribe: (listener: (value: T) => void, options?: unknown) => () => void;
+      };
+      const orig = mutable.subscribe;
+      let active = 0;
+      let calls = 0;
+      mutable.subscribe = (listener, options) => {
+        calls += 1;
+        active += 1;
+        const off = orig.call(target, listener, options);
+        let closed = false;
+        return () => {
+          if (!closed) {
+            closed = true;
+            active -= 1;
+          }
+          off();
+        };
+      };
+      return {
+        get active() {
+          return active;
+        },
+        get calls() {
+          return calls;
+        },
+        restore: () => {
+          mutable.subscribe = orig;
+        },
+      };
+    };
+
+    const statusTracker = trackSubscriptions(rig.front.status);
+    const viewStateTracker = trackSubscriptions(view.state);
+    const gatesStateTracker = trackSubscriptions(gates.state);
+    try {
+      const duckBtn = {
+        disabled: false,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+      } as unknown as HTMLButtonElement;
+
+      // 1. bindPinnedButtonGesture throws on duck-typed button (missing getRootNode):
+      //    both view.state subscription and shared StatusPinTracker must unwind to 0 active.
+      expect(() => view.bindButton(duckBtn, { peer: 'Dashboard' })).toThrow(TypeError);
+      expect(viewStateTracker.calls).toBe(1);
+      expect(viewStateTracker.active).toBe(0);
+      expect(statusTracker.calls).toBe(1);
+      expect(statusTracker.active).toBe(0);
+
+      // Same for BusGatesController.bindButton.
+      expect(() =>
+        gates.bindButton(duckBtn, { peer: 'Engine', network: 'CAN1', mode: 'rx-cut' }),
+      ).toThrow(TypeError);
+      expect(gatesStateTracker.calls).toBe(1);
+      expect(gatesStateTracker.active).toBe(0);
+      expect(statusTracker.calls).toBe(2);
+      expect(statusTracker.active).toBe(0);
+
+      // 2. If state.subscribe throws synchronously, shared StatusPinTracker must still unwind cleanly.
+      viewStateTracker.restore();
+      const throwingSubscribe = vi.spyOn(view.state, 'subscribe').mockImplementationOnce(() => {
+        throw new Error('subscribe boom');
+      });
+      const realBtn = makeButton('Real');
+      expect(() => view.bindButton(realBtn, { peer: 'Dashboard' })).toThrow('subscribe boom');
+      expect(statusTracker.calls).toBe(3);
+      expect(statusTracker.active).toBe(0);
+      throwingSubscribe.mockRestore();
+
+      // 3. With a live sibling binding on the same Front, a throwing duck-typed bind leaves the
+      //    sibling operational and refcount balanced when the sibling later unbinds.
+      const unbindSibling = view.bindButton(realBtn, { peer: 'Dashboard' });
+      expect(statusTracker.active).toBe(1);
+      expect(() => view.bindButton(duckBtn, { peer: 'Engine' })).toThrow(TypeError);
+      expect(statusTracker.active).toBe(1);
+
+      pointerClick(realBtn);
+      await flushTicks();
+      rig.http.expectOne('api/runs/run-1/peers/start').flush({
+        instance: 'inst-1',
+        run_id: 'run-1',
+        peer: 'Dashboard',
+        connection_id: 30,
+        incarnation: 'dash-30',
+      });
+      await flushTicks();
+
+      unbindSibling();
+      expect(statusTracker.active).toBe(0);
+      expect(uncaughtWindowErrors).toEqual([]);
+      expect(unhandledRejections).toEqual([]);
+    } finally {
+      gatesStateTracker.restore();
+      viewStateTracker.restore();
+      statusTracker.restore();
+      gates.close();
+      view.close();
+    }
+  });
+});

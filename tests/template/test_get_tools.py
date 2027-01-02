@@ -1335,11 +1335,165 @@ def _check_setup_venv(tmp: Path) -> None:
           f"--setup-venv default resolves to script_dir/.venv, not cwd/.venv ({seen_venv_dirs})")
 
 
+def _check_direct_extract_setup_venv(tmp: Path) -> None:
+    """--setup-venv detects valid direct extractions in tools/ and tools/current/ without downloading."""
+    from unittest import mock
+
+    mod = _load_get_tools_module(GET_TOOLS)
+
+    def _make_tools(base: Path, *, version: str | None = VERSION, launcher: str | None = "vehicle_sil_launch",
+                    with_reqs: bool = True, reqs_is_dir: bool = False, with_schema: bool = False,
+                    shim_marker: bool = False) -> Path:
+        base.mkdir(parents=True, exist_ok=True)
+        if version is not None:
+            (base / "VERSION").write_text(f"{version}\n", encoding="utf-8")
+        if launcher is not None:
+            lp = base / "bin" / launcher
+            lp.parent.mkdir(parents=True, exist_ok=True)
+            lp.write_bytes(b"#!/bin/sh\n")
+        if with_reqs:
+            rp = base / "python" / "requirements-control.txt"
+            if reqs_is_dir:
+                rp.mkdir(parents=True, exist_ok=True)
+            else:
+                rp.parent.mkdir(parents=True, exist_ok=True)
+                rp.write_text("pyyaml==6.0.3 --hash=sha256:abc\n", encoding="utf-8")
+        if with_schema:
+            sp = base / "schema" / "simulation.schema.json"
+            sp.parent.mkdir(parents=True, exist_ok=True)
+            sp.write_text('{"title": "direct"}\n', encoding="utf-8")
+        if shim_marker:
+            (base / mod._SHIM_MARKER).write_text("legacy\n", encoding="utf-8")
+        return base
+
+    def _run_direct(tools_dir: Path, venv_dir: Path, *, plat: str = "linux-x86_64",
+                    schema_dir: Path | None = None, extra_args: tuple[str, ...] = ()):
+        seen_calls: list[tuple[Path, Path]] = []
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["--platform", plat, "--dir", str(tools_dir), "--setup-venv", str(venv_dir), *extra_args]
+        if schema_dir is not None:
+            argv.extend(["--schema-dir", str(schema_dir)])
+        with (
+            mock.patch.object(mod, "download", side_effect=AssertionError("unexpected download")),
+            mock.patch.object(mod, "setup_venv", lambda vdir, pdir: seen_calls.append((vdir, pdir))),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            rc = mod.main(argv)
+        return rc, out.getvalue(), err.getvalue(), seen_calls
+
+    # 1. Valid direct extraction in tools/ (no versioned subdir, no download, no current link created).
+    tools_flat = _make_tools(tmp / "flat-tools", with_schema=True)
+    schema_flat = tmp / "flat-schema"
+    rc, out, err, calls = _run_direct(tools_flat, tmp / "flat-venv", schema_dir=schema_flat)
+    check(rc == 0 and calls == [(tmp / "flat-venv", tools_flat / "python")],
+          f"direct extract in tools/ runs setup_venv without download ({rc}: {calls}, {err})")
+    check(not (tools_flat / "current").exists() and not (tools_flat / "current").is_symlink(),
+          "direct extract in tools/ does not create tools/current")
+    check((schema_flat / "simulation.schema.json").is_file() and "already there" in out and "current ->" not in out,
+          f"direct extract in tools/ copies schema and reports cleanly ({out})")
+
+    # 2. Valid direct extraction in tools/current/ (regular dir preserved, not turned into a symlink).
+    tools_cur = tmp / "cur-tools"
+    cur_dir = _make_tools(tools_cur / "current")
+    rc, out, err, calls = _run_direct(tools_cur, tmp / "cur-venv")
+    check(rc == 0 and calls == [(tmp / "cur-venv", cur_dir / "python")],
+          f"direct extract in tools/current/ runs setup_venv without download ({rc}: {calls}, {err})")
+    check(cur_dir.is_dir() and not cur_dir.is_symlink() and "current ->" not in out,
+          f"direct extract in tools/current/ preserves regular directory ({out})")
+
+    # 3. Symlink safety: tools/current -> external dir preserved; tools/current -> tools/ avoids self-loop path.
+    if sys.platform != "win32":
+        ext_target = _make_tools(tmp / "ext-tools")
+        tools_sym = tmp / "sym-tools"
+        tools_sym.mkdir()
+        (tools_sym / "current").symlink_to(ext_target)
+        rc, _, err, calls = _run_direct(tools_sym, tmp / "sym-venv")
+        check(rc == 0 and calls == [(tmp / "sym-venv", tools_sym / "current" / "python")]
+              and (tools_sym / "current").is_symlink()
+              and os.readlink(tools_sym / "current") == str(ext_target),
+              f"external symlink tools/current preserved ({rc}: {calls}, {err})")
+
+        tools_self = _make_tools(tmp / "self-tools")
+        (tools_self / "current").symlink_to(".")
+        rc, _, err, calls = _run_direct(tools_self, tmp / "self-venv")
+        check(rc == 0 and calls == [(tmp / "self-venv", tools_self / "python")]
+              and (tools_self / "current").is_symlink()
+              and os.readlink(tools_self / "current") == ".",
+              f"self-loop tools/current -> . resolves cleanly to tools/ ({rc}: {calls}, {err})")
+
+    # 4. Windows layout: requires vehicle_sil_launch.exe, rejects extensionless launcher.
+    tools_win_ok = _make_tools(tmp / "win-ok", launcher="vehicle_sil_launch.exe")
+    rc, _, err, calls = _run_direct(tools_win_ok, tmp / "win-venv", plat="windows-x86_64")
+    check(rc == 0 and calls == [(tmp / "win-venv", tools_win_ok / "python")],
+          f"Windows direct extract with vehicle_sil_launch.exe accepted ({rc}: {calls}, {err})")
+
+    # Also verify report() for a direct Windows extract under mocked os.name == "nt" (no current -> line).
+    win_direct_path = PureWindowsPath("D:\\tools")
+    win_direct_bin = str(win_direct_path / "bin")
+    win_direct_py = str(win_direct_path / "python")
+    win_rep_out = io.StringIO()
+    with (
+        mock.patch.object(mod.os, "name", "nt"),
+        mock.patch.dict(mod.os.environ, {k: v for k, v in os.environ.items() if k != "MSYSTEM"}, clear=True),
+        contextlib.redirect_stdout(win_rep_out),
+    ):
+        mod.report(win_direct_path, "windows-x86_64", "already there")
+    win_rep_text = win_rep_out.getvalue()
+    check(win_direct_bin in win_rep_text and win_direct_py in win_rep_text and "current ->" not in win_rep_text,
+          f"Windows direct extract report under os.name=nt ({win_rep_text})")
+
+    tools_win_bad = _make_tools(tmp / "win-bad", launcher="vehicle_sil_launch")
+    rc, _, err, calls = _run_direct(tools_win_bad, tmp / "win-bad-venv", plat="windows-x86_64")
+    check(rc == 2 and not calls and "vehicle_sil_launch.exe" in err,
+          f"Windows direct extract missing .exe rejected ({rc}: {calls}, {err})")
+
+    # 5. Reject version-mismatched, corrupted, and incomplete directories (no silent reuse, no download).
+    bad_cases = [
+        ("mismatched VERSION in tools/current", tmp / "bad-ver-cur", "current",
+         dict(version="9.9.9"), "VERSION"),
+        ("mismatched VERSION in tools/", tmp / "bad-ver-flat", "",
+         dict(version=f"{VERSION}-rc.3"), "VERSION"),
+        ("empty VERSION", tmp / "bad-ver-empty", "",
+         dict(version="   "), "VERSION"),
+        ("missing requirements-control.txt", tmp / "bad-no-reqs", "",
+         dict(with_reqs=False), "requirements-control.txt"),
+        ("missing launcher binary", tmp / "bad-no-bin", "",
+         dict(launcher=None), "vehicle_sil_launch"),
+        ("requirements-control.txt is a directory", tmp / "bad-reqs-dir", "",
+         dict(reqs_is_dir=True), "requirements-control.txt"),
+        ("managed shim without python dir", tmp / "bad-shim", "current",
+         dict(with_reqs=False, shim_marker=True), "requirements-control.txt"),
+    ]
+    for label, root, sub, kwargs, want_err in bad_cases:
+        _make_tools(root / sub if sub else root, **kwargs)
+        rc, _, err, calls = _run_direct(root, tmp / f"v-{root.name}")
+        check(rc == 2 and not calls and "ignoring" in err and want_err in err,
+              f"direct extract rejects {label} ({rc}: {calls}, {err})")
+
+    # Non-UTF-8 VERSION file must fail cleanly without Traceback.
+    tools_bin_ver = _make_tools(tmp / "bad-bin-ver", version=None)
+    (tools_bin_ver / "VERSION").write_bytes(b"\xff\xfe\x00\x01")
+    rc, _, err, calls = _run_direct(tools_bin_ver, tmp / "v-bin-ver")
+    check(rc == 2 and not calls and "Traceback" not in err,
+          f"non-UTF-8 VERSION rejected cleanly ({rc}: {calls}, {err})")
+
+    # 6. Explicit --archive is NOT bypassed when a valid direct extraction exists.
+    tools_arch = _make_tools(tmp / "arch-tools")
+    fake_archive = tar_archive(tmp / f"direct-{LINUX}.tar.gz", LINUX)
+    rc, _, err, calls = _run_direct(
+        tools_arch, tmp / "v-arch",
+        extra_args=("--archive", str(fake_archive), "--sha256", "0" * 64),
+    )
+    check(rc == 1 and not calls and "SHA-256" in err,
+          f"--archive SHA-256 check is not bypassed by direct extract ({rc}: {calls}, {err})")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         for test in (_check_fetch, _check_path_lines, _check_broken, _check_unsafe, _check_template_archive,
                      _check_schemas, _check_prerelease, _check_windows_current_fallback,
-                     _check_setup_venv):
+                     _check_setup_venv, _check_direct_extract_setup_venv):
             d = Path(tmp) / test.__name__
             d.mkdir()
             test(d)

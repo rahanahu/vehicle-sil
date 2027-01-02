@@ -807,6 +807,71 @@ config::Finding peer_action_error(std::string message, const PeerActionSource& s
                            source.file.empty() ? root : source.file, source.call_stack};
 }
 
+std::string scenario_peer_incompatibility_message(const Checked& report, const config::SimulationConfig& cfg,
+                                                  const scenario::Scenario& sc, const RunIntent& intent,
+                                                  const RunHost& host)
+{
+    std::vector<std::string> reasons;
+    if (!report.outside.empty())
+    {
+        reasons.emplace_back("connected external buses (--connect)");
+    }
+    else if (!intent.connect.empty())
+    {
+        reasons.emplace_back("--connect");
+    }
+    if (report.time_lock.locked)
+    {
+        reasons.emplace_back("real-time lock");
+    }
+    if (intent.detailed_can)
+    {
+        reasons.emplace_back("detailed CAN simulation (--detailed-can)");
+    }
+    if (config::registry_on_network(cfg))
+    {
+        reasons.emplace_back("fixed network registry_uri in simulation.yaml");
+    }
+    else if (cfg.registry_uri && !cfg.registry_uri->empty())
+    {
+        reasons.emplace_back("fixed registry_uri in simulation.yaml");
+    }
+    if (!host.external_registry_uri.empty())
+    {
+        reasons.emplace_back("--external-registry");
+    }
+    if (!cfg.faults.empty())
+    {
+        reasons.emplace_back("CAN faults in simulation.yaml");
+    }
+    if (!sc.faults.empty())
+    {
+        reasons.emplace_back("CAN faults in the scenario");
+    }
+    if (!intent.faults.empty())
+    {
+        reasons.emplace_back("CAN faults in the run request");
+    }
+    if (intent.after_scenario == config::AfterScenario::Pause)
+    {
+        reasons.emplace_back("--after-scenario pause");
+    }
+    if (reasons.empty())
+    {
+        return {};
+    }
+    std::string out = "scenario peer actions are not supported with ";
+    for (std::size_t i = 0; i < reasons.size(); ++i)
+    {
+        if (i > 0)
+        {
+            out += "; ";
+        }
+        out += reasons[i];
+    }
+    return out;
+}
+
 /// --scenario: reads the scenario file and checks it against the participants of `report`.
 /// @returns the usage errors that only the scenario can tell (ScenarioRead::usage_errors); then
 /// `report` has no scenario.
@@ -1763,12 +1828,10 @@ Checked detail::check_file_with_starts(const RunRequest& request, const CheckOpt
             report.findings.push_back(config::Finding{config::Severity::Error, "scenario-peer", std::move(message), 0,
                                                       std::move(participant), "", "", report.scenario->file});
         };
-        if (!report.outside.empty() || !intent.connect.empty() || report.time_lock.locked || intent.detailed_can ||
-            config::registry_on_network(cfg) || (cfg.registry_uri && !cfg.registry_uri->empty()) ||
-            !host.external_registry_uri.empty() || !cfg.faults.empty() || !sc.faults.empty() ||
-            !intent.faults.empty() || intent.after_scenario == config::AfterScenario::Pause)
+        if (std::string reason = scenario_peer_incompatibility_message(report, cfg, sc, intent, host);
+            !reason.empty())
         {
-            reject("scenario peer actions require local pure SIL, simple buses and no handover or faults", first);
+            reject(std::move(reason), first);
         }
         for (std::size_t i = 0; i < cfg.participants.size(); ++i)
         {

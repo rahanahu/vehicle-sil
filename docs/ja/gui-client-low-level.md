@@ -134,7 +134,7 @@
 | --- | --- |
 | 型 | `ClientVariables`（`state`、`operations`、`watchProblem`、`watch`、`enqueue`、`write`、`bind`） |
 | 型 | `VariableWatch`（`values`、`value`、`history`、`close`） |
-| 型 | `VariablesState`、`VariablesStatus`、`VariablePeer`、`VariableInfo`（`builtin` を含む）、`VariableRef`、`VariableValue`、`WatchOptions`、`WatchValues`、`VariableReading`、`HistoryPoint` |
+| 型 | `VariablesState`、`VariablesStatus`、`VariablePeer`、`VariableInfo`（`builtin` を含む）、`VariableRef`、`VariableValue`、`WatchOptions`、`WatchValues`、`VariableReading`、`HistoryPoint`、`WaveformGapKind` |
 | 型 | `QueuedOperation`（`session`、`seq`、`applied(options?)`）、`WriteOptions`（`instance`、`atMs`、`late`、`timeoutMs`、`keepalive`、`signal`）、`WriteWaitOptions`（`timeoutMs`、`signal`）、`OperationView`、`OperationPeer`、`WatchProblem` |
 | クラス | `WriteError` |
 | 定数 | `WATCH_PERIOD_MS`（`100`）、`WATCH_PERIODS_MS`、`WRITE_TIMEOUT_MS`（`10_000`）、`HISTORY_MAX`、`HISTORY_TOTAL_MAX`、`OPERATIONS_KEPT` |
@@ -208,7 +208,7 @@
 | 変数と CAN の API の形 | `VariablesSummary`、`VariableSummary`、`ValuesMessage`、`OperationReport`、`VariableAvailability`、`WatchMessage`、`WriteAnswer`、`CanServerLimits`、`CanStatusMessage`、`CanFramesMessage`、`CanFrameTuple`、`WatchCanMessage`、`CanMonitorResponse`、`CanMonitorStartRequest`、`CanRetention`、`CanNetworkSummary`、`CanRunSummaryResponse`、`CanQueryFrameItem`、`CanQueryJ1939`、`CanFramesQueryResponse`、`CanBucketItem`、`CanBucketsResponse`、`CanLatestApiEntry`、`CanLatestResponse`、`CanFilterParams`、`CanFramesQueryParams`、`CanBucketsQueryParams`、`CanLatestQueryParams`、`CanRequestOptions`、`CanScanDirection`、`CanJ1939*`（メッセージ・詳細・フィルター・状態・トランスポート・構成フレーム型）、`CanCodec*`（一覧・登録・解除・デコード・信号・競合・不正型）、`CanExport*`（生成・レスポンス・スコープ・レポート・欠落・変換型） |
 | Vector XL 直結診断（`front.direct`） | `DirectRequestOptions`、`DirectCandidate`、`DirectList`、`DirectSelection`、`DirectChannel`、`DirectPreparation`、`DirectStarted`、`DirectTargetState`、`DirectTarget`、`DirectStatus`、`DirectStopRequest`、`DirectStopRequestStatus`、`DirectStopReleaseStatus`、`DirectStopResult`、`DirectStopResponse` |
 | ダッシュボードのファイル（`dashboard(file)`） | `DashboardResponse`、`DashboardFile`、`DashboardFileSection`、`DashboardFileItem`、`DashboardFileError`、`DashboardPanelModule`、`DashboardVariable`、`DashboardSpan` |
-| シナリオ（`--scenario`、`scenarios(file)`、`saveScenario()`、`recording()`） | `ScenarioStep`、`ScenarioStepStatus`、`ScenarioStatus`、`ScenarioCallFrame`、`ScenarioParamType`、`CheckScenario`、`CheckScenarioCaseDetail`、`CheckScenarioParam`、`CheckScenarioParamMeta`、`ScenarioResult`、`SummaryScenario`（任意の `handed_over`・`case`・`params` を含む）、`ScenarioList`、`ScenarioFile`、`ScenarioSaveRequest`、`ScenarioSaveResponse`、`Recording`（`end_ms: number \| null` を含む） |
+| シナリオ（`--scenario`、`scenarios(file)`、`saveScenario()`、`recording()`） | `ScenarioStep`、`ScenarioStepStatus`、`ScenarioStepFailure`、`ScenarioStepFailureScalar`、`ScenarioStepFailedCondition`、`ScenarioStepExpectedComparison`、`ScenarioStepComparedValue`、`ScenarioStepFailedWrite`、`ScenarioStepCanEvidence`、`ScenarioStepCanSignalEvidence`、`ScenarioStatus`、`ScenarioCallFrame`、`ScenarioParamType`、`CheckScenario`、`CheckScenarioCaseDetail`、`CheckScenarioParam`、`CheckScenarioParamMeta`、`ScenarioResult`、`SummaryScenario`（任意の `handed_over`・`case`・`params` を含む）、`ScenarioList`、`ScenarioFile`、`ScenarioSaveRequest`、`ScenarioSaveResponse`、`Recording`（`end_ms: number \| null` を含む） |
 | リクエストの形 | `AfterScenario`、`CheckRequest`、`CheckTextRequest`、`DescribeRequest`、`PrepareRequest`、`SaveConfigRequest`、`ScenarioSaveRequest`、`RunRequest`、`SessionIntent`、`ConnectionsRequest`、`Speed`、`StopRequest`、`StopSessionRequestBody`、`TimeCommand` |
 | 設定ファイルの一覧 | `ConfigList`、`ConfigFile`、`ConfigText`、`SavedConfig` |
 | エラーの形 | `ServerProblem` |
@@ -222,17 +222,44 @@
 
 | 種類 | 名前 |
 | --- | --- |
-| 関数（`./ui`） | `createWaveforms(clientOrFront, options?)`、`createVariableEditor(front, ref, options?)`、`createMomentary(front, ref, options?)`、`bindMomentary(control, element, options?)` |
+| 関数（`./ui`） | `createWaveforms(clientOrFront, options?)`、`toWaveformSegments(points, options?)`、`createVariableEditor(front, ref, options?)`、`createMomentary(front, ref, options?)`、`bindMomentary(control, element, options?)`、`bindActionButton(front, button, options)`、`bindNumberInput(front, ref, options)` |
+| 関数（個別 peer 制御補助、`./ui`） | `createPeerOpTracker(front)`、`createPeerControlView(front, options?)`、`parseExplicitInitialInputs(rawText)` |
 | 関数（シナリオ補助、`./ui`） | `checkSelectionGuidance`、`caseOptionsFor`、`buildScenarioParamRows`、`parseScenarioParamText`、`controlKindFor`、`coerceSelectParamValue`、`normalizeProvenance`、`formatParamValue`、`isParamRecord` |
 | 関数（時刻入力検証補助、`./ui`） | `parseRunUntilMsText`、`validateRunUntilMs` |
 | 定数（時刻入力検証補助、`./ui`） | `DEFAULT_RUN_UNTIL_MS_MAX` |
 | 関数（バスゲート補助、`./ui`） | `busGateVariableName`、`parseBusGateVariable`、`isBusGateVariableName`、`discoverPeerBusGates`、`discoverBusGateNetworks`、`computeBusGateState`、`busGateWritesForMode`、`createBusGates` |
 | 関数（Vector XL 直結診断、`./ui`） | `createDirectDiagnostics` |
 | 定数（バスゲート補助、`./ui`） | `ECU_CONNECTED_VARIABLE`、`ECU_BUS_PREFIX`、`BUS_GATE_MODES` |
-| 型（`./ui`） | `Waveforms`、`WaveformSeries`、`VariableEditor`、`VariableEditorOptions`（`periodMs`、`visible`）、`VariableEditorState`、`MomentaryControl`、`MomentaryOptions`、`MomentaryState`、`BindMomentaryOptions`、`CaseOption`、`ParamControlKind`、`ParamInvalidReason`、`ParamProvenance`、`ParamRow`、`ScenarioParamParseResult`、`SelectionGuidance`、`RunUntilValidationResult`、`BusGateAxis`、`BusGateTargetMode`、`BusGateMode`、`ParsedBusGateVariable`、`BusGateNetwork`、`PeerBusGates`、`BusGateState`、`BusGateFilter`、`BusGatesController`、`BusGatesOptions`、`BusGatesSnapshot`、`BusGateRowState`、`BusGateTargetPin`、`BusGateSelectOptions`、`BusGateWriteQueued`、`BusGateWriteOutcome`、`DirectDiagnosticsController`、`DirectDiagnosticsOptions`、`DirectDiagnosticsSnapshot`、`DirectPreparedChoice`、`DirectRefreshTrigger`、`DirectStartOptions`、`DirectStopAllOptions`、`DirectStopOutcome`、`DirectStopPlan` |
+| 型（`./ui`） | `Waveforms`、`WaveformSeries`、`WaveformSegment`、`WaveformSegmentPoint`、`WaveformSegmentOptions`、`HistoryPoint`、`WaveformGapKind`、`VariableEditor`、`VariableEditorOptions`（`periodMs`、`visible`）、`VariableEditorState`、`MomentaryControl`、`MomentaryOptions`、`MomentaryState`、`BindMomentaryOptions`、`ActionButtonCommitInfo`、`ActionButtonPin`、`ActionButtonScope`、`BindActionButtonOptions`、`BindNumberInputOptions`、`NumberInputInvalidDetail`、`PeerOpPhase`、`PeerOpProblem`、`PeerOpState`、`PeerOpTracker`、`PeerActionOutcome`、`PeerActionPin`、`PeerControlBindButtonOptions`、`PeerControlRow`、`PeerControlSnapshot`、`PeerControlStatusKind`、`PeerControlView`、`PeerControlViewOptions`、`CaseOption`、`ParamControlKind`、`ParamInvalidReason`、`ParamProvenance`、`ParamRow`、`ScenarioParamParseResult`、`SelectionGuidance`、`RunUntilValidationResult`、`BusGateAxis`、`BusGateTargetMode`、`BusGateMode`、`ParsedBusGateVariable`、`BusGateNetwork`、`PeerBusGates`、`BusGateState`、`BusGateFilter`、`BusGatesController`、`BusGatesOptions`、`BusGatesSnapshot`、`BusGateRowState`、`BusGateTargetPin`、`BusGateSelectOptions`、`BusGateBindButtonOptions`、`BusGateWriteQueued`、`BusGateWriteOutcome`、`DirectDiagnosticsController`、`DirectDiagnosticsOptions`、`DirectDiagnosticsSnapshot`、`DirectPreparedChoice`、`DirectRefreshTrigger`、`DirectStartOptions`、`DirectStopAllOptions`、`DirectStopOutcome`、`DirectStopPlan` |
 | 関数・型（`./panel`） | `definePanel`、`mountPanel`、`createPanelVariableHandle`、`DashboardPanelProps`、`PanelContext`、`PanelVariableHandle`、`PanelVariableSnapshot` |
 
 `createWaveforms` は `Front` と `GuiClient` のどちらでも受け取り、選択順に各信号の履歴を返します。`setSignals()` には `"ECU.variable"` 文字列または `VariableRef` を渡せます。選択を変更しても共通の信号の履歴を保持し、実行が替わると履歴を消します。既定は信号ごとに 600 点です。点の描画と別タブ間の同期は画面で行います。
+
+欠測を補間せず描画するには、`series.points`（`readonly HistoryPoint[]`）を `toWaveformSegments(points, { fromMs?, toMs?, booleanAsNumber? }?)` に渡します。**点**と**区間**の型差を区別して扱ってください。
+
+- 点（`HistoryPoint`）側では、連続性の区切りを `gapBefore?: true`（真偽フラグ。区切り時のみ存在）と `gapKind?: WaveformGapKind`（`'peer-change' | 'peer-disconnected' | 'resync' | 'unavailable'`）で表します。
+- 戻り値の区間（`WaveformSegment`）側では、`gapBefore?: WaveformGapKind` が区切り原因そのものを持ちます（区切りなし、または上流の `gapBefore: true` を伴わない単独 `null`・非有限値・除外 bool による分割時は省略）。上流の区切りがスキップ対象点（`null`・非有限値・除外 bool）に落ちた場合、`gapKind` は次の有効区間まで引き継がれます（`toMs` より後の場合を除く）。
+- ECU が停止して同じ数値で再起動した場合（例: 停止前 `20`、再起動後 `20`）でも、再起動後の点に `gapBefore: true`・`gapKind: 'peer-change'` が付くため、`toWaveformSegments()` は欠測区間をまたいで線を結ばず 2 区間に分割します。
+
+```ts
+import { toWaveformSegments } from '@vehicle-sil/gui-client/ui';
+
+const segments = toWaveformSegments([
+  { sampleMs: 100, value: 20 },
+  { sampleMs: 300, value: 20, gapBefore: true, gapKind: 'peer-change' },
+]);
+// segments.length === 2
+// segments[0] -> { points: [{ sampleMs: 100, value: 20, raw: 20 }] }
+// segments[1] -> { points: [{ sampleMs: 300, value: 20, raw: 20 }], gapBefore: 'peer-change' }
+```
+
+バス別ゲート（`createBusGates` / `computeBusGateState`）では、表示名と SDK の `BusGateMode` を混同せず、次の 3 区分を分けて扱ってください。
+
+1. **通常 4 モード（`BusGateMode`）**: `'connected' | 'rx-cut' | 'tx-cut' | 'disconnected'`（値到着前は `'unknown'`）。
+2. **親 ECU による全体遮断（`row.state.overriddenByEcu === true`）**: `ecu.connected === false` の間、実効 TX/RX はともに `false` になりますが、`row.state.mode` には個別バスの設定値がそのまま保持されます。標準 Angular GUI の表示名 `'ecu-disconnected'`（「ECU全体断中」）は UI 表示ラベルであり、`BusGateMode` の値ではありません。
+3. **ECU 切断（`row.block === 'peer-disconnected'`）**: ECU が Control Server と切断されている状態（`canWrite === false`）で、`state.overriddenByEcu` とは別区分です。
+
+`createPeerControlView(front, { tracker?, filterPeer? })`（`tracker` 省略時は内部所有の `PeerOpTracker` を自動生成・`close()` 時に破棄し、`executeAction()`・`clearProblem()`・`bindButton(button, { peer, startOptions?, isValid?, onCommit?, onResult?, onError?, signal?, root? })` を提供）と `createBusGates(front, options?)`（`bindButton(button, { peer, network, mode, isValid?, onCommit?, onError?, signal?, root? })`）はいずれも共通のジェスチャ固定エンジンを使い、同一 `<button>` への再バインドは既存バインドを自動置換し、`close()` で全ボタンを自動解除し、閉じたコントローラ・`Front` や中断済み `signal` では安全に no-op 解除関数を返します。React ではボタン専用コンポーネント＋`useEffect`（またはキー別の安定キャッシュ済みコールバック ref）で結線し、押下中に解除・再結線してクリックを消失させるインラインコールバック ref は避けてください。
 
 `createVariableEditor(front, ref, options?)` は `"ECU.variable"` または `VariableRef` と任意の `VariableEditorOptions`（`{ periodMs?, visible? }`、`visible` の既定は `false`）を受け取り、変数の定義、表示値、書き込みの結果を `state` に公開します。数値・真偽値・列挙値を定義に照らして検査します。真偽値は適用の通知を受けてから、読み戻しが届くまで最長 500 ms、次の操作を待ちます。`visible: true` または `setVisible(true)` で値の購読を切り替え、使い終えたら両方とも `close()` を呼びます。
 

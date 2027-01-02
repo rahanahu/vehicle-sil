@@ -223,7 +223,11 @@ Both the **Standard** dashboard view (`dashboard-spec.ts` / `dashboard-view.ts`)
 
 - **Atomic per-bus mode switching and bus-kind badges**: each bus row resolves its `<network>` against the active configuration's network kinds to display an explicit **`CAN` / `LIN` / `ETH`** bus-kind badge (omitted when unknown), renders 4 mutually exclusive mode buttons (**Connect**, **Cut RX only**, **Cut TX only**, **Disconnect both**), a status badge (**Connected**, **RX cut (TX active)**, **TX cut**, **TX and RX cut**, or **ECU disconnected**), and effective `TX`/`RX` indicators. Selecting a mode dispatches one atomic batched `POST /api/write` (`client.variables.enqueue`) for `connected`, `tx`, and `rx` together so transitions have no intermediate 1-step glitches.
 - **RX-only TX-buffer protection**: when testing receive timeouts, choose **Cut RX only** (`connected: true, tx: true, rx: false`) so `TX` stays active and sender `TxConfirmation` mailboxes do not stall.
-- **Parent `ecu.connected = false` override**: when the ECU-wide `ecu.connected` switch is `false`, all per-bus gates are overridden (effective TX and RX are both cut), and the row explicitly shows **ECU disconnected** with an override warning rather than a misleading "Connected" status. Pending and displayed write states reset cleanly on run stop, `run_id` change, or disconnect.
+- **Three status categories (do not confuse UI labels with `BusGateMode`)**:
+  1. **Normal 4 modes (`BusGateMode`)**: `'connected'`, `'rx-cut'`, `'tx-cut'`, and `'disconnected'` (plus `'unknown'` before readings arrive).
+  2. **Parent `ecu.connected = false` override (`state.overriddenByEcu === true`)**: when the ECU-wide `ecu.connected` switch is `false`, all per-bus gates are overridden (effective TX and RX are both cut), and the standard Angular GUI shows status label **`ecu-disconnected`** (**ECU disconnected**) with an override warning rather than a misleading "Connected" status. The underlying per-bus `state.mode` setting is preserved (`'ecu-disconnected'` is a UI status label, not a `BusGateMode` value).
+  3. **ECU Control disconnect (`block === 'peer-disconnected'`)**: when the ECU is disconnected from the Control Server, the row shows status **`peer-disconnected`** and disables writes—distinct from `state.overriddenByEcu`.
+- Pending and displayed write states reset cleanly on run stop, `run_id` change, or disconnect.
 
 ### Widget kinds
 
@@ -235,7 +239,7 @@ Both the **Standard** dashboard view (`dashboard-spec.ts` / `dashboard-view.ts`)
 | Switch | `switch` | A writable bool. Writes as soon as you click it |
 | Lamp | `lamp` | A read-only bool. Shows whether it is lit by fill and text (**On**, **Off**) as well as color |
 | Choice | `select` | A writable enum. Writes only when you open the list and select an item (arrow keys or typing on the closed list do not write) |
-| Chart | `graph` | A number over time (the horizontal axis is the virtual time of the step in which the value was read). Also shows the last value and its unit. The client library keeps the history; the chart draws the last 600 points while visible |
+| Chart | `graph` | A number over time (the horizontal axis is the virtual time of the step in which the value was read). Also shows the last value and its unit. The client library keeps the history; the chart draws the last 600 points (configurable via `options.points`) and automatically retains history for up to 32 recently viewed signals per run across route switches, filters, and scrolling |
 
 ### Default widgets
 
@@ -296,6 +300,8 @@ When reading values keeps failing (the Control Server does not answer before its
 **A variable the ECU does not use now**: when an ECU reports that it does not use a variable (for example because of its configuration), the widget's frame gets `data-availability="inactive"`, its value and controls are dimmed, and its heading says so (a small mark whose title is "Not used by this ECU now"; screen readers also hear it with the control's description). This is information only: the controls stay enabled and a write is sent as for any other variable, and values keep arriving. A variable whose availability is not known yet is shown as usual.
 
 **Keeping the load down**: widgets watch values only while they are visible on the screen (and a little beyond). Even with hundreds of variables laid out, only the visible widgets receive values. The Variables screen also creates a widget only when it first comes within about one screen height of the visible area; until then, a frame with the variable's name stands in its place, so finding the name in the page still works.
+
+**Automatic waveform history retention (LRU 32)**: displayed `graph` widgets automatically retain up to 32 recently viewed signals per run in LRU (least-recently-used) order so waveforms—including ECU stop/restart continuity gaps and custom `options.points` lengths—survive switching to **Run** (`/`), switching between **Standard** and **Workbench** views, name or ECU pill filtering, and scrolling off-screen in large (>64-variable) catalogs. Viewing a 33rd distinct signal automatically evicts the least-recently viewed entry and releases its off-screen buffer immediately so returning later starts fresh instead of drawing a fake continuous line across missed samples. When at least one signal is retained for the current run, the `/variables` toolbar shows **Retained: N/32** (with a tooltip describing the automatic LRU eviction rule) and a **Clear history** button that immediately releases all background retention watches. Retention clears automatically on Run switch or Reset, remains available while inspecting the same ended run, and stays hidden/inactive when idle or viewing a different configuration file.
 
 **Operation**: everything can be operated with the keyboard. For screen readers, a widget is a group named after the variable, and its controls are also named after the variable (a slider reads its value with the unit). Values that change quickly do not get `aria-live`. Widgets are laid out at their own width and work at any window width from 360 px up to full screen.
 

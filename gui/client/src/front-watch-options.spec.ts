@@ -235,10 +235,9 @@ describe('the front door: live watch and batch period options', () => {
           variables: [{ peer: 'Engine', name: 'engine.offset' }],
           period_ms: 20,
         },
-        { type: 'unwatch', id: 1 },
         {
           type: 'watch',
-          id: 3,
+          id: 1,
           variables: [{ peer: 'Engine', name: 'engine.speed' }],
           period_ms: 100,
         },
@@ -260,12 +259,12 @@ describe('the front door: live watch and batch period options', () => {
       stopFast();
       stopFast(); // duplicate unsubscribe is a no-op
       await Promise.resolve();
-      expect(watchMessages(rig.socket).slice(4)).toEqual([
+      expect(watchMessages(rig.socket).slice(3)).toEqual([
         { type: 'unwatch', id: 2 },
-        { type: 'unwatch', id: 3 },
+        { type: 'unwatch', id: 1 },
         {
           type: 'watch',
-          id: 4,
+          id: 3,
           variables: [
             { peer: 'Engine', name: 'engine.offset' },
             { peer: 'Engine', name: 'engine.speed' },
@@ -278,7 +277,7 @@ describe('the front door: live watch and batch period options', () => {
       stopSlow();
       stopOther();
       await Promise.resolve();
-      expect(watchMessages(rig.socket).slice(7)).toEqual([{ type: 'unwatch', id: 4 }]);
+      expect(watchMessages(rig.socket).slice(6)).toEqual([{ type: 'unwatch', id: 3 }]);
     });
 
     it('honors watchPeriodMs, slower-than-default periodMs, multi-tier step-down, and duplicate listener refs', async () => {

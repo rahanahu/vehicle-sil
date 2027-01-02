@@ -143,6 +143,8 @@ Notes on individual keys:
 | Participants on other computers join too | Write an address such as `silkit://0.0.0.0:8500`. Participants on this computer get a URI with `127.0.0.1`. |
 | Not a loopback address (`127.x.x.x`, `[::1]`, `localhost`) | The check reports the note `registry-on-network`, and `run` passes the environment variable `VEHICLE_SIL_LISTEN_ON_NETWORK=1` to the participants it starts (see "Listen addresses" in [simulation-run.md](simulation-run.md#listen-addresses)). |
 
+- **Constraint on individual ECU `stop`/`start` and persistent `serve`**: specifying a fixed `registry_uri`—even a loopback address such as `silkit://127.0.0.1:8500`—makes the configuration ineligible for persistent multi-run `serve` (`hot_eligibility.reason: "fixed-registry"`, falling back to single-run `serve --once`) and disables individual ECU `start`/`stop` control (scenario `start`/`stop` steps fail `check` with `scenario-peer`, and GUI/Control API individual peer start/stop reports `409 launcher-unsupported`). Omit `registry_uri` when you need individual ECU `start`/`stop` in local pure-SIL runs.
+
 For the steps to let participants join from other computers, see the guide [Run on several computers](howto/multi-pc.md).
 
 **`time_step_ms`** sets the controller’s virtual-time step. If omitted, the launcher resolves it from the greatest common divisor of 10 ms, the active ECU periods and the requested stop time, when supplied. When the step is fixed, `check` and `run` report `stop-not-on-step` if the requested stop time is off that grid.

@@ -291,7 +291,15 @@ void detail::RunControlsAccess::open_peer_op_intake(RunControls& controls)
             (p == Phase::Waiting || p == Phase::Running) && facts.situation.stage == ControlStage::Attached)
         {
             controls.peer_op_intake_open_ = true;
+            controls.peer_op_disabled_reason_.clear();
         }
+    });
+}
+
+void detail::RunControlsAccess::set_peer_op_disabled_reason(RunControls& controls, std::string reason)
+{
+    controls.time_.look([&controls, &reason](const TimeFacts&) {
+        controls.peer_op_disabled_reason_ = std::move(reason);
     });
 }
 
@@ -454,7 +462,9 @@ PeerStopIntake RunControls::request_peer_stop(PeerStopRequest request)
         if (!peer_op_intake_open_)
         {
             intake.rejection = PeerStopRejection::UnsupportedRun;
-            intake.detail = "this run does not accept individual peer stops";
+            intake.detail = peer_op_disabled_reason_.empty()
+                                ? std::string("this run does not accept individual peer stops")
+                                : "this run does not accept individual peer stops: " + peer_op_disabled_reason_;
             return;
         }
         if (peer_op_busy_)
@@ -497,7 +507,9 @@ PeerStartIntake RunControls::check_peer_start(const TimeFacts& facts) const
     if (!peer_op_intake_open_)
     {
         return {false, PeerStartRejection::UnsupportedRun,
-                "this run does not accept mid-run individual peer starts"};
+                peer_op_disabled_reason_.empty()
+                    ? std::string("this run does not accept mid-run individual peer starts")
+                    : "this run does not accept mid-run individual peer starts: " + peer_op_disabled_reason_};
     }
     if (peer_op_busy_)
     {
@@ -622,8 +634,8 @@ Command RunControls::submit_dynamic_scenario(const DynamicScenarioRequest& reque
         if (snap.holding)
         {
             return refuse(reason::kNotSetUp,
-                          "the simulation is held before its first step (--start-paused): resume or step it first "
-                          "before sending run_scenario");
+                          "the simulation is held before its first step (--start-paused): resume it first so the "
+                          "dynamic scenario can advance (a step leaves step-0 hold but keeps the simulation paused)");
         }
         return refuse(reason::kNotSetUp,
                       "the simulation is not running yet: wait for phase 'running' before sending run_scenario");

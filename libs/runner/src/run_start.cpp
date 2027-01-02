@@ -1200,6 +1200,10 @@ bool RunStart::wait_for_start(SimulationController& controller, control_silkit::
     {
         RunControlsAccess::open_peer_op_intake(ctx_.controls);
     }
+    else
+    {
+        RunControlsAccess::set_peer_op_disabled_reason(ctx_.controls, ctx_.plan.peer_control_disabled_reason);
+    }
     if (ctx_.plan.allow_scenarios)
     {
         scenario_.start_dynamic(controller, transport);

@@ -6,7 +6,6 @@ import { ActionError, watch, type Front, type PeerStartOptions, type RunTarget }
 import { runOutcome } from '../low';
 import {
   createPeerControlView,
-  createPeerOpTracker,
   parseExplicitInitialInputs,
   type PeerControlStatusKind,
   type PeerOpPhase,
@@ -14,12 +13,7 @@ import {
 import type { PeerControlOutcome, VsilPeerEventMap } from './contracts';
 import { Part, h, isQuietReason, parseQuietAttr, setData } from './part';
 import { onReasonTextChange, reasonText } from './reasons';
-import {
-  bindPinnedPeerToggleButton,
-  createStatusPinTracker,
-  sameRunTarget,
-  type PeerTogglePin,
-} from './target-pin';
+import { sameRunTarget } from './target-pin';
 import { onUiTextChange, uiText } from './ui-text';
 
 type RestartInputMode = 'reset' | 'keep' | 'explicit';
@@ -168,12 +162,8 @@ export class VsilPeerControlsElement extends Part {
   protected draw(client: Front, root: HTMLElement, alive: () => boolean): void {
     const filterPeer = this.getAttribute('peer')?.trim() || null;
     const low = tryGetLowClient(client);
-    const pinTracker = createStatusPinTracker(client);
-    const opTracker = createPeerOpTracker(client);
-    const view = createPeerControlView(client, { tracker: opTracker, filterPeer });
-    this.own(pinTracker.stop);
+    const view = createPeerControlView(client, { filterPeer });
     this.own(() => view.close());
-    this.own(() => opTracker.close());
 
     const list = h('ul', { class: 'vsil-peer-list' });
     const emptyNote = h('small', { class: 'vsil-note vsil-peer-empty' }, uiText('no-peers'));
@@ -195,8 +185,6 @@ export class VsilPeerControlsElement extends Part {
     const peerModes = new Map<string, RestartInputMode>();
     const peerExplicitTexts = new Map<string, string>();
     const peerLocalErrors = new Map<string, string>();
-    const lastLaunchEpochs = new Map<string, number>();
-    const transientInvalidated = new Set<string>();
 
     const currentRunTarget = (): RunTarget | null =>
       low?.session.currentTarget() ?? client.status.get().target;
@@ -280,43 +268,12 @@ export class VsilPeerControlsElement extends Part {
       );
     };
 
-    const currentOpFor = (peerName: string): 'start' | 'stop' | null => {
-      if (transientInvalidated.has(peerName)) return null;
-      return view.state.get().peer(peerName).action;
-    };
-
-    const invokePin = (row: PeerRowDom, pin: PeerTogglePin): void => {
-      if (!alive()) return;
+    const resolveStartOptions = (row: PeerRowDom): PeerStartOptions | null | undefined => {
       row.localError = null;
       peerLocalErrors.delete(row.peer);
-      if (pin.op === 'stop') {
-        if (!pin.peerTarget) return;
-        void opTracker
-          .stop(row.peer, pin.target, pin.peerTarget)
-          .then((result) => {
-            if (result !== null) {
-              emitOutcome({ ok: true, op: 'stop', peer: row.peer, result });
-            }
-          })
-          .catch((error: unknown) => {
-            const actionErr =
-              error instanceof ActionError
-                ? error
-                : new ActionError(
-                    'failed',
-                    error instanceof Error ? error.message : String(error),
-                    'unknown',
-                  );
-            emitOutcome({ ok: false, op: 'stop', peer: row.peer, error: actionErr });
-          });
-        return;
-      }
-
       const mode = row.modeSelect.value as RestartInputMode;
-      let startOpts: PeerStartOptions | undefined;
-      if (mode === 'keep') {
-        startOpts = { keepInputs: 'all' };
-      } else if (mode === 'explicit') {
+      if (mode === 'keep') return { keepInputs: 'all' };
+      if (mode === 'explicit') {
         const parsed = parseExplicitInitialInputs(row.explicitInput.value);
         if (!parsed.ok) {
           row.localError = parsed.message;
@@ -328,28 +285,11 @@ export class VsilPeerControlsElement extends Part {
             peer: row.peer,
             error: new ActionError('invalid-argument', parsed.message, 'refused'),
           });
-          return;
+          return null;
         }
-        startOpts = Object.keys(parsed.inputs).length > 0 ? { initialInputs: parsed.inputs } : {};
+        return Object.keys(parsed.inputs).length > 0 ? { initialInputs: parsed.inputs } : {};
       }
-      void opTracker
-        .start(row.peer, pin.target, startOpts)
-        .then((result) => {
-          if (result !== null) {
-            emitOutcome({ ok: true, op: 'start', peer: row.peer, result });
-          }
-        })
-        .catch((error: unknown) => {
-          const actionErr =
-            error instanceof ActionError
-              ? error
-              : new ActionError(
-                  'failed',
-                  error instanceof Error ? error.message : String(error),
-                  'unknown',
-                );
-          emitOutcome({ ok: false, op: 'start', peer: row.peer, error: actionErr });
-        });
+      return undefined;
     };
 
     const createRow = (peerName: string): PeerRowDom => {
@@ -428,14 +368,16 @@ export class VsilPeerControlsElement extends Part {
           render();
         }
       });
-      const unbindPin = bindPinnedPeerToggleButton({
-        button,
-        root,
-        tracker: pinTracker,
-        alive,
+      const unbindPin = view.bindButton(button, {
         peer: peerName,
-        currentOp: () => currentOpFor(peerName),
-        onCommit: (pin) => invokePin(row, pin),
+        root,
+        isValid: () => alive(),
+        startOptions: () => resolveStartOptions(row),
+        onResult: (outcome) => {
+          row.localError = null;
+          peerLocalErrors.delete(row.peer);
+          emitOutcome(outcome);
+        },
       });
       (row as { unbindPin: () => void }).unbindPin = unbindPin;
       return row;
@@ -460,16 +402,19 @@ export class VsilPeerControlsElement extends Part {
       // Add/order rows cleanly.
       for (const rowView of snap.peers) {
         const { name, controllable, connected, launching, state, action, canAct, op } = rowView;
-        const prevLaunchEpoch = lastLaunchEpochs.get(name);
-        if (prevLaunchEpoch !== undefined && prevLaunchEpoch !== rowView.launchEpoch) {
-          transientInvalidated.add(name);
-        }
-        lastLaunchEpochs.set(name, rowView.launchEpoch);
         let row = rows.get(name);
         if (!row) {
           row = createRow(name);
           rows.set(name, row);
           list.append(row.li);
+        }
+
+        if (
+          (connected || op.busy || launching) &&
+          (row.localError !== null || peerLocalErrors.has(name))
+        ) {
+          row.localError = null;
+          peerLocalErrors.delete(name);
         }
 
         row.li.dataset['state'] = rowDatasetState(state);
@@ -517,11 +462,6 @@ export class VsilPeerControlsElement extends Part {
       emptyNote.hidden = snap.peers.length > 0;
       setData(this, 'count', String(snap.peers.length));
       setData(this, 'reason', blocked ? blocked.code : null);
-      try {
-        pinTracker.notify();
-      } finally {
-        transientInvalidated.clear();
-      }
     };
 
     const onRunBoundarySource = (): void => {
@@ -539,13 +479,10 @@ export class VsilPeerControlsElement extends Part {
     this.own(onReasonTextChange(render));
     this.own(onUiTextChange(render));
     this.own(() => {
-      for (const row of rows.values()) row.unbindPin();
       rows.clear();
       peerModes.clear();
       peerExplicitTexts.clear();
       peerLocalErrors.clear();
-      lastLaunchEpochs.clear();
-      transientInvalidated.clear();
       setData(this, 'count', null);
       setData(this, 'reason', null);
     });

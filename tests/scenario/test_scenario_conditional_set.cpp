@@ -1972,6 +1972,8 @@ TEST_CASE(scenario_if_after_start_unrelated_derived_before_p_survives_peer_disco
         CHECK(!dRun.steps[5].issued);
         CHECK(dRun.steps[5].condition != nullptr);
         CHECK(!dRun.steps[5].condition->matched);
+        CHECK(dRun.steps[5].message.find("derived variable invalid at 40 ms") != std::string::npos);
+        CHECK(dRun.steps[5].message.find("disconnected") == std::string::npos);
     }
 }
 

@@ -5656,6 +5656,261 @@ class TimelineFormat4GapsAndGenerationsTest(unittest.TestCase):
             self.assertEqual(parsed_win["series"][1]["gaps"][0]["kind"], "derived_invalid")
             self.assertIsNone(parsed_win["series"][1]["gaps"][0]["before_ms"])
 
+    def test_summary_and_stats_gaps_count_reasons_cli_and_python_s(self) -> None:
+        raw = _minimal_timeline(
+            vehicle_sil_timeline=4,
+            recorded_to_ms=200.0,
+            variables=[
+                {"name": "Engine.clean", "participant": "Engine", "type": "integer", "causality": "output", "watched": True},
+                {"name": "Engine.multi", "participant": "Engine", "type": "real", "causality": "output", "watched": True},
+                {"name": "Engine.empty", "participant": "Engine", "type": "real", "causality": "output", "watched": False},
+            ],
+            series=[
+                {
+                    "variable": "Engine.clean",
+                    "source": "sampled",
+                    "encoding": "changes",
+                    "columns": ["at_ms", "value"],
+                    "samples": 2,
+                    "first_ms": 0.0,
+                    "last_ms": 200.0,
+                    "not_applied_from": None,
+                    "points": [[0.0, 10], [50.0, 20]],
+                },
+                {
+                    "variable": "Engine.multi",
+                    "source": "sampled",
+                    "encoding": "changes",
+                    "columns": ["at_ms", "value"],
+                    "samples": 5,
+                    "first_ms": 0.0,
+                    "last_ms": 200.0,
+                    "not_applied_from": None,
+                    "points": [[0.0, 1.0], [40.0, 2.0], [90.0, 3.0], [140.0, 4.0]],
+                    "gaps": [
+                        {
+                            "after_ms": 10.0,
+                            "before_ms": 40.0,
+                            "kind": "peer_stopped",
+                            "from_generation": 1,
+                            "to_generation": 2,
+                        },
+                        {
+                            "after_ms": 60.0,
+                            "before_ms": 90.0,
+                            "kind": "derived_invalid",
+                            "from_generation": 2,
+                            "to_generation": 2,
+                        },
+                        {
+                            "after_ms": 110.0,
+                            "before_ms": 140.0,
+                            "kind": "derived_invalid",
+                            "from_generation": 2,
+                            "to_generation": 2,
+                        },
+                    ],
+                },
+            ],
+        )
+
+        tl = Timeline.from_dict(raw)
+        summ = tl.summary()
+        by_name = {item["name"]: item for item in summ["variables"]["items"]}
+
+        # 0 gaps -> gaps_count == 0, gap_reasons == {}
+        self.assertEqual(by_name["Engine.clean"]["gaps_count"], 0)
+        self.assertEqual(by_name["Engine.clean"]["gap_reasons"], {})
+
+        # Multiple gaps & multiple reasons -> exact count, deterministic sorted gap_reasons
+        self.assertEqual(by_name["Engine.multi"]["gaps_count"], len(tl.series_gaps("Engine.multi")))
+        self.assertEqual(by_name["Engine.multi"]["gaps_count"], 3)
+        self.assertEqual(
+            list(by_name["Engine.multi"]["gap_reasons"].items()),
+            [("derived_invalid", 2), ("peer_stopped", 1)],
+        )
+
+        # series is None -> gaps_count == 0, gap_reasons == {}
+        self.assertEqual(by_name["Engine.empty"]["gaps_count"], 0)
+        self.assertEqual(by_name["Engine.empty"]["gap_reasons"], {})
+
+        # Windowed stats() matches window() overlapping gaps exactly.
+        win_full_mid = tl.window(from_ms=50.0, to_ms=100.0, variables=["Engine.multi"])
+        st_mid = tl.stats(variables=["Engine.multi"], from_ms=50.0, to_ms=100.0)["items"][0]
+        self.assertEqual(st_mid["gaps_count"], len(win_full_mid["series"][0]["gaps"]))
+        self.assertEqual(st_mid["gaps_count"], 1)
+        self.assertEqual(st_mid["gap_reasons"], {"derived_invalid": 1})
+
+        # Boundary touch (to_ms == after_ms) does not overlap open interval (10, 40).
+        st_before = tl.stats(variables=["Engine.multi"], from_ms=0.0, to_ms=10.0)["items"][0]
+        win_before = tl.window(from_ms=0.0, to_ms=10.0, variables=["Engine.multi"])
+        self.assertEqual(st_before["gaps_count"], len(win_before["series"][0].get("gaps", [])))
+        self.assertEqual(st_before["gaps_count"], 0)
+        self.assertEqual(st_before["gap_reasons"], {})
+
+        # Wide sub-window intersecting all 3 gaps.
+        st_all = tl.stats(variables=["Engine.multi"], from_ms=20.0, to_ms=120.0)["items"][0]
+        self.assertEqual(st_all["gaps_count"], 3)
+        self.assertEqual(list(st_all["gap_reasons"].items()), [("derived_invalid", 2), ("peer_stopped", 1)])
+
+        # Half-open from_ms only / to_ms only.
+        st_from = tl.stats(variables=["Engine.multi"], from_ms=90.0)["items"][0]
+        self.assertEqual(st_from["gaps_count"], 1)
+        self.assertEqual(st_from["gap_reasons"], {"derived_invalid": 1})
+
+        st_to = tl.stats(variables=["Engine.multi"], to_ms=40.0)["items"][0]
+        self.assertEqual(st_to["gaps_count"], 1)
+        self.assertEqual(st_to["gap_reasons"], {"peer_stopped": 1})
+
+        # _print_timeline_summary text formatting: byte-identical when 0 gaps, fallback when gap_reasons missing.
+        synthetic_summary = {
+            "file": "synth.timeline.json",
+            "recorded_to_ms": 100.0,
+            "time_step_ms": 10.0,
+            "scenario": None,
+            "variables": {
+                "total": 4,
+                "truncated": False,
+                "items": [
+                    {
+                        "name": "A.zero",
+                        "initial": 1,
+                        "final": 2,
+                        "min": 1,
+                        "max": 2,
+                        "changes": 1,
+                        "last_change_ms": 10.0,
+                        "points": 2,
+                        "not_applied_count": 0,
+                        "gaps_count": 0,
+                        "gap_reasons": {},
+                    },
+                    {
+                        "name": "A.noreason",
+                        "initial": 1,
+                        "final": 1,
+                        "min": 1,
+                        "max": 1,
+                        "changes": 0,
+                        "last_change_ms": None,
+                        "points": 1,
+                        "not_applied_count": 1,
+                        "gaps_count": 2,
+                        "gap_reasons": {},
+                    },
+                    {
+                        "name": "A.none",
+                        "initial": 1,
+                        "final": 1,
+                        "min": 1,
+                        "max": 1,
+                        "changes": 0,
+                        "last_change_ms": None,
+                        "points": 1,
+                        "not_applied_count": 0,
+                        "gaps_count": None,
+                        "gap_reasons": {},
+                    },
+                    {
+                        "name": "A.bool",
+                        "initial": 1,
+                        "final": 1,
+                        "min": 1,
+                        "max": 1,
+                        "changes": 0,
+                        "last_change_ms": None,
+                        "points": 1,
+                        "not_applied_count": 0,
+                        "gaps_count": True,
+                        "gap_reasons": {},
+                    },
+                ],
+            },
+            "events": {"total": 0, "recording": "disabled"},
+            "can": {"total": 0, "recording": "disabled"},
+        }
+        buf_synth = io.StringIO()
+        with contextlib.redirect_stdout(buf_synth):
+            _print_timeline_summary(synthetic_summary)
+        synth_lines = buf_synth.getvalue().splitlines()
+        self.assertIn("  A.zero\t1 -> 2 [1..2]\tchanges=1 last=10 ms pts=2", synth_lines)
+        self.assertIn("  A.noreason\t1 -> 1 [1..1]\tchanges=0 last=- pts=1 not_applied=1 gaps=2", synth_lines)
+        self.assertIn("  A.none\t1 -> 1 [1..1]\tchanges=0 last=- pts=1", synth_lines)
+        self.assertIn("  A.bool\t1 -> 1 [1..1]\tchanges=0 last=- pts=1", synth_lines)
+
+        # CLI text + --json via `python -S -m vehicle_sil_control timeline summary` (zero gRPC).
+        with tempfile.TemporaryDirectory() as tmp:
+            tl_path = pathlib.Path(tmp) / "summary_gaps.timeline.json"
+            tl_path.write_text(json.dumps(raw), encoding="utf-8")
+            env = {**os.environ, "PYTHONPATH": str(_PYTHON_DIR)}
+
+            proc_txt = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "summary", str(tl_path)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_txt.returncode, 0, proc_txt.stderr)
+            lines_by_var = {}
+            for line in proc_txt.stdout.splitlines():
+                if line.startswith("  Engine."):
+                    lines_by_var[line.strip().split("\t", 1)[0]] = line
+            self.assertEqual(
+                lines_by_var["Engine.clean"],
+                "  Engine.clean\t10 -> 20 [10..20]\tchanges=1 last=50 ms pts=2",
+            )
+            self.assertNotIn("gaps=", lines_by_var["Engine.clean"])
+            self.assertEqual(
+                lines_by_var["Engine.empty"],
+                "  Engine.empty\t- -> -\tchanges=0 last=- pts=0",
+            )
+            self.assertNotIn("gaps=", lines_by_var["Engine.empty"])
+            self.assertEqual(
+                lines_by_var["Engine.multi"],
+                "  Engine.multi\t1 -> 4 [1..4]\tchanges=3 last=140 ms pts=4 gaps=3 (derived_invalid=2, peer_stopped=1)",
+            )
+
+            proc_json = subprocess.run(
+                [sys.executable, "-S", "-m", "vehicle_sil_control", "timeline", "summary", str(tl_path), "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_json.returncode, 0, proc_json.stderr)
+            parsed = json.loads(proc_json.stdout)
+            json_by_name = {item["name"]: item for item in parsed["variables"]["items"]}
+            self.assertEqual(json_by_name["Engine.clean"]["gaps_count"], 0)
+            self.assertEqual(json_by_name["Engine.clean"]["gap_reasons"], {})
+            self.assertEqual(json_by_name["Engine.empty"]["gaps_count"], 0)
+            self.assertEqual(json_by_name["Engine.empty"]["gap_reasons"], {})
+            self.assertEqual(json_by_name["Engine.multi"]["gaps_count"], 3)
+            self.assertEqual(
+                list(json_by_name["Engine.multi"]["gap_reasons"].items()),
+                [("derived_invalid", 2), ("peer_stopped", 1)],
+            )
+
+            # Confirm stdlib-only import path loads zero grpc modules under python -S.
+            probe = subprocess.run(
+                [
+                    sys.executable,
+                    "-S",
+                    "-c",
+                    (
+                        "import sys; from vehicle_sil_control import Timeline; "
+                        f"s = Timeline.load({str(tl_path)!r}).summary(); "
+                        "assert 'grpc' not in sys.modules; "
+                        "assert s['variables']['items'][1]['gaps_count'] == 3"
+                    ),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

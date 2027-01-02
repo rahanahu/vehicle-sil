@@ -507,6 +507,7 @@ When a run or test fails, switch to the `vehicle-sil-debug` workflow to inspect 
 
 - **Rerun cleanly**: Save the original scenario/config, variant, effective arguments, and external dependencies. Rerun a selected failure in a **new Run** with a **new output directory** (never overwrite originals). Use `rerun_args` directly (`shell=False`) from the original working directory; `rerun_command` is POSIX display only.
 - **Continuous batch runs**: Continue after a normal `FAIL` only after confirmed cleanup (no `reap_unconfirmed`) and readiness: `launcher_ends is False`, `active_run_id is None`, `launcher_allowed["run"]["ok"] is True`, and `launcher_state in ("ready", "unprepared")` (`"ready"` after `prepare()` on a hot-eligible config, `"unprepared"` without `prepare()`; reject `"cold_only"`, `"contaminated"`, `"running"`, `"ending"`, `"preparing"`, and `"ended"`). Never swallow `ServeError` (such as `reason="reap-unconfirmed"`) or an unconfirmed cleanup as an ordinary case failure and start the next case—abort the batch immediately, confirm `runner.returncode == 0` after `Serve` exits before recording overall PASS, never treat an unknown outcome as success, and exit non-zero on failure/error/inconclusive/unstarted (follow `examples/launch_control/continuous_cases.py`). Reusing one surviving Run after scenario end and exclusive-control release differs from a new Run: prior writes may arrive late and an earlier `FAIL` stays on the Run even if a later scenario passes.
+- **Dynamic scenarios (`run_scenario()`)**: After `Launch(..., allow_scenarios=True)` or `runner.start(..., allow_scenarios=True)`, call `wait_for_event("state", phase="running")` before calling `run_scenario()`. With `start_paused=True`, the run holds before step 0 in `phase="waiting"`: resume via `c.sim.resume()` (from `control()`) or `send({"command": "resume"})` **before** `wait_for_event("state", phase="running")` so the wait does not hang and the dynamic scenario can advance (`step()` leaves step-0 hold but keeps the simulation paused).
 - **Reading comparisons**: `timeline diff` exit code `0` means comparison completed (not PASS), and `diff.identical == true` means compared targets matched (not PASS, not samples at every timestamp, not proof of a common root cause). Verify both run outcomes, required variables, recording interval, missing/dropped data, expected sample counts (when required), `active` availability only where required, and independently expected observations; missing required observations mean `INCONCLUSIVE`. `sampled` series use change-point compression even with `samples="every_step"` — use validated `Sample`, scenario decision evidence (`sample_ms`), or independent ECU logs for exact counts/timestamps.
 - **Public examples & dependencies**: Offline JSON timelines and `Serve`/`Launch` wrappers run under `python -S` (stdlib-only); gRPC loads only on `control()`, and the native CAN library loads lazily for `.canlog`.
   - `examples/launch_control/continuous_cases.py` (`python -S` safe)
@@ -521,6 +522,31 @@ When a run or test fails, switch to the `vehicle-sil-debug` workflow to inspect 
 - **Serial chaining of `within_ms` / `after_ms` and wait steps**: A step with neither `at_ms` nor `after_ms` starts at `after_ms: 0` (the end of the previous step), not at `t = 0`. `at_ms` cannot follow a wait step (`wait_until`, `expect` with `within_ms`, `expect_can`, `start`, or `stop`) and cannot appear anywhere inside `repeat` or `parallel`—use `after_ms` instead (`scenario-time`).
 - **Stopped-ECU access (`scenario-peer`)**: Between `stop: <ECU>` and `start: <ECU>` (or before `start` on a standby `enabled: false` ECU), any direct read, write, RHS `{ variable: ... }`, or `availability` on that ECU is rejected with `scenario-peer`. Watch a running peer during the outage, and access the restarted ECU only after `start`.
 - **`stop`/`start` and CAN-loss self-checks**: After `stop` under `--speed max`, `engine_lost` may already be `true` — use `expect: { <loss>: true } within_ms:` instead of `{ transition: rising }`. After `start`, verify fresh initial state and send a **new stimulus** to prove TX/RX recovery (use `wait_until` / `expect ... within_ms:` rather than fixed cycle-dependent `after_ms` delays before a post-restart `if:`). For cross-ECU scenarios, confirm injecting `<sender>.ecu.connected: false` at `at_ms: 0` fails (`exit 1`) after the receiver timeout window.
+- **False-pass prevention checklist** (verify before trusting a green scenario):
+  1. **Check both lower and upper bounds plus hold duration**: pair `ge` **and** `le` (or `near` + `tolerance`) with `hold_for_ms` long enough to catch transient overshoots/dips, leaving `after_ms` >= 1 ECU step before any subsequent `set`.
+  2. **Stimulate after restart**: after `stop` -> `start`, confirm fresh initial state and apply a **new stimulus**, then assert both ECU output and peer communication recovery (do not stop at pre-stimulus idle values).
+  3. **Audit every `any:` branch**: ensure no deadband, ramp-down pass-through, or tautological branch lets an unintended abnormal state pass.
+  4. **Verify failure on injected faults**: confirm not only that the healthy run passes (`exit 0`), but also that a fault mutation (e.g., `<sender>.ecu.connected: false` or out-of-range target value) fails (`exit 1`).
+
+```yaml
+  - after_ms: 3000
+    start: Engine
+  - expect: { Engine.engine.throttle: 20, Engine.engine.speed: 1200 }
+    within_ms: 1400
+  - set: { Engine.engine.throttle: 80 }                         # new stimulus after restart
+  - wait_until:                                                 # wait for both ECU output and CAN receiver recovery
+      Engine.engine.speed: { ge: 2350, le: 2450 }
+      Dashboard.dashboard.engine_speed: { ge: 2350, le: 2450 }
+      Dashboard.dashboard.engine_lost: false
+    timeout_ms: 1000
+  - expect:
+      Engine.engine.speed: { ge: 2350, le: 2450 }
+      Dashboard.dashboard.engine_speed: { ge: 2350, le: 2450 }
+      Dashboard.dashboard.engine_lost: false
+    hold_for_ms: 200                                            # sustained stability
+  - after_ms: 10                                                # >= 1 ECU step before next set
+    set: { Engine.engine.throttle: 0 }
+```
 - **Conditional `set` (`if:`) boundaries**: `if:` is rejected at `at_ms: 0` (`scenario-time`), on `template:` calls or any non-`set` step, with `else:`, or with `any:`/`transition:` inside `if:`. Remember `< P` read semantics and fail-closed on missing/stopped inputs.
 - **Transitions (`transition:`) and `--derived` constraints**: Never write `transition: unchanged` (use value comparison + `hold_for_ms`), never apply `rising`/`falling` to non-`bool`, never combine `transition:` with `any:` or `--derived` (`scenario-transition-unsupported`), and always pass `--allow-derived-plugin <name>=<abs-path>` on `run --derived` (never on `check`).
 - **Verifying the very first `active` sample after communication recovery (`examples/first_cycle_recovery/`)**: Wait steps (`wait_until`, `expect` with `within_ms`, `expect_can`) record condition-met time `t` as `at_ms` while ending at `end_ms = P + time_step_ms` (`P` = first controller step strictly after `t`; never hardcode an observed offset such as `+20 ms`, because it varies with `time_step_ms` and grid alignment). Consequently, neither `wait_until(active)` followed by an immediate `expect(val)` (runs at `P + time_step_ms`) nor `expect: { availability: active, eq: val }` with `within_ms` (accepts any later sample) catches a stale value published on the first `active` cycle. Use:

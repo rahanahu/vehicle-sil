@@ -288,12 +288,17 @@ function scenarioView(
 }
 
 function mergeStep(prev: ScenarioStep, next: ScenarioStep): ScenarioStep {
+  const { failure: nextFailure, can_evidence: nextCanEvidence, ...rest } = next;
+  const failure = next.status === 'failed' ? (nextFailure ?? prev.failure) : undefined;
+  const canEvidence = nextCanEvidence !== undefined ? nextCanEvidence : prev.can_evidence;
   return {
-    ...next,
+    ...rest,
     file: next.file ?? prev.file,
     failed_line: next.status === 'failed' ? (next.failed_line ?? prev.failed_line ?? null) : null,
     name: next.name ?? prev.name,
     call_stack: next.call_stack ?? prev.call_stack,
+    ...(failure === undefined ? {} : { failure }),
+    ...(canEvidence === undefined ? {} : { can_evidence: canEvidence }),
   };
 }
 

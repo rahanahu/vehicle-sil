@@ -52,7 +52,7 @@ The rules that apply to your own screen served with `--web`. For the steps to bu
 | Querying live or retained CAN and J1939 history via the SDK | `createCanQueryController()` (`@vehicle-sil/gui-client/can`) and `getLowClient(front).queryCanFrames()` / `queryCanJ1939Messages()` (`@vehicle-sil/gui-client/low`) (see [Recipe 7 in `gui/client/README.md`](../gui/client/README.md#7-query-live-or-retained-can-and-j1939-history-createcanquerycontroller-getlowclient)) |
 | Control `reason.code`, `caution.code`, and `--time-policy` | "[Control reason codes, caution codes, and `--time-policy`](#control-reason-codes-caution-codes-and---time-policy)" |
 | Sharing `ManualInputs` across inputs, Step, and Resume (including Angular service) | "[Share manual edits within one screen](../gui/client/README.md#share-manual-edits-within-one-screen)" and "[Angular](../gui/client/README.md#angular)" in `gui/client/README.md` |
-| Upgrading to `0.15.0`, `sample-provenance-v1`, `view.current_value`, and key custom-screen APIs | "[Upgrading to `0.15.0` and key custom-screen APIs](#upgrading-to-0150-and-key-custom-screen-apis)" |
+| Upgrading to `0.16.0`, `sample-provenance-v1`, `view.current_value`, and key custom-screen APIs | "[Upgrading to `0.16.0` and key custom-screen APIs](#upgrading-to-0160-and-key-custom-screen-apis)" |
 | Migrating existing v0.12.0 code to v0.13.0 | "[Migrating from v0.12.0](../gui/client/README.md#migrating-from-v0120)" in `gui/client/README.md` |
 
 ### Get the library
@@ -72,15 +72,17 @@ The rules that apply to your own screen served with `--web`. For the steps to bu
   - `--out <dir>` changes the output location and `--version <version>` the version (`node gui/client/pack.mjs --help`).
 - The full low-level public API is listed in "[Public API](gui-client-low-level.md#public-api)" in `docs/gui-client-low-level.md`.
 
-### Upgrading to `0.15.0` and key custom-screen APIs
+### Upgrading to `0.16.0` and key custom-screen APIs
 
-- **Keep versions aligned (`0.15.0`)**: when upgrading to `0.15.0` (from `0.14.0` or `0.15.0` pre-releases), update the GUI server (`vehicle-sil-gui`), launcher (`vehicle_sil_launch`), and client (`@vehicle-sil/gui-client@0.15.0`, or the entire `client/` folder including `chunks/`) together so they stay on the same distribution version.
-- **`sample-provenance-v1` capability (protocol stays `7`)**: the GUI protocol version remains `7`, while `view.current_value` requires the `sample-provenance-v1` capability advertised by matching `0.15.0` server/launcher builds (without it, `view.current_value` stays `null` rather than guessing from stale readings).
+- **Keep versions aligned (`0.16.0`)**: when upgrading to `0.16.0` (from `0.15.0` or `0.16.0` pre-releases), update the GUI server (`vehicle-sil-gui`), launcher (`vehicle_sil_launch`), and client (`@vehicle-sil/gui-client@0.16.0`, or the entire `client/` folder including `chunks/`) together so they stay on the same distribution version.
+- **`sample-provenance-v1` capability (protocol stays `7`)**: the GUI protocol version remains `7`, while `view.current_value` requires the `sample-provenance-v1` capability advertised by matching `0.15.0`+ server/launcher builds (without it, `view.current_value` stays `null` rather than guessing from stale readings).
 - **Live value vs history vs input sync**: drive live meters and gauges directly from `view.current_value` (preserving `0`, `false`, and valid paused values while clearing text, unit, gauge fill/needle, and `aria-valuenow` on `null`); keep `view.value` strictly for last-known historical display and `view.display_value` strictly for input synchronization. See "[One variable (`client.variable(ref)`)](../gui/client/README.md#one-variable-clientvariableref)" in `gui/client/README.md`.
 - **Key custom-screen API pointers**:
   - Paused staging diagnostics & discard: `manual.pendingTarget(ref)`, `manual.discardPending()`, and `manual.queuedFailure.timeOutcome` (see "[Share manual edits within one screen](../gui/client/README.md#share-manual-edits-within-one-screen)" in `gui/client/README.md`).
-  - Individual ECU Start/Stop: `createPeerControlView` and `createPeerOpTracker` (`@vehicle-sil/gui-client/ui`) paired with `front.run.startPeer` / `stopPeer` (see "[`run`, `time`, and `until()`](../gui/client/README.md#run-time-and-until)" in `gui/client/README.md`).
-  - Custom HTML/CSS widgets, waveforms, CAN export, and mid-run reload recovery: `bindActionButton`, `bindNumberInput`, `copyPublicCanFrame`, non-interpolating `createWaveforms` segments (`buildWaveformSegments`), and active-run reload recovery via `front.controls` / `front.status` / `front.variable()` / `ManualInputs` in [examples/gui_custom/README.md](../examples/gui_custom/README.md) and "[Reusable view helpers, panels, and timeline analysis](../gui/client/README.md#reusable-view-helpers-panels-and-timeline-analysis)" in `gui/client/README.md`.
+  - Individual ECU Start/Stop: `createPeerControlView(front)` (`@vehicle-sil/gui-client/ui`, optional shared `tracker` or internally owned `PeerOpTracker`, with `executeAction()`, `clearProblem()`, and gesture-pinned `bindButton(button, { peer, startOptions?, isValid?, onResult?, onError?, signal?, root? })`) paired with `front.run.startPeer` / `stopPeer` (see "[Reusable view helpers, panels, and timeline analysis](../gui/client/README.md#reusable-view-helpers-panels-and-timeline-analysis)" and "[React 18 and 19](../gui/client/README.md#react-18-and-19)" in `gui/client/README.md`). In React, bind buttons inside a dedicated button component + `useEffect` (or a stable cached ref callback)—never with an inline per-render callback ref (`ref={bindPeerRef(peer)}`), which unbinds mid-press and drops clicks.
+  - Non-interpolating live waveforms (`createWaveforms` + `toWaveformSegments`): `createWaveforms()` (`@vehicle-sil/gui-client/ui`) emits `HistoryPoint[]` where continuity breaks appear on the point (`gapBefore?: true`, `gapKind?: WaveformGapKind`, with `WaveformGapKind = 'peer-change' | 'peer-disconnected' | 'resync' | 'unavailable'`). Pass `points` to `toWaveformSegments(points, { fromMs?, toMs?, booleanAsNumber? }?)` (`@vehicle-sil/gui-client/ui`), which returns `WaveformSegment[]` where `WaveformSegment.gapBefore?: WaveformGapKind` sits on the **segment** (carrying a break across skipped `null`/non-finite/excluded-boolean points, while standalone `null` splits leave `segment.gapBefore` omitted). Even when a restarted ECU resumes at the exact same value (for example `20` before stop and `20` after restart with `gapBefore: true, gapKind: 'peer-change'`), `toWaveformSegments()` splits the history into two disjoint segments instead of drawing a bridge line (see "[Live waveforms, variable editing, scenario helpers, and panels](gui-client-low-level.md#live-waveforms-variable-editing-scenario-helpers-and-panels)" in `docs/gui-client-low-level.md`).
+  - Per-bus gate 3-category distinction & button binding (`createBusGates`): do not conflate SDK `BusGateMode` (`'connected' | 'rx-cut' | 'tx-cut' | 'disconnected' | 'unknown'`) with standard Angular GUI status labels. When parent `ecu.connected === false`, `row.state.overriddenByEcu` is `true` (effective TX/RX are `false`), the standard Angular GUI shows status `'ecu-disconnected'` ("ECU disconnected"), and `row.state.mode` keeps the underlying per-bus mode intact; when the ECU Control link disconnects, `row.block === 'peer-disconnected'` (distinct from `state.overriddenByEcu`). Use `busGates.bindButton(button, { peer, network, mode, isValid?, onError?, signal?, root? })` for gesture-pinned custom-screen mode buttons (re-binding the same button replaces the prior binding automatically, and `busGates.close()` unbinds all buttons).
+  - Custom HTML/CSS widgets, waveforms, CAN export, and mid-run reload recovery: `bindActionButton`, `bindNumberInput`, `copyPublicCanFrame`, non-interpolating `createWaveforms` segments (`toWaveformSegments`), and active-run reload recovery via `front.controls` / `front.status` / `front.variable()` / `ManualInputs` in [examples/gui_custom/README.md](../examples/gui_custom/README.md) and "[Reusable view helpers, panels, and timeline analysis](../gui/client/README.md#reusable-view-helpers-panels-and-timeline-analysis)" in `gui/client/README.md`.
 
 ### Files served with `--web`
 
@@ -457,7 +459,7 @@ For full framework setup examples—including a React 19 `createFront()` + `fron
 
 ### Screen template (`gui_starter`)
 
-[examples/gui_starter](../examples/gui_starter/) is a screen of parts that you copy and change: HTML with the parts (status, run and time controls, a slider, values, a lamp, buttons that write, the scenario of the next run and its result, and the timeline element), a short script of your own and a stylesheet. It has no build step and no copy of the library (it loads the parts and the library from `vsil/`). In the prebuilt tools archive, it is shipped at `tools/current/gui_starter/`. By contrast, [examples/gui_custom](../examples/gui_custom/README.md) (the custom HTML/CSS screen without `<vsil-*>`) is **not** bundled in the prebuilt tools archive; obtain it from a repository checkout or the matching release tag on GitHub (for example, `v0.15.0`) and pass it to `vehicle-sil-gui --web`.
+[examples/gui_starter](../examples/gui_starter/) is a screen of parts that you copy and change: HTML with the parts (status, run and time controls, a slider, values, a lamp, buttons that write, the scenario of the next run and its result, and the timeline element), a short script of your own and a stylesheet. It has no build step and no copy of the library (it loads the parts and the library from `vsil/`). In the prebuilt tools archive, it is shipped at `tools/current/gui_starter/`. By contrast, [examples/gui_custom](../examples/gui_custom/README.md) (the custom HTML/CSS screen without `<vsil-*>`) is **not** bundled in the prebuilt tools archive; obtain it from a repository checkout or the matching release tag on GitHub (for example, `v0.16.0`) and pass it to `vehicle-sil-gui --web`.
 
 - It is written for the example ECUs of `examples/ecu_main`. To use your own, change the `variable` attributes (the guide shows how).
 - `main.js` is the layer "a script of your own" of "[Build your own screen](#build-your-own-screen)": a custom accessible `role="meter"` gauge driven directly by `view.current_value`, and an in-run direct-write button that pins `run.target` and handles `ActionError`.
@@ -497,6 +499,19 @@ The check result, the run result, findings and launcher events come from the lau
 const result = client.session.session.get()?.result; // RunResult | null
 for (const network of result?.traffic?.networks ?? []) console.log(network.name, network.delivered);
 const strict = result?.raw?.['strict']; // a key without a typed field: unknown
+```
+
+For scenario step failures and `expect_can` evidence, read the typed `step.failure` (`conditions`, `writes`) and `step.can_evidence` (`matched_count`, `signals`) directly from `front.scenario.get()?.steps` instead of parsing `step.message` or dropping down to `raw`. Absent fields are omitted (`undefined`), whereas present empty arrays (`conditions: []`, `writes: []`, `signals: []`) and `matched_count: 0` are preserved.
+
+```ts
+for (const step of front.scenario.get()?.steps ?? []) {
+  if (step.failure) {
+    console.log(step.index, step.failure.conditions.length, step.failure.writes.length);
+  }
+  if (step.can_evidence) {
+    console.log(step.index, step.can_evidence.network, step.can_evidence.matched_count);
+  }
+}
 ```
 
 Check the run result and each required observation separately. For sweep rows (`SweepCaseResult`), `row.ok` indicates whether the run succeeded, not whether every required observation was collected. `0` and `false` are valid observed values; `null`, `undefined`, and missing keys indicate missing observations. Checking whether an observed value meets pass/fail criteria is also separate.

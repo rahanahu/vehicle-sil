@@ -42,7 +42,7 @@ import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
 
-VERSION = "0.16.0-rc.3"
+VERSION = "0.16.0"
 URL = "https://github.com/rahanahu/vehicle-sil/releases/download/v{version}/{name}"
 RELEASE_PAGE = "https://github.com/rahanahu/vehicle-sil/releases/tag/v{version}"
 ARCHIVES = {  # platform: the archive's name on the release
@@ -170,12 +170,62 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
 
+def _read_version(directory: Path) -> str | None:
+    version_file = directory / "VERSION"
+    try:
+        if not version_file.is_file():
+            return None
+        return version_file.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _is_same_path(a: Path, b: Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _find_direct_extracted_tools(tools_dir: Path, plat: str) -> Path | None:
+    """Return a directly extracted tools tree at `tools/current` or `tools/`, if valid for VERSION."""
+    launcher_name = "vehicle_sil_launch.exe" if plat.startswith("windows") else "vehicle_sil_launch"
+    candidates = [tools_dir / "current", tools_dir]
+    if _is_same_path(candidates[0], tools_dir):
+        candidates = [tools_dir]
+    for candidate in candidates:
+        if not candidate.is_dir():
+            continue
+        found_version = _read_version(candidate)
+        if found_version is None:
+            continue
+        if found_version != VERSION:
+            print(
+                f"get_tools: ignoring {candidate}: VERSION is {found_version!r}, expected {VERSION!r}",
+                file=sys.stderr,
+            )
+            continue
+        missing = [
+            rel
+            for rel in ("python/requirements-control.txt", f"bin/{launcher_name}")
+            if not (candidate / rel).is_file()
+        ]
+        if missing:
+            print(
+                f"get_tools: ignoring {candidate}: incomplete tools layout (missing {', '.join(missing)})",
+                file=sys.stderr,
+            )
+            continue
+        return candidate
+    return None
+
+
 def fetch(args: argparse.Namespace) -> int:
     plat = args.platform or this_platform()
     name = ARCHIVES[plat].format(version=VERSION)
     top = name.removesuffix(".zip").removesuffix(".tar.gz")
     target = args.dir / top
-    if (target / "VERSION").is_file() and (target / "VERSION").read_text(encoding="utf-8").strip() == VERSION:
+    if _read_version(target) == VERSION:
         copy_schemas(target, args.schema_dir)
         current, current_is_link = update_current_pointer(args.dir, target)
         report(target, plat, "already there", current=current, current_is_link=current_is_link)
@@ -183,6 +233,13 @@ def fetch(args: argparse.Namespace) -> int:
             python_dir = (current / "python") if current_is_link else (target / "python")
             setup_venv(args.setup_venv, python_dir)
         return 0
+    if args.archive is None and args.setup_venv is not None:
+        direct_dir = _find_direct_extracted_tools(args.dir, plat)
+        if direct_dir is not None:
+            copy_schemas(direct_dir, args.schema_dir)
+            report(direct_dir, plat, "already there")
+            setup_venv(args.setup_venv, direct_dir / "python")
+            return 0
     expected = (args.sha256 or SHA256[plat]).strip().lower()
     if not expected:
         raise Usage(f"this copy of the template has no SHA-256 for {name}: pass --sha256 with the value from "

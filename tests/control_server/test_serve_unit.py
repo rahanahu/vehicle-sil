@@ -3361,6 +3361,133 @@ class ServeUnitTest(unittest.TestCase):
         run_cmds = [c for c in fake_proc.stdin.commands if c.get("command") == "run"]
         self.assertEqual(run_cmds[0]["intent"], {"allow_scenarios": True})
 
+    def test_wait_for_event_state_running_before_run_scenario(self) -> None:
+        seq = [2]
+        seq_lock = threading.Lock()
+        events_order: list[str] = []
+        running_gate = threading.Event()
+        wait_started = threading.Event()
+
+        def next_seq() -> int:
+            with seq_lock:
+                v = seq[0]
+                seq[0] += 1
+                return v
+
+        def handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                proc.stdout.push_event({
+                    "event": "run_start", "seq": next_seq(), "t_ms": 1, "run": "r-wait", "id": cmd["id"],
+                })
+                proc.stdout.push_event({
+                    "event": "state", "seq": next_seq(), "t_ms": 2, "run": "r-wait",
+                    "phase": "waiting", "paused": True,
+                })
+            elif cmd["command"] == "run_scenario":
+                events_order.append("run_scenario")
+                proc.stdout.push_event({
+                    "event": "scenario_start", "seq": next_seq(), "t_ms": 10, "run": cmd["run"],
+                    "id": cmd["id"], "scenario_id": 1, "scenario": {"file": "<inline>", "steps": 1},
+                })
+                proc.stdout.push_event({
+                    "event": "scenario_result", "seq": next_seq(), "t_ms": 15, "run": cmd["run"],
+                    "scenario_id": 1, "scenario": {"status": "passed"},
+                })
+            elif cmd["command"] == "stop":
+                proc.stdout.push_event({
+                    "event": "result", "seq": next_seq(), "t_ms": 20, "run": cmd["run"],
+                    "launcher_ends": True, "status": {"launcher_state": "ended"},
+                    "result": {"result": "stopped", "ok": True},
+                })
+                proc.finish(0)
+
+        fake_proc = _FakeProcess(["/fake/launch", "serve", "--once", "--control", "0", "--", "sim.yaml"], handler)
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", return_value=fake_proc):
+            with Launch("/fake/launch", "sim.yaml", allow_scenarios=True) as launch:
+                def emit_running() -> None:
+                    self.assertTrue(wait_started.wait(timeout=5.0))
+                    events_order.append("state:running")
+                    fake_proc.stdout.push_event({
+                        "event": "state", "seq": next_seq(), "t_ms": 5, "run": "r-wait",
+                        "phase": "running", "paused": False,
+                    })
+                    running_gate.set()
+
+                emitter = threading.Thread(target=emit_running, daemon=True)
+                emitter.start()
+                wait_started.set()
+                ev_running = launch.wait_for_event("state", phase="running", timeout=5.0)
+                emitter.join(timeout=5.0)
+                self.assertTrue(running_gate.is_set())
+                self.assertEqual(ev_running["phase"], "running")
+                self.assertEqual(ev_running["t_ms"], 5)
+
+                res = launch.run_scenario(yaml="vehicle_sil_scenario: 2\nsteps: []\n", wait=True, timeout=5.0)
+                self.assertEqual(res["scenario"]["status"], "passed")
+                self.assertEqual(events_order, ["state:running", "run_scenario"])
+                launch.stop()
+                self.assertEqual(launch.wait(timeout=5.0)["result"], "stopped")
+
+        # Confirm the same pattern on resident Serve / RunHandle.
+        seq[0] = 2
+        serve_events_order: list[str] = []
+        serve_running_gate = threading.Event()
+        serve_wait_started = threading.Event()
+
+        def serve_handler(proc: _FakeProcess, cmd: dict) -> None:
+            if cmd["command"] == "run":
+                proc.stdout.push_event({
+                    "event": "run_start", "seq": next_seq(), "t_ms": 1, "run": "r-serve", "id": cmd["id"],
+                })
+                proc.stdout.push_event({
+                    "event": "state", "seq": next_seq(), "t_ms": 2, "run": "r-serve",
+                    "phase": "waiting", "paused": True,
+                })
+            elif cmd["command"] == "run_scenario":
+                serve_events_order.append("run_scenario")
+                proc.stdout.push_event({
+                    "event": "scenario_start", "seq": next_seq(), "t_ms": 10, "run": cmd["run"],
+                    "id": cmd["id"], "scenario_id": 1, "scenario": {"file": "<inline>", "steps": 1},
+                })
+                proc.stdout.push_event({
+                    "event": "scenario_result", "seq": next_seq(), "t_ms": 15, "run": cmd["run"],
+                    "scenario_id": 1, "scenario": {"status": "passed"},
+                })
+            elif cmd["command"] == "stop":
+                proc.stdout.push_event({
+                    "event": "result", "seq": next_seq(), "t_ms": 20, "run": cmd["run"],
+                    "launcher_ends": False, "status": {"launcher_state": "ready"},
+                    "result": {"result": "stopped", "ok": True},
+                })
+            elif cmd["command"] == "quit":
+                proc.finish(0)
+
+        fake_serve_proc = _FakeProcess(["/fake/launch", "serve", "--", "sim.yaml"], serve_handler)
+        with mock.patch("vehicle_sil_control.serve.subprocess.Popen", return_value=fake_serve_proc):
+            with Serve("/fake/launch", "sim.yaml") as runner:
+                with runner.start(allow_scenarios=True) as run:
+                    def emit_serve_running() -> None:
+                        self.assertTrue(serve_wait_started.wait(timeout=5.0))
+                        serve_events_order.append("state:running")
+                        fake_serve_proc.stdout.push_event({
+                            "event": "state", "seq": next_seq(), "t_ms": 6, "run": "r-serve",
+                            "phase": "running", "paused": False,
+                        })
+                        serve_running_gate.set()
+
+                    emitter2 = threading.Thread(target=emit_serve_running, daemon=True)
+                    emitter2.start()
+                    serve_wait_started.set()
+                    ev_s = run.wait_for_event("state", phase="running", timeout=5.0)
+                    emitter2.join(timeout=5.0)
+                    self.assertTrue(serve_running_gate.is_set())
+                    self.assertEqual(ev_s["phase"], "running")
+                    self.assertEqual(ev_s["t_ms"], 6)
+
+                    res_s = run.run_scenario(yaml="vehicle_sil_scenario: 2\nsteps: []\n", wait=True, timeout=5.0)
+                    self.assertEqual(res_s["scenario"]["status"], "passed")
+                    self.assertEqual(serve_events_order, ["state:running", "run_scenario"])
+
     def test_run_scenario_findings_pass_through_and_strict_refusal(self) -> None:
         from vehicle_sil_control.protocol import REASON_SCENARIO_CHECK_FAILED
 

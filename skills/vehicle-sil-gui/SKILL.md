@@ -39,7 +39,7 @@ Keep the GUI server (`vehicle-sil-gui --version`), launcher (`vehicle_sil_launch
 
 - **Source-checkout invocation**: When running `vehicle-sil-gui --root <dir> <config>` from a repository checkout, the positional `<config>` path is resolved relative to the current working directory (not relative to `--root`) and must lie inside `--root`.
 - **Individual ECU Start/Stop vs standard GUI / server-only features**:
-  - Do **not** reimplement raw HTTP/WS peer-control protocol or custom lock/retry state machines. When a custom screen needs mid-run Start/Stop for registered participants, use the public SDK APIs and keep these four layers distinct: (1) operability display via `createPeerControlView(front, { tracker?, filterPeer? })` (`state` + `launchEpoch`), (2) gesture target pinning via `captureAction(peer)` / `isActionCurrent(pin)` (or `bindActionButton`), (3) actual operation via `front.run.startPeer(peer, options?)` / `front.run.stopPeer(peer, options?)` (or `RunHandle.startPeer` / `stopPeer`, coordinated with `createPeerOpTracker(front)`), and (4) server-side dynamic refusals / `unknown` outcomes via `PeerOpTracker` / `row.op.problem` / `ActionError` (never auto-retry).
+  - Do **not** reimplement raw HTTP/WS peer-control protocol or custom lock/retry state machines. When a custom screen needs mid-run Start/Stop for registered participants, use `createPeerControlView(front, { tracker?, filterPeer? })` from `@vehicle-sil/gui-client/ui` (omitting `tracker` creates an internally owned `PeerOpTracker` closed on `view.close()`, or pass a shared `createPeerOpTracker(front)`) and keep these four layers distinct: (1) operability display via `view.state` (`blocked`, `peers`, `peer(name)`, `launchEpoch`), (2) gesture-pinned `<button>` binding via `view.bindButton(button, { peer, startOptions?, isValid?, onResult?, onError?, signal?, root? })` (or manual `captureAction(peer)` / `isActionCurrent(pin)` / `executeAction(pin, startOptions?)`), (3) server-side Start/Stop execution via `executeAction` / `PeerOpTracker` over `front.run.startPeer` / `stopPeer`, and (4) server-side dynamic refusals / `unknown` outcomes via `row.op.problem` / `onResult` / `ActionError` (never auto-retry; clear with `view.clearProblem(peer?)`).
   - Unregistered diagnostics (`peers/prepare`, `peers/attach`) remain scoped to the standard GUI and low-level `diagnosticPeers` API (see `docs/gui.md` and `gui/protocol/README.md`).
   - For standalone Direct Vector XL diagnostics (`vehicle-sil-gui --direct-xl PEER SIL DIRECT BRIDGE`), use `front.direct` (`candidates`, `status`, `prepare`, `start`, `stopAll`) or the on-demand `createDirectDiagnostics(front, { open?, signal? })` controller in `@vehicle-sil/gui-client/ui`—do **not** add custom polling loops, WebSocket extensions, or retry wrappers (the SDK refreshes on open, action completion, manual refresh, and reconnect while open, distinguishes stop acceptance from hardware release, and leaves targets independent of SIL Runs).
 
@@ -135,8 +135,54 @@ Key input-path distinctions and `ManualInputs` rules:
 - **Prefer `@vehicle-sil/gui-client/ui` custom-screen binders over hand-rolled DOM wiring**:
   - `bindActionButton(front, button, { scope, peer?, isValid?, onCommit, onError? })`: gesture-pinned Run-targeted buttons (`scope: 'same-run'` for Stop/Force Stop across reconnect, `'run'` for Pause/peer ops, `'point'` for paused Step/Resume; requires active `pin.target !== null`, not idle Start Run; set `type="button"` inside `<form>`).
   - `bindNumberInput(front, ref, { input, form?, submit?, manual?, onInvalid?, onError? })`: shares `<vsil-number>`'s draft preservation, full-width normalization, range/integer validation, single-submit `<form>` commit, pause-epoch/run-boundary invalidation, and `ManualInputs` staging (prefer `<input type="text" inputmode="decimal">`).
-  - `createPeerControlView(front, { tracker?, filterPeer? })` + `createPeerOpTracker(front)`: read-only reactive per-peer Start/Stop operability (`state` + `launchEpoch`), press-to-release pinning (`captureAction(peer)` / `isActionCurrent(pin)`), and single-slot operation tracking over `front.run.startPeer` / `stopPeer` (server-only dynamic refusals still surface on `PeerOpTracker` / `row.op.problem` / `ActionError`).
-  - `createBusGates(front, { peer?, network?, gates?, periodMs?, visible?, onWriteQueued?, onWriteResult? })`: shared DOM-free per-bus directional gate controller (`state`, `setVisible()`, `setGates()`, `captureTarget()`, `isTargetCurrent()`, `selectMode()`, `close()`) reusing `bus-gates.ts` and `WriteBlock` with press-time run/peer-generation pinning, atomic 3-variable batch writes (`connected`/`tx`/`rx`), and passive settlement without wall-clock timeouts while paused.
+  - `createPeerControlView(front, { tracker?, filterPeer? })` + `createBusGates(front, { peer?, network?, gates?, periodMs?, visible?, onWriteQueued?, onWriteResult? })`: prefer `peerView.bindButton(...)` and `busGates.bindButton(...)` instead of hand-wiring `pointerdown` + `click` listeners. Omitting `tracker` lets `createPeerControlView(front)` own and dispose an internal `PeerOpTracker` on `peerView.close()` (pass a shared `createPeerOpTracker(front)` only when sharing busy/problem state across multiple views; `peerView.close()` never closes a caller-owned tracker). Both `bindButton()` methods capture press-time pins, auto-invalidate across run switches, reconnects, same-WS `hello` resyncs, peer generation swaps, and transient launches, auto-replace any existing binding on the same `<button>`, and unbind automatically on `close()`, `AbortSignal` abort, or returned cleanup. Server-only dynamic refusals still surface on `row.op.problem` / `onResult` / `ActionError` (never read a nonexistent `row.problem`). Notice `busGates.bindButton()` takes `network` (not `bus`):
+
+```js
+import { createBusGates, createPeerControlView } from '@vehicle-sil/gui-client/ui';
+
+const peerView = createPeerControlView(front);
+const busGates = createBusGates(front);
+
+const unbindPeer = peerView.bindButton(peerBtn, {
+  peer: 'Engine',
+  startOptions: () => ({ keepInputs: 'all' }), // return null to cancel before any HTTP request
+  onResult: (outcome) => {
+    if (!outcome.ok) showError(`${outcome.peer}: ${outcome.error.code} (${outcome.error.outcome})`);
+  },
+  onError: (err) => handleActionError(err),
+});
+
+const unbindBus = busGates.bindButton(rxCutBtn, {
+  peer: 'Engine',
+  network: 'CAN1',
+  mode: 'rx-cut',
+});
+
+// On teardown (`close()` also automatically unbinds all buttons bound through each controller):
+unbindPeer();
+unbindBus();
+busGates.close();
+peerView.close();
+```
+
+  - **Safe React pattern for `bindButton()` (CRITICAL)**: **Never** pass an inline per-render callback ref (such as `ref={bindPeerRef(peer)}` or `ref={(el) => ...}` creating a new function each render). React invokes `oldRef(null)` -> `unbind()` and `newRef(btn)` -> `bindButton()` on every re-render (e.g., 50 ms bus ticks), wiping the held press state and dropping clicks. Always bind inside a dedicated button component with `useEffect` (depending only on `[view, peer]` or `[controller, peer, network, mode]`), or cache one stable ref callback per key:
+
+```tsx
+function PeerToggleButton({ view, peer, disabled, label }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    if (!ref.current || !view) return;
+    return view.bindButton(ref.current, { peer });
+  }, [view, peer]);
+  return (
+    <button ref={ref} type="button" disabled={disabled}>
+      {label}
+    </button>
+  );
+}
+```
+
+  - **3 per-bus gate categories (`createBusGates`)**: keep these distinct (do not confuse UI display labels with `BusGateMode`): (1) normal 4 modes (`BusGateMode`: `'connected' | 'rx-cut' | 'tx-cut' | 'disconnected'`, plus `'unknown'` before readings arrive), (2) parent ECU-wide override (`row.state.overriddenByEcu === true` when `ecu.connected === false` — standard Angular GUI shows `'ecu-disconnected'`, effective TX/RX are `false`, and `row.state.mode` keeps the underlying per-bus setting intact; `'ecu-disconnected'` is **not** a `BusGateMode`), and (3) ECU Control disconnect (`row.block === 'peer-disconnected'`, distinct from `state.overriddenByEcu`).
   - `createDirectDiagnostics(front, { open?, signal? })`: on-demand standalone Direct Vector XL diagnostics controller (`setOpen()`, `load()`, `refresh()`, `prepare()`, `cancel()`, `start()`, `stopAll({ includeRun?, plan? })`, `close()`) over `front.direct`, refreshing only on open, action completion, manual refresh, and reconnect while open (zero polling timers, one-shot preparation consumption, stale-response discarding, and separate `request`/`release` outcomes).
 - For programmatic paused writes outside a manual UI panel, use `const q = await variable.enqueue(value, { atMs })` -> `await run.time.step(ms)` (or `runUntil`) -> `await q.applied()`, or `run.stepAndRead(...)`. `applied()` (and `write()`) rejects with `'run-paused'` while stationary paused unless `{ allowPausedWait: true }` is passed (bounded by real-time `timeoutMs` and disconnect; use `{ allowPausedWait: true }` only when another actor will advance time).
 
@@ -187,7 +233,10 @@ const stopVar = watch(front.variable('Engine.engine.speed'), (view) => {
 - **Check `current_value` vs `value` and all `VariableView` flags (`0`/`false` are valid)**: Prefer `view.current_value` for live/current-connection meters (`0` and `false` preserved, never pending/in-flight writes; `null` while disconnected, awaiting post-restart/reconnect samples, held at `0 ms`, resuming from pause, or without `sample-provenance-v1`), and use `view.value` when inspecting retained historical or post-end readings (never `display_value` for meters). Inspect `view.condition` (including `condition.kind === 'live' && condition.reading.paused === true` right after Resume, and `condition.reading.holding === true` at 0 ms initial hold vs normal pause), `view.stale`, `view.peer_connected`, `view.availability` (`'unknown' | 'active' | 'inactive'`), and `view.note` (plus `view.can_write`, `view.why`, `view.write_phase`, `view.write_status`, and `view.problem` for writable controls).
 - **Disconnect controls and allowed Stop**: When `status.link !== 'online'`, disable ordinary action/write controls and clear stale live charts/alarms, while keeping allowed **Stop** operable via `bindActionButton(..., { scope: 'same-run' })` when `controls.stop.ok && status.target !== null`. On run end (`ended` / `crashed`), reset/clear active indicators together so stale state from a previous run never lingers.
 - **`view.problem` is `Reason | null` (no `.outcome`)**: `view.problem` only has `{ code, message }`—never read a nonexistent `view.problem.outcome`. Check `view.write_phase` (`'idle' | 'sending' | 'queued' | 'applied' | 'not-applied' | 'unknown'`) for badge/status text and `view.write_status` (`{ kind, seq?, value?, at_ms?, code?, message? }`) for details (converting `view.write_status` directly to a string produces `[object Object]`). Separate **receipt** (`queued`), **application** (`applied`), and **interrupted/uncertain wait** (`unknown` / `manual.queuedFailure`); when `manual.queuedFailure` is set, read `manual.queuedFailure.timeOutcome` (`'refused' | 'unknown'`) for the outcome of that screen's time command separately from the confirmed batch write receipt (`error.outcome` stays `'unknown'` because queued writes may apply on a later advance). Never claim success from `inputs.write() === true`, HTTP 200, or a matching measured value.
+- **Structured scenario failure and CAN evidence (`ScenarioStep.failure` / `can_evidence`)**: Read failed conditions (`step.failure.conditions`), failed writes (`step.failure.writes`), and `expect_can` evidence (`step.can_evidence.matched_count`, `step.can_evidence.signals`) directly from `front.scenario.get()?.steps` without parsing `step.message` or dropping to `/low` / `raw`. Treat absent `step.failure` / `step.can_evidence` (`undefined`) distinctly from present empty arrays (`conditions: []`, `writes: []`, `signals: []`) and `matched_count: 0`.
 - **Recent live waveforms (`createWaveforms` + `toWaveformSegments`) vs recorded timelines**: Use `createWaveforms(front, { history: 600, periodMs: 50 })` and `toWaveformSegments(points, { fromMs?, toMs?, booleanAsNumber? }?)` from `@vehicle-sil/gui-client/ui` (zero-build: `/vsil/vehicle-sil-gui-ui.mjs`) for recent live plots; plot against virtual time `point.sampleMs` (never `Date.now()` / `performance.now()`), rely on upstream `HistoryPoint.gapBefore` / `gapKind` via `toWaveformSegments()` instead of custom gap trackers, render isolated 1-point segments as dots, and call `waves.close()` on teardown. Remember `createWaveforms` is a live display ring buffer reset on run switch—for full recorded virtual-time series, start with `record: [...]` and fetch `front.timeline()`.
+- **Live CAN requires explicit `front.can.watch()`**: Subscribing to `front.can` alone receives **0 frames** silently. Call `const stopCanWatch = front.can.watch()` explicitly (check `front.can.state().watching`), and call `stopCanWatch()` on teardown.
+- **Avoid `innerHTML = ''` inside high-frequency `render()` loops**: Rebuilding a container's DOM on every 20–50 ms tick drops in-flight clicks, focus, and pointer gestures. Create interactive rows/buttons once and update text/attributes/disabled state in place.
 - **Passing live CAN frames to external code**: `front.can.get().frames` holds lazy objects whose computed fields (`network`, `idHex`, `extended`, `rtr`, `fd`, `dataSpaced`, `j1939`) are prototype getters. Explicitly copy the 13 public `CanFrame` fields (`seq`, `atMs`, `deltaMs`, `network`, `id`, `idHex`, `extended`, `rtr`, `fd`, `dlc`, `dataHex`, `dataSpaced`, `j1939`) before passing frames to `JSON.stringify`, `structuredClone`, `postMessage`, or `{ ...frame }`.
 - **Syncing custom input controls**: Use `view.display_value` (`pending -> sending -> queued -> confirmed value`) instead of `view.value` so controls do not briefly snap back to the old value while an in-run write is in flight. If you track a local "currently typing" flag, reset it when virtual time advances or the run changes so unsubmitted digits do not linger across steps.
 - **Exact stop-point assertions in scripts/tests**: Do not assume `watch()` DOM callbacks have fired on the microtask when `step()` resolves. For deterministic reads at a stop point (with optional atomic writes), use `run.stepAndRead`:

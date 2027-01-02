@@ -556,6 +556,7 @@ private:
     int notified_hold_stops_ = 0;
     /// Internal single-op individual peer Stop/Start intake (under TimeCommands' mutex; zero extra locks).
     bool peer_op_intake_open_ = false;
+    std::string peer_op_disabled_reason_{};
     bool peer_op_busy_ = false;
     std::atomic<bool> peer_op_busy_atomic_{false};
     std::optional<PeerStopRequest> pending_peer_stop_{};

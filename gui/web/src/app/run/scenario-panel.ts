@@ -12,6 +12,7 @@ import type { ScenarioCallFrame } from '@vehicle-sil/gui-client/protocol';
 import { normalizeTimelineApiPath } from '../can/can-replay';
 import { LanguageChoice } from '../core/i18n/language-choice';
 import { paramProvenanceLabel, scenarioOutcomeLabel, stepStateLabel } from './labels';
+import { ScenarioStepDetail } from './scenario-step-detail';
 import { TimelineView } from './timeline-view';
 
 /**
@@ -66,7 +67,7 @@ export function formatCallFrame(frame: ScenarioCallFrame): string {
  */
 @Component({
   selector: 'app-scenario-panel',
-  imports: [MatButtonModule, MatMenuModule, TimelineView],
+  imports: [MatButtonModule, MatMenuModule, ScenarioStepDetail, TimelineView],
   template: `
     @let s = scenario();
     <div class="top-row">
@@ -227,6 +228,7 @@ export function formatCallFrame(frame: ScenarioCallFrame): string {
                     <span lang="en">{{ step.message }}</span>
                   </span>
                 }
+                <app-scenario-step-detail [step]="step" [testIdPrefix]="'scenario-step'" />
               </td>
               <td class="state" [title]="step.status">
                 <span class="mark" aria-hidden="true">{{ stepMark(step) }}</span>

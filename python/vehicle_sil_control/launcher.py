@@ -114,7 +114,15 @@ def _validate_host_arguments(arguments: Sequence[str]) -> Tuple[str, ...]:
 class Launch:
     """`vehicle_sil_launch serve --once --control <address> <config>` as a 1-run child process.
     Delegates process lifecycle, Events v4 reading, and run execution to `Serve(..., once=True, control=True)`
-    and `RunHandle`."""
+    and `RunHandle`.
+
+    When starting with `allow_scenarios=True`, call `launch.wait_for_event("state", phase="running")`
+    before `launch.run_scenario()`. With `start_paused=True`, the run holds before step 0 in
+    `phase="waiting"`: resume via `c.sim.resume()` (from `launch.control()`) or
+    `launch.send({"command": "resume"})` **before** `launch.wait_for_event("state", phase="running")`
+    so the wait does not hang and the dynamic scenario can advance (calling `step()` leaves
+    step-0 hold but keeps the simulation paused).
+    """
 
     def __init__(
         self,
@@ -363,7 +371,15 @@ class Launch:
         id: Optional[int] = None,
         timeout: float = 30.0,
     ) -> dict:
-        """Start a dynamic scenario inside this run (requires `allow_scenarios=True`)."""
+        """Start a dynamic scenario inside this run (requires `allow_scenarios=True`).
+
+        Call `wait_for_event("state", phase="running")` after starting the run before calling
+        `run_scenario()`. With `start_paused=True`, the run holds before step 0 in
+        `phase="waiting"`: resume via `c.sim.resume()` (from `control()`) or
+        `send({"command": "resume"})` **before** `wait_for_event("state", phase="running")`
+        so the wait does not hang and the dynamic scenario can advance (calling `step()`
+        leaves step-0 hold but keeps the simulation paused).
+        """
         return self._run.run_scenario(
             scenario=scenario,
             yaml=yaml,

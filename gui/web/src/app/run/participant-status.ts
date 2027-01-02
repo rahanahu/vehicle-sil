@@ -1,6 +1,8 @@
 import {
   Component,
   DestroyRef,
+  Directive,
+  ElementRef,
   Injector,
   LOCALE_ID,
   OnInit,
@@ -9,6 +11,7 @@ import {
   inject,
   input,
   signal,
+  untracked,
 } from '@angular/core';
 import { MatButtonModule } from '@angular/material/button';
 import type { Front, PeerStartOptions, RunTarget, WriteTargetRef } from '@vehicle-sil/gui-client';
@@ -20,20 +23,60 @@ import {
 } from '@vehicle-sil/gui-client/low';
 import {
   createPeerControlView,
-  createPeerOpTracker,
   parseExplicitInitialInputs,
   type PeerActionPin,
   type PeerControlRow,
   type PeerControlSnapshot,
   type PeerControlView,
   type PeerOpPhase,
-  type PeerOpTracker,
 } from '@vehicle-sil/gui-client/ui';
 import { EcuVariables } from '../core/session/ecu-variables';
 import { GUI_FRONT } from '../core/session/gui-client';
-import { RunAction } from '../core/session/run-action';
 import { peerErrorMessage } from './diagnostic-peer-errors';
 import { controlLabel, failureReasonLabel, participantStateLabel } from './labels';
+
+type PeerRenderedTarget = Pick<PeerRowControl, 'op' | 'runTarget' | 'peerTarget'>;
+
+@Directive({ selector: 'button[appPeerAction]' })
+class PeerAction {
+  private readonly button = inject<ElementRef<HTMLButtonElement>>(ElementRef).nativeElement;
+  readonly view = input.required<PeerControlView>({ alias: 'appPeerAction' });
+  readonly peer = input.required<string>();
+  readonly rendered = input.required<PeerRenderedTarget>();
+  readonly isValid = input<(pin: PeerActionPin) => boolean>();
+  readonly onCommit = input.required<(pin: PeerActionPin) => void>();
+
+  constructor() {
+    effect((onCleanup) => {
+      onCleanup(
+        this.view().bindButton(this.button, {
+          peer: this.peer(),
+          isValid: (pin) => {
+            const r = untracked(() => this.rendered());
+            const extra = untracked(() => this.isValid());
+            if (r.op !== pin.action || r.runTarget === null) return false;
+            if (
+              r.runTarget.instance !== pin.target.instance ||
+              r.runTarget.run_id !== pin.target.run_id
+            ) {
+              return false;
+            }
+            if (
+              pin.action === 'stop' &&
+              (!r.peerTarget ||
+                pin.stopTarget.incarnation !== r.peerTarget.incarnation ||
+                pin.stopTarget.connection_id !== r.peerTarget.connection_id)
+            ) {
+              return false;
+            }
+            return extra === undefined || extra(pin);
+          },
+          onCommit: (pin) => untracked(() => this.onCommit())(pin),
+        }),
+      );
+    });
+  }
+}
 
 /** 終わりが決まった状態。ほかの状態は、ランチャーが先に終わると、その後どうなったかわからない。 */
 const SETTLED: ReadonlySet<string> = new Set([
@@ -69,7 +112,6 @@ interface PeerRowControl {
   readonly explicitText: string;
   readonly explicitAriaLabel: string;
   readonly note: PeerRowNote | null;
-  readonly actionContext: () => object;
 }
 
 export interface ParticipantIssueCounts {
@@ -129,7 +171,7 @@ export function countParticipantIssues(
 /** 実行中の participant ごとの状態（起動、参加、終了と終了コード）と、操作対象 peer の個別開始・停止。 */
 @Component({
   selector: 'app-participant-status',
-  imports: [MatButtonModule, RunAction],
+  imports: [MatButtonModule, PeerAction],
   template: `
     @if (hasUnknown()) {
       <p class="unknown-hint" data-testid="participants-unknown" i18n>
@@ -190,9 +232,11 @@ export function countParticipantIssues(
                   disabledInteractive
                   [attr.aria-label]="ctrl.buttonAriaLabel"
                   [attr.aria-describedby]="ctrl.note ? 'peer-note-' + i : null"
-                  appRunAction
-                  [appRunActionContext]="ctrl.actionContext"
-                  (click)="onTogglePeer(row.name, ctrl)"
+                  [appPeerAction]="peerView!"
+                  [peer]="row.name"
+                  [rendered]="ctrl"
+                  [isValid]="peerPinValidator"
+                  [onCommit]="peerPinCommit"
                 >
                   {{ ctrl.buttonLabel }}
                 </button>
@@ -463,10 +507,9 @@ export class ParticipantStatus implements OnInit {
   private front: Front | null = null;
   private low: GuiClient | null = null;
   private ecuVariables: EcuVariables | null = null;
-  private opTracker: PeerOpTracker | null = null;
-  private peerView: PeerControlView | null = null;
+  protected peerView: PeerControlView | null = null;
   private readonly controlSnapshot = signal<PeerControlSnapshot | null>(null);
-  private readonly opVersion = signal(0);
+  private readonly runVersion = signal(0);
   private readonly modes = signal<ReadonlyMap<string, RestartInputMode>>(new Map());
   private readonly explicitTexts = signal<ReadonlyMap<string, string>>(new Map());
   // Tie a refusal to the state at dispatch, even if the peer changed before HTTP settled.
@@ -475,22 +518,30 @@ export class ParticipantStatus implements OnInit {
     { state: ParticipantView['state']; connected: boolean }
   >();
   private readonly localErrors = signal<ReadonlyMap<string, string>>(new Map());
-  // Cached execution pins returned to `RunAction` (`Object.is`): invalidated automatically by
-  // `PeerControlView.isActionCurrent()` across peer swaps, round-trips, and transient launches.
-  private readonly cachedPins = new Map<string, PeerActionPin>();
+
+  protected readonly peerPinValidator = (pin: PeerActionPin): boolean => {
+    const view = this.peerView;
+    if (!view || this.ended() || this.launcherGone()) return false;
+    const part = this.participants().find((entry) => entry.name === pin.peer);
+    return !part || this.resolvePeerRow(part, view.state.get()).action === pin.action;
+  };
+
+  protected readonly peerPinCommit = (pin: PeerActionPin): void => {
+    this.executePeerPin(pin);
+  };
 
   constructor() {
     effect(() => {
       if (this.peerControls()) this.ensurePeerControls();
     });
     effect(() => {
-      this.opVersion();
+      const snap = this.controlSnapshot();
       const localErrors = this.localErrors();
-      if (!this.opTracker || !this.ecuVariables) return;
+      if (!this.peerView || !snap || !this.ecuVariables) return;
       for (const p of this.participants()) {
         const context = this.noteContexts.get(p.name);
         if (!context) continue;
-        const { busy, problem } = this.opTracker.get(p.name);
+        const { busy, problem } = snap.peer(p.name).op;
         const connected = this.ecuVariables.peerConnected(p.name);
         if (busy) {
           // Started/joined before a Start reply does not establish a live connection.
@@ -504,28 +555,10 @@ export class ParticipantStatus implements OnInit {
             (connected || problem?.outcome !== 'unknown'))
         ) {
           this.clearLocalError(p.name);
-          this.opTracker.clearProblem(p.name);
+          this.peerView.clearProblem(p.name);
           this.noteContexts.delete(p.name);
         } else if (!problem && !localErrors.has(p.name)) {
           this.noteContexts.delete(p.name);
-        }
-      }
-    });
-    effect(() => {
-      const parts = this.participants();
-      if (this.ended() || this.launcherGone()) {
-        this.cachedPins.clear();
-        return;
-      }
-      const view = this.peerView;
-      if (!view || this.cachedPins.size === 0) return;
-      const snap = view.state.get();
-      for (const p of parts) {
-        const cached = this.cachedPins.get(p.name);
-        if (!cached) continue;
-        const row = this.resolvePeerRow(p, snap);
-        if (!view.isActionCurrent(cached) || row.action !== cached.action) {
-          this.cachedPins.delete(p.name);
         }
       }
     });
@@ -536,16 +569,14 @@ export class ParticipantStatus implements OnInit {
   }
 
   private ensurePeerControls(): void {
-    if (this.opTracker) return;
+    if (this.peerView) return;
     const front = this.injector.get(GUI_FRONT);
     const low = getLowClient(front);
     const ecuVariables = this.injector.get(EcuVariables);
-    const tracker = createPeerOpTracker(front);
-    const view = createPeerControlView(front, { tracker });
+    const view = createPeerControlView(front);
     this.front = front;
     this.low = low;
     this.ecuVariables = ecuVariables;
-    this.opTracker = tracker;
     this.peerView = view;
     this.controlSnapshot.set(view.state.get());
 
@@ -590,8 +621,7 @@ export class ParticipantStatus implements OnInit {
         if (this.modes().size > 0) this.modes.set(new Map());
         if (this.explicitTexts().size > 0) this.explicitTexts.set(new Map());
         this.noteContexts.clear();
-        this.cachedPins.clear();
-        this.opVersion.update((v) => v + 1);
+        this.runVersion.update((v) => v + 1);
       }
     };
 
@@ -599,15 +629,11 @@ export class ParticipantStatus implements OnInit {
       view.state.subscribe((snap) => this.controlSnapshot.set(snap)),
       front.status.subscribe(checkRunBoundary),
       low.session.session.subscribe(checkRunBoundary),
-      tracker.subscribe(() => this.opVersion.update((v) => v + 1)),
     ];
     this.destroyRef.onDestroy(() => {
       for (const off of unsubs) off();
       view.close();
-      tracker.close();
-      this.cachedPins.clear();
       this.peerView = null;
-      this.opTracker = null;
       this.front = null;
       this.low = null;
       this.ecuVariables = null;
@@ -656,44 +682,6 @@ export class ParticipantStatus implements OnInit {
       return { ...row, launching: true, state: 'launching', action: null, canAct: false };
     }
     return row;
-  }
-
-  private peerContextFn(
-    peer: string,
-    run: RunTarget | null,
-    op: PeerRowControl['op'],
-    target: WriteTargetRef | null,
-  ): () => object {
-    return () => {
-      const view = this.peerView;
-      if (!view || !run || !op || this.ended() || this.launcherGone()) return {};
-      const part = this.participants().find((entry) => entry.name === peer);
-      const matchesRendered = (pin: PeerActionPin): boolean =>
-        pin.action === op &&
-        pin.target.instance === run.instance &&
-        pin.target.run_id === run.run_id &&
-        (op === 'start' ||
-          (pin.stopTarget !== null &&
-            target !== null &&
-            pin.stopTarget.incarnation === target.incarnation &&
-            pin.stopTarget.connection_id === target.connection_id));
-
-      if (part && this.resolvePeerRow(part, view.state.get()).action !== op) {
-        this.cachedPins.delete(peer);
-        return {};
-      }
-      const existing = this.cachedPins.get(peer);
-      if (existing && view.isActionCurrent(existing) && matchesRendered(existing)) {
-        return existing;
-      }
-      const fresh = view.captureAction(peer);
-      if (!fresh || !matchesRendered(fresh)) {
-        this.cachedPins.delete(peer);
-        return {};
-      }
-      this.cachedPins.set(peer, fresh);
-      return fresh;
-    };
   }
 
   private readonly globalBlockReason = computed<{ code: string; text: string } | null>(() => {
@@ -745,7 +733,7 @@ export class ParticipantStatus implements OnInit {
     row: PeerControlRow,
     blocked: { code: string; text: string } | null,
   ): PeerRowControl | null {
-    if (!this.peerControls() || !this.opTracker || !this.ecuVariables) return null;
+    if (!this.peerControls() || !this.peerView || !this.ecuVariables) return null;
     if (this.ended() || this.launcherGone()) return null;
 
     const { op: opState, controllable, connected, launching, stopTarget } = row;
@@ -832,12 +820,11 @@ export class ParticipantStatus implements OnInit {
       explicitText,
       explicitAriaLabel: $localize`:@@peerControlExplicitAria:${p.name}:name: の初期入力 (var=value)`,
       note,
-      actionContext: this.peerContextFn(p.name, renderedRunTarget, op, renderedPeerTarget),
     };
   }
 
   protected readonly rows = computed(() => {
-    this.opVersion();
+    this.runVersion();
     const snap = this.peerControls() ? this.controlSnapshot() : null;
     const controlsActive = snap !== null && !!this.ecuVariables;
     const blocked = controlsActive ? this.globalBlockReason() : null;
@@ -964,40 +951,26 @@ export class ParticipantStatus implements OnInit {
     });
   }
 
-  protected onTogglePeer(
-    peer: string,
-    rendered?: Pick<PeerRowControl, 'runTarget' | 'op' | 'peerTarget'>,
-  ): void {
+  protected onTogglePeer(peer: string): void {
     const view = this.peerView;
-    if (!view || !this.opTracker || this.ended() || this.launcherGone()) return;
+    if (!view || this.ended() || this.launcherGone()) return;
     const part = this.participants().find((p) => p.name === peer);
     if (part && !this.resolvePeerRow(part, view.state.get()).canAct) return;
     const pin = view.captureAction(peer);
     if (!pin) return;
+    this.executePeerPin(pin);
+  }
 
-    if (rendered !== undefined) {
-      if (rendered.op !== pin.action || rendered.runTarget === null) return;
-      if (
-        rendered.runTarget.instance !== pin.target.instance ||
-        rendered.runTarget.run_id !== pin.target.run_id
-      ) {
-        return;
-      }
-      if (
-        pin.action === 'stop' &&
-        (!rendered.peerTarget ||
-          pin.stopTarget.incarnation !== rendered.peerTarget.incarnation ||
-          pin.stopTarget.connection_id !== rendered.peerTarget.connection_id)
-      ) {
-        return;
-      }
-    }
-
+  private executePeerPin(pin: PeerActionPin): void {
+    const view = this.peerView;
+    if (!view || !this.peerPinValidator(pin)) return;
+    const peer = pin.peer;
+    const part = this.participants().find((p) => p.name === peer);
     const state = part?.state ?? null;
     if (pin.action === 'stop') {
       this.noteContexts.set(peer, { state, connected: true });
       this.clearLocalError(peer);
-      void this.opTracker.stop(peer, pin.target, pin.stopTarget).catch(() => undefined);
+      void view.executeAction(pin).catch(() => undefined);
       return;
     }
 
@@ -1020,7 +993,7 @@ export class ParticipantStatus implements OnInit {
       }
       startOpts = Object.keys(parsed.inputs).length > 0 ? { initialInputs: parsed.inputs } : {};
     }
-    void this.opTracker.start(peer, pin.target, startOpts).catch(() => undefined);
+    void view.executeAction(pin, startOpts).catch(() => undefined);
   }
 
   protected copyLabel(name: string): string {
