@@ -1790,6 +1790,18 @@ TEST_CASE(check_connections_takes_the_backend_of_a_target_and_refuses_one_the_os
                "E 5 connect-tool-missing: network 'CAN1': --connect needs vehicle_sil_socketcan_bridge, which is neither "
                "next to vehicle_sil_launch (/opt/vsil/bin) nor on PATH: build it on Linux (docs/socketcan-bridge.md) and put "
                "it next to vehicle_sil_launch, or its directory on PATH\n");
+    fake.missing = {"vehicle_sil_ethernet_bridge"};
+    check_text(
+        connect_lines(s, {{"ETH", "none", std::nullopt, std::string("tap:zzfake"), true, false, true}}, fake),
+        "E 3 connect-tool-missing: network 'ETH': --connect-virtual needs vehicle_sil_ethernet_bridge, which is neither "
+        "next to vehicle_sil_launch (/opt/vsil/bin) nor on PATH: build it (docs/ethernet-bridge.md) and put it next to "
+        "vehicle_sil_launch, or its directory on PATH\n");
+    check_text(
+        connect_lines(s, {{"ETH", "eth0", std::nullopt, std::string("tap:zzfake"), true, true, true}}, fake),
+        "E 3 connect-tool-missing: network 'ETH': --connect / --connect-virtual needs vehicle_sil_ethernet_bridge, which "
+        "is neither next to vehicle_sil_launch (/opt/vsil/bin) nor on PATH: build it (docs/ethernet-bridge.md) and put "
+        "it next to vehicle_sil_launch, or its directory on PATH\n");
+    fake.missing = {"vehicle_sil_socketcan_bridge"};
     // A backend that this OS does not have: connect-backend, and nothing is looked for.
     check_text(connect_lines(s, {{"ETH", "npcap:vEthernet (A)"}}, fake),
                "E 3 connect-backend: network 'ETH': --connect ETH=npcap:vEthernet (A): the backend 'npcap' is not for Linux: "
@@ -1850,6 +1862,13 @@ TEST_CASE(check_connections_names_what_is_wrong_with_a_request)
     check_text(connect_lines(empty, {{"ETH", "eth0"}}, fake),
                "E 0 connect-network: --connect names the network 'ETH', which the file does not have: the file has no "
                "networks\n");
+    // --connect-virtual ETH2=none attributes unknown-network diagnostics to --connect-virtual.
+    check_text(connect_lines(s, {{"ETH2", "none", std::nullopt, std::nullopt, true, false, true}}, fake),
+               "E 0 connect-network: --connect-virtual names the network 'ETH2', which the file does not have: did you "
+               "mean 'ETH'? (the networks: ETH, CAN1, BODY, A=B)\n");
+    check_text(connect_lines(s, {{"ETH2", "none", std::nullopt, std::nullopt, true, true, true}}, fake),
+               "E 0 connect-network: --connect / --connect-virtual names the network 'ETH2', which the file does not "
+               "have: did you mean 'ETH'? (the networks: ETH, CAN1, BODY, A=B)\n");
 }
 
 TEST_CASE(check_connections_needs_a_filter_for_every_participant_on_an_ethernet_network)
