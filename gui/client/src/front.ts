@@ -1028,7 +1028,7 @@ function makeFrontFromParts(parts: ClientParts, onClose: () => void, ownsClient 
       return variable;
     },
     variables: (refs, varOptions) =>
-      guardReadable(createVariableGroup(front, refs, varOptions, status)),
+      guardReadable(createVariableGroup(front, refs, parts.binder, varOptions, status)),
     enqueueVariables: (writes, writeOptions) => {
       if (closed) {
         return Promise.reject(
