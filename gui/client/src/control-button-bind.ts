@@ -13,7 +13,7 @@ import {
 import { clientErrorSink } from './client';
 import { isFrontClosed, tryGetLowClient } from './front-low';
 import { ActionError, type Front } from './front-types';
-import { rethrowLater, type Readable } from './values';
+import { callEach, rethrowLater, type Readable } from './values';
 import { isAbortSignalLike } from './variables';
 
 interface ScopedTrackerEntry {
@@ -75,14 +75,7 @@ function acquireScopedPinTracker(
     let stopped = false;
     const notify = (): void => {
       if (stopped || listeners.size === 0) return;
-      for (const listener of [...listeners]) {
-        if (stopped || !listeners.has(listener)) continue;
-        try {
-          listener();
-        } catch (error) {
-          reportToErrorSink(errorSink, error);
-        }
-      }
+      callEach(listeners, [], errorSink, () => !stopped);
     };
     let stopFront: (() => void) | undefined;
     let stopState: (() => void) | undefined;
@@ -299,7 +292,7 @@ export function bindControllerButton<TPin>(params: {
   const safeIsValid = (pin: TPin): boolean => {
     if (!isAlive()) return false;
     try {
-      return Boolean(isValid(pin));
+      return Boolean(isValid(pin)) && isAlive();
     } catch (error) {
       reportError(error);
       return false;

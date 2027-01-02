@@ -219,8 +219,14 @@ export function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }
     keyExpiry = undefined;
   };
   const unsubscribe = tracker.onChange(() => {
-    if (pointer && !stillValid(pointer.pin)) pointer.pin = invalid;
-    if (key && !stillValid(key.pin)) key.pin = invalid;
+    const activePointer = pointer;
+    if (activePointer && !stillValid(activePointer.pin) && pointer === activePointer) {
+      activePointer.pin = invalid;
+    }
+    const activeKey = key;
+    if (activeKey && !stillValid(activeKey.pin) && key === activeKey) {
+      activeKey.pin = invalid;
+    }
   });
 
   const begin = (event: Event) => {
@@ -303,36 +309,59 @@ export function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }
       clearKeyExpiry();
       key = consumedSpace();
     }
-    if (!alive() || isDisabled() || !stillValid(pin)) return;
+    if (!alive() || isDisabled() || !stillValid(pin) || !alive()) return;
     // Mouse and Space held on one control form a single activation.
     if (physical && spaceHeld && key?.source === ' ') key.pin = invalid;
     if (!physical) pointer = undefined;
     onCommit(pin);
   };
 
-  scope.addEventListener('pointerdown', begin, true);
-  scope.addEventListener('mousedown', begin, true);
-  win?.addEventListener('pointercancel', cancel, true);
-  keyScope.addEventListener('keydown', down, true);
-  keyScope.addEventListener('keyup', up, true);
-  button.addEventListener('blur', blur);
-  button.addEventListener('click', click);
-  return () => {
+  const cleanups: (() => void)[] = [];
+  const listen = (
+    target: EventTarget,
+    type: string,
+    handler: EventListener,
+    captureOpt?: boolean,
+  ): void => {
+    target.addEventListener(type, handler, captureOpt);
+    cleanups.push(() => {
+      target.removeEventListener(type, handler, captureOpt);
+    });
+  };
+  const cleanup = (): void => {
     if (unbound) return;
     unbound = true;
     clearKeyExpiry();
     pointer = undefined;
     key = undefined;
     spaceHeld = false;
-    unsubscribe();
-    scope.removeEventListener('pointerdown', begin, true);
-    scope.removeEventListener('mousedown', begin, true);
-    win?.removeEventListener('pointercancel', cancel, true);
-    keyScope.removeEventListener('keydown', down, true);
-    keyScope.removeEventListener('keyup', up, true);
-    button.removeEventListener('blur', blur);
-    button.removeEventListener('click', click);
+    try {
+      unsubscribe();
+    } finally {
+      for (let i = cleanups.length - 1; i >= 0; i -= 1) {
+        try {
+          cleanups[i]!();
+        } catch {
+          // Continue unwinding remaining listeners if a target rejects removal.
+        }
+      }
+      cleanups.length = 0;
+    }
   };
+
+  try {
+    listen(scope, 'pointerdown', begin, true);
+    listen(scope, 'mousedown', begin, true);
+    if (win) listen(win, 'pointercancel', cancel, true);
+    listen(keyScope, 'keydown', down, true);
+    listen(keyScope, 'keyup', up, true);
+    listen(button, 'blur', blur);
+    listen(button, 'click', click);
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+  return cleanup;
 }
 
 const ACTION_BUTTON_OPTION_FIELDS = new Set([
@@ -531,56 +560,76 @@ export function bindActionButton(
     }
   };
 
-  const unbindGesture = bindPinnedButtonGesture<CapturedActionPin>({
-    button,
-    tracker,
-    alive: () => !unbound,
-    isDisabled,
-    capture: () => {
-      if (isDisabled()) return { kind: 'invalidated' };
-      const pin = tracker.capture();
-      if (!pin.target) return { kind: 'invalidated' };
-      const captured: CapturedActionPin = {
-        kind: 'pinned',
-        pin: pin as ActionButtonPin,
-        peerTarget: currentPeer(),
-      };
-      return extraIsValid === undefined || extraIsValid(captured.pin, infoOf(captured))
-        ? captured
-        : { kind: 'invalidated' };
-    },
-    isValid: isCapturedValid,
-    onCommit: (captured) => {
-      try {
-        const result = onCommit(captured.pin, infoOf(captured));
-        if (
-          result !== null &&
-          typeof result === 'object' &&
-          typeof (result as PromiseLike<unknown>).then === 'function'
-        ) {
-          void Promise.resolve(result).catch(reportCommitError);
+  let unbindGesture: () => void;
+  try {
+    unbindGesture = bindPinnedButtonGesture<CapturedActionPin>({
+      button,
+      tracker,
+      alive: () => !unbound,
+      isDisabled,
+      capture: () => {
+        if (isDisabled()) return { kind: 'invalidated' };
+        const pin = tracker.capture();
+        if (!pin.target) return { kind: 'invalidated' };
+        const captured: CapturedActionPin = {
+          kind: 'pinned',
+          pin: pin as ActionButtonPin,
+          peerTarget: currentPeer(),
+        };
+        return extraIsValid === undefined || extraIsValid(captured.pin, infoOf(captured))
+          ? captured
+          : { kind: 'invalidated' };
+      },
+      isValid: isCapturedValid,
+      onCommit: (captured) => {
+        try {
+          const result = onCommit(captured.pin, infoOf(captured));
+          if (
+            result !== null &&
+            typeof result === 'object' &&
+            typeof (result as PromiseLike<unknown>).then === 'function'
+          ) {
+            void Promise.resolve(result).catch(reportCommitError);
+          }
+        } catch (error) {
+          reportCommitError(error);
         }
-      } catch (error) {
-        reportCommitError(error);
-      }
-    },
-  });
+      },
+    });
+  } catch (error) {
+    unbound = true;
+    tracker.stop();
+    throw error;
+  }
 
   const onAbort = () => unbind();
   const unbind = (): void => {
     if (unbound) return;
     unbound = true;
-    unbindGesture();
-    tracker.stop();
-    if (signal) {
+    try {
+      unbindGesture();
+    } finally {
       try {
-        signal.removeEventListener('abort', onAbort);
-      } catch {
-        // Ignore removeEventListener errors during cleanup.
+        tracker.stop();
+      } finally {
+        if (signal) {
+          try {
+            signal.removeEventListener('abort', onAbort);
+          } catch {
+            // Ignore removeEventListener errors during cleanup.
+          }
+        }
       }
     }
   };
 
-  signal?.addEventListener('abort', onAbort, { once: true });
+  if (signal) {
+    try {
+      signal.addEventListener('abort', onAbort, { once: true });
+    } catch (error) {
+      unbind();
+      throw error;
+    }
+  }
   return unbind;
 }
