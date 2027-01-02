@@ -1,5 +1,6 @@
 // Real-Chromium browser regression suite for `PeerControlView.bindButton()` and
 // `BusGatesController.bindButton()` (`@vehicle-sil/gui-client/ui`).
+import { userEvent } from 'vitest/browser';
 import { createFrontWithTransport } from './front';
 import { ActionError, type Front } from './index';
 import { FakeHttp } from './testing/fake-http';
@@ -3553,6 +3554,245 @@ describe('PeerControlView.bindButton and BusGatesController.bindButton (browser)
       gatesStateSpy.restore();
       viewStateSpy.restore();
       statusSpy.restore();
+      gates.close();
+      view.close();
+    }
+  });
+
+  it('blocks native Chromium Enter/Space click on a replacement binding when rebind happens via microtask, later keydown, or Space keyup across all three binders', async () => {
+    type Schedule = 'enter-microtask' | 'enter-keydown' | 'space-keyup';
+    const schedules: readonly Schedule[] = ['enter-microtask', 'enter-keydown', 'space-keyup'];
+
+    const rig = await openRig();
+    const view = createPeerControlView(rig.front);
+    const gates = createBusGates(rig.front);
+
+    try {
+      await sendBusValues(rig, 'Engine', {
+        'ecu.connected': true,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': true,
+      });
+
+      for (const kind of ['peer', 'bus', 'action'] as const) {
+        for (const schedule of schedules) {
+          const btn = makeButton(`KeyboardRebind ${kind} ${schedule}`);
+          let oldCommits = 0;
+          let replacementCommits = 0;
+          let unbindOld: () => void = () => undefined;
+          let unbindReplacement: () => void = () => undefined;
+          let rebindDone = false;
+
+          const performRebind = () => {
+            if (rebindDone) return;
+            rebindDone = true;
+            if (kind === 'peer') {
+              unbindReplacement = view.bindButton(btn, {
+                peer: 'Dashboard',
+                onCommit: () => {
+                  replacementCommits += 1;
+                },
+              });
+            } else if (kind === 'bus') {
+              unbindReplacement = gates.bindButton(btn, {
+                peer: 'Engine',
+                network: 'CAN1',
+                mode: 'tx-cut',
+                onCommit: () => {
+                  replacementCommits += 1;
+                },
+              });
+            } else {
+              unbindOld();
+              unbindReplacement = bindActionButton(rig.front, btn, {
+                onCommit: () => {
+                  replacementCommits += 1;
+                },
+              });
+            }
+          };
+
+          const onKeydownRebind = (event: KeyboardEvent) => {
+            if (event.key === 'Enter') performRebind();
+          };
+          const onKeyupRebind = (event: KeyboardEvent) => {
+            if (event.key === ' ') performRebind();
+          };
+
+          try {
+            if (kind === 'peer') {
+              unbindOld = view.bindButton(btn, {
+                peer: 'Engine',
+                isValid: () => {
+                  if (schedule === 'enter-microtask' && !rebindDone) {
+                    queueMicrotask(performRebind);
+                  }
+                  return true;
+                },
+                onCommit: () => {
+                  oldCommits += 1;
+                },
+              });
+            } else if (kind === 'bus') {
+              unbindOld = gates.bindButton(btn, {
+                peer: 'Engine',
+                network: 'CAN1',
+                mode: 'rx-cut',
+                isValid: () => {
+                  if (schedule === 'enter-microtask' && !rebindDone) {
+                    queueMicrotask(performRebind);
+                  }
+                  return true;
+                },
+                onCommit: () => {
+                  oldCommits += 1;
+                },
+              });
+            } else {
+              unbindOld = bindActionButton(rig.front, btn, {
+                isValid: () => {
+                  if (schedule === 'enter-microtask' && !rebindDone) {
+                    queueMicrotask(performRebind);
+                  }
+                  return true;
+                },
+                onCommit: () => {
+                  oldCommits += 1;
+                },
+              });
+            }
+
+            if (schedule === 'enter-keydown') {
+              btn.addEventListener('keydown', onKeydownRebind);
+            } else if (schedule === 'space-keyup') {
+              btn.addEventListener('keyup', onKeyupRebind);
+            }
+
+            btn.focus();
+            await userEvent.keyboard(schedule === 'space-keyup' ? ' ' : '{Enter}');
+            await flushTicks();
+            expect(rebindDone).toBe(true);
+            expect(oldCommits).toBe(0);
+            expect(replacementCommits).toBe(0);
+            rig.http.verify();
+
+            // Programmatic btn.click() on the replacement binding still works cleanly.
+            btn.click();
+            await flushTicks();
+            expect(replacementCommits).toBe(1);
+
+            // A subsequent fresh Enter / Space press on the replacement binding commits cleanly.
+            btn.focus();
+            await userEvent.keyboard(schedule === 'space-keyup' ? ' ' : '{Enter}');
+            await flushTicks();
+            expect(replacementCommits).toBe(2);
+          } finally {
+            btn.removeEventListener('keydown', onKeydownRebind);
+            btn.removeEventListener('keyup', onKeyupRebind);
+            unbindReplacement();
+            unbindOld();
+            btn.remove();
+          }
+        }
+      }
+      expect(uncaughtWindowErrors).toEqual([]);
+      expect(unhandledRejections).toEqual([]);
+    } finally {
+      gates.close();
+      view.close();
+    }
+  });
+
+  it('aborts commit with 0 HTTP requests and 0 onCommit calls if final isValid disables the button while returning true', async () => {
+    const rig = await openRig();
+    const view = createPeerControlView(rig.front);
+    const gates = createBusGates(rig.front);
+
+    try {
+      await sendBusValues(rig, 'Engine', {
+        'ecu.connected': true,
+        'ecu.bus.CAN1.connected': true,
+        'ecu.bus.CAN1.tx': true,
+        'ecu.bus.CAN1.rx': true,
+      });
+
+      for (const disableMode of ['disabled', 'aria-disabled'] as const) {
+        for (const kind of ['peer', 'bus', 'action'] as const) {
+          const btn = makeButton(`Disable ${kind} ${disableMode}`);
+          let armed = false;
+          let commits = 0;
+          const disableBtn = () => {
+            if (disableMode === 'disabled') btn.disabled = true;
+            else btn.setAttribute('aria-disabled', 'true');
+          };
+          const unbind =
+            kind === 'peer'
+              ? view.bindButton(btn, {
+                  peer: 'Engine',
+                  isValid: () => {
+                    if (armed) {
+                      armed = false;
+                      disableBtn();
+                    }
+                    return true;
+                  },
+                  onCommit: () => {
+                    commits += 1;
+                  },
+                })
+              : kind === 'bus'
+                ? gates.bindButton(btn, {
+                    peer: 'Engine',
+                    network: 'CAN1',
+                    mode: 'rx-cut',
+                    isValid: () => {
+                      if (armed) {
+                        armed = false;
+                        disableBtn();
+                      }
+                      return true;
+                    },
+                    onCommit: () => {
+                      commits += 1;
+                    },
+                  })
+                : bindActionButton(rig.front, btn, {
+                    isValid: () => {
+                      if (armed) {
+                        armed = false;
+                        disableBtn();
+                      }
+                      return true;
+                    },
+                    onCommit: () => {
+                      commits += 1;
+                    },
+                  });
+
+          try {
+            btn.dispatchEvent(
+              new PointerEvent('pointerdown', {
+                button: 0,
+                buttons: 1,
+                pointerId: 81,
+                bubbles: true,
+              }),
+            );
+            armed = true;
+            btn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 1, bubbles: true }));
+            await flushTicks();
+            expect(commits).toBe(0);
+            rig.http.verify();
+          } finally {
+            unbind();
+            btn.remove();
+          }
+        }
+      }
+      expect(uncaughtWindowErrors).toEqual([]);
+      expect(unhandledRejections).toEqual([]);
+    } finally {
       gates.close();
       view.close();
     }
