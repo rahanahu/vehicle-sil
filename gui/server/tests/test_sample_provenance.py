@@ -446,9 +446,8 @@ def test_same_sequence_provenance_upgrade_confirms_pause_without_promoting_stale
     asyncio.run(main())
 
 
-def test_unsolicited_watch_values_with_zero_connection_id_dropped_for_live_peer(control_env: dict[str, str]) -> None:
-    """Unsolicited Watch Update.values carry connection_id=0 and are dropped when peer.connection_id > 0;
-    GetSnapshot supplies the authoritative provenanced sample, and on_lost zeroing cannot downgrade it."""
+def test_unsolicited_watch_values_preserve_snapshot_attribution(control_env: dict[str, str]) -> None:
+    """GrpcSource ignores Watch samples even when they appear to match the live connection."""
     lib = control.load()
     pb = lib.pb
     schema_pb = [pb.VariableInfo(name="rpm", type=pb.VALUE_TYPE_INTEGER, causality=pb.CAUSALITY_OUTPUT)]
@@ -483,29 +482,34 @@ def test_unsolicited_watch_values_with_zero_connection_id_dropped_for_live_peer(
                     snapshot=pb.Snapshot(time_ns=10 * MS, sequence=1, values=[pb.Value(i=111)]),
                 )),
             ])
-            # Dropped for live peer with connection_id=1.
             assert v.peers["Engine"].sample is None
 
-            # GetSnapshot establishes provenanced sample with origin=1.
-            src.time = TimeInfo(50 * MS, paused=False, running=True, ended=False, time_epoch=1)
+            # A paused GetSnapshot establishes the sample's provenance and read attribution.
+            src.time = TimeInfo(50 * MS, paused=True, running=True, ended=False, time_epoch=1)
             src.samples = {"Engine": ListSample("e1", 50 * MS, 5, [500], origin=1)}
             src.peer_incarnation = {"Engine": "e1"}
             src.peer_connected = {"Engine": True}
             await v.refresh({"Engine"})
             assert v.peers["Engine"].sample is not None
             assert v.peers["Engine"].sample.origin == 1
-            assert v.values_message(watch)["peers"]["Engine"]["sample_connection_id"] == 1
+            read = v.peers["Engine"].read
+            assert read is not None
+            before = v.values_message(watch)
+            assert before["paused"] is True
+            assert before["peers"]["Engine"]["sample_connection_id"] == 1
 
-            # Subsequent unsolicited Watch Update.values (connection_id=0, higher seq=6) is also dropped.
+            # A non-compliant server can also supply a matching connection ID.
             drain_batch([
                 pb.Update(values=pb.PeerValues(
-                    peer="Engine", incarnation="e1", connected=True, connection_id=0,
+                    peer="Engine", incarnation="e1", connected=True, connection_id=1,
                     snapshot=pb.Snapshot(time_ns=60 * MS, sequence=6, values=[pb.Value(i=600)]),
                 )),
             ])
             assert v.peers["Engine"].sample.origin == 1
             assert v.peers["Engine"].sample.sequence == 5
             assert v.peers["Engine"].values()["rpm"] == 500
+            assert v.peers["Engine"].read is read
+            assert v.values_message(watch) == before
 
             # After transient Watch stream loss or a zero-id disconnected PeerInfo update, an origin=0
             # sample must still never downgrade the retained positive origin=1 sample.

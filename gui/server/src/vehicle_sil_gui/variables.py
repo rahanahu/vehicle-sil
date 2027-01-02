@@ -970,8 +970,7 @@ class Variables:
                 self._availability_changed.add(name)
 
     def on_samples(self, samples: dict[str, Sample]) -> None:
-        """Samples the source tells by itself (the control server is not asked to). They are the peers' latest
-        values, but of no read: nothing is said about their moment until the peer is read."""
+        """Accept pushed samples from a source and clear read attribution for each accepted sample."""
         if self._source_inactive():
             return
         for name, sample in samples.items():
@@ -987,12 +986,11 @@ class Variables:
         Provenance contract:
         - `GrpcSource` runs with `WatchRequest(values=False)` and reads live values via `GetSnapshot`,
           stamping `_Snapshot.origin` from `PeerValues.connection_id` (`> 0` for live rows, `0` when
-          disconnected or on unsolicited `Watch` `Update.values`).
-        - Explicit `origin` (`int >= 0`) must match `peer.connection_id`, so unsolicited `origin == 0`
-          Watch samples are intentionally dropped whenever `peer.connection_id > 0`.
+          disconnected). It ignores unsolicited Watch samples.
+        - Explicit `origin` (`int >= 0`) must match `peer.connection_id`.
         - When `peer.connection_id == 0` (e.g. after `on_lost` or a zero-id placeholder), `origin == 0`
           still cannot downgrade a previously captured positive `origin > 0`.
-        - Unattributed test samples (`origin is None`) cannot overwrite a positive `origin > 0` and
+        - Unattributed samples (`origin is None`) cannot overwrite a positive `origin > 0` and
           are rejected once the same incarnation advances to a new positive `connection_id`.
         - At the same `sequence`, an authoritative positive `origin == peer.connection_id` may upgrade
           an unattributed (`origin is None` or `0`) sample only before a same-incarnation positive

@@ -718,9 +718,7 @@ class GrpcSource:
         # (keyed strictly by peer names in `_peers | _removed` for the current drain):
         # `_PeerTransition` (schema-less) or `None` (observed `removed_peer`).
         self._peer_transitions: dict[str, list[_PeerTransition | None]] = {}
-        self._peer_states: dict[str, tuple[str, bool, str, int]] = {}  # per-stream (incarnation, connected, sim_state, conn_id)
         self._removed: set[str] = set()
-        self._values: dict[str, object] = {}
         self._operations: dict[int, object] = {}
         self._availability: dict[str, object] = {}  # the latest PeerAvailability of each peer
         self._initial_catalogs: list[StartCatalogInfo] = []  # immutable StartCatalog slot(s); preserves conflicts in one drain
@@ -760,8 +758,6 @@ class GrpcSource:
         self._peers.clear()
         self._peer_transitions.clear()
         self._removed.clear()
-        self._peer_states.clear()
-        self._values.clear()
         self._operations.clear()
         self._availability.clear()
         self._initial_catalogs.clear()
@@ -1727,7 +1723,6 @@ class GrpcSource:
             peers, self._peers = self._peers, {}
             peer_transitions, self._peer_transitions = self._peer_transitions, {}
             removed, self._removed = self._removed, set()
-            values, self._values = self._values, {}
             operations, self._operations = self._operations, {}
             availability, self._availability = self._availability, {}
             initial_catalogs = getattr(self, "_initial_catalogs", [])
@@ -1777,19 +1772,6 @@ class GrpcSource:
                             on_initial(catalog)
                 if operations:
                     sink.on_operations([self._operation(o) for _, o in sorted(operations.items())])
-                if values:
-                    # Watch requests `values=False`; per `control.proto`, unsolicited `Update.values`
-                    # carries `connection_id == 0`, producing `origin=0` so `Variables._take_sample`
-                    # drops it for any live peer with `peer.connection_id > 0` (`GetSnapshot` is the
-                    # sole provenanced sample source).
-                    sink.on_samples({
-                        name: _Snapshot(
-                            v.incarnation,
-                            v.snapshot,
-                            int(v.connection_id) if v.connected and v.connection_id > 0 else 0,
-                        )
-                        for name, v in values.items()
-                    })
                 if time_ is not None:
                     sink.on_time(_time(time_))
                 if synced:
@@ -1920,9 +1902,6 @@ class GrpcSource:
             with self._cond:
                 if self._stop_flag:
                     return
-                # `_take()` already drained the ended stream before `_taken_flag`; clear per-stream
-                # `_peer_states` here so Stream-1 entries are not retained if `Watch()` fails before `_follow()`.
-                self._peer_states.clear()
             reason, fatal, synced = "the control server ended the connection", False, False
             silent = threading.Event()
             try:
@@ -2064,8 +2043,6 @@ class GrpcSource:
         """Reads the stream to its end; whether it got as far as the first full state."""
         synced = False
         dropped_seen = 0
-        with self._cond:
-            self._peer_states.clear()
         for update in call:
             kind = update.WhichOneof("kind")
             with self._cond:
@@ -2074,14 +2051,9 @@ class GrpcSource:
                 if update.dropped > dropped_seen:
                     dropped_seen = update.dropped
                     self._dropped = True
-                if kind == "values":  # WatchRequest sets values=False; unsolicited Update.values carry connection_id=0 and are rejected by Variables for live peers (connection_id > 0)
-                    self._values[update.values.peer] = update.values
-                elif kind == "peer":
+                if kind == "peer":
                     name = update.peer.participant
-                    prev = self._peer_states.get(name)
-                    sim_state = update.peer.simulation_state or ""
                     conn_id = int(update.peer.connection_id)
-                    curr = (update.peer.incarnation, bool(update.peer.connected), sim_state, conn_id)
                     prev_peer = self._peers.get(name)
                     if name in self._removed:
                         self._removed.discard(name)
@@ -2095,28 +2067,11 @@ class GrpcSource:
                         )
                     ):
                         self._push_peer_transition(name, _peer_transition(prev_peer))
-                    self._peer_states[name] = curr
                     self._peers[name] = update.peer
-                    if not update.peer.connected:
-                        self._values.pop(name, None)
-                    elif prev is not None:
-                        prev_inc, prev_conn, prev_sim, prev_conn_id = prev
-                        pure_sim_state = (
-                            prev_inc == curr[0]
-                            and prev_conn
-                            and prev_conn_id == curr[3]
-                            and prev_sim != curr[2]
-                        )
-                        if not pure_sim_state:
-                            # Incarnation change, F -> T reconnect, or same-incarnation Hub link replacement:
-                            # discard any buffered pre-reconnect values from earlier in this batch.
-                            self._values.pop(name, None)
                 elif kind == "removed_peer":
                     old_peer = self._peers.pop(update.removed_peer, None)
                     if old_peer is not None and (int(old_peer.connection_id) > 0 or bool(old_peer.incarnation)):
                         self._push_peer_transition(update.removed_peer, _peer_transition(old_peer))
-                    self._peer_states.pop(update.removed_peer, None)
-                    self._values.pop(update.removed_peer, None)
                     self._availability.pop(update.removed_peer, None)
                     self._removed.add(update.removed_peer)
                 elif kind == "operation":
@@ -2148,7 +2103,9 @@ class GrpcSource:
                 elif kind == "initial_done":
                     watchdog.cancel()
                     self._synced = synced = True
-                self._wake()
+                # Watch requests values=False. An unsolicited sample can still carry the stream's drop count.
+                if kind != "values" or self._dropped:
+                    self._wake()
         return synced
 
 
