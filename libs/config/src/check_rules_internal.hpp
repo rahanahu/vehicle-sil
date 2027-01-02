@@ -75,9 +75,18 @@ struct Rules
     /// The networks that --connect connects to a real bus: their bridge (bridge_participant()) is
     /// on them, though it is not a participant of the file.
     std::set<std::string> outside{};
+    /// Originating CLI option label per connected network ("--connect", "--connect-virtual",
+    /// or "--connect / --connect-virtual"). Networks absent from the map default to "--connect".
+    std::map<std::string, std::string> outside_options{};
     /// Optional parallel per-finding structured key (same length as `out`), populated only when the
     /// caller requests --strict pre-existing warning subtraction; nullptr on all normal paths.
     std::vector<std::string>* finding_keys = nullptr;
+
+    [[nodiscard]] std::string outside_option(const std::string& network) const
+    {
+        const auto it = outside_options.find(network);
+        return it != outside_options.end() && !it->second.empty() ? it->second : std::string("--connect");
+    }
 
     void add(Severity severity, const char* code, std::size_t line, std::string message, const std::string& participant,
              const std::string& network, std::string key = {}) const
@@ -170,6 +179,7 @@ enum class ParticipantCheckScope
                                                              std::span<const std::string> outside,
                                                              ParticipantCheckScope scope,
                                                              std::size_t target_index = 0,
-                                                             std::vector<std::string>* finding_keys = nullptr);
+                                                             std::vector<std::string>* finding_keys = nullptr,
+                                                             std::span<const ConnectRequest> connect = {});
 
 } // namespace vehicle_sil::config::check_rules

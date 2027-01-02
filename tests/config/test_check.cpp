@@ -2690,6 +2690,23 @@ TEST_CASE(a_role_bridge_participant_on_a_connected_network_is_a_loop)
                      "bus, and --connect connects the network too: frames would go round between the two bridges: leave "
                      "one of the two bridges out (--disable EthBridge, or leave --connect ETH out)\n",
                      0) == 0);
+    // Virtual-only and dual Ethernet selections attribute connect-loop accurately.
+    const std::vector<ConnectRequest> virtual_only{
+        {"ETH", "none", std::nullopt, std::string("tap:zzfake"), true, false, true}};
+    const std::vector<ConnectRequest> dual_eth{
+        {"ETH", "eth0", std::nullopt, std::string("tap:zzfake"), true, true, true}};
+    CHECK(lines(check_participants(s.config, s.results, "1.0.0", outside, virtual_only))
+              .rfind("E 16 connect-loop: participant 'EthBridge': it has role: bridge and carries network 'ETH' to a real "
+                     "bus, and --connect-virtual connects the network too: frames would go round between the two "
+                     "bridges: leave one of the two bridges out (--disable EthBridge, or leave --connect-virtual ETH "
+                     "out)\n",
+                     0) == 0);
+    CHECK(lines(check_participants(s.config, s.results, "1.0.0", outside, dual_eth))
+              .rfind("E 16 connect-loop: participant 'EthBridge': it has role: bridge and carries network 'ETH' to a real "
+                     "bus, and --connect / --connect-virtual connects the network too: frames would go round between the "
+                     "two bridges: leave one of the two bridges out (--disable EthBridge, or leave --connect / "
+                     "--connect-virtual ETH out)\n",
+                     0) == 0);
     // On another network: no loop.
     const std::vector<std::string> can{"CAN1"};
     CHECK(lines(check_participants(s.config, s.results, "1.0.0", can)).find("connect-") == std::string::npos);
@@ -2714,6 +2731,16 @@ TEST_CASE(a_role_bridge_participant_on_a_connected_network_is_a_loop)
                "remove it; if it talks only to equipment outside, connect it outside to run it (external says what passes)\n"
                "N 7 unused-network: network 'BODY': no participant uses it (participants with describe: false are not "
                "counted): remove it, or check the network names in the ECUs\n");
+    CHECK(lines(check_participants(maybe.config, maybe.results, "1.0.0", outside, virtual_only))
+              .find("W 16 connect-maybe-loop: participant 'Gateway': it has role: bridge and describe: false, so the "
+                    "check cannot see whether it carries network 'ETH', which --connect-virtual connects to a real bus: "
+                    "if it does, frames go round between the two bridges: leave one of the two bridges out (--disable "
+                    "Gateway, or leave --connect-virtual ETH out)\n") != std::string::npos);
+    CHECK(lines(check_participants(maybe.config, maybe.results, "1.0.0", outside, dual_eth))
+              .find("W 16 connect-maybe-loop: participant 'Gateway': it has role: bridge and describe: false, so the "
+                    "check cannot see whether it carries network 'ETH', which --connect / --connect-virtual connects to "
+                    "a real bus: if it does, frames go round between the two bridges: leave one of the two bridges out "
+                    "(--disable Gateway, or leave --connect / --connect-virtual ETH out)\n") != std::string::npos);
 }
 
 TEST_CASE(check_connections_says_when_windows_does_not_start_a_bridge_for_a_dll)

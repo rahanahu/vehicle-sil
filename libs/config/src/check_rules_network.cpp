@@ -157,11 +157,12 @@ void check_test_on_bridged_network(const Rules& rules, const NetworkConfig& netw
         "address fights it for the address: let it only listen there (no J1939 nodes), or ";
     if (rules.outside.contains(network.name))
     {
+        const std::string option = rules.outside_option(network.name);
         const ParticipantConfig& p = rules.config.participants[talker];
         rules.add(Severity::Warning, "test-participant-talks-on-bridged-network", p.line,
                   participant_prefix(p.name) + "it has role: test and J1939 nodes on network " + talked_on() +
-                      ", and --connect connects that network to a real bus" + consequence +
-                      "do not connect the network in runs with it (leave --connect " + network.name + " out)",
+                      ", and " + option + " connects that network to a real bus" + consequence +
+                      "do not connect the network in runs with it (leave " + option + " " + network.name + " out)",
                   p.name, network.name);
         return;
     }
@@ -241,6 +242,7 @@ std::string same_bus_lines(const Rules& rules, const NetworkConfig& network, con
 void check_connect_loops(const Rules& rules, const NetworkConfig& network, const std::vector<std::string>& users)
 {
     const std::string fix = ": leave one of the two bridges out (--disable ";
+    const std::string option = rules.outside_option(network.name);
     for (std::size_t i = 0; i < rules.config.participants.size() && i < rules.results.size(); ++i)
     {
         const ParticipantConfig& p = rules.config.participants[i];
@@ -248,21 +250,21 @@ void check_connect_loops(const Rules& rules, const NetworkConfig& network, const
         {
             continue;
         }
-        const std::string leave = fix + p.name + ", or leave --connect " + network.name + " out)";
+        const std::string leave = fix + p.name + ", or leave " + option + " " + network.name + " out)";
         if (rules.results[i].status == ParticipantStatus::NotChecked)
         {
             rules.add(Severity::Warning, "connect-maybe-loop", p.line,
                       participant_prefix(p.name) + "it has role: bridge and describe: false, so the check cannot see "
-                      "whether it carries network '" + network.name + "', which --connect connects to a real bus: if it "
-                      "does, frames go round between the two bridges" + leave,
+                      "whether it carries network '" + network.name + "', which " + option +
+                          " connects to a real bus: if it does, frames go round between the two bridges" + leave,
                       p.name, network.name);
         }
         else if (std::find(users.begin(), users.end(), p.name) != users.end())
         {
             rules.add(Severity::Error, "connect-loop", p.line,
                       participant_prefix(p.name) + "it has role: bridge and carries network '" + network.name +
-                          "' to a real bus, and --connect connects the network too: frames would go round between the "
-                          "two bridges" + leave,
+                          "' to a real bus, and " + option +
+                          " connects the network too: frames would go round between the two bridges" + leave,
                       p.name, network.name);
         }
     }

@@ -1574,7 +1574,7 @@ Checked detail::check_file_with_starts(const RunRequest& request, const CheckOpt
         report.outside = std::move(checked.outside);
     }
     const std::vector<std::string> outside = outside_names(report.outside);
-    auto compared = config::check_participants(*report.config, report.participants, version(), outside);
+    auto compared = config::check_participants(*report.config, report.participants, version(), outside, connect);
     report.findings.insert(report.findings.end(), compared.begin(), compared.end());
     drop_unusable_commands(report);
     report.run_timing = config::detail::plan_time_step(*report.config, report, intent.stop_at_ms);

@@ -226,7 +226,8 @@ j1939_nodes_unsupported(const ParticipantConfig& participant, const ReportedEcu&
 [[nodiscard]] std::vector<Finding> check_participants(const SimulationConfig& config,
                                                       const std::vector<ParticipantResult>& results,
                                                       std::string_view launcher_version,
-                                                      std::span<const std::string> outside = {});
+                                                      std::span<const std::string> outside = {},
+                                                      std::span<const ConnectRequest> connect = {});
 
 /// Resolved identity of one Vector XL virtual CAN channel from `--list-targets --json`
 /// (`targets[].can`). Pure value type so `libs/config` stays free of XL SDK dependencies.
