@@ -19,6 +19,7 @@ interface RetainedEntry {
   readonly ref: VariableRef;
   readonly demands: Map<symbol, number>;
   points: number;
+  settledPoints: number;
 }
 
 interface HistoryBucket {
@@ -63,6 +64,9 @@ export class WaveformHistoryRetention {
   private readonly runIdentity = signal<string | null>(null);
   private readonly runRev = signal(0);
   private buckets = new Map<number, HistoryBucket>();
+  private readonly pendingShrink = new Set<string>();
+  private reconcileScheduled = false;
+  private generation = 0;
   private lastRunIdentity: string | null = null;
   private closed = false;
 
@@ -109,9 +113,8 @@ export class WaveformHistoryRetention {
     entry.demands.set(demand, requested);
     return () => {
       if (this.entries.get(key) !== entry || !entry.demands.delete(demand)) return;
-      if (entry.demands.size > 0) {
-        this.updatePoints(entry, maxDemand(entry.demands));
-      }
+      this.pendingShrink.add(key);
+      this.scheduleReconcile();
     };
   }
 
@@ -130,27 +133,54 @@ export class WaveformHistoryRetention {
     const existing = this.entries.get(key);
     if (existing !== undefined) {
       if (active) {
-        this.updatePoints(existing, maxDemand(existing.demands, requested));
+        const target = maxDemand(existing.demands, requested);
+        if (target > existing.points) {
+          this.updatePoints(existing, target);
+          existing.settledPoints = target;
+          this.pendingShrink.delete(key);
+        } else if (target === existing.points) {
+          existing.settledPoints = target;
+          this.pendingShrink.delete(key);
+        } else {
+          this.pendingShrink.add(key);
+          this.scheduleReconcile();
+        }
       } else if (existing.demands.size === 0) {
-        this.updatePoints(existing, Math.max(existing.points, requested));
+        const target = Math.max(existing.settledPoints, requested);
+        if (target > existing.points) {
+          this.updatePoints(existing, target);
+          existing.settledPoints = target;
+          this.pendingShrink.delete(key);
+        } else if (target === existing.points) {
+          existing.settledPoints = target;
+          this.pendingShrink.delete(key);
+        } else {
+          existing.settledPoints = target;
+          this.pendingShrink.add(key);
+          this.scheduleReconcile();
+        }
       }
       this.entries.delete(key);
       this.entries.set(key, existing);
       return existing;
     }
     const next = new Map(this.entries);
+    const evicted: string[] = [];
     while (next.size >= this.maxRetained) {
       const oldestKey = next.keys().next().value;
       if (oldestKey === undefined) break;
       next.delete(oldestKey);
+      evicted.push(oldestKey);
     }
-    const entry = {
+    const entry: RetainedEntry = {
       ref: { peer: ref.peer, name: ref.name },
       points: requested,
+      settledPoints: requested,
       demands: new Map<symbol, number>(),
     };
     next.set(key, entry);
     this.commitWatches(next);
+    for (const evictedKey of evicted) this.pendingShrink.delete(evictedKey);
     this.entries = next;
     this.retainedKeys.set(new Set(next.keys()));
     return entry;
@@ -175,19 +205,49 @@ export class WaveformHistoryRetention {
     this.runRev.update((n) => n + 1);
   }
 
+  private scheduleReconcile(): void {
+    if (this.reconcileScheduled || this.closed) return;
+    this.reconcileScheduled = true;
+    const generation = this.generation;
+    queueMicrotask(() => this.reconcilePending(generation));
+  }
+
+  private reconcilePending(generation: number): void {
+    if (this.closed || generation !== this.generation) return;
+    this.reconcileScheduled = false;
+    const keys = [...this.pendingShrink];
+    this.pendingShrink.clear();
+    const updates = new Map<RetainedEntry, number>();
+    for (const key of keys) {
+      const entry = this.entries.get(key);
+      if (!entry) continue;
+      const target = entry.demands.size > 0 ? maxDemand(entry.demands) : entry.settledPoints;
+      entry.settledPoints = target;
+      if (target !== entry.points) updates.set(entry, target);
+    }
+    if (updates.size === 0) return;
+    try {
+      this.commitWatches(this.entries, updates);
+      for (const [entry, points] of updates) entry.points = points;
+    } catch {
+      // Atomic rollback in commitWatches preserved the previous watch buckets;
+      // entry.settledPoints records the true target so the next transition reconciles it.
+    }
+  }
+
   private updatePoints(entry: RetainedEntry, points: number): void {
     if (points === entry.points) return;
-    this.commitWatches(this.entries, { entry, points });
+    this.commitWatches(this.entries, new Map([[entry, points]]));
     entry.points = points;
   }
 
   private commitWatches(
     entries: ReadonlyMap<string, RetainedEntry>,
-    updated?: { entry: RetainedEntry; points: number },
+    updated?: ReadonlyMap<RetainedEntry, number>,
   ): void {
     const groups = new Map<number, Set<string>>();
     for (const [key, entry] of entries) {
-      const points = entry === updated?.entry ? updated.points : entry.points;
+      const points = updated?.get(entry) ?? entry.points;
       let keys = groups.get(points);
       if (!keys) {
         keys = new Set();
@@ -227,6 +287,9 @@ export class WaveformHistoryRetention {
   }
 
   private releaseAll(): void {
+    this.generation += 1;
+    this.pendingShrink.clear();
+    this.reconcileScheduled = false;
     this.entries.clear();
     if (this.retainedKeys().size > 0) this.retainedKeys.set(new Set());
     for (const { watch } of this.buckets.values()) watch.close();

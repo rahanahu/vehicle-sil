@@ -7,8 +7,14 @@ import { BATCH_MS, HISTORY_MAX, type VariableWatch } from '@vehicle-sil/gui-clie
 import { FakeWebSockets } from '@vehicle-sil/gui-client/testing';
 import { authInterceptor } from '../auth/auth-interceptor';
 import { provideVisibleNow, type VisibleNow } from '../../testing/visible-now';
+import { filterDashboard } from '../../widgets/dashboard-spec';
+import { DashboardView } from '../../widgets/dashboard-view';
 import { GraphWidget } from '../../widgets/graph-widget';
-import { Visibility, WAVEFORM_RETENTION_ALLOWED } from '../../widgets/visibility';
+import {
+  EAGER_VARIABLE_WATCH,
+  Visibility,
+  WAVEFORM_RETENTION_ALLOWED,
+} from '../../widgets/visibility';
 import { GUI_CLIENT, SOCKET_FACTORY } from './gui-client';
 import { ServerConnection } from './server-connection';
 import { WaveformHistoryRetention } from './waveform-history-retention';
@@ -505,13 +511,17 @@ describe('WaveformHistoryRetention', () => {
     expect(length()).toEqual([100_000]);
 
     max.destroy();
+    await Promise.resolve();
     expect(length()).toEqual([2000]);
     medium.destroy();
+    await Promise.resolve();
     expect(length()).toEqual([2000]);
     large.destroy();
+    await Promise.resolve();
     expect(length()).toEqual([50]);
     visibility.tell(false);
     TestBed.tick();
+    await Promise.resolve();
     expect(length()).toEqual([50]);
 
     small.componentRef.setInput('options', { points: 600 });
@@ -566,11 +576,13 @@ describe('WaveformHistoryRetention', () => {
     // Toggling the larger card's gate false releases its demand via onCleanup and shrinks to remaining max (600).
     large.componentInstance.allowed.set(false);
     TestBed.tick();
+    await Promise.resolve();
     expect(lengths()).toEqual([600]);
 
     // Toggling the last allowed card false releases all active demands while preserving background retention.
     small.componentInstance.allowed.set(false);
     TestBed.tick();
+    await Promise.resolve();
     expect(lengths()).toEqual([600]);
     expect(retention.isRetained(sigRef(0))).toBe(true);
     await vi.advanceTimersByTimeAsync(BATCH_MS);
@@ -610,6 +622,7 @@ describe('WaveformHistoryRetention', () => {
 
     // Release all 20 high demands while the 600-point demands remain active.
     for (const release of high) release();
+    await Promise.resolve();
     expect([...active.values()].map(({ points }) => points)).toEqual([600]);
 
     // Stream 65,537 samples into the 20 lowered signals.
@@ -663,7 +676,7 @@ describe('WaveformHistoryRetention', () => {
     retention.clearAll();
   }, 30_000);
 
-  it('drops a destroyed widget demand even if watch replacement throws during cleanup', async () => {
+  it('drops a destroyed widget demand even if watch replacement throws during cleanup, reconciling on subsequent update or last unmount', async () => {
     const retention = TestBed.inject(WaveformHistoryRetention);
     await deliver(makeHello({ varCount: 4 }), { type: 'synced', run_id: '1', last_seq: 1 });
     const { active, open, spy } = trackRetentionWatches();
@@ -676,31 +689,214 @@ describe('WaveformHistoryRetention', () => {
       return fixture;
     };
 
+    // Case 1: Surviving card updates options after failed watch replacement during high-card destroy.
     const tiny = mountGated(50);
     const small = mountGated(600);
     const large = mountGated(HISTORY_MAX);
     expect(lengths()).toEqual([HISTORY_MAX]);
 
-    // Inject a watch-open failure while destroying the 100,000-point card.
     spy.mockImplementationOnce(() => {
       throw new Error('injected watch open failure');
     });
-    expect(() => large.destroy()).toThrow('injected watch open failure');
+    large.destroy();
+    await Promise.resolve();
     spy.mockImplementation(open);
-    // Atomic rollback keeps the existing 100,000 watch active while the destroyed demand is gone.
+    // Atomic rollback keeps the existing 100,000 watch active while recording settledPoints = 600.
     expect(lengths()).toEqual([HISTORY_MAX]);
 
     // Updating a surviving card reconciles to true active demand (2,000) instead of leaking 100,000.
     small.componentInstance.options.set({ points: 2000 });
     TestBed.tick();
+    await Promise.resolve();
     expect(lengths()).toEqual([2000]);
     expect(active.size).toBe(1);
 
     tiny.destroy();
+    await Promise.resolve();
     expect(lengths()).toEqual([2000]);
     small.destroy();
+    await Promise.resolve();
     retention.clearAll();
     expect(active.size).toBe(0);
+
+    // Case 2: Last surviving card destroys after failed watch replacement during high-card destroy.
+    const survivingSmall = mountGated(600);
+    const failingLarge = mountGated(HISTORY_MAX);
+    await sendSample(1, { 'sig.val_0': 1 });
+
+    spy.mockImplementationOnce(() => {
+      throw new Error('injected watch open failure');
+    });
+    failingLarge.destroy();
+    await Promise.resolve();
+    spy.mockImplementation(open);
+    expect(lengths()).toEqual([HISTORY_MAX]);
+
+    // Destroying the last surviving card reconciles the off-screen watch down to 600 (not 100,000).
+    survivingSmall.destroy();
+    await Promise.resolve();
+    expect(lengths()).toEqual([600]);
+
+    const [id] = activeWatchIds();
+    const socket = fake.last();
+    for (let i = 2; i <= 1000; i++) {
+      socket.send({
+        type: 'values',
+        watch_id: id,
+        run_id: '1',
+        sim_ms: i,
+        sim_ns: i * 1_000_000,
+        paused: false,
+        peers: {
+          Engine: {
+            sample_ms: i,
+            sample_ns: i * 1_000_000,
+            sample_connection_id: 1,
+            values: { 'sig.val_0': i },
+          },
+        },
+      });
+    }
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    const [[watch]] = active;
+    expect(watch.history(sigRef(0))).toHaveLength(600);
+    retention.clearAll();
+    expect(active.size).toBe(0);
+  });
+
+  it.each([
+    [2, 20],
+    [20, 2],
+    [20, 20],
+  ])(
+    'preserves full history and gaps across DashboardView filter-out and remount for shared graphs (%d, %d)',
+    async (firstPoints, secondPoints) => {
+      TestBed.resetTestingModule();
+      fake = new FakeWebSockets();
+      TestBed.configureTestingModule({
+        providers: [
+          provideHttpClient(withInterceptors([authInterceptor])),
+          provideHttpClientTesting(),
+          { provide: SOCKET_FACTORY, useValue: fake.factory },
+          provideVisibleNow(),
+          { provide: EAGER_VARIABLE_WATCH, useValue: signal(true) },
+        ],
+      });
+      TestBed.inject(ServerConnection);
+      fake.last().open();
+
+      const retention = TestBed.inject(WaveformHistoryRetention);
+      await deliver(makeHello({ varCount: 4 }), { type: 'synced', run_id: '1', last_seq: 1 });
+      const fixture = TestBed.createComponent(DashboardView);
+      const items = [firstPoints, secondPoints].map((points) => ({
+        ...sigRef(0),
+        widget: 'graph' as const,
+        options: { points },
+      }));
+      const applyFilter = (query: string) => {
+        fixture.componentRef.setInput(
+          'spec',
+          filterDashboard({ sections: [{ title: 'shared', items }] }, query),
+        );
+        fixture.componentRef.setInput('expandAll', query !== '');
+        TestBed.tick();
+      };
+      const largeIndex = firstPoints === 20 ? 0 : 1;
+      const readPlot = () => {
+        const svgs = fixture.nativeElement.querySelectorAll('svg[data-points]');
+        const svg = svgs[largeIndex] as SVGElement;
+        return [Number(svg.dataset['points']), Number(svg.dataset['gaps'])];
+      };
+
+      applyFilter('');
+      await vi.waitFor(async () => {
+        await vi.advanceTimersByTimeAsync(BATCH_MS);
+        fixture.detectChanges();
+        expect(fixture.nativeElement.querySelectorAll('app-graph-widget')).toHaveLength(2);
+      });
+
+      for (let i = 1; i <= 10; i++) {
+        await sendSample(i, { 'sig.val_0': i }, '1', i < 5 ? 1 : 2);
+      }
+      expect(readPlot()).toEqual([10, 1]);
+
+      // Filter both shared graphs out in the same pass, deliver sample 11 while off-screen, then clear filter.
+      applyFilter('nonmatching');
+      await Promise.resolve();
+      expect(retention.retainedCount()).toBe(1);
+
+      await sendSample(11, { 'sig.val_0': 11 }, '1', 2);
+
+      applyFilter('');
+      await vi.advanceTimersByTimeAsync(BATCH_MS);
+      TestBed.tick();
+      await Promise.resolve();
+      expect(readPlot()).toEqual([11, 1]);
+
+      fixture.destroy();
+      retention.clearAll();
+    },
+  );
+
+  it('does not truncate shared history when growing the larger of two mounted cards or remounting smaller-first', async () => {
+    const retention = TestBed.inject(WaveformHistoryRetention);
+    await deliver(makeHello({ varCount: 4 }), { type: 'synced', run_id: '1', last_seq: 1 });
+    const { active } = trackRetentionWatches();
+    const watchOf = () => [...active.keys()][0];
+    const lengths = () => [...active.values()].map(({ points }) => points);
+
+    const mountGated = (points: number) => {
+      const fixture = TestBed.createComponent(RetentionGatedGraphHost);
+      fixture.componentInstance.ref.set(sigRef(0));
+      fixture.componentInstance.options.set({ points });
+      TestBed.tick();
+      return fixture;
+    };
+
+    const small = mountGated(2);
+    const large = mountGated(20);
+    for (let i = 1; i <= 10; i++) {
+      await sendSample(i, { 'sig.val_0': i }, '1', i < 5 ? 1 : 2);
+    }
+    expect(watchOf().history(sigRef(0))).toHaveLength(10);
+
+    // Growing the larger card while the smaller card stays mounted must not truncate on onCleanup.
+    large.componentInstance.options.set({ points: 50 });
+    TestBed.tick();
+    await Promise.resolve();
+    expect(lengths()).toEqual([50]);
+    expect(watchOf().history(sigRef(0))).toHaveLength(10);
+
+    // Simultaneous unmount (large first, then small) keeps off-screen history at 50.
+    large.destroy();
+    small.destroy();
+    await Promise.resolve();
+    expect(lengths()).toEqual([50]);
+
+    await sendSample(11, { 'sig.val_0': 11 }, '1', 2);
+    expect(watchOf().history(sigRef(0))).toHaveLength(11);
+
+    // Simultaneous remount with smaller card created before larger card must not truncate history.
+    const remountSmall = TestBed.createComponent(RetentionGatedGraphHost);
+    const remountLarge = TestBed.createComponent(RetentionGatedGraphHost);
+    remountSmall.componentInstance.ref.set(sigRef(0));
+    remountSmall.componentInstance.options.set({ points: 2 });
+    remountLarge.componentInstance.ref.set(sigRef(0));
+    remountLarge.componentInstance.options.set({ points: 50 });
+    TestBed.tick();
+    await Promise.resolve();
+
+    expect(lengths()).toEqual([50]);
+    const retained = watchOf().history(sigRef(0));
+    expect(retained).toHaveLength(11);
+    expect(retained.find((pt) => pt.gapBefore)?.sampleMs).toBe(5);
+    const largeSvg = remountLarge.nativeElement.querySelector('svg[data-points]') as SVGElement;
+    expect(largeSvg.dataset['points']).toBe('11');
+    expect(largeSvg.dataset['gaps']).toBe('1');
+
+    remountSmall.destroy();
+    remountLarge.destroy();
+    retention.clearAll();
   });
 
   it('coalesces 32 distinct point counts and ignores cleanup from an evicted entry', async () => {
