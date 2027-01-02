@@ -830,10 +830,9 @@ private:
                                                  std::optional<SimTime> authoritative_at) const noexcept;
     [[nodiscard]] bool is_any_branch_authoritatively_unhealthy(const ScenarioCondition& condition,
                                                                SimTime t) const noexcept;
-    [[nodiscard]] std::string any_failure_text(const ScenarioStep& step, const std::vector<std::size_t>& branches,
-                                               bool unhealthy_only) const;
-    [[nodiscard]] TimelineFailure any_failure_values(const ScenarioStep& step,
-                                                     const std::vector<std::size_t>& branches) const;
+    [[nodiscard]] std::pair<std::string, TimelineFailure> any_failure(const ScenarioStep& step,
+                                                                    const std::vector<std::size_t>& branches,
+                                                                    bool unhealthy_only) const;
     /// What a step failed of when `failed` (a target of `result`) did not apply its part of
     /// `write`: every write of the request with whether it was applied, as the results of
     /// their participants say, and which one is the reason, if that is known: both from the

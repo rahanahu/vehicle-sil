@@ -297,8 +297,7 @@ void ScenarioEngine::evaluate(Watch& watch, SimTime t)
             }
         }
         const auto fail_any = [&](const std::vector<std::size_t>& failed_branches, bool unhealthy_only) {
-            TimelineFailure failure = any_failure_values(step, failed_branches);
-            const std::string detailMsg = any_failure_text(step, failed_branches, unhealthy_only);
+            auto [detailMsg, failure] = any_failure(step, failed_branches, unhealthy_only);
             const bool independent = !is_disconnect_only_failure(step, failure, std::nullopt, auth_at);
             std::string message =
                 !watch.until
@@ -831,8 +830,7 @@ void ScenarioEngine::close(Watch& watch, SimTime t, bool final_boundary)
                     failed_branches.push_back(i);
                 }
             }
-            TimelineFailure failure = any_failure_values(step, failed_branches);
-            const std::string unmetEnd = any_failure_text(step, failed_branches, unhealthy_only);
+            auto [unmetEnd, failure] = any_failure(step, failed_branches, unhealthy_only);
             const std::optional<SimTime> auth_at =
                 (every_step && has_strict_before) ? std::optional<SimTime>(SimTime{SimDuration{hi_ns}}) : std::nullopt;
             const bool independent = !is_disconnect_only_failure(step, failure, std::nullopt, auth_at);

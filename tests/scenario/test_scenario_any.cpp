@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -93,6 +94,21 @@ std::vector<EnginePeer> make_peers(const Scenario& s, std::optional<SimTime> bod
         peers.push_back(std::move(ep));
     }
     return peers;
+}
+
+void check_failure_conditions(const TimelineRecord& record, std::initializer_list<TimelineFailedCondition> expected)
+{
+    CHECK(record.failures()[0].has_value());
+    const auto& conditions = record.failures()[0]->conditions;
+    CHECK_EQ(conditions.size(), expected.size());
+    std::size_t index = 0;
+    for (const auto& condition : expected)
+    {
+        const auto& actual = conditions[index++];
+        CHECK_EQ(actual.condition, condition.condition);
+        CHECK(actual.value == condition.value);
+        CHECK(actual.sample == condition.sample);
+    }
 }
 
 } // namespace
@@ -320,14 +336,14 @@ TEST_CASE(scenario_any_same_variable_pass_and_fail_all_branches_recorded)
         const auto& st = eng.run().steps[0];
         CHECK(st.status == StepStatus::Failed);
         CHECK_EQ(st.failed_line, std::size_t{0}); // All branches failed -> step line, not branch 0 line
+        check_text(st.message, "not true at 10 ms: none of the any: conditions held: "
+                               "Body.level lt 10 (line 6), but it was 15 (its sample of 10 ms); "
+                               "Body.level gt 20 (line 7), but it was 15 (its sample of 10 ms)");
         CHECK(st.failure.has_value());
         CHECK_EQ(st.failure->conditions.size(), std::size_t{2});
         CHECK(st.failure->conditions[0].condition == std::optional<std::size_t>{0});
         CHECK(st.failure->conditions[1].condition == std::optional<std::size_t>{1});
-        CHECK(rec.failures()[0].has_value());
-        CHECK_EQ(rec.failures()[0]->conditions.size(), std::size_t{2});
-        CHECK_EQ(rec.failures()[0]->conditions[0].condition, std::size_t{0});
-        CHECK_EQ(rec.failures()[0]->conditions[1].condition, std::size_t{1});
+        check_failure_conditions(rec, {{0, std::int64_t{15}, at(10ms)}, {1, std::int64_t{15}, at(10ms)}});
     }
 }
 
@@ -361,6 +377,9 @@ TEST_CASE(scenario_any_true_never_hides_unhealthy_in_both_orders)
         const std::size_t body_p = s.participants[0].name == "Body" ? 0 : 1;
         const std::size_t door_p = 1 - body_p;
         const std::size_t door_cond_idx = (ord == 0) ? 1 : 0;
+        const std::size_t door_line = (ord == 0) ? 7 : 6;
+        const std::string door_failure =
+            "not true at 10 ms: Door.ratio gt 0.5 (line " + std::to_string(door_line) + "), but ";
 
         // A. Missing sample under every_step -> Incomplete (never Passed)
         {
@@ -380,7 +399,8 @@ TEST_CASE(scenario_any_true_never_hides_unhealthy_in_both_orders)
         // B. Disconnected peer -> Failed recording ONLY disconnected branch, and superseded() -> Incomplete
         {
             DummyPort port;
-            ScenarioEngine eng(s_peer, 10ms, port);
+            TimelineRecord rec(s_peer);
+            ScenarioEngine eng(s_peer, 10ms, port, {}, &rec);
             eng.begin(make_peers(s_peer));
             eng.sample(body_p, make_snapshot(at(0ms), 1, 0, 0.8));
             eng.sample(door_p, make_snapshot(at(0ms), 1, 0, 0.0));
@@ -389,6 +409,10 @@ TEST_CASE(scenario_any_true_never_hides_unhealthy_in_both_orders)
             CHECK(!eng.tick(at(10ms)));
             CHECK(eng.tick(at(20ms)));
             CHECK(eng.run().status == ScenarioStatus::Failed);
+            CHECK_EQ(eng.run().steps[0].failed_line, door_line);
+            check_text(eng.run().steps[0].message,
+                       door_failure + "it was unavailable (participant 'Door' disconnected at 10 ms)");
+            check_failure_conditions(rec, {{door_cond_idx}});
             CHECK(eng.run().steps[0].failure.has_value());
             CHECK_EQ(eng.run().steps[0].failure->conditions.size(), std::size_t{1});
             CHECK(eng.run().steps[0].failure->conditions[0].condition == std::optional<std::size_t>{door_cond_idx});
@@ -399,7 +423,8 @@ TEST_CASE(scenario_any_true_never_hides_unhealthy_in_both_orders)
         // C. Non-finite NaN -> Failed recording ONLY NaN branch, stays Failed under superseded()
         {
             DummyPort port;
-            ScenarioEngine eng(s_peer, 10ms, port);
+            TimelineRecord rec(s_peer);
+            ScenarioEngine eng(s_peer, 10ms, port, {}, &rec);
             eng.begin(make_peers(s_peer));
             eng.sample(body_p, make_snapshot(at(0ms), 1, 0, 0.8));
             eng.sample(door_p, make_snapshot(at(0ms), 1, 0, 0.0));
@@ -408,6 +433,9 @@ TEST_CASE(scenario_any_true_never_hides_unhealthy_in_both_orders)
             CHECK(!eng.tick(at(10ms)));
             CHECK(eng.tick(at(20ms)));
             CHECK(eng.run().status == ScenarioStatus::Failed);
+            CHECK_EQ(eng.run().steps[0].failed_line, door_line);
+            check_text(eng.run().steps[0].message, door_failure + "it was nan (its sample of 10 ms)");
+            check_failure_conditions(rec, {{door_cond_idx}});
             CHECK(eng.run().steps[0].failure.has_value());
             CHECK_EQ(eng.run().steps[0].failure->conditions.size(), std::size_t{1});
             CHECK(eng.run().steps[0].failure->conditions[0].condition == std::optional<std::size_t>{door_cond_idx});
@@ -431,13 +459,17 @@ TEST_CASE(scenario_any_true_never_hides_unhealthy_in_both_orders)
         // E. No sample yet (t < first_step) -> Failed (never Passed)
         {
             DummyPort port;
-            ScenarioEngine eng(s, 10ms, port);
+            TimelineRecord rec(s);
+            ScenarioEngine eng(s, 10ms, port, {}, &rec);
             eng.begin(make_peers(s, SimTime{}, at(20ms)));
             eng.sample(body_p, make_snapshot(at(0ms), 1, 0, 0.8));
             eng.sample(body_p, make_snapshot(at(10ms), 2, 0, 0.8));
             CHECK(!eng.tick(at(10ms)));
             CHECK(eng.tick(at(20ms)));
             CHECK(eng.run().status == ScenarioStatus::Failed);
+            CHECK_EQ(eng.run().steps[0].failed_line, door_line);
+            check_text(eng.run().steps[0].message, door_failure + "it had no value yet (no sample of its ECU had arrived)");
+            check_failure_conditions(rec, {{door_cond_idx}});
             CHECK(eng.run().steps[0].failure.has_value());
             CHECK_EQ(eng.run().steps[0].failure->conditions.size(), std::size_t{1});
             CHECK(eng.run().steps[0].failure->conditions[0].condition == std::optional<std::size_t>{door_cond_idx});
@@ -502,26 +534,32 @@ TEST_CASE(scenario_any_hold_for_ms_handoff_all_false_and_disconnect)
     // 2. Mid-hold all-false at 20ms -> immediate FAIL at 20ms recording both branches
     {
         DummyPort port;
-        ScenarioEngine eng(s, 10ms, port);
+        TimelineRecord rec(s);
+        ScenarioEngine eng(s, 10ms, port, {}, &rec);
         eng.begin(make_peers(s));
         eng.sample(0, make_snapshot(at(0ms), 1, 10));
         eng.sample(1, make_snapshot(at(0ms), 1, 0));
         eng.sample(0, make_snapshot(at(10ms), 2, 10));
         eng.sample(1, make_snapshot(at(10ms), 2, 0));
         eng.sample(0, make_snapshot(at(20ms), 3, 5));
-        eng.sample(1, make_snapshot(at(20ms), 3, 5));
+        eng.sample(1, make_snapshot(at(20ms), 3, 7));
         CHECK(!eng.tick(at(10ms)));
         CHECK(!eng.tick(at(20ms)));
         CHECK(eng.tick(at(30ms)));
         CHECK(eng.run().status == ScenarioStatus::Failed);
         CHECK(eng.run().steps[0].at == at(20ms));
-        CHECK_EQ(eng.run().steps[0].failure->conditions.size(), std::size_t{2});
+        check_text(eng.run().steps[0].message, "not true for 20 ms (from 10 ms to 30 ms): at 20 ms "
+                                              "none of the any: conditions held: "
+                                              "Body.level ge 10 (line 6), but it was 5 (its sample of 20 ms); "
+                                              "Door.level ge 10 (line 7), but it was 7 (its sample of 20 ms)");
+        check_failure_conditions(rec, {{0, std::int64_t{5}, at(20ms)}, {1, std::int64_t{7}, at(20ms)}});
     }
 
     // 3. Mid-hold disconnect of Door at 20ms while Body remains True -> immediate FAIL at 20ms
     {
         DummyPort port;
-        ScenarioEngine eng(s, 10ms, port);
+        TimelineRecord rec(s);
+        ScenarioEngine eng(s, 10ms, port, {}, &rec);
         eng.begin(make_peers(s));
         eng.sample(0, make_snapshot(at(0ms), 1, 10));
         eng.sample(1, make_snapshot(at(0ms), 1, 0));
@@ -534,8 +572,10 @@ TEST_CASE(scenario_any_hold_for_ms_handoff_all_false_and_disconnect)
         CHECK(eng.tick(at(30ms)));
         CHECK(eng.run().status == ScenarioStatus::Failed);
         CHECK(eng.run().steps[0].at == at(20ms));
-        CHECK_EQ(eng.run().steps[0].failure->conditions.size(), std::size_t{1});
-        CHECK(eng.run().steps[0].failure->conditions[0].condition == std::optional<std::size_t>{1});
+        check_text(eng.run().steps[0].message, "not true for 20 ms (from 10 ms to 30 ms): at 20 ms "
+                                              "Door.level ge 10 (line 7), but it was unavailable "
+                                              "(participant 'Door' disconnected at 20 ms)");
+        check_failure_conditions(rec, {{1}});
     }
 }
 
@@ -572,7 +612,7 @@ TEST_CASE(scenario_any_wait_until_within_ms_and_restart_generation_bump)
         CHECK(eng.run().steps[0].end == at(40ms)); // first_tick_after_t (30ms) + tick (10ms)
     }
 
-    // 2. wait_until timeout: all-false records all branches; unhealthy records unhealthy branch.
+    // 2. wait_until timeout: all-false records all branches.
     {
         const Scenario s = read(
             "vehicle_sil_scenario: 2\n"
@@ -584,7 +624,8 @@ TEST_CASE(scenario_any_wait_until_within_ms_and_restart_generation_bump)
             "        - Body.level: { gt: 20 }\n"
             "    timeout_ms: 20\n");
         DummyPort port;
-        ScenarioEngine eng(s, 10ms, port);
+        TimelineRecord rec(s);
+        ScenarioEngine eng(s, 10ms, port, {}, &rec);
         eng.begin(make_peers(s));
         eng.sample(0, make_snapshot(at(0ms), 1, 10));
         eng.sample(0, make_snapshot(at(10ms), 2, 12));
@@ -594,7 +635,10 @@ TEST_CASE(scenario_any_wait_until_within_ms_and_restart_generation_bump)
         CHECK(eng.tick(at(30ms)));
         CHECK(eng.run().status == ScenarioStatus::Failed);
         CHECK(eng.run().steps[0].code == "scenario-timeout");
-        CHECK_EQ(eng.run().steps[0].failure->conditions.size(), std::size_t{2});
+        check_text(eng.run().steps[0].message, "timed out at 20 ms (20 ms after 0 ms): none of the any: conditions held: "
+                                              "Body.level lt 5 (line 6), but it was 15 (its sample of 20 ms); "
+                                              "Body.level gt 20 (line 7), but it was 15 (its sample of 20 ms)");
+        check_failure_conditions(rec, {{0, std::int64_t{15}, at(20ms)}, {1, std::int64_t{15}, at(20ms)}});
     }
 
     // 3. expect + within_ms timeout -> scenario-failed
@@ -609,20 +653,25 @@ TEST_CASE(scenario_any_wait_until_within_ms_and_restart_generation_bump)
             "        - Door.level: { gt: 20 }\n"
             "    within_ms: 20\n");
         DummyPort port;
-        ScenarioEngine eng(s, 10ms, port);
+        TimelineRecord rec(s);
+        ScenarioEngine eng(s, 10ms, port, {}, &rec);
         eng.begin(make_peers(s));
         eng.sample(0, make_snapshot(at(0ms), 1, 10));
         eng.sample(1, make_snapshot(at(0ms), 1, 10));
         eng.sample(0, make_snapshot(at(10ms), 2, 10));
         eng.sample(1, make_snapshot(at(10ms), 2, 10));
         eng.sample(0, make_snapshot(at(20ms), 3, 10));
-        eng.sample(1, make_snapshot(at(20ms), 3, 10));
+        eng.sample(1, make_snapshot(at(20ms), 3, 11));
         CHECK(!eng.tick(at(10ms)));
         CHECK(!eng.tick(at(20ms)));
         CHECK(eng.tick(at(30ms)));
         CHECK(eng.run().status == ScenarioStatus::Failed);
         CHECK(eng.run().steps[0].code == "scenario-failed");
-        CHECK_EQ(eng.run().steps[0].failure->conditions.size(), std::size_t{2});
+        check_text(eng.run().steps[0].message, "not true at any time within 20 ms (from 0 ms to 20 ms): at the end "
+                                              "none of the any: conditions held: "
+                                              "Body.level lt 5 (line 6), but it was 10 (its sample of 20 ms); "
+                                              "Door.level gt 20 (line 7), but it was 11 (its sample of 20 ms)");
+        check_failure_conditions(rec, {{0, std::int64_t{10}, at(20ms)}, {1, std::int64_t{11}, at(20ms)}});
     }
 
     // 4. ECU stop + start (generation bump) before wait_until: pre-restart sample must NEVER pass!

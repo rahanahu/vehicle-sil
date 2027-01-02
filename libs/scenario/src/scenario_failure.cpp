@@ -1187,11 +1187,14 @@ bool ScenarioEngine::is_any_branch_authoritatively_unhealthy(const ScenarioCondi
     return !every_step || is_participant_fresh_at(participant, t);
 }
 
-TimelineFailure ScenarioEngine::any_failure_values(const ScenarioStep& step,
-                                                   const std::vector<std::size_t>& branches) const
+std::pair<std::string, TimelineFailure> ScenarioEngine::any_failure(const ScenarioStep& step,
+                                                                   const std::vector<std::size_t>& branches,
+                                                                   bool unhealthy_only) const
 {
-    TimelineFailure out;
-    out.conditions.reserve(branches.size());
+    std::string message;
+    TimelineFailure failure;
+    failure.conditions.reserve(branches.size());
+    const bool distinctClauseLines = detail::has_distinct_lines(step.conditions);
     for (const std::size_t i : branches)
     {
         if (i >= step.conditions.size())
@@ -1202,33 +1205,15 @@ TimelineFailure ScenarioEngine::any_failure_values(const ScenarioStep& step,
         const Variable& lhs = variables_[condition.variable];
         const bool hasLhs = !condition.all.empty() && has_sample_since(lhs, std::nullopt);
         const std::optional<control::Value> lhsVal = hasLhs ? finite_or_empty(lhs.value) : std::nullopt;
-        out.conditions.push_back(TimelineFailedCondition{
+        failure.conditions.push_back(TimelineFailedCondition{
             i,
             lhsVal,
             lhsVal ? lhs.value_time : std::nullopt,
         });
-    }
-    return out;
-}
-
-std::string ScenarioEngine::any_failure_text(const ScenarioStep& step, const std::vector<std::size_t>& branches,
-                                             bool unhealthy_only) const
-{
-    std::string out;
-    const bool distinctClauseLines = detail::has_distinct_lines(step.conditions);
-    for (const std::size_t i : branches)
-    {
-        if (i >= step.conditions.size())
-        {
-            continue;
-        }
-        const ScenarioCondition& condition = step.conditions[i];
-        const Variable& lhs = variables_[condition.variable];
         const ScenarioVariable& v = scenario_.variables[condition.variable];
         const std::string& lhsPeer = scenario_.participants[v.participant].name;
         const std::string clauseLoc =
             distinctClauseLines && condition.line > 0 ? " (line " + std::to_string(condition.line) + ")" : std::string{};
-        const bool hasLhs = !condition.all.empty() && has_sample_since(lhs, std::nullopt);
         std::string entry =
             condition.text + clauseLoc + ", but " +
             (hasLhs ? "it was " + value_text(*lhs.value, &v) + " (its sample of " + ms_text(*lhs.value_time) + " ms)"
@@ -1239,13 +1224,13 @@ std::string ScenarioEngine::any_failure_text(const ScenarioStep& step, const std
                                 ? "it was unavailable (derived variable invalid at " +
                                       ms_text(*lhs.derived_invalid_at) + " ms)"
                                 : std::string("it had no value yet (no sample of its ECU had arrived)"));
-        out += (out.empty() ? "" : "; ") + entry;
+        message += (message.empty() ? "" : "; ") + entry;
     }
-    if (!unhealthy_only && !out.empty())
+    if (!unhealthy_only && !message.empty())
     {
-        return "none of the any: conditions held: " + out;
+        message = "none of the any: conditions held: " + message;
     }
-    return out;
+    return {std::move(message), std::move(failure)};
 }
 
 // --- the writes that were not applied ---
