@@ -1091,16 +1091,75 @@ describe('variables: what the review found', () => {
     const reduced = registry.watch([ENGINE], { history: 600 });
     large.close();
     expect(reduced.history(ENGINE)).toHaveLength(600);
-    expect(store.last(key(ENGINE), HISTORY_MAX)).toHaveLength(HISTORY_MAX);
-    expect(reserved()).toBe(1_984_136);
+    expect(store.last(key(ENGINE), HISTORY_MAX)).toHaveLength(600);
+    expect(reduced.history(ENGINE)[0]?.sampleMs).toBe(HISTORY_MAX - 599);
+    expect(reduced.history(ENGINE)[599]?.sampleMs).toBe(HISTORY_MAX);
+    expect(reserved()).toBe(1_884_736);
+
+    store.record(key(last), HISTORY_MAX + 1, 0);
+    expect(reserved()).toBe(1_919_200);
+    expect(pressure.history(last)).toHaveLength(65_537);
 
     reduced.close();
     expect(store.last(key(ENGINE), HISTORY_MAX)).toEqual([]);
-    expect(reserved()).toBe(1_884_136);
-    store.record(key(last), HISTORY_MAX + 1, 0);
     expect(reserved()).toBe(1_918_600);
     small.close();
     pressure.close();
+    expect(reserved()).toBe(0);
+  });
+
+  it('lowers history growth limit and reserved budget when high-point demands are released', () => {
+    const registry = new WatchRegistry({
+      send: () => undefined,
+      onError: (error) => {
+        throw error;
+      },
+      limits: () => ({}),
+      defaultWatchPeriodMs: 100,
+      clearProblem: () => undefined,
+    });
+    const store = (registry as unknown as { histories: HistoryStore }).histories;
+    const reserved = () => (store as unknown as { historyReserved: number }).historyReserved;
+    const key = ({ peer, name }: typeof ENGINE) => `${peer}\0${name}`;
+
+    const refs = Array.from({ length: 32 }, (_, i) => ({ peer: 'Engine', name: `sig_${i}` }));
+    const high = refs.slice(0, 20).map((ref) => registry.watch([ref], { history: HISTORY_MAX }));
+    const low = registry.watch(refs.slice(0, 20), { history: 600 });
+
+    // Record 1 sample while high demands are active, then release all 20 high demands.
+    for (const ref of refs.slice(0, 20)) store.record(key(ref), 1, 1);
+    for (const watch of high) watch.close();
+
+    // Stream 65,537 samples into the 20 lowered signals: buffers must cap at 600, never 100,000.
+    for (let i = 2; i <= 65_537; i++) {
+      for (const ref of refs.slice(0, 20)) store.record(key(ref), i, i);
+    }
+    expect(reserved()).toBe(20 * 600);
+    expect(low.history(refs[0])).toHaveLength(600);
+    expect(store.last(key(refs[0]), HISTORY_MAX)).toHaveLength(600);
+
+    // Add 11 small signals (600) and 1 large signal (100,000): full budget must remain available.
+    const moreSmall = registry.watch(refs.slice(20, 31), { history: 600 });
+    const oneLarge = registry.watch([refs[31]], { history: HISTORY_MAX });
+    for (const ref of refs.slice(20, 31)) {
+      for (let i = 1; i <= 600; i++) store.record(key(ref), i, i);
+    }
+    for (let i = 1; i <= HISTORY_MAX; i++) store.record(key(refs[31]), i, i);
+
+    expect(reserved()).toBe(118_600);
+    expect(oneLarge.history(refs[31])).toHaveLength(HISTORY_MAX);
+    expect(moreSmall.history(refs[20])).toHaveLength(600);
+
+    // Shrinking an already-full 100,000 buffer to 600 frees its 99,400 excess slots immediately.
+    const shrunkLarge = registry.watch([refs[31]], { history: 600 });
+    oneLarge.close();
+    expect(reserved()).toBe(32 * 600);
+    expect(shrunkLarge.history(refs[31])).toHaveLength(600);
+    expect(shrunkLarge.history(refs[31])[0]?.sampleMs).toBe(HISTORY_MAX - 599);
+
+    low.close();
+    moreSmall.close();
+    shrunkLarge.close();
     expect(reserved()).toBe(0);
   });
 
