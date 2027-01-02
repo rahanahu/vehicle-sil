@@ -36,6 +36,14 @@ function normalizePoints(points: number | undefined): number {
   return count >= 2 ? Math.min(count, HISTORY_MAX) : RETAINED_GRAPH_POINTS;
 }
 
+function maxDemand(demands: ReadonlyMap<symbol, number>, floor = 0): number {
+  let max = floor;
+  for (const count of demands.values()) {
+    if (count > max) max = count;
+  }
+  return max;
+}
+
 /**
  * Run-scoped automatic LRU waveform history retention for displayed `GraphWidget` signals.
  *
@@ -100,15 +108,10 @@ export class WaveformHistoryRetention {
     const demand = Symbol();
     entry.demands.set(demand, requested);
     return () => {
-      if (this.entries.get(key) !== entry || !entry.demands.has(demand)) return;
-      if (requested === entry.points && entry.demands.size > 1) {
-        let remaining = 0;
-        for (const [other, count] of entry.demands) {
-          if (other !== demand) remaining = Math.max(remaining, count);
-        }
-        this.updatePoints(entry, remaining);
+      if (this.entries.get(key) !== entry || !entry.demands.delete(demand)) return;
+      if (entry.demands.size > 0) {
+        this.updatePoints(entry, maxDemand(entry.demands));
       }
-      entry.demands.delete(demand);
     };
   }
 
@@ -126,12 +129,10 @@ export class WaveformHistoryRetention {
     const key = refKey(ref);
     const existing = this.entries.get(key);
     if (existing !== undefined) {
-      const hasActive = existing.demands.size > 0;
-      if (active || !hasActive) {
-        this.updatePoints(
-          existing,
-          active && !hasActive ? requested : Math.max(existing.points, requested),
-        );
+      if (active) {
+        this.updatePoints(existing, maxDemand(existing.demands, requested));
+      } else if (existing.demands.size === 0) {
+        this.updatePoints(existing, Math.max(existing.points, requested));
       }
       this.entries.delete(key);
       this.entries.set(key, existing);

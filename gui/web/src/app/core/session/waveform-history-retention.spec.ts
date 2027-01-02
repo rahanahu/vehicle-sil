@@ -596,6 +596,113 @@ describe('WaveformHistoryRetention', () => {
     small.destroy();
   });
 
+  it('releases history budget when 20 high-point demands shrink to 600 so later large signals are never starved', async () => {
+    const retention = TestBed.inject(WaveformHistoryRetention);
+    const client = TestBed.inject(GUI_CLIENT);
+    await deliver(makeHello({ varCount: 35 }), { type: 'synced', run_id: '1', last_seq: 1 });
+    const { active } = trackRetentionWatches();
+
+    const refs = Array.from({ length: 32 }, (_, i) => sigRef(i));
+    const high = refs.slice(0, 20).map((ref) => retention.registerDemand(ref, HISTORY_MAX)!);
+    const low = refs.slice(0, 20).map((ref) => retention.registerDemand(ref, 600)!);
+    const early = Object.fromEntries(refs.slice(0, 20).map(({ name }) => [name, 1]));
+    await sendSample(1, early);
+
+    // Release all 20 high demands while the 600-point demands remain active.
+    for (const release of high) release();
+    expect([...active.values()].map(({ points }) => points)).toEqual([600]);
+
+    // Stream 65,537 samples into the 20 lowered signals.
+    const [id] = activeWatchIds();
+    const socket = fake.last();
+    for (let i = 2; i <= 65_537; i++) {
+      socket.send({
+        type: 'values',
+        watch_id: id,
+        run_id: '1',
+        sim_ms: i,
+        sim_ns: i * 1_000_000,
+        paused: false,
+        peers: {
+          Engine: {
+            sample_ms: i,
+            sample_ns: i * 1_000_000,
+            sample_connection_id: 1,
+            values: early,
+          },
+        },
+      });
+      if (i % 1000 === 0) await vi.advanceTimersByTimeAsync(BATCH_MS);
+    }
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+
+    // Add 11 small signals (600) and 1 large signal (100,000); global budget must allow full recording.
+    const rest = [
+      ...refs.slice(20, 31).map((ref) => retention.registerDemand(ref, 600)!),
+      retention.registerDemand(refs[31], HISTORY_MAX)!,
+    ];
+    await vi.advanceTimersByTimeAsync(BATCH_MS);
+    await sendSample(65_538, Object.fromEntries(refs.map(({ name }) => [name, 2])));
+
+    const totalRequested = [...active.values()].reduce(
+      (sum, bucket) => sum + bucket.refs.length * bucket.points,
+      0,
+    );
+    expect(totalRequested).toBe(118_600);
+    const largeWatch = [...active].find(([, { points }]) => points === HISTORY_MAX)?.[0];
+    const smallWatch = [...active].find(([, { points }]) => points === 600)?.[0];
+    expect(largeWatch?.value(refs[31])?.value).toBe(2);
+    expect(largeWatch?.history(refs[31])).toHaveLength(1);
+    expect(smallWatch?.history(refs[20])).toHaveLength(1);
+
+    const probe = client.variables.watch(refs, { history: HISTORY_MAX });
+    expect(probe.history(refs[0])).toHaveLength(600);
+    probe.close();
+
+    for (const release of [...low, ...rest]) release();
+    retention.clearAll();
+  }, 30_000);
+
+  it('drops a destroyed widget demand even if watch replacement throws during cleanup', async () => {
+    const retention = TestBed.inject(WaveformHistoryRetention);
+    await deliver(makeHello({ varCount: 4 }), { type: 'synced', run_id: '1', last_seq: 1 });
+    const { active, open, spy } = trackRetentionWatches();
+    const lengths = () => [...active.values()].map(({ points }) => points);
+    const mountGated = (points: number) => {
+      const fixture = TestBed.createComponent(RetentionGatedGraphHost);
+      fixture.componentInstance.ref.set(sigRef(0));
+      fixture.componentInstance.options.set({ points });
+      TestBed.tick();
+      return fixture;
+    };
+
+    const tiny = mountGated(50);
+    const small = mountGated(600);
+    const large = mountGated(HISTORY_MAX);
+    expect(lengths()).toEqual([HISTORY_MAX]);
+
+    // Inject a watch-open failure while destroying the 100,000-point card.
+    spy.mockImplementationOnce(() => {
+      throw new Error('injected watch open failure');
+    });
+    expect(() => large.destroy()).toThrow('injected watch open failure');
+    spy.mockImplementation(open);
+    // Atomic rollback keeps the existing 100,000 watch active while the destroyed demand is gone.
+    expect(lengths()).toEqual([HISTORY_MAX]);
+
+    // Updating a surviving card reconciles to true active demand (2,000) instead of leaking 100,000.
+    small.componentInstance.options.set({ points: 2000 });
+    TestBed.tick();
+    expect(lengths()).toEqual([2000]);
+    expect(active.size).toBe(1);
+
+    tiny.destroy();
+    expect(lengths()).toEqual([2000]);
+    small.destroy();
+    retention.clearAll();
+    expect(active.size).toBe(0);
+  });
+
   it('coalesces 32 distinct point counts and ignores cleanup from an evicted entry', async () => {
     const retention = TestBed.inject(WaveformHistoryRetention);
     await deliver(makeHello(), { type: 'synced', run_id: '1', last_seq: 1 });
