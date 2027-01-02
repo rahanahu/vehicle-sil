@@ -170,16 +170,22 @@ TEST_CASE(a_request_file_accepts_independent_ethernet_interfaces)
     const auto virtual_only = time_lock(SimulationConfig{}, std::span(merged.intent.connect).subspan(1, 1),
                                         TimePolicy::Realtime);
     CHECK(virtual_only.locked && virtual_only.because() == list("B"));
-    CHECK(planned_speed(virtual_only, {}, {}) == 1.0);
-    for (const auto policy : {TimePolicy::Realtime, TimePolicy::Free})
+    for (const auto& connection : std::span(merged.intent.connect).first(2))
     {
-        const auto lock = time_lock(SimulationConfig{}, std::span(merged.intent.connect).subspan(1, 1), policy);
-        CHECK(lock.locked == (policy == TimePolicy::Realtime));
-        CHECK(lock.connected == list("B"));
-        for (const std::optional<double> speed : {std::optional<double>{2.0}, {10.0}, {}, {0.5}})
+        for (const auto policy : {TimePolicy::Realtime, TimePolicy::Free})
         {
-            CHECK(planned_speed(lock, speed, {}) == speed);
-            CHECK(lines(time_lock_findings(lock, speed, {}, false, {})).find("outside-not-real-time") != std::string::npos);
+            const auto lock = time_lock(SimulationConfig{}, std::span(&connection, 1), policy);
+            CHECK(lock.locked == (policy == TimePolicy::Realtime));
+            CHECK(lock.connected == list(connection.network));
+            const std::optional<double> default_speed = lock.locked ? std::optional<double>{1.0} : std::nullopt;
+            CHECK(planned_speed(lock, {}, {}) == default_speed);
+            for (const std::optional<double> speed : {std::optional<double>{2.0}, {10.0}, {}, {0.5}})
+            {
+                CHECK(planned_speed(lock, speed, {}) == speed);
+                const auto findings = time_lock_findings(lock, speed, {}, false, {});
+                CHECK(findings.size() == 1 && findings.front().severity == Severity::Note &&
+                      findings.front().code == "outside-not-real-time");
+            }
         }
     }
     CHECK(lines(time_lock_findings(virtual_only, {}, {}, true, {})).find("without --connect or --connect-virtual")
