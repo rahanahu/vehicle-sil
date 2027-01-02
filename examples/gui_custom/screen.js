@@ -201,81 +201,6 @@ function formatWriteSummary(input) {
   return parts.join(' ');
 }
 
-/**
- * Splits virtual-time waveform history points into contiguous non-interpolating segments within
- * `[simMs - windowMs, simMs]`.
- *
- * Breaks a segment on any `null` / non-finite value, non-monotonic `sampleMs`, or recorded gap
- * boundary `b` in `breakAfterMs` (`prev.sampleMs <= b && b < pt.sampleMs`). Preserves `0` as a
- * valid numeric sample and never bridges across ECU stops, WebSocket disconnects, or same-name
- * ECU restarts (even when the reading returns to the exact same number).
- */
-export function buildWaveformSegments(points, breakAfterMs, simMs, windowMs) {
-  if (
-    simMs === null ||
-    typeof simMs !== 'number' ||
-    !Number.isFinite(simMs) ||
-    typeof windowMs !== 'number' ||
-    !Number.isFinite(windowMs) ||
-    windowMs <= 0 ||
-    !points ||
-    points.length === 0
-  ) {
-    return [];
-  }
-
-  const breaks = breakAfterMs
-    ? Array.from(breakAfterMs).filter((b) => typeof b === 'number' && Number.isFinite(b))
-    : [];
-  const hasBreakBetween = (prevMs, nextMs) => {
-    for (let i = 0; i < breaks.length; i += 1) {
-      const b = breaks[i];
-      if (prevMs <= b && b < nextMs) return true;
-    }
-    return false;
-  };
-
-  const segments = [];
-  let current = [];
-  const flush = () => {
-    if (current.length > 0) {
-      segments.push(current);
-      current = [];
-    }
-  };
-
-  for (const pt of points) {
-    if (
-      !pt ||
-      typeof pt.sampleMs !== 'number' ||
-      !Number.isFinite(pt.sampleMs) ||
-      typeof pt.value !== 'number' ||
-      !Number.isFinite(pt.value)
-    ) {
-      flush();
-      continue;
-    }
-    const age = simMs - pt.sampleMs;
-    if (age < 0 || age > windowMs) {
-      flush();
-      continue;
-    }
-    if (current.length > 0) {
-      const prev = current[current.length - 1];
-      if (
-        pt.gapBefore === true ||
-        pt.sampleMs <= prev.sampleMs ||
-        hasBreakBetween(prev.sampleMs, pt.sampleMs)
-      ) {
-        flush();
-      }
-    }
-    current.push({ sampleMs: pt.sampleMs, value: pt.value });
-  }
-  flush();
-  return segments;
-}
-
 function drawWaveformSegments(canvas, segments, simMs, windowMs) {
   if (!canvas || typeof canvas.getContext !== 'function') return;
   const ctx = canvas.getContext('2d');
@@ -334,6 +259,13 @@ export function mountCustomScreen(front, doc, deps) {
     speedRef = SPEED_REF,
     waveWindowMs = 10_000,
   } = deps;
+  if (typeof toWaveformSegments !== 'function') {
+    throw new TypeError(
+      'mountCustomScreen requires deps.toWaveformSegments from @vehicle-sil/gui-client/ui',
+    );
+  }
+  const hasWaveWindow =
+    typeof waveWindowMs === 'number' && Number.isFinite(waveWindowMs) && waveWindowMs > 0;
 
   const byId = (id) => doc.getElementById(id);
   const els = {
@@ -583,14 +515,15 @@ export function mountCustomScreen(front, doc, deps) {
     const series = waves.series.get();
     const points = series[0]?.points ?? [];
     const waveSegments =
-      active && typeof clock.sim_ms === 'number' && Number.isFinite(clock.sim_ms)
-        ? typeof toWaveformSegments === 'function'
-          ? toWaveformSegments(points, {
-              fromMs: clock.sim_ms - waveWindowMs,
-              toMs: clock.sim_ms,
-              booleanAsNumber: false,
-            }).map((seg) => seg.points)
-          : buildWaveformSegments(points, null, clock.sim_ms, waveWindowMs)
+      active &&
+      hasWaveWindow &&
+      typeof clock.sim_ms === 'number' &&
+      Number.isFinite(clock.sim_ms)
+        ? toWaveformSegments(points, {
+            fromMs: clock.sim_ms - waveWindowMs,
+            toMs: clock.sim_ms,
+            booleanAsNumber: false,
+          }).map((seg) => seg.points)
         : [];
     drawWaveformSegments(els.rpmWave, waveSegments, active ? clock.sim_ms : null, waveWindowMs);
     if (els.waveMeta) {

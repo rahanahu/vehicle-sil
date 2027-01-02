@@ -8,7 +8,7 @@
 |---|---|
 | `index.html` | インラインスクリプトを持たない素の HTML マークアップ（`script-src 'self'` CSP 準拠）。 |
 | `main.js` | ゼロビルド `--web` 配信向けに `/vsil/vehicle-sil-gui-client.mjs` と `/vsil/vehicle-sil-gui-ui.mjs`（npm / Vite バンドラーでは `@vehicle-sil/gui-client` と `@vehicle-sil/gui-client/ui`）を読み込み、`createFront()` で所有する `Front` を作って画面をマウントし、`pagehide` で後始末します。 |
-| `screen.js` | 純粋な状態・波形ヘルパー（`deriveReadingState`、`deriveInputState`、`copyPublicCanFrame`、`buildWaveformSegments`）と `mountCustomScreen()`。 |
+| `screen.js` | 純粋な状態ヘルパー（`deriveReadingState`、`deriveInputState`、`copyPublicCanFrame`）と `mountCustomScreen()`。 |
 | `style.css` | 独自画面向けの最小限のライト／ダークスタイル。 |
 
 ## この作例で確認できること

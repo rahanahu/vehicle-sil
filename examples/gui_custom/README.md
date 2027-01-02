@@ -8,7 +8,7 @@ A small, runnable custom HTML/CSS screen built directly on `@vehicle-sil/gui-cli
 |---|---|
 | `index.html` | Plain HTML markup with no inline scripts (`script-src 'self'` CSP compliant). |
 | `main.js` | Loads `/vsil/vehicle-sil-gui-client.mjs` and `/vsil/vehicle-sil-gui-ui.mjs` for zero-build `--web` serving (use `@vehicle-sil/gui-client` and `@vehicle-sil/gui-client/ui` with npm/Vite bundlers), creates an owned `Front` via `createFront()`, mounts the screen, and closes everything on `pagehide`. |
-| `screen.js` | Pure state and waveform helpers (`deriveReadingState`, `deriveInputState`, `copyPublicCanFrame`, `buildWaveformSegments`) and `mountCustomScreen()`. |
+| `screen.js` | Pure state helpers (`deriveReadingState`, `deriveInputState`, `copyPublicCanFrame`) and `mountCustomScreen()`. |
 | `style.css` | Minimal light/dark theme for the custom screen. |
 
 ## What this example demonstrates
