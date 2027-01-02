@@ -318,7 +318,7 @@ export function bindControllerButton<TPin>(params: {
       },
       isValid: ({ pin }) => safeIsValid(pin),
       onCommit: ({ pin }) => {
-        if (!safeIsValid(pin)) return;
+        if (isDisabled() || !safeIsValid(pin) || isDisabled()) return;
         try {
           const res = onCommit(pin, isAlive, safeIsValid);
           if (

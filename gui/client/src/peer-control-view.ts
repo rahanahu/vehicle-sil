@@ -1046,7 +1046,12 @@ export function createPeerControlView(
               const computed = startOptions();
               if (computed === null) return;
               resolvedStart = computed;
-              if (!isAlive() || isButtonDisabled(button) || !isCurrentValid(pin)) {
+              if (
+                !isAlive() ||
+                isButtonDisabled(button) ||
+                !isCurrentValid(pin) ||
+                isButtonDisabled(button)
+              ) {
                 return;
               }
             } else {

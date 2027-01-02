@@ -3559,152 +3559,55 @@ describe('PeerControlView.bindButton and BusGatesController.bindButton (browser)
     }
   });
 
-  it('blocks native Chromium Enter/Space click on a replacement binding when rebind happens via microtask, later keydown, or Space keyup across all three binders', async () => {
-    type Schedule = 'enter-microtask' | 'enter-keydown' | 'space-keyup';
-    const schedules: readonly Schedule[] = ['enter-microtask', 'enter-keydown', 'space-keyup'];
-
+  it('delivers Enter, Space, mouse click, and programmatic click to both simultaneous standalone bindActionButton registrations on one button', async () => {
     const rig = await openRig();
-    const view = createPeerControlView(rig.front);
-    const gates = createBusGates(rig.front);
+    const btn = makeButton('Dual Action');
+    let firstCommits = 0;
+    let secondCommits = 0;
+    const unbindFirst = bindActionButton(rig.front, btn, {
+      onCommit: () => {
+        firstCommits += 1;
+      },
+    });
+    const unbindSecond = bindActionButton(rig.front, btn, {
+      onCommit: () => {
+        secondCommits += 1;
+      },
+    });
 
     try {
-      await sendBusValues(rig, 'Engine', {
-        'ecu.connected': true,
-        'ecu.bus.CAN1.connected': true,
-        'ecu.bus.CAN1.tx': true,
-        'ecu.bus.CAN1.rx': true,
-      });
+      btn.focus();
+      await userEvent.keyboard('{Enter}');
+      await flushTicks();
+      expect(firstCommits).toBe(1);
+      expect(secondCommits).toBe(1);
 
-      for (const kind of ['peer', 'bus', 'action'] as const) {
-        for (const schedule of schedules) {
-          const btn = makeButton(`KeyboardRebind ${kind} ${schedule}`);
-          let oldCommits = 0;
-          let replacementCommits = 0;
-          let unbindOld: () => void = () => undefined;
-          let unbindReplacement: () => void = () => undefined;
-          let rebindDone = false;
+      btn.focus();
+      await userEvent.keyboard(' ');
+      await flushTicks();
+      expect(firstCommits).toBe(2);
+      expect(secondCommits).toBe(2);
 
-          const performRebind = () => {
-            if (rebindDone) return;
-            rebindDone = true;
-            if (kind === 'peer') {
-              unbindReplacement = view.bindButton(btn, {
-                peer: 'Dashboard',
-                onCommit: () => {
-                  replacementCommits += 1;
-                },
-              });
-            } else if (kind === 'bus') {
-              unbindReplacement = gates.bindButton(btn, {
-                peer: 'Engine',
-                network: 'CAN1',
-                mode: 'tx-cut',
-                onCommit: () => {
-                  replacementCommits += 1;
-                },
-              });
-            } else {
-              unbindOld();
-              unbindReplacement = bindActionButton(rig.front, btn, {
-                onCommit: () => {
-                  replacementCommits += 1;
-                },
-              });
-            }
-          };
+      await userEvent.click(btn);
+      await flushTicks();
+      expect(firstCommits).toBe(3);
+      expect(secondCommits).toBe(3);
 
-          const onKeydownRebind = (event: KeyboardEvent) => {
-            if (event.key === 'Enter') performRebind();
-          };
-          const onKeyupRebind = (event: KeyboardEvent) => {
-            if (event.key === ' ') performRebind();
-          };
+      btn.click();
+      await flushTicks();
+      expect(firstCommits).toBe(4);
+      expect(secondCommits).toBe(4);
 
-          try {
-            if (kind === 'peer') {
-              unbindOld = view.bindButton(btn, {
-                peer: 'Engine',
-                isValid: () => {
-                  if (schedule === 'enter-microtask' && !rebindDone) {
-                    queueMicrotask(performRebind);
-                  }
-                  return true;
-                },
-                onCommit: () => {
-                  oldCommits += 1;
-                },
-              });
-            } else if (kind === 'bus') {
-              unbindOld = gates.bindButton(btn, {
-                peer: 'Engine',
-                network: 'CAN1',
-                mode: 'rx-cut',
-                isValid: () => {
-                  if (schedule === 'enter-microtask' && !rebindDone) {
-                    queueMicrotask(performRebind);
-                  }
-                  return true;
-                },
-                onCommit: () => {
-                  oldCommits += 1;
-                },
-              });
-            } else {
-              unbindOld = bindActionButton(rig.front, btn, {
-                isValid: () => {
-                  if (schedule === 'enter-microtask' && !rebindDone) {
-                    queueMicrotask(performRebind);
-                  }
-                  return true;
-                },
-                onCommit: () => {
-                  oldCommits += 1;
-                },
-              });
-            }
-
-            if (schedule === 'enter-keydown') {
-              btn.addEventListener('keydown', onKeydownRebind);
-            } else if (schedule === 'space-keyup') {
-              btn.addEventListener('keyup', onKeyupRebind);
-            }
-
-            btn.focus();
-            await userEvent.keyboard(schedule === 'space-keyup' ? ' ' : '{Enter}');
-            await flushTicks();
-            expect(rebindDone).toBe(true);
-            expect(oldCommits).toBe(0);
-            expect(replacementCommits).toBe(0);
-            rig.http.verify();
-
-            // Programmatic btn.click() on the replacement binding still works cleanly.
-            btn.click();
-            await flushTicks();
-            expect(replacementCommits).toBe(1);
-
-            // A subsequent fresh Enter / Space press on the replacement binding commits cleanly.
-            btn.focus();
-            await userEvent.keyboard(schedule === 'space-keyup' ? ' ' : '{Enter}');
-            await flushTicks();
-            expect(replacementCommits).toBe(2);
-          } finally {
-            btn.removeEventListener('keydown', onKeydownRebind);
-            btn.removeEventListener('keyup', onKeyupRebind);
-            unbindReplacement();
-            unbindOld();
-            btn.remove();
-          }
-        }
-      }
       expect(uncaughtWindowErrors).toEqual([]);
       expect(unhandledRejections).toEqual([]);
     } finally {
-      gates.close();
-      view.close();
+      unbindFirst();
+      unbindSecond();
+      btn.remove();
     }
   });
 
-  it('aborts commit with 0 HTTP requests and 0 onCommit calls if final isValid disables the button while returning true', async () => {
+  it('aborts commit with 0 HTTP requests and 0 onCommit calls if any final isValid or post-startOptions isValid disables the button while returning true', async () => {
     const rig = await openRig();
     const view = createPeerControlView(rig.front);
     const gates = createBusGates(rig.front);
@@ -3718,76 +3621,87 @@ describe('PeerControlView.bindButton and BusGatesController.bindButton (browser)
       });
 
       for (const disableMode of ['disabled', 'aria-disabled'] as const) {
+        const disableBtn = (btn: HTMLButtonElement) => {
+          if (disableMode === 'disabled') btn.disabled = true;
+          else btn.setAttribute('aria-disabled', 'true');
+        };
+
+        // 1. Disable on 2nd (bindPinnedButtonGesture) and 3rd (bindControllerButton) isValid invocation.
         for (const kind of ['peer', 'bus', 'action'] as const) {
-          const btn = makeButton(`Disable ${kind} ${disableMode}`);
-          let armed = false;
-          let commits = 0;
-          const disableBtn = () => {
-            if (disableMode === 'disabled') btn.disabled = true;
-            else btn.setAttribute('aria-disabled', 'true');
-          };
-          const unbind =
-            kind === 'peer'
-              ? view.bindButton(btn, {
-                  peer: 'Engine',
-                  isValid: () => {
-                    if (armed) {
-                      armed = false;
-                      disableBtn();
-                    }
-                    return true;
-                  },
-                  onCommit: () => {
-                    commits += 1;
-                  },
-                })
-              : kind === 'bus'
-                ? gates.bindButton(btn, {
+          const triggerInvocations = kind === 'action' ? [2] : [2, 3];
+          for (const targetCall of triggerInvocations) {
+            const btn = makeButton(`Disable ${kind} ${disableMode} #${targetCall}`);
+            let calls = 0;
+            let commits = 0;
+            const onIsValid = () => {
+              calls += 1;
+              if (calls === targetCall) disableBtn(btn);
+              return true;
+            };
+            const unbind =
+              kind === 'peer'
+                ? view.bindButton(btn, {
                     peer: 'Engine',
-                    network: 'CAN1',
-                    mode: 'rx-cut',
-                    isValid: () => {
-                      if (armed) {
-                        armed = false;
-                        disableBtn();
-                      }
-                      return true;
-                    },
+                    isValid: onIsValid,
                     onCommit: () => {
                       commits += 1;
                     },
                   })
-                : bindActionButton(rig.front, btn, {
-                    isValid: () => {
-                      if (armed) {
-                        armed = false;
-                        disableBtn();
-                      }
-                      return true;
-                    },
-                    onCommit: () => {
-                      commits += 1;
-                    },
-                  });
+                : kind === 'bus'
+                  ? gates.bindButton(btn, {
+                      peer: 'Engine',
+                      network: 'CAN1',
+                      mode: 'rx-cut',
+                      isValid: onIsValid,
+                      onCommit: () => {
+                        commits += 1;
+                      },
+                    })
+                  : bindActionButton(rig.front, btn, {
+                      isValid: onIsValid,
+                      onCommit: () => {
+                        commits += 1;
+                      },
+                    });
 
-          try {
-            btn.dispatchEvent(
-              new PointerEvent('pointerdown', {
-                button: 0,
-                buttons: 1,
-                pointerId: 81,
-                bubbles: true,
-              }),
-            );
-            armed = true;
-            btn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 1, bubbles: true }));
-            await flushTicks();
-            expect(commits).toBe(0);
-            rig.http.verify();
-          } finally {
-            unbind();
-            btn.remove();
+            try {
+              pointerClick(btn);
+              await flushTicks();
+              expect(calls).toBeGreaterThanOrEqual(targetCall);
+              expect(commits).toBe(0);
+              rig.http.verify();
+            } finally {
+              unbind();
+              btn.remove();
+            }
           }
+        }
+
+        // 2. PeerControlView dynamic startOptions(): disable on 4th isValid invocation (post-startOptions).
+        const startBtn = makeButton(`Disable StartOptions ${disableMode}`);
+        let startIsValidCalls = 0;
+        let startOptionsCalled = 0;
+        const unbindStart = view.bindButton(startBtn, {
+          peer: 'Dashboard',
+          startOptions: () => {
+            startOptionsCalled += 1;
+            return { keepInputs: 'all' };
+          },
+          isValid: () => {
+            startIsValidCalls += 1;
+            if (startIsValidCalls === 4) disableBtn(startBtn);
+            return true;
+          },
+        });
+        try {
+          pointerClick(startBtn);
+          await flushTicks();
+          expect(startOptionsCalled).toBe(1);
+          expect(startIsValidCalls).toBe(4);
+          rig.http.verify();
+        } finally {
+          unbindStart();
+          startBtn.remove();
         }
       }
       expect(uncaughtWindowErrors).toEqual([]);

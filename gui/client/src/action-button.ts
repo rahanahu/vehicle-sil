@@ -155,31 +155,6 @@ export function createStatusPinTracker(client: Front): StatusPinTracker {
 
 const isActivationKey = (key: string): key is 'Enter' | ' ' => key === 'Enter' || key === ' ';
 
-interface KeyboardActivationStamp {
-  readonly owner: symbol;
-  readonly source: 'Enter' | ' ';
-  timer: ReturnType<typeof setTimeout> | undefined;
-}
-
-// Tracks an in-flight keyboard activation on a `<button>` across binding replacement so a native
-// trusted Enter/Space `click` initiated on an old binding cannot fall through to a replacement.
-const inFlightKeyboardActivation = new WeakMap<HTMLButtonElement, KeyboardActivationStamp>();
-
-function clearKeyboardStamp(button: HTMLButtonElement, expected?: KeyboardActivationStamp): void {
-  const current = inFlightKeyboardActivation.get(button);
-  if (!current || (expected !== undefined && current !== expected)) return;
-  clearTimeout(current.timer);
-  current.timer = undefined;
-  inFlightKeyboardActivation.delete(button);
-}
-
-function armKeyboardStampExpiry(button: HTMLButtonElement, stamp: KeyboardActivationStamp): void {
-  clearTimeout(stamp.timer);
-  stamp.timer = setTimeout(() => {
-    clearKeyboardStamp(button, stamp);
-  }, 0);
-}
-
 // The browser decides whether to forward the click. A press on a link can end
 // on adjacent label text, so capture the association at the press.
 function pressedLabel(
@@ -238,8 +213,6 @@ export function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }
   let spaceHeld = false;
   let keyExpiry: ReturnType<typeof setTimeout> | undefined;
   let unbound = false;
-  const owner = Symbol('button-gesture');
-  let activeKeyStamp: KeyboardActivationStamp | undefined;
 
   const clearKeyExpiry = () => {
     clearTimeout(keyExpiry);
@@ -289,24 +262,17 @@ export function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }
     }
     clearKeyExpiry();
     key = undefined;
-    clearKeyboardStamp(button);
-    const stamp: KeyboardActivationStamp = { owner, source: e.key, timer: undefined };
-    inFlightKeyboardActivation.set(button, stamp);
-    activeKeyStamp = stamp;
-    if (e.key === 'Enter') armKeyboardStampExpiry(button, stamp);
     try {
       if (alive()) beforeCapture?.();
       const captured = capture();
       if (unbound || !alive()) {
         e.preventDefault();
-        armKeyboardStampExpiry(button, stamp);
         return;
       }
       key = { source: e.key, pin: captured };
       if (e.key === ' ') spaceHeld = true;
     } catch (error) {
       e.preventDefault();
-      armKeyboardStampExpiry(button, stamp);
       if (!unbound) {
         key = { source: e.key, pin: invalid };
         if (e.key === ' ') spaceHeld = true;
@@ -323,7 +289,6 @@ export function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }
       if (key?.source !== ' ') return;
       // Space activates after keyup. A canceled default has no click.
       clearKeyExpiry();
-      if (activeKeyStamp) armKeyboardStampExpiry(button, activeKeyStamp);
       keyExpiry = setTimeout(() => {
         keyExpiry = undefined;
         key = undefined;
@@ -336,28 +301,12 @@ export function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }
     clearKeyExpiry();
     spaceHeld = false;
     key = undefined;
-    if (activeKeyStamp) {
-      clearKeyboardStamp(button, activeKeyStamp);
-      activeKeyStamp = undefined;
-    }
   };
   const click = (event: Event) => {
     const e = event as MouseEvent;
+    if (alive()) beforeCapture?.();
     const id = typeof PointerEvent !== 'undefined' && e instanceof PointerEvent ? e.pointerId : -1;
     const physical = e.detail > 0 || id >= 0;
-    if (!physical) {
-      const stamp = inFlightKeyboardActivation.get(button);
-      if (stamp && stamp.owner !== owner) {
-        if (e.isTrusted) {
-          clearKeyboardStamp(button, stamp);
-          return;
-        }
-      } else if (stamp && stamp.owner === owner) {
-        clearKeyboardStamp(button, stamp);
-        if (activeKeyStamp === stamp) activeKeyStamp = undefined;
-      }
-    }
-    if (alive()) beforeCapture?.();
     let pin: Pin | undefined;
     if (physical) {
       const press = pointer;
@@ -397,10 +346,6 @@ export function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }
     if (unbound) return;
     unbound = true;
     clearKeyExpiry();
-    if (activeKeyStamp) {
-      armKeyboardStampExpiry(button, activeKeyStamp);
-      activeKeyStamp = undefined;
-    }
     pointer = undefined;
     key = undefined;
     spaceHeld = false;
