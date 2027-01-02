@@ -30,6 +30,7 @@ interface SharedTrackerEntry {
 
 const sharedPinTrackers = new WeakMap<Front, SharedTrackerEntry>();
 const activeButtonBindings = new WeakMap<HTMLButtonElement, () => void>();
+const capturingKeyButtons = new WeakSet<HTMLButtonElement>();
 
 function acquireSharedPinTracker(front: Front): {
   readonly entry: SharedTrackerEntry;
@@ -263,6 +264,7 @@ export function bindControllerButton<TPin>(params: {
     root,
   } = params;
 
+  let skipNextClickCapture = capturingKeyButtons.has(button);
   const previousUnbind = activeButtonBindings.get(button);
   if (previousUnbind) {
     previousUnbind();
@@ -310,11 +312,28 @@ export function bindControllerButton<TPin>(params: {
       tracker: pinTracker,
       alive: isAlive,
       isDisabled,
-      capture: () => {
+      capture: (source) => {
+        if (source === 'click' && skipNextClickCapture) {
+          skipNextClickCapture = false;
+          return { kind: 'invalidated' };
+        }
+        if (source === 'pointer' || source === 'key') {
+          skipNextClickCapture = false;
+        }
         if (!isAlive() || isDisabled()) return { kind: 'invalidated' };
-        const pin = capture();
-        if (pin === null || !safeIsValid(pin)) return { kind: 'invalidated' };
-        return { kind: 'pinned', pin };
+        const runCapture = ():
+          { readonly kind: 'pinned'; readonly pin: TPin } | { readonly kind: 'invalidated' } => {
+          const pin = capture();
+          if (pin === null || !safeIsValid(pin)) return { kind: 'invalidated' };
+          return { kind: 'pinned', pin };
+        };
+        if (source !== 'key') return runCapture();
+        capturingKeyButtons.add(button);
+        try {
+          return runCapture();
+        } finally {
+          capturingKeyButtons.delete(button);
+        }
       },
       isValid: ({ pin }) => safeIsValid(pin),
       onCommit: ({ pin }) => {

@@ -88,7 +88,7 @@ export interface BindActionButtonInternalOptions<
   readonly alive: () => boolean;
   readonly isDisabled?: () => boolean;
   readonly beforeCapture?: (() => void) | undefined;
-  readonly capture: () => TPin | InvalidatedPin;
+  readonly capture: (source?: 'pointer' | 'key' | 'click') => TPin | InvalidatedPin;
   readonly isValid: (pin: TPin) => boolean;
   readonly onCommit: (pin: TPin) => void;
 }
@@ -185,7 +185,7 @@ export function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }
   readonly alive: () => boolean;
   readonly isDisabled: () => boolean;
   readonly beforeCapture?: (() => void) | undefined;
-  readonly capture: () => TPin | InvalidatedPin;
+  readonly capture: (source?: 'pointer' | 'key' | 'click') => TPin | InvalidatedPin;
   readonly isValid: (pin: TPin) => boolean;
   readonly onCommit: (pin: TPin) => void;
 }): () => void {
@@ -243,7 +243,7 @@ export function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }
       if (alive()) beforeCapture?.();
       const pointerId =
         typeof PointerEvent !== 'undefined' && e instanceof PointerEvent ? e.pointerId : undefined;
-      pointer = { pin: capture(), id: pointerId, label };
+      pointer = { pin: capture('pointer'), id: pointerId, label };
     }
   };
   const cancel = (event: Event) => {
@@ -254,6 +254,7 @@ export function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }
   const down = (event: Event) => {
     const e = event as KeyboardEvent;
     if (!isActivationKey(e.key) || !e.composedPath().includes(button)) return;
+    if (unbound || !alive()) return;
     if (e.repeat) {
       if (e.key === 'Enter') e.preventDefault();
       else spaceHeld = true;
@@ -264,15 +265,12 @@ export function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }
     key = undefined;
     try {
       if (alive()) beforeCapture?.();
-      const captured = capture();
-      if (unbound || !alive()) {
-        e.preventDefault();
-        return;
+      const captured = capture('key');
+      if (!unbound && alive()) {
+        key = { source: e.key, pin: captured };
+        if (e.key === ' ') spaceHeld = true;
       }
-      key = { source: e.key, pin: captured };
-      if (e.key === ' ') spaceHeld = true;
     } catch (error) {
-      e.preventDefault();
       if (!unbound) {
         key = { source: e.key, pin: invalid };
         if (e.key === ' ') spaceHeld = true;
@@ -283,6 +281,7 @@ export function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }
   const up = (event: Event) => {
     const e = event as KeyboardEvent;
     if (!isActivationKey(e.key) || !e.composedPath().includes(button)) return;
+    if (unbound || !alive()) return;
     if (e.key === ' ') {
       if (!spaceHeld || key?.source !== ' ') e.preventDefault();
       spaceHeld = false;
@@ -319,7 +318,7 @@ export function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }
         pin = press.pin;
       }
     } else {
-      pin = key?.pin ?? capture();
+      pin = key?.pin ?? capture('click');
       clearKeyExpiry();
       key = consumedSpace();
     }

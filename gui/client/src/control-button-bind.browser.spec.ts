@@ -3086,10 +3086,11 @@ describe('PeerControlView.bindButton and BusGatesController.bindButton (browser)
         'ecu.bus.CAN1.rx': true,
       });
 
-      // 1. PeerControlView: Enter keydown rebind (Engine Stop -> Dashboard Start) calls preventDefault() -> 0 HTTP / 0 commits.
+      // 1. PeerControlView: Enter keydown rebind (Engine Stop -> Dashboard Start) yields 0 HTTP / 0 commits
+      //    on the replacement while leaving an independent live bindActionButton sibling unblocked.
       const peerBtn = makeButton('Peer Enter Rebind');
-      peerBtn.focus();
       let peerReplacementCommits = 0;
+      let peerSiblingCommits = 0;
       let unbindPeerReplacement: () => void = () => undefined;
       let armedPeerRebind = true;
       const unbindPeerOld = view.bindButton(peerBtn, {
@@ -3107,40 +3108,34 @@ describe('PeerControlView.bindButton and BusGatesController.bindButton (browser)
           return true;
         },
       });
-
-      const peerEnterDown = new KeyboardEvent('keydown', {
-        key: 'Enter',
-        bubbles: true,
-        cancelable: true,
+      const unbindPeerSibling = bindActionButton(rig.front, peerBtn, {
+        onCommit: () => {
+          peerSiblingCommits += 1;
+        },
       });
-      peerBtn.dispatchEvent(peerEnterDown);
-      expect(peerEnterDown.defaultPrevented).toBe(true);
-      if (!peerEnterDown.defaultPrevented) {
-        peerBtn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 0, bubbles: true }));
-      }
-      peerBtn.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
+
+      peerBtn.focus();
+      await userEvent.keyboard('{Enter}');
       await flushTicks();
       rig.http.verify();
       expect(peerReplacementCommits).toBe(0);
+      expect(peerSiblingCommits).toBe(1);
 
       // Fresh Enter activation on the replacement binding works normally.
-      const peerEnterFresh = new KeyboardEvent('keydown', {
-        key: 'Enter',
-        bubbles: true,
-        cancelable: true,
-      });
-      peerBtn.dispatchEvent(peerEnterFresh);
-      expect(peerEnterFresh.defaultPrevented).toBe(false);
-      peerBtn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 0, bubbles: true }));
-      peerBtn.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
+      peerBtn.focus();
+      await userEvent.keyboard('{Enter}');
+      await flushTicks();
       expect(peerReplacementCommits).toBe(1);
+      expect(peerSiblingCommits).toBe(2);
+      unbindPeerSibling();
       unbindPeerReplacement();
       unbindPeerOld();
 
-      // 2. BusGatesController: Enter keydown rebind (rx-cut -> tx-cut) calls preventDefault() -> 0 HTTP / 0 commits.
+      // 2. BusGatesController: Enter keydown rebind (rx-cut -> tx-cut) yields 0 HTTP / 0 commits
+      //    on the replacement while leaving an independent live bindActionButton sibling unblocked.
       const busBtn = makeButton('Bus Enter Rebind');
-      busBtn.focus();
       let busReplacementCommits = 0;
+      let busSiblingCommits = 0;
       let unbindBusReplacement: () => void = () => undefined;
       let armedBusRebind = true;
       const unbindBusOld = gates.bindButton(busBtn, {
@@ -3162,26 +3157,30 @@ describe('PeerControlView.bindButton and BusGatesController.bindButton (browser)
           return true;
         },
       });
-
-      const busEnterDown = new KeyboardEvent('keydown', {
-        key: 'Enter',
-        bubbles: true,
-        cancelable: true,
+      const unbindBusSibling = bindActionButton(rig.front, busBtn, {
+        onCommit: () => {
+          busSiblingCommits += 1;
+        },
       });
-      busBtn.dispatchEvent(busEnterDown);
-      expect(busEnterDown.defaultPrevented).toBe(true);
-      if (!busEnterDown.defaultPrevented) {
-        busBtn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 0, bubbles: true }));
-      }
-      busBtn.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
+
+      busBtn.focus();
+      await userEvent.keyboard('{Enter}');
       await flushTicks();
       rig.http.verify();
       expect(busReplacementCommits).toBe(0);
+      expect(busSiblingCommits).toBe(1);
+
+      busBtn.focus();
+      await userEvent.keyboard('{Enter}');
+      await flushTicks();
+      expect(busReplacementCommits).toBe(1);
+      expect(busSiblingCommits).toBe(2);
+      unbindBusSibling();
       unbindBusReplacement();
       unbindBusOld();
 
       // 3. Throwing initial capture on Enter (bindActionButton extraIsValid throws once) ->
-      //    preventDefault() is set AND even a synthetic detail-0 click does not recapture & commit.
+      //    invalidated key pin blocks recapture & commit on the throwing binding without calling preventDefault.
       const throwBtn = makeButton('Throw Enter Capture');
       throwBtn.focus();
       let throwOnce = true;
@@ -3199,16 +3198,8 @@ describe('PeerControlView.bindButton and BusGatesController.bindButton (browser)
         },
       });
 
-      const throwEnterDown = new KeyboardEvent('keydown', {
-        key: 'Enter',
-        bubbles: true,
-        cancelable: true,
-      });
-      throwBtn.dispatchEvent(throwEnterDown);
-      expect(throwEnterDown.defaultPrevented).toBe(true);
-      // Even if a click(detail: 0) is still dispatched, invalidated key pin blocks recapture.
-      throwBtn.dispatchEvent(new MouseEvent('click', { button: 0, detail: 0, bubbles: true }));
-      throwBtn.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
+      await userEvent.keyboard('{Enter}');
+      await flushTicks();
       expect(throwCommits).toBe(0);
       unbindThrow();
       // The throwing keydown listener produces one expected window error from the uncaught test throw; clear it.
@@ -3710,5 +3701,114 @@ describe('PeerControlView.bindButton and BusGatesController.bindButton (browser)
       gates.close();
       view.close();
     }
+  });
+
+  it('never blocks Enter or Space on a live sibling binding when another binding on the same button has a closed Front or synchronously aborts, unbinds, or throws during keydown capture', async () => {
+    // 1. Closed-Front binding + live sibling bindActionButton in both registration orders -> 2/2 Enter+Space commits.
+    for (const order of ['closed-first', 'live-first'] as const) {
+      const closedRig = await openRig();
+      const liveRig = await openRig();
+      const btn = makeButton(`ClosedSibling ${order}`);
+      let closedCommits = 0;
+      let liveCommits = 0;
+      let unbindClosed: () => void = () => undefined;
+      let unbindLive: () => void = () => undefined;
+      try {
+        if (order === 'closed-first') {
+          unbindClosed = bindActionButton(closedRig.front, btn, {
+            onCommit: () => {
+              closedCommits += 1;
+            },
+          });
+          unbindLive = bindActionButton(liveRig.front, btn, {
+            onCommit: () => {
+              liveCommits += 1;
+            },
+          });
+        } else {
+          unbindLive = bindActionButton(liveRig.front, btn, {
+            onCommit: () => {
+              liveCommits += 1;
+            },
+          });
+          unbindClosed = bindActionButton(closedRig.front, btn, {
+            onCommit: () => {
+              closedCommits += 1;
+            },
+          });
+        }
+
+        // Close closedRig.front while both bindings are attached.
+        closedRig.front.close();
+
+        btn.focus();
+        await userEvent.keyboard('{Enter}');
+        await flushTicks();
+        expect(liveCommits).toBe(1);
+        expect(closedCommits).toBe(0);
+
+        btn.focus();
+        await userEvent.keyboard(' ');
+        await flushTicks();
+        expect(liveCommits).toBe(2);
+        expect(closedCommits).toBe(0);
+      } finally {
+        unbindClosed();
+        unbindLive();
+        btn.remove();
+      }
+    }
+
+    // 2. Sibling that synchronously aborts, self-unbinds, or throws during keydown isValid ->
+    //    live sibling still receives Enter and Space (2/2 commits) while cancelled/throwing sibling gets 0.
+    for (const fault of ['abort', 'unbind', 'throw'] as const) {
+      const rig = await openRig();
+      const btn = makeButton(`FaultSibling ${fault}`);
+      let liveCommits = 0;
+      let faultCommits = 0;
+      const unbindLive = bindActionButton(rig.front, btn, {
+        onCommit: () => {
+          liveCommits += 1;
+        },
+      });
+      try {
+        for (const keySeq of ['{Enter}', ' '] as const) {
+          const ac = new AbortController();
+          let unbindFault: () => void = () => undefined;
+          let armed = true;
+          unbindFault = bindActionButton(rig.front, btn, {
+            signal: ac.signal,
+            isValid: () => {
+              if (armed) {
+                armed = false;
+                if (fault === 'abort') ac.abort();
+                else if (fault === 'unbind') unbindFault();
+                else throw new Error('sibling keydown capture boom');
+              }
+              return true;
+            },
+            onCommit: () => {
+              faultCommits += 1;
+            },
+          });
+
+          btn.focus();
+          await userEvent.keyboard(keySeq);
+          await flushTicks();
+          unbindFault();
+        }
+        expect(liveCommits).toBe(2);
+        expect(faultCommits).toBe(0);
+        if (fault === 'throw') {
+          expect(uncaughtWindowErrors.length).toBe(2);
+          uncaughtWindowErrors.length = 0;
+        }
+      } finally {
+        unbindLive();
+        btn.remove();
+      }
+    }
+    expect(uncaughtWindowErrors).toEqual([]);
+    expect(unhandledRejections).toEqual([]);
   });
 });
