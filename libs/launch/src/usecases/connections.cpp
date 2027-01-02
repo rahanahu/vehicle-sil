@@ -1030,7 +1030,8 @@ RequestedTarget check_one(const std::vector<NetworkConnections>& entries, const 
                              "no target can be connected for " + request.network + " (" + *none + "): " +
                                  (from_request_file
                                       ? std::string("take it out of the request file, or give none")
-                                      : "leave --connect " + request.network + " out, or give " + request.network + "=none"));
+                                      : "leave " + option + " " + request.network + " out, or give " +
+                                            request.network + "=none"));
     }
     if (const std::optional<std::string> problem = config::target_problem(kind, request.target, os))
     {
@@ -1245,8 +1246,27 @@ ConnectionsReport list_connections_for(const config::SimulationConfig& config, c
     if (has_request)
     {
         std::erase_if(requested, [&](const config::ConnectRequest& r) { return options.network && r.network != *options.network; });
+        std::string cli_option = "--connect";
+        if (!options.connect.empty())
+        {
+            const bool has_virtual = std::any_of(options.connect.begin(), options.connect.end(),
+                                                 [](const config::ConnectRequest& r) {
+                                                     return r.virtual_target.has_value() || r.virtual_option;
+                                                 });
+            if (has_virtual)
+            {
+                const bool has_physical = std::any_of(options.connect.begin(), options.connect.end(),
+                                                      [](const config::ConnectRequest& r) {
+                                                          return (!r.target.empty() && r.target != config::kNoTarget) ||
+                                                                 r.physical_option ||
+                                                                 (!r.virtual_target.has_value() && !r.virtual_option);
+                                                      });
+                cli_option = has_physical ? "--connect / --connect-virtual" : "--connect-virtual";
+            }
+        }
         report.request = ConnectionsRequest{options.request ? options.request->shown : std::string{},
-                                            check_requested(report.per_network, requested, tools.os, origin)};
+                                            check_requested(report.per_network, requested, tools.os, origin),
+                                            std::move(cli_option)};
     }
     // The file's errors, as check reports them: a network with an error may be missing above.
     for (config::Finding& finding : read_errors)
@@ -1374,7 +1394,10 @@ std::string format_connections_text(const ConnectionsReport& report)
         (report.per_network.empty()
              ? std::string(report.request
                                ? (report.request->file.empty()
-                                      ? ": --connect connects no network of the file, so there is nothing to list\n"
+                                      ? ": " +
+                                            (report.request->option.empty() ? std::string("--connect")
+                                                                            : report.request->option) +
+                                            " connects no network of the file, so there is nothing to list\n"
                                       : ": the request connects no network of the file, so there is nothing to list\n")
                                : ": the file has no networks, so there is nothing to connect\n")
              : std::string(": where each network can be connected on this computer\n"));

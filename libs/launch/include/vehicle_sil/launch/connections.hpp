@@ -168,6 +168,9 @@ struct ConnectionsRequest
     /// One entry for each effective requested interface or CAN channel that is listed. Empty when
     /// nothing is connected or with --network for a network that is not connected.
     std::vector<RequestedTarget> connect{};
+    /// Originating CLI option label when `file` is empty ("--connect", "--connect-virtual", or
+    /// "--connect / --connect-virtual").
+    std::string option{"--connect"};
 };
 
 /// What `vehicle_sil_launch connections` found.

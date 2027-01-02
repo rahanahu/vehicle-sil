@@ -949,6 +949,22 @@ TEST_CASE(connections_cli_connect_overrides_request_and_none_skips_bridge)
         const std::string json = format_connections_json(rep);
         CHECK(has(json, "\"result\": \"listed\"") && has(json, "\"file\": null") && has(json, "\"connect\": []") &&
               has(json, "\"networks\": []"));
+
+        // Virtual-only and combined none selections attribute the empty-list summary accurately.
+        ConnectionsOptions opt_virtual;
+        opt_virtual.connect = {{"ETH", "none", std::nullopt, std::nullopt, true, false, true}};
+        const ConnectionsReport rep_virtual = list_connections_for(config, "simulation.yaml", opt_virtual, fake.tools());
+        CHECK(rep_virtual.exit_code() == 0);
+        check_text(format_connections_text(rep_virtual),
+                   "simulation.yaml: --connect-virtual connects no network of the file, so there is nothing to list\n");
+
+        ConnectionsOptions opt_both;
+        opt_both.connect = {{"ETH", "none", std::nullopt, std::nullopt, true, true, true}};
+        const ConnectionsReport rep_both = list_connections_for(config, "simulation.yaml", opt_both, fake.tools());
+        CHECK(rep_both.exit_code() == 0);
+        check_text(format_connections_text(rep_both),
+                   "simulation.yaml: --connect / --connect-virtual connects no network of the file, so there is "
+                   "nothing to list\n");
     }
 }
 
