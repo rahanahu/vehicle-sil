@@ -2253,7 +2253,6 @@ export class RunHandleRegistry {
       if (pinned.manual) pinned.manual = [...pinned.manual];
       if (pinned.record) pinned.record = [...pinned.record];
       if (pinned.params) pinned.params = { ...pinned.params };
-      if (pinned.connect) pinned.connect = { ...pinned.connect };
       return this.executeNewStart(
         pinned,
         { ...options },

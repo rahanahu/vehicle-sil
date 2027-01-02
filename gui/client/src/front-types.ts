@@ -403,9 +403,11 @@ export interface Intent {
   late_tolerance_ms?: number;
   strict?: boolean;
   /**
-   * Network name to where it is connected outside the simulation: a `value` that `connections()` gave with `usable`
-   * true, as written there, or `'none'` (SIL Kit only; the same as leaving the network out). The server refuses a value
-   * that its last list of that network did not give (`target-not-listed`).
+   * Network name to where it is connected outside the simulation. Pass a scalar target `value` that `connections()`
+   * gave with `usable` true (or `'none'` for SIL Kit only, the same as leaving the network out), or for Ethernet an
+   * `EthernetConnect` object `{ physical?, virtual? }` selecting physical and/or virtual NICs independently (omitted
+   * sides stay disconnected). The server refuses any target that its last list of that network did not give
+   * (`target-not-listed`).
    */
   connect?: Record<string, ConnectSelection>;
   /** A run connected outside keeps real time (`realtime`, the launcher's default) unless `free` is chosen. */
@@ -1615,9 +1617,30 @@ export function readStartPaused(value: unknown, fallback: boolean): boolean {
   return value;
 }
 
+function copyConnectSelection(selection: ConnectSelection): ConnectSelection {
+  if (typeof selection !== 'object' || selection === null) return selection;
+  if (Array.isArray(selection)) return [...selection] as unknown as ConnectSelection;
+  return Object.fromEntries(Object.entries(selection)) as ConnectSelection;
+}
+
+function copyConnectMap(
+  connect: Record<string, ConnectSelection>,
+): Record<string, ConnectSelection> {
+  return Object.fromEntries(
+    Object.entries(connect).map(([network, selection]) => [
+      network,
+      copyConnectSelection(selection),
+    ]),
+  );
+}
+
 // Keep pause intent even for accessor-backed options. Absence and an explicit undefined merge differently.
 export function copyLaunchIntent(intent: Intent): Intent {
   const present = 'start_paused' in Object(intent);
   const { start_paused, ...rest } = intent;
-  return present || start_paused !== undefined ? { ...rest, start_paused } : rest;
+  const copied: Intent = present || start_paused !== undefined ? { ...rest, start_paused } : rest;
+  if (copied.connect && typeof copied.connect === 'object' && !Array.isArray(copied.connect)) {
+    copied.connect = copyConnectMap(copied.connect);
+  }
+  return copied;
 }
