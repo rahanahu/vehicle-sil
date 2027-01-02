@@ -8,8 +8,10 @@ action SHA pinning, cross-file allowlist/include-closure guards, release CI gate
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import hashlib
 import importlib.util
+import io
 import itertools
 import json
 import os
@@ -20,6 +22,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -373,7 +376,40 @@ class WorkflowInvariants(unittest.TestCase):
         e2e_only = set(m_e2e.group(1).split(","))
         web_scripts = json.loads((ROOT / "gui" / "web" / "package.json").read_text(encoding="utf-8"))["scripts"]
         build_parts = [part.strip() for part in web_scripts["build"].split("&&")]
-        # gui-e2e omits the standalone `bundle` step because `npm run build` already runs `npm run build:client`.
+        # gui-e2e omits the standalone `bundle` step because verify-web's `build` runs `npm run build`
+        # (which invokes `npm run build:client`), and `bundle` runs only `npm run build:client`.
+        captured_cmds: dict[str, list[str]] = {}
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_dir = Path(tmp_str)
+            tmp_web = tmp_dir / "web"
+            (tmp_web / "node_modules").mkdir(parents=True)
+            (tmp_web / "package.json").write_text("{}", encoding="utf-8")
+
+            def _capture_step(step, _env, _log, _junit=None) -> None:
+                captured_cmds[step.name] = list(step.command)
+                step.ok = True
+                step.code = 0
+
+            with (
+                mock.patch.object(verify_web_mod, "WEB", tmp_web),
+                mock.patch.object(verify_web_mod, "LOG_DIR", tmp_dir / "logs"),
+                mock.patch.object(verify_web_mod.shutil, "which", side_effect=lambda cmd: f"/fake/{cmd}"),
+                mock.patch.object(verify_web_mod, "check_engine"),
+                mock.patch.object(verify_web_mod, "run_step", side_effect=_capture_step),
+                mock.patch.object(verify_web_mod.verify_common, "reconfigure_stdio"),
+                mock.patch.object(verify_web_mod.verify_common, "install_sigterm_handler"),
+                mock.patch.object(sys, "argv", ["scripts/verify-web.py", "--only", "build,bundle", "--no-wait"]),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(verify_web_mod.main(), 0)
+        self.assertEqual(
+            captured_cmds,
+            {
+                "build": ["/fake/npm", "run", "build"],
+                "bundle": ["/fake/npm", "run", "build:client"],
+            },
+        )
         self.assertIn("npm run build:client", build_parts)
         self.assertTrue(gui_only.isdisjoint(e2e_only), f"overlapping verify-web steps: {gui_only & e2e_only}")
         self.assertEqual(gui_only | e2e_only, set(verify_web_mod.ALL_STEPS) - {"install", "bundle", "e2e-dev"})
