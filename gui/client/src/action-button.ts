@@ -1,7 +1,7 @@
 // Shared gesture-pinned button engine for standard Web Components (`src/elements/target-pin.ts`)
 // and `@vehicle-sil/gui-client/ui` (`bindActionButton`).
 import { clientErrorSink } from './client';
-import { tryGetLowClient } from './front-low';
+import { isFrontClosed, tryGetLowClient } from './front-low';
 import { ActionError, type Front, type RunInputLifetime, type RunInputPin } from './front-types';
 import { capturePeerTarget, copyWriteTargetRef } from './front-variable';
 import { watch } from './front-public';
@@ -262,9 +262,23 @@ export function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }
     }
     clearKeyExpiry();
     key = undefined;
-    if (alive()) beforeCapture?.();
-    key = { source: e.key, pin: capture() };
-    if (e.key === ' ') spaceHeld = true;
+    try {
+      if (alive()) beforeCapture?.();
+      const captured = capture();
+      if (unbound || !alive()) {
+        e.preventDefault();
+        return;
+      }
+      key = { source: e.key, pin: captured };
+      if (e.key === ' ') spaceHeld = true;
+    } catch (error) {
+      e.preventDefault();
+      if (!unbound) {
+        key = { source: e.key, pin: invalid };
+        if (e.key === ' ') spaceHeld = true;
+      }
+      throw error;
+    }
   };
   const up = (event: Event) => {
     const e = event as KeyboardEvent;
@@ -323,10 +337,10 @@ export function bindPinnedButtonGesture<TPin extends { readonly kind: 'pinned' }
     handler: EventListener,
     captureOpt?: boolean,
   ): void => {
-    target.addEventListener(type, handler, captureOpt);
     cleanups.push(() => {
       target.removeEventListener(type, handler, captureOpt);
     });
+    target.addEventListener(type, handler, captureOpt);
   };
   const cleanup = (): void => {
     if (unbound) return;
@@ -500,7 +514,7 @@ export function bindActionButton(
 
   const opts = validateActionButtonOptions(options);
   const signal = opts.signal;
-  if (signal?.aborted) {
+  if (signal?.aborted || isFrontClosed(front)) {
     return () => undefined;
   }
 
@@ -513,6 +527,7 @@ export function bindActionButton(
   const errorSink = (low ? clientErrorSink(low) : undefined) ?? rethrowLater;
   const tracker = createStatusPinTracker(front);
   let unbound = false;
+  const isAlive = (): boolean => !unbound && !isFrontClosed(front) && !signal?.aborted;
 
   const isDisabled = () => button.disabled || button.getAttribute('aria-disabled') === 'true';
   const currentPeer = (): WriteTargetRef | null =>
@@ -533,13 +548,14 @@ export function bindActionButton(
     scope === 'same-run' ? tracker.isSameRun(pin) : tracker.isCurrent(pin, scope);
 
   const isCapturedValid = (captured: CapturedActionPin): boolean =>
-    !unbound &&
+    isAlive() &&
     isScopeValid(captured.pin) &&
     (peer === undefined || sameOptionalPeerTarget(captured.peerTarget, currentPeer())) &&
-    (extraIsValid === undefined || extraIsValid(captured.pin, infoOf(captured)));
+    (extraIsValid === undefined || extraIsValid(captured.pin, infoOf(captured))) &&
+    isAlive();
 
   const reportCommitError = (error: unknown): void => {
-    if (unbound) return;
+    if (!isAlive()) return;
     if (onError) {
       try {
         onError(error);
@@ -565,10 +581,10 @@ export function bindActionButton(
     unbindGesture = bindPinnedButtonGesture<CapturedActionPin>({
       button,
       tracker,
-      alive: () => !unbound,
+      alive: isAlive,
       isDisabled,
       capture: () => {
-        if (isDisabled()) return { kind: 'invalidated' };
+        if (!isAlive() || isDisabled()) return { kind: 'invalidated' };
         const pin = tracker.capture();
         if (!pin.target) return { kind: 'invalidated' };
         const captured: CapturedActionPin = {
@@ -576,7 +592,8 @@ export function bindActionButton(
           pin: pin as ActionButtonPin,
           peerTarget: currentPeer(),
         };
-        return extraIsValid === undefined || extraIsValid(captured.pin, infoOf(captured))
+        return (extraIsValid === undefined || extraIsValid(captured.pin, infoOf(captured))) &&
+          isAlive()
           ? captured
           : { kind: 'invalidated' };
       },
@@ -624,12 +641,20 @@ export function bindActionButton(
   };
 
   if (signal) {
+    if (signal.aborted) {
+      unbind();
+      return () => undefined;
+    }
     try {
       signal.addEventListener('abort', onAbort, { once: true });
     } catch (error) {
       unbind();
       throw error;
     }
+  }
+  if (signal?.aborted || !isAlive()) {
+    unbind();
+    return () => undefined;
   }
   return unbind;
 }

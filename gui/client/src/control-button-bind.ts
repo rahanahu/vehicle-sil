@@ -273,7 +273,8 @@ export function bindControllerButton<TPin>(params: {
   const errorSink = resolveFrontErrorSink(front);
   const { tracker: pinTracker, release: releasePinTracker } = acquireScopedPinTracker(front, state);
   let unbound = false;
-  const isAlive = (): boolean => !unbound && !isClosed() && !isFrontClosed(front);
+  const isAlive = (): boolean =>
+    !unbound && !isClosed() && !isFrontClosed(front) && !signal?.aborted;
 
   const reportError = (error: unknown): void => {
     if (!isAlive()) return;
@@ -371,12 +372,20 @@ export function bindControllerButton<TPin>(params: {
   activeButtonBindings.set(button, unbind);
   registry.add(unbind);
   if (signal) {
+    if (signal.aborted) {
+      unbind();
+      return () => undefined;
+    }
     try {
       signal.addEventListener('abort', onAbort, { once: true });
     } catch (error) {
       unbind();
       throw error;
     }
+  }
+  if (signal?.aborted || !isAlive()) {
+    unbind();
+    return () => undefined;
   }
   return unbind;
 }
