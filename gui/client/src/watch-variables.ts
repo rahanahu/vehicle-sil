@@ -1,10 +1,4 @@
-import {
-  clientBatchCoordinator,
-  clientErrorSink,
-  clientVariableBinder,
-  isClientVariableStale,
-  registerObservableBatch,
-} from './client';
+import { clientBatchCoordinator, clientErrorSink, registerObservableBatch } from './client';
 import { tryGetLowClient } from './front-low';
 import { sameData } from './front-compose';
 import {
@@ -18,7 +12,7 @@ import {
   type VariableView,
 } from './front-types';
 import { refOf, viewOf } from './front-variable';
-import { isHolding, isRunActive, launcherAnswer } from './session-state';
+import { isRunActive, launcherAnswer } from './session-state';
 import {
   Writable,
   rethrowLater,
@@ -26,17 +20,15 @@ import {
   type Readable,
   type SubscribeOptions,
 } from './values';
-import type { BoundVariable } from './variable-binding';
-import { IDLE_WRITE_STATUS, pauseStopPointOf, valueCondition, writeBlock } from './variable-state';
+import type { VariableBinder } from './variable-binding';
+import { pauseStopPointOf } from './variable-state';
 import {
   WATCH_PERIOD_MS_MAX,
   WATCH_PERIOD_MS_MIN,
-  type VariableInfo,
   type VariableReading,
   type VariableRef,
   type VariableValue,
   type VariableWatch,
-  type VariablesState,
 } from './variables';
 
 const VARIABLE_GROUP_OPTION_FIELDS = new Set(['periodMs']);
@@ -130,6 +122,7 @@ interface UniqueTarget {
 export function createVariableGroup<const M extends VariableRefMap>(
   front: Front,
   refs: M,
+  binder: VariableBinder,
   options?: Pick<VariableSubscribeOptions, 'periodMs'>,
   rawStatus?: Readable<FrontStatus>,
 ): Readable<VariableGroupSnapshot<M>> {
@@ -166,24 +159,8 @@ export function createVariableGroup<const M extends VariableRefMap>(
   }
   const targets = [...uniqueByKey.values()];
 
-  const binder = clientVariableBinder(low);
   const batch = clientBatchCoordinator(low);
   const onError = clientErrorSink(low) ?? rethrowLater;
-  const isStaleFn = (low.variables as { isStale?(ref: VariableRef): boolean }).isStale;
-
-  let tableOf: VariablesState['peers'] | null = null;
-  let table = new Map<string, Map<string, VariableInfo>>();
-  let connectedPeers = new Set<string>();
-  const lookUp = (peers: VariablesState['peers']): void => {
-    if (peers === tableOf) return;
-    tableOf = peers;
-    table = new Map();
-    connectedPeers = new Set();
-    for (const peer of peers) {
-      table.set(peer.name, new Map(peer.variables.map((v) => [v.name, v])));
-      if (peer.connected) connectedPeers.add(peer.name);
-    }
-  };
 
   let activeCount = 0;
   let groupWatch: VariableWatch | null = null;
@@ -194,13 +171,9 @@ export function createVariableGroup<const M extends VariableRefMap>(
 
   const compute = (): VariableGroupSnapshot<M> => {
     const varsState = low.variables.state.get();
-    lookUp(varsState.peers);
     const session = low.session?.session?.get() ?? null;
     const status = (rawStatus ?? front.status).get();
-    const connected = low.session?.ready ? low.session.ready.get() : status.link === 'online';
-    const beforeStart = isHolding(session);
     const launcherAns = launcherAnswer(session?.launcherState ?? null, 'write');
-    const readFailing = varsState.status === 'ready' && varsState.reason !== null;
     const activeRun =
       session !== null
         ? isRunActive(session) && session.result === null && varsState.run_id === session.id
@@ -233,59 +206,20 @@ export function createVariableGroup<const M extends VariableRefMap>(
     for (const { refKey, ref } of targets) {
       const reading = groupWatch?.value(ref);
       if (reading) readings.push(reading);
-      let view: VariableView;
-      if (binder) {
-        const bound = binder.snapshotFor(ref, reading);
-        view = viewOf(bound, binder.hasActiveWrite(ref), binder.problem(ref), fallbackLauncher, {
+      const bound = binder.snapshotFor(ref, reading);
+      const view = viewOf(
+        bound,
+        binder.hasActiveWrite(ref),
+        binder.problem(ref),
+        fallbackLauncher,
+        {
           run: status.run,
           peers: varsState.peers,
           writePhase: binder.phase(ref),
           pendingValue: binder.pendingLatestValue(ref),
           peerConnected: binder.peerConnectedStatus(ref.peer),
-        });
-      } else {
-        const info = table.get(ref.peer)?.get(ref.name);
-        const peerInRun = table.has(ref.peer);
-        const peerConnected = connectedPeers.has(ref.peer);
-        const awaitingRefresh = isStaleFn
-          ? isStaleFn.call(low.variables, ref)
-          : isClientVariableStale(low, ref);
-        const condition = valueCondition({
-          status: varsState.status,
-          known: info !== undefined,
-          reading,
-          connected,
-          peerConnected,
-          readFailing,
-          awaitingRefresh,
-          pauseStopPoint,
-        });
-        const launcherRefuses = session !== null ? launcherAns.reason !== null : false;
-        const block = writeBlock({
-          info,
-          status: varsState.status,
-          connected,
-          beforeStart,
-          peerConnected,
-          launcherRefuses,
-        });
-        const bound: BoundVariable = {
-          ref,
-          info,
-          availability: varsState.availability.get(ref.peer)?.get(ref.name) ?? 'unknown',
-          reading,
-          condition,
-          block,
-          launcherReason: block === 'launcher' ? launcherAns.reason : null,
-          writeStatus: IDLE_WRITE_STATUS,
-          pending: null,
-        };
-        view = viewOf(bound, false, null, fallbackLauncher, {
-          run: status.run,
-          peers: varsState.peers,
-          peerConnected: peerInRun ? peerConnected : null,
-        });
-      }
+        },
+      );
       viewByKey.set(refKey, view);
     }
 
@@ -394,12 +328,12 @@ export function createVariableGroup<const M extends VariableRefMap>(
         uniqueRefs,
         periodMs !== undefined ? { periodMs } : undefined,
       );
-      stops = [
-        ...(batch ? [batch.trackSubscriber()] : []),
-        groupWatch.values.subscribe(refresh),
-        low.variables.state.subscribe(refresh),
-        (rawStatus ?? front.status).subscribe(refresh),
-      ];
+      if (batch) {
+        stops.push(batch.trackSubscriber());
+      }
+      stops.push(groupWatch.values.subscribe(refresh));
+      stops.push(low.variables.state.subscribe(refresh));
+      stops.push((rawStatus ?? front.status).subscribe(refresh));
       if (front.clock?.subscribe) {
         stops.push(front.clock.subscribe(refresh));
       }
@@ -412,11 +346,9 @@ export function createVariableGroup<const M extends VariableRefMap>(
       if (batch) {
         stops.push(batch.onFlush(flush));
       }
-      if (binder) {
-        stops.push(binder.onCompoundChange(refresh));
-        for (const { ref } of targets) {
-          stops.push(binder.onChange(ref, refresh));
-        }
+      stops.push(binder.onCompoundChange(refresh));
+      for (const { ref } of targets) {
+        stops.push(binder.onChange(ref, refresh));
       }
       publish();
     } catch (error) {

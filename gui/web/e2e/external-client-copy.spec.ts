@@ -1,6 +1,7 @@
 import { expect, test } from '@playwright/test';
 import {
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -154,6 +155,7 @@ test('external zero-build client folder copy loads ESM subpaths, elements, and C
     for (const chunkRel of chunks) {
       copyFileSync(join(CLIENT_BUILD_DIR, chunkRel), join(extClient, chunkRel));
     }
+    cpSync(extClient, join(extRoot, 'elements-client'), { recursive: true });
 
     writeFileSync(
       join(extRoot, 'index.html'),
@@ -185,7 +187,8 @@ test('external zero-build client folder copy loads ESM subpaths, elements, and C
     sessionEl?.remove();
 
     const beforeElements = customElements.get('vsil-status') === undefined;
-    await import('./client/vehicle-sil-gui-elements.mjs');
+    const { ActionError: ElementsBuildActionError } = await import('./elements-client/vehicle-sil-gui-low.mjs');
+    await import('./elements-client/vehicle-sil-gui-elements.mjs');
 
     const tags = ${JSON.stringify(EXPECTED_TAGS)};
     const registeredTags = tags.filter((t) => customElements.get(t) !== undefined);
@@ -193,6 +196,18 @@ test('external zero-build client folder copy loads ESM subpaths, elements, and C
     const f = createFront({ baseUrl: 'http://127.0.0.1:1/', autoConnect: false });
     const hasLowProp = 'low' in f || f.low !== undefined;
     const lowClient = low.getLowClient(f);
+    const part = document.createElement('vsil-value');
+    part.variable = 'Engine.rpm';
+    part.client = f;
+    document.body.append(part);
+    let groupedView;
+    const stop = f.variables({ rpm: 'Engine.rpm' }).subscribe((snapshot) => {
+      groupedView = snapshot.views.rpm;
+    }, { immediate: true });
+    await new Promise(requestAnimationFrame);
+    const output = part.querySelector('output')?.textContent;
+    part.remove();
+    stop();
     f.close();
 
     const hiddenEl = document.getElementById('css-probe-hidden');
@@ -203,6 +218,9 @@ test('external zero-build client folder copy loads ESM subpaths, elements, and C
       sameActionError: ActionError === low.ActionError,
       hasLowProp,
       gotLowClient: typeof lowClient?.connect === 'function',
+      separateElementsGraph: ElementsBuildActionError !== ActionError,
+      groupedValue: groupedView?.value,
+      output,
       beforeElements,
       registeredTags,
       subpathsOk:
@@ -257,6 +275,9 @@ test('external zero-build client folder copy loads ESM subpaths, elements, and C
               sameActionError: boolean;
               hasLowProp: boolean;
               gotLowClient: boolean;
+              separateElementsGraph: boolean;
+              groupedValue: number | null;
+              output: string;
               beforeElements: boolean;
               registeredTags: string[];
               subpathsOk: boolean;
@@ -279,6 +300,9 @@ test('external zero-build client folder copy loads ESM subpaths, elements, and C
     expect(result.sameActionError).toBe(true);
     expect(result.hasLowProp).toBe(false);
     expect(result.gotLowClient).toBe(true);
+    expect(result.separateElementsGraph).toBe(true);
+    expect(result.groupedValue).toBeNull();
+    expect(result.output).toBe('-');
     expect(result.subpathsOk).toBe(true);
     expect(result.cssLoaded).toBe(true);
     expect(result.sessionDisplay).toBe('contents');

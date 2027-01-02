@@ -599,7 +599,6 @@ function createBatchCoordinator(onError: ErrorSink): BatchCoordinator {
 }
 
 const clientErrorSinks = new WeakMap<GuiClient, ErrorSink>();
-const clientStaleChecks = new WeakMap<GuiClient, (ref: VariableRef) => boolean>();
 const clientBatches = new WeakMap<GuiClient, BatchCoordinator>();
 const observableBatches = new WeakMap<object, BatchCoordinator>();
 // A host and its elements can load separate copies of the package. Both
@@ -615,11 +614,6 @@ export function clientPartsOf(client: GuiClient): ClientParts | undefined {
 /** Use the client's error sink for readables built on top of it. */
 export function clientErrorSink(client: GuiClient): ErrorSink | undefined {
   return clientErrorSinks.get(client);
-}
-
-/** Check whether a variable reading is awaiting post-reconnect refresh without widening ClientVariables. */
-export function isClientVariableStale(client: GuiClient, ref: VariableRef): boolean {
-  return clientStaleChecks.get(client)?.(ref) ?? false;
 }
 
 /** Internal helper for front-layer helpers to coalesce notifications across a single SessionFeed batch. */
@@ -1904,7 +1898,6 @@ export function buildClient(options: ClientOptions): ClientParts {
   }
 
   clientErrorSinks.set(client, onError);
-  clientStaleChecks.set(client, (ref) => variables.isStale(ref));
   clientBatches.set(client, batch);
   registerVariablesState(client.variables.state, variables);
   Object.defineProperty(client, binderKey, { value: binder });

@@ -1,20 +1,11 @@
-import { createFrontWithTransport } from './front';
-import { getLowClient, registerFrontLow } from './front-low';
-import type { GuiClient } from './client';
+import { createFrontFromClient, createFrontWithTransport } from './front';
+import { getLowClient } from './front-low';
+import { clientBatchCoordinator, clientVariableBinder } from './client';
 import { BATCH_MS, backoffMs } from './connection';
 import { ActionError } from './index';
 import { WATCH_PERIOD_MS } from './low';
-import type {
-  Front,
-  FrontClock,
-  FrontControls,
-  FrontStatus,
-  VariableGroupSnapshot,
-  VariableRef,
-} from './index';
-import type { VariableWatch, VariablesState, WatchValues } from './low';
-import type { WatchOptions } from './ui';
-import { Writable } from './values';
+import type { Front, VariableGroupSnapshot } from './index';
+import type { VariableWatch } from './low';
 import { createVariableGroup } from './watch-variables';
 import { FakeHttp } from './testing/fake-http';
 import { FakeWebSockets } from './testing/fake-web-socket';
@@ -569,7 +560,10 @@ describe('watchVariables', () => {
     const rig = await running();
     const noop = () => undefined;
 
-    expect(() => createVariableGroup(null as unknown as Front, { a: 'E.x' })).toThrow(ActionError);
+    const binder = clientVariableBinder(getLowClient(rig.front))!;
+    expect(() => createVariableGroup(null as unknown as Front, { a: 'E.x' }, binder)).toThrow(
+      ActionError,
+    );
     expect(() => rig.front.variables(null as unknown as Record<string, string>)).toThrow(
       ActionError,
     );
@@ -616,196 +610,148 @@ describe('watchVariables', () => {
     ).toThrow(ActionError);
   });
 
-  it('works cleanly with a FakeFront-shaped stub without bridge or low.session.ready, without calling front.variable().subscribe(), and cleans up all subscriptions', () => {
-    const trackedCell = <T>(initial: T) => {
-      const inner = new Writable(initial);
-      let count = 0;
-      return {
-        get: () => inner.get(),
-        set: (next: T) => inner.set(next),
-        subscribe: (fn: (v: T) => void) => {
-          count += 1;
-          const off = inner.subscribe(fn);
-          let done = false;
-          return () => {
-            if (done) return;
-            done = true;
-            count -= 1;
-            off();
-          };
-        },
-        count: () => count,
-      };
-    };
-
-    const status = trackedCell<FrontStatus>({
-      link: 'online',
-      run: 'running',
+  it('projects readings and metadata through one shared watch without subscribing to individual variables', async () => {
+    const rig = await running();
+    await rig.deliver({
+      type: 'variables',
       run_id: '1',
-      target: { instance: 'x', run_id: '1' },
-      file: 'simulation.yaml',
-      result: null,
-      problem: null,
-    });
-    const clock = trackedCell<FrontClock>({
-      sim_ms: 100,
-      speed: 1,
-      actual_speed: 1,
-      pacing: 'on-time',
-    });
-    const okControl = { ok: true, reason: null, caution: null };
-    const controls = trackedCell<FrontControls>({
-      start: okControl,
-      stop: okControl,
-      force_stop: okControl,
-      pause: okControl,
-      resume: okControl,
-      step: { ...okControl, min_ms: 1, max_ms: 1000 },
-      run_until: okControl,
-      speed: { ...okControl, min: 0.1, max: 100, fastest: true },
-      write: okControl,
-      save: okControl,
-    });
-    const variablesState = trackedCell<VariablesState>({
-      run_id: '1',
-      status: 'ready',
-      reason: null,
-      initial: { state: 'ready' },
-      peers: [
+      variables: makeVariablesSummary([
         {
           name: 'Engine',
           connected: true,
-          step0_eligible: true,
           variables: [
-            {
-              name: 'rpm',
-              type: 'integer',
-              role: 'output',
-              writable: false,
-              builtin: false,
-              unit: 'rpm',
-              min: 0,
-              max: 8000,
-              step: null,
-              description: '',
-              enum: null,
-            },
-            {
-              name: 'throttle',
-              type: 'real',
-              role: 'input',
-              writable: true,
-              builtin: false,
-              unit: '%',
-              min: 0,
-              max: 100,
-              step: 1,
-              description: '',
-              enum: null,
-            },
+            makeVarDef('rpm', { type: 'integer', role: 'output', writable: false, unit: 'rpm' }),
+            makeVarDef('throttle', { unit: '%', min: 0, max: 100, step: 1 }),
           ],
         },
-      ],
-      availability: new Map(),
-      peers_omitted: 0,
-      variables_omitted: 0,
+      ]),
     });
-    const watchValues = trackedCell<WatchValues>({});
-    const session = trackedCell(null);
-    const watchCalls: { refs: readonly VariableRef[]; options: WatchOptions | undefined }[] = [];
-    let activeWatches = 0;
-    let varSubscribeCalls = 0;
 
-    // Matches FakeFront shape: no low.session.ready, no variableEditorBridge, variable(ref: string)
-    const stubFront = {
-      low: {
-        session: { session },
-        variables: {
-          state: variablesState,
-          watch: (refs: readonly VariableRef[] | 'all', options?: WatchOptions): VariableWatch => {
-            watchCalls.push({ refs: refs === 'all' ? [] : refs, options });
-            const handleValues = trackedCell<WatchValues>(watchValues.get());
-            const unsub = watchValues.subscribe((vals) => handleValues.set(vals));
-            activeWatches += 1;
-            let closed = false;
-            return {
-              values: handleValues,
-              value: (ref) => handleValues.get()[ref.peer]?.[ref.name],
-              history: () => [],
-              close: () => {
-                if (closed) return;
-                closed = true;
-                activeWatches -= 1;
-                unsub();
-              },
-            };
-          },
-        },
-      },
-      status,
-      clock,
-      controls,
-      variable: (ref: string) => {
-        // Mirrors FakeFront.variable(ref: string), which assumes a string argument
-        void ref.indexOf('.');
-        return {
-          get: () => {
-            throw new Error('should not call front.variable().get()');
-          },
-          subscribe: () => {
-            varSubscribeCalls += 1;
-            return () => undefined;
-          },
-        };
-      },
-    } as unknown as Front;
-    registerFrontLow(stubFront, (stubFront as unknown as { low: GuiClient }).low);
+    const watch = vi.spyOn(getLowClient(rig.front).variables, 'watch');
+    const variable = vi.spyOn(rig.front, 'variable');
+    const refs = { rpm: 'Engine.rpm', throttle: { peer: 'Engine', name: 'throttle' } } as const;
+    const group = rig.front.variables(refs, { periodMs: WATCH_PERIOD_MS });
+    const snaps: VariableGroupSnapshot<typeof refs>[] = [];
+    const stop = group.subscribe((snap) => snaps.push(snap), { immediate: true });
+    const stopSecond = group.subscribe(() => undefined);
 
-    const snaps: VariableGroupSnapshot<{
-      rpm: string;
-      throttle: { peer: string; name: string };
-    }>[] = [];
-    const stop = createVariableGroup(
-      stubFront,
-      { rpm: 'Engine.rpm', throttle: { peer: 'Engine', name: 'throttle' } },
-      { periodMs: WATCH_PERIOD_MS },
-    ).subscribe((s) => snaps.push(s), { immediate: true });
-
-    expect(watchCalls).toHaveLength(1);
-    expect(watchCalls[0]).toEqual({
-      refs: [
+    expect(watch).toHaveBeenCalledExactlyOnceWith(
+      [
         { peer: 'Engine', name: 'rpm' },
         { peer: 'Engine', name: 'throttle' },
       ],
-      options: { periodMs: WATCH_PERIOD_MS },
-    });
-    expect(varSubscribeCalls).toBe(0);
+      { periodMs: WATCH_PERIOD_MS },
+    );
+    const close = vi.spyOn(watch.mock.results[0]!.value as VariableWatch, 'close');
     expect(snaps).toHaveLength(1);
-    expect(snaps[0]?.sim_ms).toBe(100);
-    expect(snaps[0]?.views.throttle.can_write).toBe(true);
-    expect(snaps[0]?.views.rpm.can_write).toBe(false);
+    expect(snaps[0]?.sim_ms).toBe(500);
+    expect(snaps[0]?.views.throttle).toMatchObject({
+      can_write: true,
+      info: { writable: true },
+      unit: '%',
+      min: 0,
+      max: 100,
+      step: 1,
+    });
+    expect(snaps[0]?.views.rpm).toMatchObject({
+      can_write: false,
+      info: { writable: false },
+      unit: 'rpm',
+    });
 
-    watchValues.set({
-      Engine: {
-        rpm: { value: 2400, sampleMs: 120, simMs: 120, paused: false },
-        throttle: { value: 35, sampleMs: 120, simMs: 120, paused: false },
-      },
+    await rig.turn();
+    expect(rig.socket.sent).toContainEqual(
+      expect.objectContaining({ type: 'watch', id: 1, period_ms: WATCH_PERIOD_MS }),
+    );
+    await rig.deliver({
+      type: 'values',
+      watch_id: 1,
+      run_id: '1',
+      sim_ms: 620,
+      paused: false,
+      peers: { Engine: { sample_ms: 610, values: { rpm: 2400, throttle: 35 } } },
     });
     expect(snaps).toHaveLength(2);
-    expect(snaps[1]?.sim_ms).toBe(120);
+    expect(snaps[1]?.sim_ms).toBe(620);
     expect(snaps[1]?.values).toEqual({ rpm: 2400, throttle: 35 });
-    expect(snaps[1]?.views.rpm.unit).toBe('rpm');
+    expect(snaps[1]?.views.rpm.sample_ms).toBe(610);
+    expect(snaps[1]?.views.throttle.sample_ms).toBe(610);
+    expect(variable).not.toHaveBeenCalled();
 
+    stopSecond();
+    expect(close).not.toHaveBeenCalled();
     stop();
-    expect(activeWatches).toBe(0);
-    expect(
-      status.count() +
-        clock.count() +
-        controls.count() +
-        variablesState.count() +
-        watchValues.count() +
-        session.count(),
-    ).toBe(0);
+    expect(close).toHaveBeenCalledTimes(1);
+    await rig.turn();
+    expect(rig.socket.sent).toContainEqual({ type: 'unwatch', id: 1 });
+  });
+
+  it('keeps the owner group active after a borrower of the same low client closes', async () => {
+    const rig = await running();
+    const low = getLowClient(rig.front);
+    const borrower = createFrontFromClient(low);
+    try {
+      expect(getLowClient(borrower)).toBe(low);
+      const watch = vi.spyOn(low.variables, 'watch');
+      const ownerGroup = rig.front.variables({ rpm: 'Engine.rpm' });
+      const borrowerGroup = borrower.variables({ rpm: 'Engine.rpm' });
+      const ownerListener = vi.fn();
+      const borrowerListener = vi.fn();
+      const stopOwner = ownerGroup.subscribe(ownerListener, { immediate: true });
+      const stopBorrower = borrowerGroup.subscribe(borrowerListener, { immediate: true });
+      await rig.deliver({
+        type: 'variables',
+        run_id: '1',
+        variables: makeVariablesSummary([
+          { name: 'Engine', connected: true, variables: [makeVarDef('rpm')] },
+        ]),
+      });
+      await rig.deliver({
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 600,
+        paused: false,
+        peers: { Engine: { sample_ms: 600, values: { rpm: 2400 } } },
+      });
+      expect(borrowerListener).toHaveBeenLastCalledWith(ownerGroup.get());
+      expect(ownerGroup.get().values.rpm).toBe(2400);
+
+      stopBorrower();
+      borrower.close();
+      borrowerListener.mockClear();
+      borrowerGroup.subscribe(borrowerListener, { immediate: true });
+      await rig.deliver({
+        type: 'values',
+        watch_id: 1,
+        run_id: '1',
+        sim_ms: 620,
+        paused: false,
+        peers: { Engine: { sample_ms: 620, values: { rpm: 2500 } } },
+      });
+      expect(watch).toHaveBeenCalledTimes(2);
+      expect(borrowerListener).not.toHaveBeenCalled();
+      expect(ownerListener).toHaveBeenLastCalledWith(
+        expect.objectContaining({ values: { rpm: 2500 } }),
+      );
+      stopOwner();
+    } finally {
+      borrower.close();
+    }
+  });
+
+  it('finds the same Binder from a second module graph', async () => {
+    const rig = await running();
+    const low = getLowClient(rig.front);
+    const binder = clientVariableBinder(low);
+    vi.resetModules();
+    // eslint-disable-next-line no-restricted-syntax
+    const otherBuild = await import('./client');
+
+    expect(otherBuild.clientVariableBinder).not.toBe(clientVariableBinder);
+    expect(otherBuild.clientPartsOf(low)).toBeUndefined();
+    expect(binder).toBeDefined();
+    expect(otherBuild.clientVariableBinder(low)).toBe(binder);
   });
 
   it('tracks implicit batchMs across multiple watch handles and leaves explicit batchMs untouched', async () => {
@@ -1160,7 +1106,7 @@ describe('watchVariables', () => {
     stop();
   });
 
-  it('does not shrink implicit batchMs for an empty refs map and closes groupWatch if initial compute throws', async () => {
+  it('does not shrink implicit batchMs for an empty refs map', async () => {
     const fake = new FakeWebSockets();
     const http = new FakeHttp();
     const front = createFrontWithTransport({
@@ -1193,42 +1139,74 @@ describe('watchVariables', () => {
     expect(batches).toHaveLength(1);
     stopEmpty();
     front.close();
-
-    // If initial compute() throws, groupWatch must still be closed (no handle leak)
-    let closed = false;
-    const brokenFront = {
-      low: {
-        session: {},
-        variables: {
-          state: {
-            get: () => {
-              throw new Error('broken state');
-            },
-            subscribe: () => () => undefined,
-          },
-          watch: () => ({
-            values: { get: () => ({}), subscribe: () => () => undefined },
-            value: () => undefined,
-            history: () => [],
-            close: () => {
-              closed = true;
-            },
-          }),
-        },
-      },
-      status: { get: () => ({ link: 'online', run: 'running' }), subscribe: () => () => undefined },
-      clock: { get: () => ({ sim_ms: null }), subscribe: () => () => undefined },
-      variable: () => ({}),
-    } as unknown as Front;
-    registerFrontLow(brokenFront, (brokenFront as unknown as { low: GuiClient }).low);
-
-    expect(() =>
-      createVariableGroup(brokenFront, { a: 'Engine.rpm' }).subscribe(() => undefined, {
-        immediate: true,
-      }),
-    ).toThrow('broken state');
-    expect(closed).toBe(true);
   });
+
+  it.each(['subscription acquisition', 'initial projection'] as const)(
+    'closes the real watch and releases subscriptions after a failure during %s',
+    async (stage) => {
+      const rig = await running();
+      const low = getLowClient(rig.front);
+      const binder = clientVariableBinder(low)!;
+      const batch = clientBatchCoordinator(low)!;
+      const cleanups: ReturnType<typeof vi.fn<() => void>>[] = [];
+      const track =
+        <Args extends unknown[]>(subscribe: (...args: Args) => () => void) =>
+        (...args: Args) => {
+          const stop = vi.fn(subscribe(...args));
+          cleanups.push(stop);
+          return stop;
+        };
+
+      const openWatch = low.variables.watch.bind(low.variables);
+      const watchSpy = vi.spyOn(low.variables, 'watch').mockImplementation((refs, options) => {
+        const watch = openWatch(refs, options);
+        vi.spyOn(watch, 'close');
+        const subscribeValues = track(watch.values.subscribe);
+        vi.spyOn(watch.values, 'subscribe').mockImplementation(subscribeValues);
+        return watch;
+      });
+      const trackState = track(low.variables.state.subscribe);
+      const trackCompound = track(binder.onCompoundChange.bind(binder));
+      const trackKey = track(binder.onChange.bind(binder));
+      const subscribeState = vi
+        .spyOn(low.variables.state, 'subscribe')
+        .mockImplementation(trackState);
+      vi.spyOn(binder, 'onCompoundChange').mockImplementation(trackCompound);
+      vi.spyOn(binder, 'onChange').mockImplementation(trackKey);
+
+      const error = new Error(stage);
+      const fail = () => {
+        throw error;
+      };
+      if (stage === 'subscription acquisition') {
+        subscribeState.mockImplementationOnce(fail);
+      } else {
+        vi.spyOn(binder, 'snapshotFor').mockImplementationOnce(fail);
+      }
+
+      const group = rig.front.variables({ rpm: 'Engine.rpm' });
+      const listener = vi.fn();
+      const subscribe = vi.fn(() => group.subscribe(listener, { immediate: true }));
+      expect(subscribe).toThrow(error);
+      expect(subscribe.mock.results[0]?.value).toBe(error);
+      expect(listener).not.toHaveBeenCalled();
+      const failedWatch = watchSpy.mock.results[0]!.value as VariableWatch;
+      expect(failedWatch.close).toHaveBeenCalledTimes(1);
+      expect(cleanups).toHaveLength(stage === 'subscription acquisition' ? 1 : 4);
+      for (const stop of cleanups) expect(stop).toHaveBeenCalledTimes(1);
+      expect(batch.run(batch.isDeferring)).toBe(false);
+
+      const stop = subscribe();
+      expect(listener).toHaveBeenCalledExactlyOnceWith(group.get());
+      expect(batch.run(batch.isDeferring)).toBe(true);
+      stop();
+      expect(batch.run(batch.isDeferring)).toBe(false);
+      const recoveredWatch = watchSpy.mock.results[1]!.value as VariableWatch;
+      expect(failedWatch.close).toHaveBeenCalledTimes(1);
+      expect(recoveredWatch.close).toHaveBeenCalledTimes(1);
+      for (const cleanup of cleanups) expect(cleanup).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('aggregates live display values across heterogeneous timestamps and derives paused strictly from valid stop-point matching', async () => {
     const rig = await running();
