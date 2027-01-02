@@ -4,6 +4,14 @@ Changes of vehicle-sil by version, in the format of [Keep a Changelog 1.1.0](htt
 
 The version comes from `project(vehicle_sil VERSION ...)` and `VEHICLE_SIL_VERSION_PRERELEASE` (`""` for a release) in the root `CMakeLists.txt` (`vehicle_sil_launch version` and `vehicle_sil` in the `--describe` output of an ECU print it). When the version is raised, write the same number in `gui/server/pyproject.toml`, `python/pyproject.toml`, `__version__` in `python/vehicle_sil_control/__init__.py` and in `gui/server/src/vehicle_sil_gui/__init__.py`, `VERSION` in `template/get_tools.py`, `GIT_TAG` in `template/CMakeLists.txt`, `VEHICLE_SIL_GIT_TAG` in `examples/fetchcontent_consumer/CMakeLists.txt`, the version written in `template/README.md` and `template/README.ja.md`, and the heading in this file, `## [<version>] - Unreleased` until the release (`scripts/package.py version --sync` updates the derived files and `uv.lock` from `CMakeLists.txt`). The commit that is tagged `v<version>` replaces `Unreleased` with the release date (`YYYY-MM-DD`). `scripts/package.py version` finds mismatches; with `--expect v<version>`, which the release workflow runs for the tag, it also refuses a heading without the date. The release notes are this version's section.
 
+## [0.17.0] - Unreleased
+
+### Added
+
+- **Ethernet host connectivity and independent physical/virtual NIC selection**:
+  - Learn destination MAC locations and deliver local Windows host traffic through Npcap in [the Ethernet bridge](docs/ethernet-bridge.md) (#1079).
+  - Configure physical and virtual Ethernet interfaces independently per network via `--connect` / `--connect-virtual`, request files (`{ physical, virtual }`), Python `Launch`/`Serve`, and the GUI Run screen / `<vsil-connect>` ([simulation-connect.md](docs/simulation-connect.md), [gui-screens.md](docs/gui-screens.md)) (#1079).
+
 ## [0.16.0] - 2027-01-01
 
 The 0.16.0 release expands [YAML scenarios](docs/scenario.md) with individual ECU `start`/`stop` lifecycle steps, `repeat` loops, conditional `set` (`if`), edge/change transitions (`changed`, `rising`, `falling`), single-layer `any` conditions, and native [derived variable plugins](docs/derived-plugins.md), alongside shared custom-screen helpers for bus gates, direct Vector XL diagnostics, and gap-aware live waveforms. This summary covers all changes since 0.15.0, including the 0.16.0-rc.1 through 0.16.0-rc.3 pre-releases and post-rc.3 fixes.
