@@ -1134,34 +1134,31 @@ export class FrontActions {
   private requestOf(intent: Intent, options: { file?: string }): RunRequest | ActionError {
     const file = options.file ?? this.src.initialFile();
     if (file === null) return noFileError();
-    const fieldError = this.validateIntentFields(intent);
-    if (fieldError) return fieldError;
+    if (typeof intent !== 'object' || intent === null || Array.isArray(intent)) {
+      return new ActionError('invalid-argument', 'intent must be an object', 'refused');
+    }
     const snap = copyLaunchIntent(intent);
+    const fieldError = this.validateIntentFields(snap);
+    if (fieldError) return fieldError;
     let paused: boolean;
     try {
       paused = readStartPaused(snap.start_paused, false);
     } catch (e) {
       return actionError(e);
     }
-    const copyList = <T>(list: readonly T[]): T[] =>
-      Array.isArray(list) ? [...list] : (list as unknown as T[]);
-    const copyRecord = <T extends Record<string, unknown>>(obj: T): T =>
-      typeof obj === 'object' && obj !== null && !Array.isArray(obj)
-        ? (Object.fromEntries(Object.entries(obj)) as T)
-        : obj;
     // The server takes the intent as the request file has it: a choice that is not made is not sent (no null)
     return {
       file,
-      disable: snap.disable ? copyList(snap.disable) : [],
+      disable: snap.disable ?? [],
       ...(snap.vehicle_sil_run_request
         ? { vehicle_sil_run_request: snap.vehicle_sil_run_request }
         : {}),
-      ...(snap.enable ? { enable: copyList(snap.enable) } : {}),
-      ...(snap.manual ? { manual: copyList(snap.manual) } : {}),
+      ...(snap.enable ? { enable: snap.enable } : {}),
+      ...(snap.manual ? { manual: snap.manual } : {}),
       ...(snap.scenario !== undefined ? { scenario: snap.scenario } : {}),
       ...(snap.case !== undefined ? { case: snap.case } : {}),
       ...(snap.after_scenario !== undefined ? { after_scenario: snap.after_scenario } : {}),
-      ...(snap.record ? { record: copyList(snap.record) } : {}),
+      ...(snap.record ? { record: snap.record } : {}),
       ...(snap.record_after_fail_ms !== undefined
         ? { record_after_fail_ms: snap.record_after_fail_ms }
         : {}),
@@ -1169,7 +1166,7 @@ export class FrontActions {
       ...(snap.record_can ? { record_can: true } : {}),
       ...(snap.can_max_bytes !== undefined ? { can_max_bytes: snap.can_max_bytes } : {}),
       ...(snap.variant !== undefined ? { variant: snap.variant } : {}),
-      ...(snap.params ? { params: copyRecord(snap.params) } : {}),
+      ...(snap.params ? { params: snap.params } : {}),
       ...(snap.speed !== undefined ? { speed: snap.speed } : {}),
       ...(paused ? { start_paused: true } : {}),
       ...(snap.stop_at_ms !== undefined ? { stop_at_ms: snap.stop_at_ms } : {}),

@@ -2494,6 +2494,59 @@ describe('PR4a RunHandle, RunVariable, conditional start, paused readiness, and 
         expect(await pending).toMatchObject({ code: 'session-changed', outcome: 'refused' });
         ctx.front.close();
       }
+
+      // 3. Inherited getters on Intent class instance are preserved and invoked once on start().
+      {
+        const ctx = await openRaw();
+        let connectReads = 0;
+        let disableReads = 0;
+        const eth = { physical: 'eth0', virtual: 'tap:old' };
+        const disable = ['Aux'];
+        class Settings {
+          get connect() {
+            connectReads += 1;
+            return { ETH: eth };
+          }
+          get disable() {
+            disableReads += 1;
+            return disable;
+          }
+        }
+        const pending = ctx.front.run.start(new Settings(), {
+          file: 'sim.yaml',
+          waitUntil: 'accepted',
+        });
+        expect(connectReads).toBe(1);
+        expect(disableReads).toBe(1);
+        eth.physical = 'eth9';
+        eth.virtual = 'tap:new';
+        disable.push('Extra');
+
+        await ctx.deliver(
+          helloMsg({
+            instance: 'inst-2',
+            session: null,
+            allowed: serverAllowed(1, startOk, notRunning),
+          }),
+          { type: 'synced', run_id: null, last_seq: null },
+        );
+        const req = ctx.http.expectOne('api/run');
+        expect(req.request.body).toEqual({
+          file: 'sim.yaml',
+          disable: ['Aux'],
+          connect: { ETH: { physical: 'eth0', virtual: 'tap:old' } },
+          if_current: { instance: 'inst-2', run_id: null },
+        });
+        req.flush({ ok: true, instance: 'inst-2', run_id: 'r2' });
+        await ctx.deliver({
+          type: 'session',
+          session: summary({ phase: 'starting', launcher_state: stateEvent(1) }, 'r2'),
+        });
+        expect((await pending).target).toEqual({ instance: 'inst-2', run_id: 'r2' });
+        expect(connectReads).toBe(1);
+        expect(disableReads).toBe(1);
+        ctx.front.close();
+      }
     });
 
     it('EXT-1: start() refuses with session-changed/refused and 0 HTTP across all reconnect target/instance switches, while preserving initial connect, same-target recovery and error precedence', async () => {

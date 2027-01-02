@@ -418,6 +418,17 @@ export async function runFrontSweep<T = unknown>(
     throw new ActionError('aborted', 'the sweep was aborted before it started', 'unknown');
   }
 
+  type CaseIntentSnapshot =
+    | { readonly ok: true; readonly intent: Intent }
+    | { readonly ok: false; readonly error: unknown };
+  const caseIntents: CaseIntentSnapshot[] = cases.map((item) => {
+    try {
+      return { ok: true, intent: copyLaunchIntent(item.intent ?? {}) };
+    } catch (error: unknown) {
+      return { ok: false, error };
+    }
+  });
+
   const { front, low, makeCloseHook } = ctx;
   const measureCloseHook = makeCloseHook('the client was closed during sweep', 'unknown');
   const results: SweepCaseResult<T>[] = [];
@@ -465,9 +476,13 @@ export async function runFrontSweep<T = unknown>(
           preWatchUnsubs.push(front.variable(ref).subscribe(() => undefined));
         }
       }
+      const caseIntentSnap = caseIntents[index]!;
+      if (!caseIntentSnap.ok) {
+        throw caseIntentSnap.error;
+      }
       const mergedIntent: Intent = {
         ...baseIntent,
-        ...copyLaunchIntent(item.intent ?? {}),
+        ...caseIntentSnap.intent,
       };
       const waitOpts = {
         ...(signal !== undefined ? { signal } : {}),

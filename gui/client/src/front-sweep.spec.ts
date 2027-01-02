@@ -2871,6 +2871,35 @@ describe('front ergonomics: waitCanMonitorReady, saveScenario, stageParameters, 
         { name: 'eth2', ok: true },
       ]);
 
+      // 1c. Per-case nested Ethernet connect object in cases[1].intent is also deep-snapshotted at sweep() entry,
+      //     so mutating it while case 0 runs does not leak into case 1's POST.
+      const caseEth = { physical: 'eth0', virtual: 'tap:vsil0' };
+      const caseSweepP = rig.front.sweep(
+        [{ name: 'case0' }, { name: 'case1', intent: { connect: { ETH: caseEth } } }],
+        { file: 'sim.yaml' },
+      );
+      await rig.turn();
+      const caseReq0 = rig.http.expectOne('api/run');
+      caseEth.physical = 'eth1';
+      caseEth.virtual = 'tap:vsil1';
+      caseReq0.flush({ instance: 'x', run_id: '35' });
+      await rig.deliver({ type: 'session', session: summary({ phase: 'running' }, 35) });
+      await rig.deliver(endSession(35, true));
+
+      await rig.turn();
+      const caseReq1 = rig.http.expectOne('api/run');
+      expect((caseReq1.request.body as Record<string, unknown>)['connect']).toEqual({
+        ETH: { physical: 'eth0', virtual: 'tap:vsil0' },
+      });
+      caseReq1.flush({ instance: 'x', run_id: '36' });
+      await rig.deliver({ type: 'session', session: summary({ phase: 'running' }, 36) });
+      await rig.deliver(endSession(36, true));
+      const caseSweepRes = await caseSweepP;
+      expect(caseSweepRes.map((r) => ({ name: r.name, ok: r.ok }))).toEqual([
+        { name: 'case0', ok: true },
+        { name: 'case1', ok: true },
+      ]);
+
       // 1b. Invalid sweepOptions.intent.start_paused with valid case override rejects up front (0 POST api/run).
       await expect(
         rig.front.sweep([{ name: 'override-ok', intent: { start_paused: true } }], {

@@ -379,6 +379,58 @@ describe('the front door: connecting outside', () => {
       rig.http.expectNone('api/check');
     });
 
+    it('preserves inherited Intent getters (read once) on check() and start()', async () => {
+      const rig = await open();
+      const passed = httpExample('check-connect').response;
+      let connectReads = 0;
+      let disableReads = 0;
+      let paramsReads = 0;
+      const eth = { virtual: 'tap:old' };
+      const disable = ['Aux'];
+      const params = { gain: 2 };
+      class Settings {
+        get connect() {
+          connectReads += 1;
+          return { ETH: eth };
+        }
+        get disable() {
+          disableReads += 1;
+          return disable;
+        }
+        get params() {
+          paramsReads += 1;
+          return params;
+        }
+      }
+      const settings = new Settings();
+
+      // Queue behind an in-flight check, then mutate returned references before dispatch.
+      const head = rig.front.check({}, { file: 'head.yaml' });
+      const headReq = rig.http.expectOne('api/check');
+      const queued = rig.front.check(settings, { file: 'b.yaml' });
+      expect(connectReads).toBe(1);
+      expect(disableReads).toBe(1);
+      expect(paramsReads).toBe(1);
+      eth.virtual = 'tap:mutated';
+      disable.push('Extra');
+      params.gain = 99;
+
+      headReq.flush(passed);
+      await head;
+      const req = await vi.waitFor(() => rig.http.expectOne('api/check'));
+      expect(req.request.body).toEqual({
+        file: 'b.yaml',
+        disable: ['Aux'],
+        params: { gain: 2 },
+        connect: { ETH: { virtual: 'tap:old' } },
+      });
+      req.flush(passed);
+      expect((await queued).result).toBe('passed');
+      expect(connectReads).toBe(1);
+      expect(disableReads).toBe(1);
+      expect(paramsReads).toBe(1);
+    });
+
     it('refuses to check an intent with a field it does not know, without sending', async () => {
       const rig = await open();
       const misspelt = { conect: { ETH_EXT: 'fake0' } } as unknown as Parameters<
