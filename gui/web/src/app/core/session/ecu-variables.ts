@@ -115,12 +115,12 @@ export class EcuVariables {
   /** Currently targeted configuration file (active session file, or newly selected idle/checked config). */
   readonly activeConfigFile = computed<string | null>(() => {
     const session = this.server.session();
-    if (isRunActive(session)) return session?.file ?? null;
+    if (isRunActive(session)) return session?.file || null;
     const draftFile = this.runCommands.draftSnapshot().file;
     if (draftFile) return draftFile;
     const checkFile = this.selectedCheck()?.file ?? null;
     if (checkFile) return checkFile;
-    return session?.file ?? null;
+    return session?.file || null;
   });
   /**
    * True when the last run has ended and the user has selected or checked a different configuration

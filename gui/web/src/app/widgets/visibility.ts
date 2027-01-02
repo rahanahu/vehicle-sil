@@ -6,6 +6,18 @@ export const EAGER_VARIABLE_WATCH = new InjectionToken<Signal<boolean>>('Eager v
 });
 
 /**
+ * Whether displayed graph widgets may register signals in background waveform history retention.
+ * Defaults to `true` for standalone widgets; `VariablesPage` holds this `false` until the current
+ * configuration's dashboard response confirms the layout.
+ */
+export const WAVEFORM_RETENTION_ALLOWED = new InjectionToken<Signal<boolean>>(
+  'Waveform retention allowed',
+  {
+    factory: () => signal(true),
+  },
+);
+
+/**
  * 要素が画面に見えているか（少し外側も含める）を知らせる。部品が、見えている間だけ値を watch するため。
  * 監視は 1 つの IntersectionObserver でまとめる（部品が数百あっても 1 つ）。1 つの要素を何人が見てもよい（1 つの
  * 部品で bindVariable を 2 回呼ぶなど）。IntersectionObserver のない環境では、いつも見えて

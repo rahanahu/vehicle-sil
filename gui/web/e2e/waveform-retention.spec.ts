@@ -414,4 +414,321 @@ test.describe('standard GUI automatic LRU waveform history retention', () => {
 
     expect(errors).toEqual([]);
   });
+
+  test('preserves all 32 saved-dashboard waveforms and gap boundaries across Running, Paused, Ended round-trips and load failure retry while GET api/dashboard is delayed >=300ms', async ({
+    page,
+  }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(err.message));
+
+    const totalVars = 72;
+    const savedStart = 40;
+    const savedCount = 32;
+    const nameOf = (i: number) => `sig.val_${String(i).padStart(2, '0')}`;
+    const vars = Array.from({ length: totalVars }, (_, i) => ({
+      name: nameOf(i),
+      type: 'real' as const,
+      role: 'output' as const,
+      writable: false,
+      min: 0,
+      max: 1000,
+      unit: 'rpm',
+    }));
+    const savedNames = Array.from({ length: savedCount }, (_, k) => nameOf(savedStart + k));
+    const provisionalNameSet = new Set(Array.from({ length: savedCount }, (_, k) => nameOf(k)));
+
+    const buildEngineValues = (offset: number, zeroFirst: boolean) => {
+      const values: Record<string, number> = {};
+      for (let i = 0; i < totalVars; i++) {
+        values[nameOf(i)] = i === savedStart && zeroFirst ? 0 : (i - savedStart) * 10 + offset;
+      }
+      return values;
+    };
+
+    const savedDashboardBody = JSON.stringify({
+      file: 'engine_dashboard.yaml',
+      path: 'engine_dashboard.dashboard.yaml',
+      found: true,
+      errors: [],
+      dashboard: {
+        title: 'Saved 32 Waveforms',
+        panels: [],
+        sections: [
+          {
+            title: 'Saved Waveforms',
+            collapsed: false,
+            items: savedNames.map((name) => ({
+              variable: { peer: 'Engine', name },
+              widget: 'graph',
+              label: null,
+              options: {},
+            })),
+          },
+          {
+            title: 'Remaining Engine',
+            collapsed: true,
+            items: [{ auto: 'Engine' }],
+          },
+        ],
+      },
+    });
+
+    server = new MockGuiServer({
+      initialRun: { runId: '1', file: 'engine_dashboard.yaml', simMs: 100 },
+      peers: [
+        {
+          name: 'Engine',
+          connected: true,
+          connectionId: 1,
+          incarnation: 'inc-Engine-1',
+          variables: vars,
+        },
+      ],
+      initialValues: { Engine: buildEngineValues(0, true) },
+    });
+    await server.start();
+
+    const sentWsMessages: Record<string, unknown>[] = [];
+    page.on('websocket', (ws) => {
+      ws.on('framesent', ({ payload }) => {
+        if (typeof payload !== 'string') return;
+        try {
+          sentWsMessages.push(JSON.parse(payload) as Record<string, unknown>);
+        } catch {
+          // ignore non-JSON frames
+        }
+      });
+    });
+
+    let dashboardMode: 'immediate' | 'hold' | 'fail' = 'immediate';
+    let heldCount = 0;
+    let releaseHeld: (() => void) | null = null;
+    let heldArrived: (() => void) | null = null;
+
+    const armHold = () => {
+      dashboardMode = 'hold';
+      const arrived = new Promise<void>((resolve) => {
+        heldArrived = resolve;
+      });
+      const gate = new Promise<void>((resolve) => {
+        releaseHeld = resolve;
+      });
+      return {
+        arrived,
+        release: () => {
+          releaseHeld?.();
+          releaseHeld = null;
+        },
+        gate,
+      };
+    };
+    let activeGate: Promise<void> = Promise.resolve();
+
+    await page.route('**/api/dashboard*', async (route) => {
+      if (dashboardMode === 'fail') {
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            error: { code: 'internal', message: 'simulated dashboard failure', detail: null },
+          }),
+        });
+        return;
+      }
+      if (dashboardMode === 'hold') {
+        heldCount += 1;
+        const startedAt = Date.now();
+        heldArrived?.();
+        heldArrived = null;
+        await activeGate;
+        const remainingMs = 320 - (Date.now() - startedAt);
+        if (remainingMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, remainingMs));
+        }
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: savedDashboardBody,
+      });
+    });
+
+    const captureAllSavedSnapshots = async () => {
+      const snapshots: Record<
+        string,
+        { points: string; segments: string; gaps: string; ariaLabel: string; polylines: string[] }
+      > = {};
+      for (const name of savedNames) {
+        await scrollWidgetIntoView(page, 'Engine', name);
+        const graph = widget(page, 'Engine', name).getByTestId('widget-graph');
+        await expect(graph).toBeVisible();
+        await expect(graph).not.toHaveAttribute('data-points', '0');
+        snapshots[name] = await graph.evaluate((svg) => ({
+          points: svg.getAttribute('data-points') ?? '',
+          segments: svg.getAttribute('data-segments') ?? '',
+          gaps: svg.getAttribute('data-gaps') ?? '',
+          ariaLabel: svg.getAttribute('aria-label') ?? '',
+          polylines: [...svg.querySelectorAll('polyline.line')].map(
+            (el) => el.getAttribute('points') ?? '',
+          ),
+        }));
+      }
+      return snapshots;
+    };
+
+    const assertZeroProvisionalWatchesSince = (startIndex: number) => {
+      const recent = sentWsMessages.slice(startIndex);
+      for (const msg of recent) {
+        if (msg['type'] === 'watch' && Array.isArray(msg['variables'])) {
+          for (const ref of msg['variables'] as { name?: string }[]) {
+            expect(
+              provisionalNameSet.has(ref.name ?? ''),
+              `provisional signal ${ref.name} must not be watched`,
+            ).toBe(false);
+          }
+        }
+      }
+    };
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await openMockAngular(page, server, '/variables');
+
+    // Scroll through all 32 saved graphs so every one of sig.val_40..71 is retained (32/32).
+    for (const name of savedNames) {
+      await scrollWidgetIntoView(page, 'Engine', name);
+      await expect(widget(page, 'Engine', name).getByTestId('widget-graph')).toBeVisible();
+    }
+    await expect(page.getByTestId('retained-waveforms-count')).toContainText('32/32');
+    await expect(
+      widget(page, 'Engine', savedNames[savedNames.length - 1]!).getByTestId('widget-graph'),
+    ).toHaveAttribute('data-points', '1');
+
+    // Collect deterministic samples: 100ms (0 on sig.val_40), 200ms, equal-value peer restart at 400ms, 500ms.
+    server.simMs = 200;
+    server.values['Engine'] = buildEngineValues(5, true);
+    server.broadcastValues();
+    await waitClockDelivered(page, server);
+
+    server.setPeerConnected('Engine', false);
+    server.peers[0]!.connectionId = 2;
+    server.peers[0]!.incarnation = 'inc-Engine-2';
+    server.simMs = 400;
+    server.values['Engine'] = buildEngineValues(5, true);
+    server.setPeerConnected('Engine', true);
+    await waitClockDelivered(page, server);
+
+    server.simMs = 500;
+    server.values['Engine'] = buildEngineValues(15, false);
+    server.broadcastValues();
+    await waitClockDelivered(page, server);
+
+    // 1. RUNNING round-trip (Variables -> Run -> Variables) with >=300ms held GET api/dashboard.
+    await page.getByTestId('nav').getByRole('link', { name: '実行' }).click();
+    await expect(page).toHaveURL(/\/$/);
+
+    server.simMs = 600;
+    server.values['Engine'] = buildEngineValues(25, false);
+    server.broadcastValues();
+    await waitClockDelivered(page, server);
+
+    const runningHold = armHold();
+    activeGate = runningHold.gate;
+    const wsBeforeRunningReturn = sentWsMessages.length;
+    await page.getByTestId('nav').getByRole('link', { name: '変数' }).click();
+    await expect(page).toHaveURL(/\/variables$/);
+    await runningHold.arrived;
+
+    // Pending state checks: Standard dashboard gated, toolbar & Workbench operable, zero "no matches",
+    // retained count stays 32/32, and zero provisional watch frames sent.
+    await expect(page.locator('app-dashboard-view')).toHaveCount(0);
+    await expect(page.getByTestId('retained-waveforms-count')).toContainText('32/32');
+    assertZeroProvisionalWatchesSince(wsBeforeRunningReturn);
+    const filter = page.getByTestId('variables-filter');
+    await filter.fill('no-such-signal-xyz');
+    await expect(page.getByTestId('variables-none-match')).toHaveCount(0);
+    await filter.fill('');
+    await page.getByTestId('view-mode-workbench').click();
+    await expect(page.getByTestId('dense-workbench-view')).toBeVisible();
+    await page.getByTestId('view-mode-standard').click();
+    await expect(page.locator('app-dashboard-view')).toHaveCount(0);
+    await expect(page.getByTestId('retained-waveforms-count')).toContainText('32/32');
+
+    runningHold.release();
+    await expect(page.locator('app-dashboard-view')).toHaveCount(1);
+    const runningSnapshots = await captureAllSavedSnapshots();
+    for (const name of savedNames) {
+      expect(runningSnapshots[name]!.points, `${name} points`).toBe('5');
+      expect(runningSnapshots[name]!.segments, `${name} segments`).toBe('2');
+      expect(runningSnapshots[name]!.gaps, `${name} gaps`).toBe('1');
+      expect(runningSnapshots[name]!.polylines).toHaveLength(2);
+    }
+
+    // 2. PAUSED round-trip: exact snapshot equality for all 32 signals across >=300ms held fetch.
+    const pauseRes = await page.request.post(new URL('api/time', server.baseUrl).href, {
+      headers: { Authorization: `Bearer ${server.token}`, Origin: server.baseUrl },
+      data: { command: 'pause', id: 1, run_id: '1', instance: server.instance },
+    });
+    expect(pauseRes.status()).toBe(200);
+    await expect(page.getByTestId('variables-notice')).toContainText('一時停止しています');
+
+    await page.getByTestId('nav').getByRole('link', { name: '実行' }).click();
+    await expect(page).toHaveURL(/\/$/);
+    const pausedHold = armHold();
+    activeGate = pausedHold.gate;
+    const wsBeforePausedReturn = sentWsMessages.length;
+    await page.getByTestId('nav').getByRole('link', { name: '変数' }).click();
+    await expect(page).toHaveURL(/\/variables$/);
+    await pausedHold.arrived;
+    await expect(page.locator('app-dashboard-view')).toHaveCount(0);
+    await expect(page.getByTestId('retained-waveforms-count')).toContainText('32/32');
+    assertZeroProvisionalWatchesSince(wsBeforePausedReturn);
+
+    pausedHold.release();
+    await expect(page.locator('app-dashboard-view')).toHaveCount(1);
+    expect(await captureAllSavedSnapshots()).toEqual(runningSnapshots);
+
+    // 3. ENDED round-trip: exact snapshot equality for all 32 signals across >=300ms held fetch.
+    const stopRes = await page.request.post(new URL('api/stop-session', server.baseUrl).href, {
+      headers: { Authorization: `Bearer ${server.token}`, Origin: server.baseUrl },
+      data: { run_id: '1', instance: server.instance, force: true },
+    });
+    expect(stopRes.status()).toBe(200);
+    await expect(page.getByTestId('variables-notice')).toContainText('実行は終わりました');
+
+    await page.getByTestId('nav').getByRole('link', { name: '実行' }).click();
+    await expect(page).toHaveURL(/\/$/);
+    const endedHold = armHold();
+    activeGate = endedHold.gate;
+    const wsBeforeEndedReturn = sentWsMessages.length;
+    await page.getByTestId('nav').getByRole('link', { name: '変数' }).click();
+    await expect(page).toHaveURL(/\/variables$/);
+    await endedHold.arrived;
+    await expect(page.locator('app-dashboard-view')).toHaveCount(0);
+    await expect(page.getByTestId('retained-waveforms-count')).toContainText('32/32');
+    assertZeroProvisionalWatchesSince(wsBeforeEndedReturn);
+
+    endedHold.release();
+    await expect(page.locator('app-dashboard-view')).toHaveCount(1);
+    expect(await captureAllSavedSnapshots()).toEqual(runningSnapshots);
+    expect(heldCount).toBe(3);
+
+    // 4. Transport failure on remount keeps retained 32 signals intact; reload recovers saved dashboard.
+    await page.getByTestId('nav').getByRole('link', { name: '実行' }).click();
+    await expect(page).toHaveURL(/\/$/);
+    dashboardMode = 'fail';
+    await page.getByTestId('nav').getByRole('link', { name: '変数' }).click();
+    await expect(page).toHaveURL(/\/variables$/);
+    await expect(page.getByTestId('dashboard-file')).toContainText(
+      'ダッシュボードのファイルを読めないので',
+    );
+    await expect(widget(page, 'Engine', 'sig.val_00').getByTestId('widget-graph')).toBeVisible();
+    await expect(page.getByTestId('retained-waveforms-count')).toContainText('32/32');
+
+    dashboardMode = 'immediate';
+    await page.getByTestId('dashboard-reload').click();
+    await expect(page.getByTestId('dashboard-title')).toContainText('Saved 32 Waveforms');
+    expect(await captureAllSavedSnapshots()).toEqual(runningSnapshots);
+
+    expect(errors).toEqual([]);
+  });
 });
